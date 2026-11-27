@@ -1,0 +1,9 @@
+/target
+Cargo.lock
+results/*.json
+!results/.gitkeep
+*.ptx
+*.cubin
+*.o
+*.a
+.DS_Store

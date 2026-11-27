@@ -1,0 +1,271 @@
+//! Zero-bloat streaming DeepSeek-V4.1 output parser for `<think>...</think>` reasoning
+//! and `<｜DSML｜ calls>` / `<｜DSML｜ invoke>` / `<｜DSML｜ parameter>` tool calls.
+
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+const THINK_END: &str = "</think>";
+const DSML_CALLS_START: &str = "<｜DSML｜ calls>";
+const DSML_CALLS_END: &str = "</｜DSML｜ calls>";
+const DSML_INVOKE_START: &str = "<｜DSML｜ invoke";
+const DSML_INVOKE_END: &str = "</｜DSML｜ invoke>";
+const DSML_PARAM_START: &str = "<｜DSML｜ parameter";
+const DSML_PARAM_END: &str = "</｜DSML｜ parameter>";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedEvent {
+    ReasoningDelta(String),
+    ReasoningDone,
+    TextDelta(String),
+    ToolCall {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Thinking,
+    Text,
+    ToolBlock,
+    Done,
+}
+
+/// Incremental streaming parser for DeepSeek-V4.1 assistant generation.
+pub struct DeepSeekV41OutputParser {
+    mode: Mode,
+    buf: String,
+    tool_seq: usize,
+}
+
+impl DeepSeekV41OutputParser {
+    pub fn new(thinking_enabled: bool) -> Self {
+        Self {
+            mode: if thinking_enabled {
+                Mode::Thinking
+            } else {
+                Mode::Text
+            },
+            buf: String::with_capacity(512),
+            tool_seq: 0,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &str, out: &mut Vec<ParsedEvent>) {
+        if chunk.is_empty() || self.mode == Mode::Done {
+            return;
+        }
+        self.buf.push_str(chunk);
+        self.drain(false, out);
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<ParsedEvent>) {
+        self.drain(true, out);
+    }
+
+    fn drain(&mut self, eof: bool, out: &mut Vec<ParsedEvent>) {
+        loop {
+            match self.mode {
+                Mode::Thinking => {
+                    if let Some(pos) = self.buf.find(THINK_END) {
+                        if pos > 0 {
+                            out.push(ParsedEvent::ReasoningDelta(self.buf[..pos].to_string()));
+                        }
+                        self.buf.drain(..pos + THINK_END.len());
+                        self.mode = Mode::Text;
+                        out.push(ParsedEvent::ReasoningDone);
+                        continue;
+                    }
+                    if eof {
+                        if !self.buf.is_empty() {
+                            out.push(ParsedEvent::ReasoningDelta(std::mem::take(&mut self.buf)));
+                        }
+                        out.push(ParsedEvent::ReasoningDone);
+                        self.mode = Mode::Done;
+                        return;
+                    }
+                    // Keep longest possible suffix that could be a prefix of `</think>`
+                    let keep = longest_suffix_prefix(&self.buf, THINK_END);
+                    let emit = self.buf.len().saturating_sub(keep);
+                    if emit > 0 {
+                        out.push(ParsedEvent::ReasoningDelta(self.buf[..emit].to_string()));
+                        self.buf.drain(..emit);
+                    }
+                    return;
+                }
+                Mode::Text => {
+                    if let Some(pos) = self.buf.find(DSML_CALLS_START) {
+                        let text = self.buf[..pos].trim_end_matches('\n');
+                        if !text.is_empty() {
+                            out.push(ParsedEvent::TextDelta(text.to_string()));
+                        }
+                        self.buf.drain(..pos + DSML_CALLS_START.len());
+                        self.mode = Mode::ToolBlock;
+                        continue;
+                    }
+                    if eof {
+                        if !self.buf.is_empty() {
+                            out.push(ParsedEvent::TextDelta(std::mem::take(&mut self.buf)));
+                        }
+                        self.mode = Mode::Done;
+                        return;
+                    }
+                    let keep = longest_suffix_prefix(&self.buf, DSML_CALLS_START)
+                        .max(longest_suffix_prefix(&self.buf, "\n\n<｜DSML｜ calls>"));
+                    let emit = self.buf.len().saturating_sub(keep);
+                    if emit > 0 {
+                        out.push(ParsedEvent::TextDelta(self.buf[..emit].to_string()));
+                        self.buf.drain(..emit);
+                    }
+                    return;
+                }
+                Mode::ToolBlock => {
+                    let trimmed_start = self.buf.len() - self.buf.trim_start().len();
+                    if trimmed_start > 0 {
+                        self.buf.drain(..trimmed_start);
+                    }
+                    if self.buf.starts_with(DSML_CALLS_END) {
+                        self.buf.drain(..DSML_CALLS_END.len());
+                        self.mode = Mode::Done;
+                        return;
+                    }
+                    if let Some(inv_end) = self.buf.find(DSML_INVOKE_END) {
+                        let block = self.buf[..inv_end].to_string();
+                        self.buf.drain(..inv_end + DSML_INVOKE_END.len());
+                        if let Some((name, arguments)) = parse_dsml_invoke(&block) {
+                            self.tool_seq += 1;
+                            let call_id = format!(
+                                "call_{}_{}",
+                                self.tool_seq,
+                                &Uuid::new_v4().simple().to_string()[..8]
+                            );
+                            out.push(ParsedEvent::ToolCall {
+                                call_id,
+                                name,
+                                arguments,
+                            });
+                        }
+                        continue;
+                    }
+                    if eof {
+                        self.mode = Mode::Done;
+                    }
+                    return;
+                }
+                Mode::Done => return,
+            }
+        }
+    }
+}
+
+fn longest_suffix_prefix(haystack: &str, needle: &str) -> usize {
+    let max_k = haystack.len().min(needle.len().saturating_sub(1));
+    for k in (1..=max_k).rev() {
+        if haystack.is_char_boundary(haystack.len() - k)
+            && needle.is_char_boundary(k)
+            && haystack.ends_with(&needle[..k])
+        {
+            return k;
+        }
+    }
+    0
+}
+
+fn parse_dsml_invoke(block: &str) -> Option<(String, String)> {
+    let start = block.find(DSML_INVOKE_START)?;
+    let rest = &block[start + DSML_INVOKE_START.len()..];
+    let gt = rest.find('>')?;
+    let header = &rest[..gt];
+    let name = extract_attr(header, "name")?;
+    let mut body = &rest[gt + 1..];
+
+    let mut args = Map::new();
+    while let Some(p_start) = body.find(DSML_PARAM_START) {
+        let p_rest = &body[p_start + DSML_PARAM_START.len()..];
+        let p_gt = p_rest.find('>')?;
+        let p_header = &p_rest[..p_gt];
+        let p_body = &p_rest[p_gt + 1..];
+        let p_end = p_body.find(DSML_PARAM_END)?;
+        let raw_val = &p_body[..p_end];
+        if let Some(p_name) = extract_attr(p_header, "name") {
+            let is_str = extract_attr(p_header, "string")
+                .map(|s| s == "true")
+                .unwrap_or(true);
+            let value = if is_str {
+                Value::String(raw_val.to_string())
+            } else {
+                serde_json::from_str::<Value>(raw_val)
+                    .unwrap_or_else(|_| Value::String(raw_val.to_string()))
+            };
+            args.insert(p_name, value);
+        }
+        body = &p_body[p_end + DSML_PARAM_END.len()..];
+    }
+
+    let arguments = serde_json::to_string(&Value::Object(args)).ok()?;
+    Some((name, arguments))
+}
+
+fn extract_attr(header: &str, key: &str) -> Option<String> {
+    let pat = format!("{key}=\"");
+    let pos = header.find(&pat)?;
+    let rest = &header[pos + pat.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_reasoning_text_and_dsml_tool_calls_across_arbitrary_splits() {
+        let full = "Let me check Cargo.toml.\n</think>I'll inspect the workspace.\n\n\
+<｜DSML｜ calls>\n\
+<｜DSML｜ invoke name=\"read_file\">\n\
+<｜DSML｜ parameter name=\"path\" string=\"true\">Cargo.toml</｜DSML｜ parameter>\n\
+<｜DSML｜ parameter name=\"limit\" string=\"false\">100</｜DSML｜ parameter>\n\
+</｜DSML｜ invoke>\n\
+</｜DSML｜ calls>";
+
+        let mut parser = DeepSeekV41OutputParser::new(true);
+        let mut events = Vec::new();
+        // Feed 1 char at a time to torture-test partial tag boundary handling!
+        for ch in full.chars() {
+            let mut tmp = [0u8; 4];
+            parser.push(ch.encode_utf8(&mut tmp), &mut events);
+        }
+        parser.finish(&mut events);
+
+        let reasoning: String = events
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEvent::ReasoningDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let calls: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEvent::ToolCall { name, arguments, .. } => Some((name.as_str(), arguments.as_str())),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(reasoning, "Let me check Cargo.toml.\n");
+        assert_eq!(text, "I'll inspect the workspace.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "read_file");
+        let parsed_args: Value = serde_json::from_str(calls[0].1).unwrap();
+        assert_eq!(parsed_args["path"], "Cargo.toml");
+        assert_eq!(parsed_args["limit"], 100);
+    }
+}

@@ -1,0 +1,702 @@
+//! OpenAI Responses API HTTP/SSE server (`POST /v1/responses`, `GET /v1/models`, `GET /health`)
+//! for DeepSeek-V4.1-Flash-1017 on DGX Station GB300.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use ds_arena::ArenaPool;
+use ds_engine::{EngineHandle, GenerationRequest, StreamEvent};
+use ds_frontend::{
+    DeepSeekTokenizer, DeepSeekV41OutputParser, IncompleteDetails, InputTokensDetails,
+    OutputTextPart, OutputTokensDetails, ParsedEvent, ReasoningTextPart, ResponseOutputItem,
+    ResponseUsage, ResponsesRequest, ResponsesResponse, SequencedSseEvent,
+    format_deepseek_v41_prompt,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tower_http::cors::CorsLayer;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: EngineHandle,
+    pub tokenizer: DeepSeekTokenizer,
+    pub arenas: ArenaPool,
+    pub served_models: Vec<String>,
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(list_models))
+        .route("/v1/responses", post(create_response))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "engine_mode": format!("{:?}", state.engine.mode),
+        "model": state.engine.model_name,
+        "max_num_seqs": state.engine.max_num_seqs,
+    }))
+}
+
+async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let now = unix_ts();
+    let data: Vec<Value> = state
+        .served_models
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "object": "model",
+                "created": now,
+                "owned_by": "deepseek-scratch-gb300",
+            })
+        })
+        .collect();
+    Json(json!({
+        "object": "list",
+        "data": data,
+    }))
+}
+
+async fn create_response(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ResponsesRequest>,
+) -> Response {
+    let model = req
+        .model
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "current".to_string());
+    let stream_mode = req.stream.unwrap_or(false);
+    let response_id = format!("resp_{}", Uuid::new_v4().simple());
+    let created_at = unix_ts();
+
+    // Direct hardcoded DeepSeek-V4.1 formatting inside a pooled BumpArena (zero global heap churn!)
+    let (prompt_tokens, thinking_enabled) = {
+        let arena = state.arenas.checkout();
+        let (prompt, thinking) = format_deepseek_v41_prompt(&req, &arena);
+        match state.tokenizer.encode(prompt.as_str()) {
+            Ok(ids) => (ids, thinking),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": {"message": format!("tokenization failed: {e}")}})),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let gen_req = GenerationRequest {
+        request_id: response_id.clone(),
+        prompt_tokens,
+        max_output_tokens: req.max_output_tokens.unwrap_or(4096),
+        temperature: req.temperature.unwrap_or(0.6),
+        ignore_eos: req.ignore_eos.unwrap_or(false),
+        has_tools: !req.tools.is_empty(),
+        thinking_enabled,
+    };
+
+    let rx = match state.engine.submit(gen_req) {
+        Ok(rx) => rx,
+        Err(e) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": {"message": e.to_string()}})),
+            )
+                .into_response();
+        }
+    };
+
+    if stream_mode {
+        stream_responses_sse(
+            response_id,
+            created_at,
+            model,
+            req.reasoning,
+            thinking_enabled,
+            state.tokenizer.clone(),
+            rx,
+        )
+        .into_response()
+    } else {
+        collect_non_streaming_response(
+            response_id,
+            created_at,
+            model,
+            req.reasoning,
+            thinking_enabled,
+            state.tokenizer.clone(),
+            rx,
+        )
+        .await
+        .into_response()
+    }
+}
+
+async fn collect_non_streaming_response(
+    response_id: String,
+    created_at: u64,
+    model: String,
+    reasoning_cfg: Option<ds_frontend::ResponsesReasoning>,
+    thinking_enabled: bool,
+    tokenizer: DeepSeekTokenizer,
+    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
+) -> impl IntoResponse {
+    let mut dec = tokenizer.incremental_decoder();
+    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+    let mut parsed_events = Vec::new();
+
+    let mut reasoning_text = String::new();
+    let mut message_text = String::new();
+    let mut tool_calls: Vec<(String, String, String)> = Vec::new();
+    let mut usage: Option<ResponseUsage> = None;
+    let mut status = "completed";
+    let mut incomplete_details = None;
+    let mut reasoning_tokens = 0usize;
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            StreamEvent::Token {
+                token_id,
+                text_override,
+            } => {
+                let piece = text_override.unwrap_or_else(|| dec.push_token(token_id));
+                parsed_events.clear();
+                parser.push(&piece, &mut parsed_events);
+                for pe in parsed_events.drain(..) {
+                    match pe {
+                        ParsedEvent::ReasoningDelta(d) => {
+                            reasoning_tokens += 1;
+                            reasoning_text.push_str(&d);
+                        }
+                        ParsedEvent::ReasoningDone => {}
+                        ParsedEvent::TextDelta(d) => message_text.push_str(&d),
+                        ParsedEvent::ToolCall {
+                            call_id,
+                            name,
+                            arguments,
+                        } => tool_calls.push((call_id, name, arguments)),
+                    }
+                }
+            }
+            StreamEvent::Finished {
+                finish_reason,
+                prompt_tokens,
+                cached_tokens,
+                output_tokens,
+            } => {
+                let tail = dec.flush();
+                if !tail.is_empty() {
+                    parser.push(&tail, &mut parsed_events);
+                }
+                parser.finish(&mut parsed_events);
+                for pe in parsed_events.drain(..) {
+                    match pe {
+                        ParsedEvent::ReasoningDelta(d) => reasoning_text.push_str(&d),
+                        ParsedEvent::ReasoningDone => {}
+                        ParsedEvent::TextDelta(d) => message_text.push_str(&d),
+                        ParsedEvent::ToolCall {
+                            call_id,
+                            name,
+                            arguments,
+                        } => tool_calls.push((call_id, name, arguments)),
+                    }
+                }
+                if finish_reason == "length" {
+                    status = "incomplete";
+                    incomplete_details = Some(IncompleteDetails {
+                        reason: "max_output_tokens",
+                    });
+                }
+                usage = Some(ResponseUsage {
+                    input_tokens: prompt_tokens,
+                    input_tokens_details: InputTokensDetails { cached_tokens },
+                    output_tokens,
+                    output_tokens_details: OutputTokensDetails { reasoning_tokens },
+                    total_tokens: prompt_tokens + output_tokens,
+                });
+                break;
+            }
+            StreamEvent::Error(msg) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": {"message": msg}})),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let mut output = Vec::new();
+    if !reasoning_text.is_empty() {
+        output.push(ResponseOutputItem::Reasoning {
+            id: format!("rs_{}", &Uuid::new_v4().simple().to_string()[..16]),
+            status: "completed",
+            content: vec![ReasoningTextPart {
+                kind: "reasoning_text".into(),
+                text: reasoning_text,
+            }],
+            summary: vec![],
+        });
+    }
+    if !message_text.is_empty() || tool_calls.is_empty() {
+        output.push(ResponseOutputItem::Message {
+            id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]),
+            status: "completed",
+            role: "assistant",
+            content: vec![OutputTextPart::new(message_text.clone())],
+        });
+    }
+    for (call_id, name, arguments) in tool_calls {
+        output.push(ResponseOutputItem::FunctionCall {
+            id: format!("fc_{}", &Uuid::new_v4().simple().to_string()[..16]),
+            status: "completed",
+            call_id,
+            name,
+            arguments,
+        });
+    }
+
+    let resp = ResponsesResponse {
+        id: response_id,
+        object: "response",
+        created_at,
+        status,
+        model,
+        output,
+        output_text: message_text,
+        usage,
+        reasoning: reasoning_cfg,
+        incomplete_details,
+        error: None,
+    };
+    Json(resp).into_response()
+}
+
+fn stream_responses_sse(
+    response_id: String,
+    created_at: u64,
+    model: String,
+    reasoning_cfg: Option<ds_frontend::ResponsesReasoning>,
+    thinking_enabled: bool,
+    tokenizer: DeepSeekTokenizer,
+    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
+) -> impl IntoResponse {
+    let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+
+    tokio::spawn(async move {
+        let mut seq = 0u64;
+        let emit = |sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
+                    seq: &mut u64,
+                    event_type: &'static str,
+                    body: Value| {
+            let payload = SequencedSseEvent {
+                event_type,
+                sequence_number: *seq,
+                body,
+            };
+            *seq += 1;
+            if let Ok(data) = serde_json::to_string(&payload) {
+                let _ = sse_tx.send(Ok(Event::default().event(event_type).data(data)));
+            }
+        };
+
+        let base_resp = |status: &'static str,
+                         output: Vec<ResponseOutputItem>,
+                         output_text: String,
+                         usage: Option<ResponseUsage>,
+                         incomplete_details: Option<IncompleteDetails>| {
+            ResponsesResponse {
+                id: response_id.clone(),
+                object: "response",
+                created_at,
+                status,
+                model: model.clone(),
+                output,
+                output_text,
+                usage,
+                reasoning: reasoning_cfg.clone(),
+                incomplete_details,
+                error: None,
+            }
+        };
+
+        // response.created & response.in_progress
+        emit(
+            &sse_tx,
+            &mut seq,
+            "response.created",
+            json!({"response": base_resp("in_progress", vec![], String::new(), None, None)}),
+        );
+        emit(
+            &sse_tx,
+            &mut seq,
+            "response.in_progress",
+            json!({"response": base_resp("in_progress", vec![], String::new(), None, None)}),
+        );
+
+        let mut dec = tokenizer.incremental_decoder();
+        let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+        let mut parsed_events = Vec::new();
+
+        let mut output_items: Vec<ResponseOutputItem> = Vec::new();
+        let mut next_output_index = 0u32;
+
+        // Track open reasoning item
+        let mut open_reasoning: Option<(u32, String, String)> = None; // (out_idx, item_id, text)
+        // Track open assistant message item
+        let mut open_message: Option<(u32, String, String)> = None;
+        let mut reasoning_tokens = 0usize;
+
+        let close_reasoning = |open_reasoning: &mut Option<(u32, String, String)>,
+                               output_items: &mut Vec<ResponseOutputItem>,
+                               sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
+                               seq: &mut u64| {
+            if let Some((out_idx, item_id, text)) = open_reasoning.take() {
+                emit(
+                    sse_tx,
+                    seq,
+                    "response.reasoning_text.done",
+                    json!({
+                        "item_id": item_id,
+                        "output_index": out_idx,
+                        "content_index": 0,
+                        "text": text,
+                    }),
+                );
+                let item = ResponseOutputItem::Reasoning {
+                    id: item_id,
+                    status: "completed",
+                    content: vec![ReasoningTextPart {
+                        kind: "reasoning_text".into(),
+                        text,
+                    }],
+                    summary: vec![],
+                };
+                emit(
+                    sse_tx,
+                    seq,
+                    "response.output_item.done",
+                    json!({"output_index": out_idx, "item": item}),
+                );
+                output_items.push(item);
+            }
+        };
+
+        let close_message = |open_message: &mut Option<(u32, String, String)>,
+                             output_items: &mut Vec<ResponseOutputItem>,
+                             sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
+                             seq: &mut u64| {
+            if let Some((out_idx, item_id, text)) = open_message.take() {
+                emit(
+                    sse_tx,
+                    seq,
+                    "response.output_text.done",
+                    json!({
+                        "item_id": item_id,
+                        "output_index": out_idx,
+                        "content_index": 0,
+                        "text": text,
+                        "logprobs": [],
+                    }),
+                );
+                let part = OutputTextPart::new(text.clone());
+                emit(
+                    sse_tx,
+                    seq,
+                    "response.content_part.done",
+                    json!({
+                        "item_id": item_id,
+                        "output_index": out_idx,
+                        "content_index": 0,
+                        "part": part,
+                    }),
+                );
+                let item = ResponseOutputItem::Message {
+                    id: item_id,
+                    status: "completed",
+                    role: "assistant",
+                    content: vec![OutputTextPart::new(text)],
+                };
+                emit(
+                    sse_tx,
+                    seq,
+                    "response.output_item.done",
+                    json!({"output_index": out_idx, "item": item}),
+                );
+                output_items.push(item);
+            }
+        };
+
+        let mut final_text = String::new();
+        let mut final_usage = None;
+        let mut final_status = "completed";
+        let mut final_incomplete = None;
+
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::Token {
+                    token_id,
+                    text_override,
+                } => {
+                    let piece = text_override.unwrap_or_else(|| dec.push_token(token_id));
+                    parsed_events.clear();
+                    parser.push(&piece, &mut parsed_events);
+                    for pe in parsed_events.drain(..) {
+                        match pe {
+                            ParsedEvent::ReasoningDelta(delta) => {
+                                reasoning_tokens += 1;
+                                if open_reasoning.is_none() {
+                                    let out_idx = next_output_index;
+                                    next_output_index += 1;
+                                    let item_id =
+                                        format!("rs_{}", &Uuid::new_v4().simple().to_string()[..16]);
+                                    let item = ResponseOutputItem::Reasoning {
+                                        id: item_id.clone(),
+                                        status: "in_progress",
+                                        content: vec![],
+                                        summary: vec![],
+                                    };
+                                    emit(
+                                        &sse_tx,
+                                        &mut seq,
+                                        "response.output_item.added",
+                                        json!({"output_index": out_idx, "item": item}),
+                                    );
+                                    open_reasoning = Some((out_idx, item_id, String::new()));
+                                }
+                                let (out_idx, item_id, text) = open_reasoning.as_mut().unwrap();
+                                text.push_str(&delta);
+                                emit(
+                                    &sse_tx,
+                                    &mut seq,
+                                    "response.reasoning_text.delta",
+                                    json!({
+                                        "item_id": item_id,
+                                        "output_index": *out_idx,
+                                        "content_index": 0,
+                                        "delta": delta,
+                                    }),
+                                );
+                            }
+                            ParsedEvent::ReasoningDone => {
+                                close_reasoning(
+                                    &mut open_reasoning,
+                                    &mut output_items,
+                                    &sse_tx,
+                                    &mut seq,
+                                );
+                            }
+                            ParsedEvent::TextDelta(delta) => {
+                                close_reasoning(
+                                    &mut open_reasoning,
+                                    &mut output_items,
+                                    &sse_tx,
+                                    &mut seq,
+                                );
+                                if open_message.is_none() {
+                                    let out_idx = next_output_index;
+                                    next_output_index += 1;
+                                    let item_id = format!(
+                                        "msg_{}",
+                                        &Uuid::new_v4().simple().to_string()[..16]
+                                    );
+                                    let item = ResponseOutputItem::Message {
+                                        id: item_id.clone(),
+                                        status: "in_progress",
+                                        role: "assistant",
+                                        content: vec![],
+                                    };
+                                    emit(
+                                        &sse_tx,
+                                        &mut seq,
+                                        "response.output_item.added",
+                                        json!({"output_index": out_idx, "item": item}),
+                                    );
+                                    emit(
+                                        &sse_tx,
+                                        &mut seq,
+                                        "response.content_part.added",
+                                        json!({
+                                            "item_id": item_id,
+                                            "output_index": out_idx,
+                                            "content_index": 0,
+                                            "part": OutputTextPart::new(String::new()),
+                                        }),
+                                    );
+                                    open_message = Some((out_idx, item_id, String::new()));
+                                }
+                                let (out_idx, item_id, text) = open_message.as_mut().unwrap();
+                                text.push_str(&delta);
+                                final_text.push_str(&delta);
+                                emit(
+                                    &sse_tx,
+                                    &mut seq,
+                                    "response.output_text.delta",
+                                    json!({
+                                        "item_id": item_id,
+                                        "output_index": *out_idx,
+                                        "content_index": 0,
+                                        "delta": delta,
+                                        "logprobs": [],
+                                    }),
+                                );
+                            }
+                            ParsedEvent::ToolCall {
+                                call_id,
+                                name,
+                                arguments,
+                            } => {
+                                close_reasoning(
+                                    &mut open_reasoning,
+                                    &mut output_items,
+                                    &sse_tx,
+                                    &mut seq,
+                                );
+                                close_message(
+                                    &mut open_message,
+                                    &mut output_items,
+                                    &sse_tx,
+                                    &mut seq,
+                                );
+                                let out_idx = next_output_index;
+                                next_output_index += 1;
+                                let item_id =
+                                    format!("fc_{}", &Uuid::new_v4().simple().to_string()[..16]);
+                                let added = ResponseOutputItem::FunctionCall {
+                                    id: item_id.clone(),
+                                    status: "in_progress",
+                                    call_id: call_id.clone(),
+                                    name: name.clone(),
+                                    arguments: String::new(),
+                                };
+                                emit(
+                                    &sse_tx,
+                                    &mut seq,
+                                    "response.output_item.added",
+                                    json!({"output_index": out_idx, "item": added}),
+                                );
+                                emit(
+                                    &sse_tx,
+                                    &mut seq,
+                                    "response.function_call_arguments.delta",
+                                    json!({
+                                        "item_id": item_id,
+                                        "output_index": out_idx,
+                                        "delta": arguments,
+                                    }),
+                                );
+                                emit(
+                                    &sse_tx,
+                                    &mut seq,
+                                    "response.function_call_arguments.done",
+                                    json!({
+                                        "item_id": item_id,
+                                        "output_index": out_idx,
+                                        "name": name,
+                                        "arguments": arguments,
+                                    }),
+                                );
+                                let done_item = ResponseOutputItem::FunctionCall {
+                                    id: item_id,
+                                    status: "completed",
+                                    call_id,
+                                    name,
+                                    arguments,
+                                };
+                                emit(
+                                    &sse_tx,
+                                    &mut seq,
+                                    "response.output_item.done",
+                                    json!({"output_index": out_idx, "item": done_item}),
+                                );
+                                output_items.push(done_item);
+                            }
+                        }
+                    }
+                }
+                StreamEvent::Finished {
+                    finish_reason,
+                    prompt_tokens,
+                    cached_tokens,
+                    output_tokens,
+                } => {
+                    let tail = dec.flush();
+                    if !tail.is_empty() {
+                        parser.push(&tail, &mut parsed_events);
+                    }
+                    parser.finish(&mut parsed_events);
+                    for pe in parsed_events.drain(..) {
+                        if let ParsedEvent::TextDelta(d) = pe {
+                            final_text.push_str(&d);
+                            if let Some((_, _, ref mut t)) = open_message {
+                                t.push_str(&d);
+                            }
+                        }
+                    }
+                    close_reasoning(&mut open_reasoning, &mut output_items, &sse_tx, &mut seq);
+                    close_message(&mut open_message, &mut output_items, &sse_tx, &mut seq);
+
+                    if finish_reason == "length" {
+                        final_status = "incomplete";
+                        final_incomplete = Some(IncompleteDetails {
+                            reason: "max_output_tokens",
+                        });
+                    }
+                    final_usage = Some(ResponseUsage {
+                        input_tokens: prompt_tokens,
+                        input_tokens_details: InputTokensDetails { cached_tokens },
+                        output_tokens,
+                        output_tokens_details: OutputTokensDetails { reasoning_tokens },
+                        total_tokens: prompt_tokens + output_tokens,
+                    });
+                    break;
+                }
+                StreamEvent::Error(msg) => {
+                    emit(
+                        &sse_tx,
+                        &mut seq,
+                        "response.failed",
+                        json!({"error": {"message": msg}}),
+                    );
+                    return;
+                }
+            }
+        }
+
+        let terminal_type = if final_status == "incomplete" {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        emit(
+            &sse_tx,
+            &mut seq,
+            terminal_type,
+            json!({"response": base_resp(final_status, output_items, final_text, final_usage, final_incomplete)}),
+        );
+    });
+
+    Sse::new(UnboundedReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default())
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

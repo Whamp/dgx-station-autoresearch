@@ -1,0 +1,25 @@
+[package]
+name = "ds-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+ds-arena.workspace = true
+ds-config.workspace = true
+ds-cuda.workspace = true
+ds-engine.workspace = true
+ds-frontend.workspace = true
+ds-server.workspace = true
+ds-weights.workspace = true
+futures.workspace = true
+half.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
