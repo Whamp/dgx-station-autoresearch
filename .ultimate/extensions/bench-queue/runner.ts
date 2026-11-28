@@ -245,6 +245,7 @@ export function publishJobArtifacts(params: {
   canonicalResultsDir: string
   logBuffer: Buffer
   exitCode: number | null
+  exitSignal?: string | null
   timedOut: boolean
   durationMs: number
   binaryPath?: string
@@ -256,6 +257,7 @@ export function publishJobArtifacts(params: {
     canonicalResultsDir,
     logBuffer,
     exitCode,
+    exitSignal = null,
     timedOut,
     durationMs,
     binaryPath,
@@ -323,8 +325,13 @@ export function publishJobArtifacts(params: {
   const binarySha256 = sha256FileIfExists(effectiveBinaryPath)
 
   // 4. Write provenance sidecar (atomic no-clobber).
+  // Authoritative outcome is strictly governed by outer process exit/signal/timeout,
+  // never promoted to complete solely because the child wrote a cycle-*.json receipt.
+  const authoritativeOutcome: 'complete' | 'failed' =
+    !timedOut && exitCode === 0 && exitSignal === null ? 'complete' : 'failed'
   const sidecar: SidecarProvenance = {
     jobId: job.id,
+    authoritativeOutcome,
     kind: job.kind,
     phase: job.phase,
     commit: job.commit,
@@ -336,6 +343,7 @@ export function publishJobArtifacts(params: {
     contextFloorTokens: job.contextFloorTokens,
     unmeasured: [...job.unmeasured],
     exitCode,
+    exitSignal,
     timedOut,
     durationMs,
     receiptFile,
@@ -458,13 +466,16 @@ export async function executeJobInRunner(params: {
   }
   signal?.addEventListener('abort', onAbort, { once: true })
 
-  const exitCode: number | null = await new Promise((resolve) => {
+  const { exitCode, exitSignal } = await new Promise<{
+    exitCode: number | null
+    exitSignal: string | null
+  }>((resolve) => {
     child.once('error', (err) => {
       appendChunk(Buffer.from(`\n[bench-queue] spawn error: ${err.message}\n`, 'utf8'))
-      resolve(null)
+      resolve({ exitCode: null, exitSignal: null })
     })
-    child.once('close', (code) => {
-      resolve(code)
+    child.once('close', (code, sig) => {
+      resolve({ exitCode: code, exitSignal: sig })
     })
   })
 
@@ -484,6 +495,7 @@ export async function executeJobInRunner(params: {
     canonicalResultsDir,
     logBuffer,
     exitCode,
+    exitSignal,
     timedOut,
     durationMs,
   })
@@ -491,8 +503,13 @@ export async function executeJobInRunner(params: {
   // Safe to clean runner worktree results only AFTER canonical publication succeeded.
   cleanupRunnerResults(runnerDir)
 
+  const authoritativeOutcome: 'complete' | 'failed' =
+    !timedOut && exitCode === 0 && exitSignal === null ? 'complete' : 'failed'
+
   return {
+    authoritativeOutcome,
     exitCode,
+    exitSignal,
     timedOut,
     durationMs,
     receiptFile: published.receiptFile,
@@ -503,8 +520,10 @@ export async function executeJobInRunner(params: {
     binarySha256: published.binarySha256,
     reason: timedOut
       ? 'timed_out'
-      : exitCode === 0
+      : authoritativeOutcome === 'complete'
         ? 'ok'
-        : `exit_code_${String(exitCode)}`,
+        : exitSignal !== null
+          ? `signal_${exitSignal}`
+          : `exit_code_${String(exitCode)}`,
   }
 }

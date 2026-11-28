@@ -21,6 +21,7 @@ import {
 } from '../queue.ts'
 import {
   evaluatePreflight,
+  executeJobInRunner,
   parseNvidiaSmiAppsCsv,
   parseNvidiaSmiMemoryCsv,
   publishJobArtifacts,
@@ -558,6 +559,81 @@ describe('passive preflight parsers and canonical artifact publication', () => {
         true,
       )
       assert.equal(readFileSync(latestMdPath, 'utf8'), originalLatestMd)
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true })
+    }
+  })
+
+  it('marks outer exit 139 (SIGSEGV after receipt) as failed while preserving raw receipt and authoritative sidecar', async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'bench-queue-exit139-'))
+    const runnerDir = join(sandbox, 'bench-runner')
+    const canonicalResultsDir = join(sandbox, 'canonical-results')
+    const lockPath = join(sandbox, 'test-gb300.lock')
+    mkdirSync(join(runnerDir, 'results'), { recursive: true })
+    mkdirSync(canonicalResultsDir, { recursive: true })
+
+    try {
+      const receiptName = 'cycle-1795883079.json'
+      const rawReceipt =
+        JSON.stringify({
+          mode: 'probe',
+          single_stream_tps: 80.8,
+          note: 'child wrote receipt before teardown SIGSEGV',
+        }) + '\n'
+      const expectedReceiptSha = sha256Buffer(Buffer.from(rawReceipt, 'utf8'))
+
+      // Simulate ds-bench writing a valid cycle-*.json receipt and then crashing with exit 139 on teardown.
+      const fakeScript = [
+        'const fs = require("node:fs");',
+        `fs.writeFileSync(${JSON.stringify(join('results', receiptName))}, ${JSON.stringify(rawReceipt)});`,
+        'console.log("wrote receipt before teardown crash");',
+        'process.exit(139);',
+      ].join(' ')
+
+      const state = createInitialQueueState()
+      const job = submitJob(state, {
+        kind: 'kernel',
+        phase: 'eval',
+        commit: SHA_A,
+        baseCommit: SHA_B,
+        label: 'regression-exit-139-after-receipt',
+        submittedBy: 4203,
+        expectedSeconds: 30,
+      })
+      // Override command in unit test only to run CPU-only node script (no GPU allocation).
+      job.command = [process.execPath, '-e', fakeScript]
+
+      let observedProc = false
+      const result = await executeJobInRunner({
+        job,
+        runnerDir,
+        canonicalResultsDir,
+        lockPath,
+        onProcStarted: async () => {
+          observedProc = true
+        },
+      })
+
+      assert.equal(observedProc, true)
+      assert.equal(result.exitCode, 139)
+      assert.equal(result.authoritativeOutcome, 'failed')
+      assert.equal(result.reason, 'exit_code_139')
+      assert.equal(result.receiptFile, receiptName)
+      assert.equal(result.receiptSha256, expectedReceiptSha)
+
+      // Raw receipt preserved byte-for-byte unchanged in canonical results, even though runner results were cleaned.
+      assert.equal(existsSync(join(runnerDir, 'results', receiptName)), false)
+      assert.equal(readFileSync(join(canonicalResultsDir, receiptName), 'utf8'), rawReceipt)
+
+      // Authoritative sidecar explicitly records failed outcome + exitCode 139.
+      const sidecar = JSON.parse(
+        readFileSync(join(canonicalResultsDir, `bench-queue-${job.id}.json`), 'utf8'),
+      ) as SidecarProvenance
+      assert.equal(sidecar.authoritativeOutcome, 'failed')
+      assert.equal(sidecar.exitCode, 139)
+      assert.equal(sidecar.exitSignal, null)
+      assert.equal(sidecar.receiptFile, receiptName)
+      assert.equal(sidecar.receiptSha256, expectedReceiptSha)
     } finally {
       rmSync(sandbox, { recursive: true, force: true })
     }

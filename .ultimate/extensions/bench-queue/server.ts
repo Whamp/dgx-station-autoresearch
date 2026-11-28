@@ -310,7 +310,9 @@ export default function benchQueueExtension(host: ExtensionHost) {
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err)
           jobResult = {
+            authoritativeOutcome: 'failed' as const,
             exitCode: null,
+            exitSignal: null,
             timedOut: false,
             durationMs: claimed.startedAt ? Math.max(0, Date.now() - claimed.startedAt) : 0,
             receiptFile: null,
@@ -335,8 +337,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
           target.finishedAt = Date.now()
           target.result = jobResult
           if (target.status !== 'cancelled') {
-            target.status =
-              jobResult.exitCode === 0 && !jobResult.timedOut ? 'complete' : 'failed'
+            target.status = jobResult.authoritativeOutcome
           }
           trimFinishedJobs(state)
           return { ...target }

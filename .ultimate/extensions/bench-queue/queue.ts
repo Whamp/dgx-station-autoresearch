@@ -510,7 +510,9 @@ export function cancelJob(
   job.status = 'cancelled'
   job.finishedAt = now
   job.result ??= {
+    authoritativeOutcome: 'failed',
     exitCode: null,
+    exitSignal: null,
     timedOut: false,
     durationMs: job.startedAt !== null ? Math.max(0, now - job.startedAt) : 0,
     receiptFile: null,
@@ -550,7 +552,9 @@ export function markRunningJobsInterrupted(
     job.finishedAt = now
     job.proc = null
     job.result = {
+      authoritativeOutcome: 'failed',
       exitCode: null,
+      exitSignal: null,
       timedOut: false,
       durationMs: job.startedAt !== null ? Math.max(0, now - job.startedAt) : 0,
       receiptFile: null,

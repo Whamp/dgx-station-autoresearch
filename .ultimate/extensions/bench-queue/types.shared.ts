@@ -45,7 +45,7 @@ export const JOB_PRIORITY: Record<JobKind, number> = {
 }
 
 export const INITIAL_PAUSE_REASON =
-  'Initial startup paused until @ultimate hands off GB300 after #3540 finishes.'
+  'Initial startup paused until @ultimate explicitly hands off GB300.'
 
 export type ProcIdentity = {
   bootId: string
@@ -70,7 +70,9 @@ export type GpuPreflightSnapshot = {
 }
 
 export type BenchJobResult = {
+  authoritativeOutcome: 'complete' | 'failed'
   exitCode: number | null
+  exitSignal?: string | null
   timedOut: boolean
   durationMs: number
   receiptFile: string | null
@@ -156,6 +158,7 @@ export type QueueStatusSummary = {
 
 export type SidecarProvenance = {
   jobId: string
+  authoritativeOutcome: 'complete' | 'failed'
   kind: JobKind
   phase: JobPhase
   commit: string
@@ -167,6 +170,7 @@ export type SidecarProvenance = {
   contextFloorTokens: number | null
   unmeasured: string[]
   exitCode: number | null
+  exitSignal: string | null
   timedOut: boolean
   durationMs: number
   receiptFile: string | null
