@@ -238,6 +238,7 @@ struct RequestMetrics {
 #[derive(Debug, Default)]
 struct SseStreamTracker {
     buf: String,
+    event_data_lines: Vec<String>,
     first_delta_req_s: Option<f64>,
     last_delta_req_s: Option<f64>,
     first_delta_wall_s: Option<f64>,
@@ -252,68 +253,88 @@ struct SseStreamTracker {
 }
 
 impl SseStreamTracker {
+    fn dispatch_event(&mut self, chunk_req_s: f64, chunk_wall_s: f64) -> bool {
+        if self.event_data_lines.is_empty() {
+            return false;
+        }
+        let payload = self.event_data_lines.join("\n");
+        self.event_data_lines.clear();
+        let data = payload.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return false;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
+            return false;
+        };
+        let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let mut saw_delta = false;
+        if matches!(
+            ty,
+            "response.reasoning_text.delta"
+                | "response.reasoning_summary_text.delta"
+                | "response.output_text.delta"
+                | "response.function_call_arguments.delta"
+        ) {
+            saw_delta = true;
+            if self.first_delta_req_s.is_none() {
+                self.first_delta_req_s = Some(chunk_req_s);
+                self.first_delta_wall_s = Some(chunk_wall_s);
+            }
+            self.last_delta_req_s = Some(chunk_req_s);
+            self.last_delta_wall_s = Some(chunk_wall_s);
+        }
+        if ty == "response.function_call_arguments.done" {
+            self.tool_calls += 1;
+        }
+        if matches!(
+            ty,
+            "response.reasoning_text.done" | "response.reasoning_summary_text.done"
+        ) {
+            self.reasoning_items += 1;
+        }
+        if ty == "response.failed" || ty == "error" {
+            let msg = val
+                .pointer("/response/error/message")
+                .or_else(|| val.pointer("/error/message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("SSE stream reported failure");
+            self.terminal_error = Some(msg.to_string());
+        }
+        if ty == "response.completed" || ty == "response.incomplete" {
+            // Require a valid response object envelope; usage fields remain optional.
+            if let Some(resp_obj) = val.get("response").and_then(|v| v.as_object()) {
+                self.saw_terminal_ok = true;
+                if let Some(u) = resp_obj.get("usage") {
+                    if let Some(ot) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+                        self.output_tokens = Some(ot as usize);
+                    }
+                    if let Some(ct) = u
+                        .pointer("/input_tokens_details/cached_tokens")
+                        .and_then(|v| v.as_u64())
+                    {
+                        self.cached_tokens = Some(ct as usize);
+                    }
+                }
+            }
+        }
+        saw_delta
+    }
+
     /// Process one HTTP chunk with a single chunk-level timestamp so coalesced SSE deltas
     /// in the same HTTP chunk never fabricate a synthetic client-parse decode interval.
+    /// Events are dispatched only on complete SSE blank-line boundaries.
     fn feed_chunk(&mut self, chunk_str: &str, chunk_req_s: f64, chunk_wall_s: f64) {
         self.buf.push_str(chunk_str);
         let mut saw_delta_in_chunk = false;
         while let Some(pos) = self.buf.find('\n') {
-            let line = self.buf[..pos].trim().to_string();
+            let line = self.buf[..pos].trim_end_matches('\r').to_string();
             self.buf.drain(..pos + 1);
-            if let Some(data) = line.strip_prefix("data:") {
-                let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
-                    continue;
+            if line.is_empty() {
+                if self.dispatch_event(chunk_req_s, chunk_wall_s) {
+                    saw_delta_in_chunk = true;
                 }
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
-                    let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if matches!(
-                        ty,
-                        "response.reasoning_text.delta"
-                            | "response.reasoning_summary_text.delta"
-                            | "response.output_text.delta"
-                            | "response.function_call_arguments.delta"
-                    ) {
-                        saw_delta_in_chunk = true;
-                        if self.first_delta_req_s.is_none() {
-                            self.first_delta_req_s = Some(chunk_req_s);
-                            self.first_delta_wall_s = Some(chunk_wall_s);
-                        }
-                        self.last_delta_req_s = Some(chunk_req_s);
-                        self.last_delta_wall_s = Some(chunk_wall_s);
-                    }
-                    if ty == "response.function_call_arguments.done" {
-                        self.tool_calls += 1;
-                    }
-                    if matches!(
-                        ty,
-                        "response.reasoning_text.done" | "response.reasoning_summary_text.done"
-                    ) {
-                        self.reasoning_items += 1;
-                    }
-                    if ty == "response.failed" || ty == "error" {
-                        let msg = val
-                            .pointer("/response/error/message")
-                            .or_else(|| val.pointer("/error/message"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("SSE stream reported failure");
-                        self.terminal_error = Some(msg.to_string());
-                    }
-                    if ty == "response.completed" || ty == "response.incomplete" {
-                        self.saw_terminal_ok = true;
-                        if let Some(u) = val.pointer("/response/usage") {
-                            if let Some(ot) = u.get("output_tokens").and_then(|v| v.as_u64()) {
-                                self.output_tokens = Some(ot as usize);
-                            }
-                            if let Some(ct) = u
-                                .pointer("/input_tokens_details/cached_tokens")
-                                .and_then(|v| v.as_u64())
-                            {
-                                self.cached_tokens = Some(ct as usize);
-                            }
-                        }
-                    }
-                }
+            } else if let Some(data) = line.strip_prefix("data:") {
+                self.event_data_lines.push(data.trim_start().to_string());
             }
         }
         if saw_delta_in_chunk {
@@ -395,6 +416,22 @@ struct CycleReport {
     kernels: Vec<KernelBenchResult>,
     layer0_probe: Vec<LayerProbeResult>,
     responses_api: Vec<ConcurrencyResult>,
+}
+
+/// Strip userinfo and query/fragment credentials from a URL before persisting in receipts.
+fn sanitize_url_for_receipt(raw: &str) -> String {
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        format!("{scheme}://{host}{path}")
+    } else {
+        "external_endpoint".to_string()
+    }
 }
 
 fn validate_max_seconds(max_seconds: u64) -> Result<u64> {
@@ -1235,14 +1272,16 @@ Repository summary:\n\
                 .json(&body)
                 .timeout(remaining.min(Duration::from_secs(120)))
                 .send()
-                .await?
-                .error_for_status()?;
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?
+                .error_for_status()
+                .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
 
             let mut stream = resp.bytes_stream();
             let mut tracker = SseStreamTracker::default();
 
             while let Some(chunk) = stream.next().await {
-                let bytes = chunk?;
+                let bytes = chunk.map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
                 let now = Instant::now();
                 let chunk_req_s = now.duration_since(req_start).as_secs_f64();
                 let chunk_wall_s = now.duration_since(t_wall).as_secs_f64();
@@ -1497,50 +1536,11 @@ async fn main() -> Result<()> {
         .unwrap_or(0);
     let cycle_stamp = current_cycle_stamp(args.cycle_stamp.as_deref(), ts_unix);
 
-    if args.coherence_only {
-        let (url, _server_handle) = if let Some(ext) = args.url.clone() {
-            (ext, None)
-        } else {
-            let model_dir = ds_config::require_model_dir()?;
-            let tokenizer = DeepSeekTokenizer::from_model_dir(&model_dir)?;
-            let engine_mode = match args.mode {
-                ModeArg::Gb300 => EngineMode::Gb300Full,
-                ModeArg::Probe => EngineMode::Gb300Probe,
-                ModeArg::Mock => EngineMode::Mock,
-            };
-            let engine = EngineHandle::spawn(engine_mode, model_dir, 4, Some(tokenizer.clone()))?;
-            let state = Arc::new(AppState {
-                engine,
-                tokenizer,
-                arenas: ArenaPool::new(4 * 1024 * 1024, 4, 8),
-                served_models: vec![
-                    "current".into(),
-                    "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
-                ],
-            });
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let addr = listener.local_addr()?;
-            let handle = tokio::spawn(async move {
-                let _ = axum::serve(listener, build_router(state)).await;
-            });
-            (format!("http://{addr}/v1/responses"), Some(handle))
-        };
-        let client = reqwest::Client::new();
-        let coh = run_python_coherence_check(&client, &url, deadline).await?;
-        println!(
-            "COHERENCE_CHECK passed={} lines={} stdout={:?} err={:?}",
-            coh.passed, coh.extracted_python_lines, coh.python_stdout, coh.error
-        );
-        if !coh.passed {
-            bail!("Python output coherence check FAILED: {:?}", coh.error);
-        }
-        return Ok(());
-    }
-
     let is_mock = args.mode == ModeArg::Mock;
     let is_external = args.url.is_some();
     // Never promote an unverified external --url to real-model evidence solely from local flags.
-    let is_real_model = args.mode == ModeArg::Gb300 && !args.gpu_only && !is_external;
+    let is_real_model =
+        args.mode == ModeArg::Gb300 && !args.gpu_only && !args.coherence_only && !is_external;
     let engine_mode_str = if is_external {
         "external".to_string()
     } else {
@@ -1555,8 +1555,8 @@ async fn main() -> Result<()> {
     let service_state = query_service_state();
     let native_context_length = read_native_context_length();
 
-    // 1. SM103 kernel microbenchmarks (NEVER run CUDA in mock mode!)
-    let (hardware, kernels) = if is_mock {
+    // 1. SM103 kernel microbenchmarks (NEVER run CUDA in mock or coherence-only modes!)
+    let (hardware, kernels) = if is_mock || args.coherence_only {
         (query_gb300_hbm_passive(), Vec::new())
     } else {
         let (free_gib, total_gib, ks) = bench_sm103_kernels(deadline)?;
@@ -1571,22 +1571,26 @@ async fn main() -> Result<()> {
         (hw, ks)
     };
 
-    // 2. Real Layer-0 DeepSeek-V4.1 checkpoint probe (Probe mode only)
-    let layer0_probe = if args.mode == ModeArg::Probe {
+    // 2. Real Layer-0 DeepSeek-V4.1 checkpoint probe (Probe mode only, skipped in coherence-only)
+    let layer0_probe = if args.mode == ModeArg::Probe && !args.coherence_only {
         bench_real_layer0_probe(deadline)?
     } else {
         Vec::new()
     };
 
-    // 3. Responses API sweep (C=1, 4, 6, 8 by default)
+    // 3. Responses API sweep (C=1, 4, 6, 8 by default; or coherence-only)
     let mut coherence: Option<CoherenceResult> = None;
     let mut responses_api = Vec::new();
     let mut timed_out = false;
     let mut failure: Option<String> = None;
-    let mut target_url = args.url.clone();
+    let mut target_url = args.url.as_deref().map(sanitize_url_for_receipt);
 
     if !args.gpu_only {
-        let max_c = requested_concurrencies.iter().copied().max().unwrap_or(8).max(8);
+        let max_c = if args.coherence_only {
+            4
+        } else {
+            requested_concurrencies.iter().copied().max().unwrap_or(8).max(8)
+        };
         let (url, _server_handle) = if let Some(ext) = args.url.clone() {
             (ext, None)
         } else {
@@ -1613,30 +1617,40 @@ async fn main() -> Result<()> {
                 let _ = axum::serve(listener, build_router(state)).await;
             });
             let local_url = format!("http://{addr}/v1/responses");
-            target_url = Some(local_url.clone());
+            target_url = Some(sanitize_url_for_receipt(&local_url));
             (local_url, Some(handle))
         };
 
         let client = reqwest::Client::new();
-        // Run Python coherence check ONLY in non-mock modes (never claim mock passes model coherence).
-        if !is_mock {
+        // Run Python coherence check in non-mock modes, or when explicitly requested via --coherence-only.
+        if !is_mock || args.coherence_only {
             match run_python_coherence_check(&client, &url, deadline).await {
                 Ok(coh) => {
+                    println!(
+                        "COHERENCE_CHECK passed={} lines={} stdout={:?} err={:?}",
+                        coh.passed, coh.extracted_python_lines, coh.python_stdout, coh.error
+                    );
                     let passed = coh.passed;
                     let err = coh.error.clone();
                     coherence = Some(coh);
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                    }
                     if !passed {
                         failure =
                             Some(format!("First-output Python coherence check FAILED: {err:?}"));
                     }
                 }
                 Err(e) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                    }
                     failure = Some(format!("First-output Python coherence check ERROR: {e}"));
                 }
             }
         }
 
-        if failure.is_none() {
+        if !args.coherence_only && failure.is_none() && !timed_out {
             let mut row_failures = Vec::new();
             for &c in &requested_concurrencies {
                 if Instant::now() >= deadline {
@@ -1647,6 +1661,7 @@ async fn main() -> Result<()> {
                     .await
                 {
                     Ok((res, errs)) => {
+                        let expired_during_row = Instant::now() >= deadline;
                         if res.requests_failed > 0 {
                             let sample_err = errs
                                 .first()
@@ -1658,8 +1673,15 @@ async fn main() -> Result<()> {
                             ));
                         }
                         responses_api.push(res);
+                        if expired_during_row {
+                            timed_out = true;
+                            break;
+                        }
                     }
                     Err(e) => {
+                        if Instant::now() >= deadline {
+                            timed_out = true;
+                        }
                         row_failures.push(format!("C={c}: {e}"));
                         break;
                     }
@@ -1676,17 +1698,18 @@ async fn main() -> Result<()> {
 
     let tested_concurrencies: Vec<usize> = responses_api.iter().map(|r| r.concurrency).collect();
     let single_stream = responses_api.iter().find(|r| r.concurrency == 1).cloned();
-    let bench_status = if failure.is_some() {
-        "fail"
-    } else if timed_out {
+    // Give cycle deadline timeout precedence over downstream row errors caused by expiry.
+    let bench_status = if timed_out {
         "timeout"
+    } else if failure.is_some() {
+        "fail"
     } else {
         "pass"
     };
-    let exit_code = if failure.is_some() {
-        1
-    } else if timed_out {
+    let exit_code = if timed_out {
         124
+    } else if failure.is_some() {
+        1
     } else {
         0
     };
@@ -1914,9 +1937,9 @@ mod tests {
     fn sse_coalesced_deltas_in_one_chunk_leave_itl_and_decode_tps_null() {
         let mut tracker = SseStreamTracker::default();
         let coalesced = concat!(
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n",
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":40}}}}\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":40}}}}\n\n",
         );
         tracker.feed_chunk(coalesced, 0.05, 0.05);
         let m = tracker.finish(0.06).unwrap();
@@ -1929,22 +1952,40 @@ mod tests {
     }
 
     #[test]
-    fn sse_failed_or_missing_terminal_event_is_rejected() {
+    fn sse_failed_truncated_or_invalid_terminal_frame_is_rejected() {
         let mut failed = SseStreamTracker::default();
         failed.feed_chunk(
-            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n",
             0.01,
             0.01,
         );
         assert!(failed.finish(0.02).is_err());
 
-        let mut truncated = SseStreamTracker::default();
-        truncated.feed_chunk(
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n",
+        // EOF immediately after terminal data: line without terminating blank line MUST fail
+        let mut no_blank = SseStreamTracker::default();
+        no_blank.feed_chunk(
+            "data: {\"type\":\"response.completed\",\"response\":{}}\n",
             0.01,
             0.01,
         );
-        assert!(truncated.finish(0.02).is_err());
+        assert!(no_blank.finish(0.02).is_err());
+
+        // Bare response.completed without response object envelope MUST fail
+        let mut bare = SseStreamTracker::default();
+        bare.feed_chunk("data: {\"type\":\"response.completed\"}\n\n", 0.01, 0.01);
+        assert!(bare.finish(0.02).is_err());
+    }
+
+    #[test]
+    fn sanitize_url_strips_userinfo_and_query_credentials() {
+        assert_eq!(
+            sanitize_url_for_receipt("https://user:secret@api.example.com:8443/v1/responses?key=abc#frag"),
+            "https://api.example.com:8443/v1/responses"
+        );
+        assert_eq!(
+            sanitize_url_for_receipt("http://127.0.0.1:8080/v1/responses"),
+            "http://127.0.0.1:8080/v1/responses"
+        );
     }
 
     #[test]

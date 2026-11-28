@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Hard 5-minute (300s) wall-clock cap per test & benchmark cycle.
-# Strict base-10 positive integer regex prevents leading-zero octal bypasses (e.g. 0900).
+# Strict 1..3-digit base-10 regex prevents leading-zero octal and 64-bit overflow bypasses.
 RAW_CAP="${MAX_CYCLE_SECONDS:-300}"
-if ! [[ "$RAW_CAP" =~ ^[1-9][0-9]*$ ]] || (( RAW_CAP > 300 )); then
+if ! [[ "$RAW_CAP" =~ ^[1-9][0-9]{0,2}$ ]] || (( RAW_CAP > 300 )); then
   echo "ERROR: MAX_CYCLE_SECONDS must be a decimal integer in 1..=300 (got: ${RAW_CAP})" >&2
   exit 2
 fi
@@ -76,34 +76,40 @@ emit_fallback_receipt() {
   local workload_name="${11}"
 
   local now_ts elapsed_s git_sha git_short git_dirty_bool model_snap
-  now_ts="$(date +%s)"
-  elapsed_s=$(( now_ts - START_TS ))
-  git_sha="$(git rev-parse HEAD 2>/dev/null || true)"
-  git_short="$(git rev-parse --short HEAD 2>/dev/null || true)"
-  if [[ -n "$(git status --porcelain 2>/dev/null || true)" ]]; then
-    git_dirty_bool=true
-  else
-    git_dirty_bool=false
-  fi
+  git_sha="$(timeout --kill-after=1 2 git rev-parse HEAD 2>/dev/null || true)"
+  git_short="$(timeout --kill-after=1 2 git rev-parse --short HEAD 2>/dev/null || true)"
+  git_dirty_bool="null"
   model_snap=""
   if [[ -L "models/deepseek-4.1-flash-1017" ]]; then
     model_snap="$(basename "$(readlink models/deepseek-4.1-flash-1017)")"
   fi
 
-  local smi_raw="" free_gib="null" used_gib="null" total_gib="null" gpu_src="not measured (nvidia-smi unavailable)"
-  if smi_raw="$(timeout 2 nvidia-smi --id="$GB300_UUID" --query-gpu=memory.free,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1)"; then
-    if [[ "$smi_raw" =~ ^[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*,[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*,[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
-      free_gib="$(awk -v m="${BASH_REMATCH[1]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
-      used_gib="$(awk -v m="${BASH_REMATCH[3]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
-      total_gib="$(awk -v m="${BASH_REMATCH[5]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
-      gpu_src="nvidia-smi (passive, no CUDA init)"
+  local smi_raw="" free_gib="null" used_gib="null" total_gib="null" gpu_src="not measured (skipped near deadline)"
+  local vllm_active=""
+  local probe_rem=$(( MAX_CYCLE_SECONDS - ( $(date +%s) - START_TS ) ))
+  if (( probe_rem >= 3 )); then
+    if [[ -n "$(timeout --kill-after=1 2 git status --porcelain 2>/dev/null || true)" ]]; then
+      git_dirty_bool=true
     else
-      gpu_src="nvidia-smi (unparseable output)"
+      git_dirty_bool=false
     fi
+    gpu_src="not measured (nvidia-smi unavailable)"
+    if smi_raw="$(timeout --kill-after=1 2 nvidia-smi --id="$GB300_UUID" --query-gpu=memory.free,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1)"; then
+      if [[ "$smi_raw" =~ ^[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*,[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*,[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
+        free_gib="$(awk -v m="${BASH_REMATCH[1]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
+        used_gib="$(awk -v m="${BASH_REMATCH[3]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
+        total_gib="$(awk -v m="${BASH_REMATCH[5]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
+        gpu_src="nvidia-smi (passive, no CUDA init)"
+      else
+        gpu_src="nvidia-smi (unparseable output)"
+      fi
+    fi
+    vllm_active="$(timeout --kill-after=1 2 systemctl is-active vllm-current.service 2>/dev/null || true)"
   fi
 
-  local vllm_active=""
-  vllm_active="$(timeout 2 systemctl is-active vllm-current.service 2>/dev/null || true)"
+  # Capture elapsed immediately before receipt publication so probe time is included.
+  now_ts="$(date +%s)"
+  elapsed_s=$(( now_ts - START_TS ))
 
   local tmp_json="results/.cycle-${CYCLE_STAMP}.json.tmp.$$"
   local tmp_md="results/.latest.md.tmp.$$"
