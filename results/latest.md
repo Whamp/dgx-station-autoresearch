@@ -1,7 +1,7 @@
-# CPU/mock correctness diagnosis — 20261128-160507
+# CPU/mock correctness diagnosis — 20261128-161000
 
 - Mode: `cpu_mock_correctness_diagnosis` via `./scripts/run_test_cycle.sh --command` (300s cap; 0 GPU tests, 0 GPU allocations, no service touched).
-- Build / workspace check + CPU/mock unit tests: **pass** (`cargo test -p ds-engine -p ds-server -p ds-frontend -p ds-config -p ds-arena -p ds-cli -- --nocapture && cargo check --workspace`, **6s** elapsed; **31 passed, 0 failed**: `ds-arena`=3, `ds-cli`=14, `ds-config`=3, `ds-engine`=7, `ds-frontend`=2, `ds-server`=2).
+- Build / workspace check + CPU/mock unit tests: **pass** (`cargo test -p ds-engine -p ds-server -p ds-frontend -p ds-config -p ds-arena -p ds-cli -- --nocapture && cargo check --workspace`, **5s** elapsed; **31 passed, 0 failed**: `ds-arena`=3, `ds-cli`=14, `ds-config`=3, `ds-engine`=7, `ds-frontend`=2, `ds-server`=2).
 - CUDA kernel tests: **not run** (explicit CPU/mock diagnosis scope; live GB300 HBM occupied).
 - Single-stream TTFT / ITL / decode TPS / e2e TPS, concurrent aggregate & per-stream TPS/latency, SM103 kernel bandwidth/latency, register/spill/stall counters, reference-model numerical checks, output quality, and full-context KV validation: **not measured** (CPU/mock diagnosis only; mock mode does not validate native precision, real model quality, or full-context execution).
 - Live GPU/service state (`2026-11-28T16:05:07Z`, read-only `nvidia-smi`):
@@ -23,8 +23,8 @@
    - `Gb300Full` always starts at `pos=0, prefill_idx=0` without passing `kv_blocks` to GPU, yet reported `PagedKvAllocator` matched `cached_tokens > 0`.
    - Fixed via `effective_cached_tokens(EngineMode::Gb300Full, _) -> 0` while preserving `Mock` prefix matching until real GPU prefix-cache reuse is implemented; covered by `ds_engine::scheduler::tests::effective_cached_tokens_is_zero_for_gb300_full_and_matches_in_mock`.
 4. **`seq_slot` reuse/reset & cache read-before-write (no bug in current `pos=0` serial prefill):**
-   - Index write-before-read invariants for `window_kv` (`pos % 128`), `comp_kv_state`/`comp_sc_state` (`pos & 1`), and `compress_kv`/`index_k` (`(pos+1)/ratio`) are checked on CPU by `ds_engine::model::tests::seq_slot_reuse_write_before_read_invariants_hold_from_pos_zero`; `engram_hist` reset (`scheduler.rs:223`) and GPU kernel execution are **verified by inspection, not exercised**. Zeroing all KV buffers on slot reuse is unnecessary today (future hazard only if `init_pos > 0` prefix skipping is later added).
+   - Index write-before-read invariants for `window_kv` (`pos % 128`), `comp_kv_state`/`comp_sc_state` (`pos & 1`), and `compress_kv`/`index_k` (`(pos+1)/ratio`) are checked on CPU by `ds_engine::model::tests::seq_slot_reuse_write_before_read_invariants_hold_from_pos_zero`; `engram_hist` reset (`crates/ds-engine/src/scheduler.rs:241`) and GPU kernel execution are **verified by inspection, not exercised**. Zeroing all KV buffers on slot reuse is unnecessary today (future hazard only if `init_pos > 0` prefix skipping is later added).
 5. **Actual allocated context vs advertised bounds (blocker confirmed; separately scoped):**
    - `ds-server` advertises `max_model_len = 1_048_576`, while `Gb300Full` `ScratchBuffers` allocates `max_seq_len = 8_192` (`compress_max_lens = [4096, 4096, 4096, 8192]`) and RoPE tables of length `32_768` with no GPU bounds check in `ds_norm_rope.cu` (OOB read at `pos >= 32_768`; silent compressed-KV drop at `pos >= 8_192`) and no request-length validation. Left as a separately scoped GPU memory-layout/context blocker per `AGENTS.md`.
 
-- Receipt: `results/cycle-20261128-160507.json` (gitignored local result).
+- Receipt: `results/cycle-20261128-161000.json` (gitignored local result; prior cycle preserved at `results/cycle-20261128-160507.json`).
