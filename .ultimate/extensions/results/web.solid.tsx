@@ -144,7 +144,11 @@ function QueueStatusBanner(props: { queue: QueueBannerSummary }) {
 
 function ResultsSurface() {
   const summary = useAction(SummaryAction, null, { every: 10_000, focus: true })
-  const queueStatus = useAction(QueueStatusAction, null, { every: 5_000, focus: true })
+  const queueStatus = useAction(QueueStatusAction, null, {
+    every: 5_000,
+    focus: true,
+    onError: () => {},
+  })
   const filterState = useExtensionUiState('filter', 'all')
   const [selected, setSelected] = useExtensionUiState<string | null>('selected', null)
   const latestMdOpen = useExtensionUiState('latestMdOpen', false)
@@ -282,7 +286,7 @@ function ResultsSurface() {
                 <span class="font-mono text-[11px] text-muted-foreground">Read-only · C=1, 4, 6, 8 full-model TPS</span>
               </div>
 
-              <Show when={queueStatus.data()}>
+              <Show when={!queueStatus.error() && queueStatus.data()}>
                 {(q) => <QueueStatusBanner queue={q()} />}
               </Show>
 
