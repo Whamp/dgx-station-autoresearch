@@ -214,9 +214,12 @@ function parseSass(txt: string): Record<string, SassStats> {
       continue;
     }
     if (!cur) continue;
-    // Instruction line with low 64-bit encoding word: /*addr*/ OP ... ; /* 0x16hex */
-    const im = line.match(/^\s*\/\*[0-9a-f]+\*\/\s+(.*?)\s*;\s*\/\*\s*(0x[0-9a-fA-F]{16})\s*\*\//);
-    if (im) {
+    // Instruction line: /*addr*/ OP ... ; /* 0x... */
+    if (/^\s*\/\*[0-9a-f]+\*\//.test(line)) {
+      const im = line.match(/^\s*\/\*[0-9a-f]+\*\/\s+(.*?)\s*;\s*\/\*\s*(0x[0-9a-fA-F]{16})\s*\*\/\s*$/);
+      if (!im) {
+        throw new Error(`Malformed SASS instruction line in ${cur.name}: ${line.trim()}`);
+      }
       if (expectHighWord) {
         throw new Error(`Malformed SASS in ${cur.name}: encountered instruction before high control word`);
       }
@@ -246,9 +249,12 @@ function parseSass(txt: string): Record<string, SassStats> {
       else if (/^BRA\b/.test(op)) cur.bra++;
       continue;
     }
-    // Continuation line with high 64-bit scheduling/control word: /* 0x16hex */
-    const cm = line.match(/^\s*\/\*\s*(0x[0-9a-fA-F]{16})\s*\*\/\s*$/);
-    if (cm) {
+    // Continuation line with high 64-bit scheduling/control word: /* 0x... */
+    if (/^\s*\/\*\s*0x[0-9a-fA-F]+\s*\*\/\s*$/.test(line)) {
+      const cm = line.match(/^\s*\/\*\s*(0x[0-9a-fA-F]{16})\s*\*\/\s*$/);
+      if (!cm) {
+        throw new Error(`Malformed SASS control word in ${cur.name}: ${line.trim()}`);
+      }
       if (!expectHighWord) {
         throw new Error(`Malformed SASS in ${cur.name}: unexpected high control word without preceding instruction`);
       }
