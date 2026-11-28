@@ -1,4 +1,6 @@
 ---
+name: coordinator
+description: Direct implementation and measured autoresearch
 addTools: []
 ---
 
