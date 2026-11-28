@@ -250,7 +250,7 @@ function parseSass(txt: string): Record<string, SassStats> {
       continue;
     }
     // Continuation line with high 64-bit scheduling/control word: /* 0x... */
-    if (/^\s*\/\*\s*0x[0-9a-fA-F]+\s*\*\/\s*$/.test(line)) {
+    if (/^\s*\/\*\s*0x/.test(line)) {
       const cm = line.match(/^\s*\/\*\s*(0x[0-9a-fA-F]{16})\s*\*\/\s*$/);
       if (!cm) {
         throw new Error(`Malformed SASS control word in ${cur.name}: ${line.trim()}`);
