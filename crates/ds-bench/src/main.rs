@@ -396,10 +396,10 @@ fn bench_sm103_kernels(deadline: Instant) -> Result<(f64, f64, Vec<KernelBenchRe
 }
 
 fn bench_real_layer0_probe(deadline: Instant) -> Result<Vec<LayerProbeResult>> {
-    let dir = ds_config::default_model_dir();
-    if !dir.join("model.safetensors.index.json").exists() || Instant::now() >= deadline {
+    if Instant::now() >= deadline {
         return Ok(vec![]);
     }
+    let dir = ds_config::require_model_dir()?;
     let dev = Gb300Device::init()?;
     let (free_b, total_b) = dev.mem_info()?;
     let free_gib = free_b as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -761,7 +761,7 @@ async fn main() -> Result<()> {
         let (url, _server_handle) = if let Some(ext) = args.url.clone() {
             (ext, None)
         } else {
-            let model_dir = ds_config::default_model_dir();
+            let model_dir = ds_config::require_model_dir()?;
             let tokenizer = DeepSeekTokenizer::from_model_dir(&model_dir)?;
             let engine_mode = match args.mode {
                 ModeArg::Gb300 => EngineMode::Gb300Full,
@@ -815,7 +815,7 @@ async fn main() -> Result<()> {
         let (url, _server_handle) = if let Some(ext) = args.url.clone() {
             (ext, None)
         } else {
-            let model_dir = ds_config::default_model_dir();
+            let model_dir = ds_config::require_model_dir()?;
             let tokenizer = DeepSeekTokenizer::from_model_dir(&model_dir)?;
             let engine_mode = match args.mode {
                 ModeArg::Gb300 => EngineMode::Gb300Full,

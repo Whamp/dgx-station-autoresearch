@@ -1,24 +1,14 @@
-# deepseek-scratch Test & Benchmark Cycle Results
+# Model path cycle — 20261128-065438
 
-- **Mode**: `Probe` | **Elapsed**: `9.57s` / `120s` cap (timed_out=`false`)
-- **GB300 HBM3e**: `246.37 GiB` free / `249.50 GiB` total
+- Exit: 0; elapsed: 21s (300s hard outer cap)
+- Build: passed; CPU/mock tests: passed; real-tokenizer mock smoke: passed; Git ignore: passed
+- GPU kernel tests not run. TTFT/ITL/TPS, concurrency, HBM/C2C benchmarks not measured.
+- No GPU allocations or live-service changes.
+- Receipts: results/cycle-20261128-065438.json; results/model-path-20261128-065438.log
 
-## SM103 Kernel Microbenchmarks
+Live GPU memory (UUID, free MiB, used MiB):
 
-| Kernel | Tier | Avg Latency (us) | Effective BW (GB/s) |
-|--------|------|-----------------:|--------------------:|
-| `mxfp4_expert_w1 (1x2304x5120)` | HBM3e | 5.1 | 1223.5 |
-| `mxfp4_expert_w1 (1x2304x5120)` | Grace-C2C-UVA | 22.8 | 275.3 |
-| `fp8_block32_wq_b (1x32768x1280)` | HBM3e | 9.4 | 4514.6 |
-| `sparse_mla_attn (B=1, H=64, D=512, topk=640)` | HBM3e | 43.0 | - |
-
-## Real DeepSeek-V4.1-Flash-1017 Layer-0 GPU Probe (40-Layer Projection)
-
-| Batch | Layer-0 (ms) | Projected 40L (ms) | Proj TPS/stream | Proj Agg TPS |
-|------:|-------------:|-------------------:|----------------:|-------------:|
-| 1 | 0.107 | 4.28 | 233.7 | 233.7 |
-| 4 | 0.171 | 6.85 | 146.0 | 584.1 |
-| 6 | 0.206 | 8.23 | 121.5 | 728.8 |
-| 8 | 0.257 | 10.29 | 97.2 | 777.7 |
-| 16 | 0.388 | 15.51 | 64.5 | 1031.4 |
-
+```text
+GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00, 15811 MiB, 18 MiB
+GPU-266a22fe-380a-3200-afa4-40faf996ff4a, 2597 MiB, 252892 MiB
+```

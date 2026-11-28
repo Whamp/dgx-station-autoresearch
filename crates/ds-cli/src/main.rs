@@ -68,8 +68,6 @@ enum Command {
         port: u16,
         #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
         engine: EngineArg,
-        #[arg(long)]
-        model_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 16)]
         max_num_seqs: usize,
     },
@@ -87,8 +85,6 @@ enum Command {
         local: bool,
         #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
         engine: EngineArg,
-        #[arg(long)]
-        model_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 16)]
         max_num_seqs: usize,
         /// Model ID served by `/v1/models` to select in `pi`.
@@ -98,7 +94,7 @@ enum Command {
         #[arg(long, env = "DS_PI_BIN", default_value = "pi")]
         pi_bin: String,
         /// Extra arguments passed directly through to `pi` (use `--` before flags like `-p`).
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(last = true)]
         pi_args: Vec<String>,
     },
 
@@ -117,8 +113,6 @@ enum Command {
         local: bool,
         #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
         engine: EngineArg,
-        #[arg(long)]
-        model_dir: Option<PathBuf>,
         #[arg(short = 'm', long, default_value_t = 1024)]
         max_tokens: usize,
         #[arg(short = 't', long, default_value_t = 0.0)]
@@ -147,8 +141,6 @@ enum Command {
         local: bool,
         #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
         engine: EngineArg,
-        #[arg(long)]
-        model_dir: Option<PathBuf>,
         #[arg(short = 'm', long, default_value_t = 2048)]
         max_tokens: usize,
         #[arg(short = 't', long, default_value_t = 0.2)]
@@ -189,7 +181,6 @@ async fn main() -> Result<()> {
             host,
             port,
             engine,
-            model_dir,
             max_num_seqs,
         } => {
             // Keep logs quiet during the startup UI unless RUST_LOG is explicitly set
@@ -198,14 +189,13 @@ async fn main() -> Result<()> {
                     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
                     .init();
             }
-            cmd_serve(host, port, engine.into(), model_dir, max_num_seqs).await
+            cmd_serve(host, port, engine.into(), max_num_seqs).await
         }
         Command::Pi {
             host,
             port,
             local,
             engine,
-            model_dir,
             max_num_seqs,
             model,
             pi_bin,
@@ -221,7 +211,6 @@ async fn main() -> Result<()> {
                 port,
                 local,
                 engine.into(),
-                model_dir,
                 max_num_seqs,
                 model,
                 pi_bin,
@@ -235,7 +224,6 @@ async fn main() -> Result<()> {
             url,
             local,
             engine,
-            model_dir,
             max_tokens,
             temperature,
             no_think,
@@ -243,7 +231,7 @@ async fn main() -> Result<()> {
             system,
         } => {
             let prompt = text.join(" ");
-            let mut backend = connect_or_boot(url, port, local, engine.into(), model_dir).await?;
+            let mut backend = connect_or_boot(url, port, local, engine.into()).await?;
             let turns = vec![ChatTurn {
                 role: "user",
                 text: prompt,
@@ -266,14 +254,13 @@ async fn main() -> Result<()> {
             url,
             local,
             engine,
-            model_dir,
             max_tokens,
             temperature,
             no_think,
             hide_think,
             system,
         } => {
-            let mut backend = connect_or_boot(url, port, local, engine.into(), model_dir).await?;
+            let mut backend = connect_or_boot(url, port, local, engine.into()).await?;
             let target = match &backend {
                 Backend::Remote { base_url, .. } => format!("remote · {base_url}"),
                 Backend::Local { engine, .. } => format!("in-process · {:?}", engine.mode),
@@ -389,10 +376,9 @@ async fn boot_local_server(
     host: &str,
     port: u16,
     mode: EngineMode,
-    model_dir: Option<PathBuf>,
     max_num_seqs: usize,
 ) -> Result<(tokio::net::TcpListener, axum::Router, SocketAddr, f64)> {
-    let model_dir = model_dir.unwrap_or_else(ds_config::default_model_dir);
+    let model_dir = ds_config::require_model_dir()?;
     let startup = StartupSequence::start(
         title,
         format!("DGX Station GB300 SM103 · mode={mode:?} · port={port}"),
@@ -449,19 +435,12 @@ async fn boot_local_server(
     Ok((listener, app, bound_addr, total_s))
 }
 
-async fn cmd_serve(
-    host: String,
-    port: u16,
-    mode: EngineMode,
-    model_dir: Option<PathBuf>,
-    max_num_seqs: usize,
-) -> Result<()> {
+async fn cmd_serve(host: String, port: u16, mode: EngineMode, max_num_seqs: usize) -> Result<()> {
     let (listener, app, addr, total_s) = boot_local_server(
         "ds serve · DeepSeek-V4.1-Flash-1017",
         &host,
         port,
         mode,
-        model_dir,
         max_num_seqs,
     )
     .await?;
@@ -555,7 +534,6 @@ async fn cmd_pi(
     port: u16,
     force_local: bool,
     mode: EngineMode,
-    model_dir: Option<PathBuf>,
     max_num_seqs: usize,
     model: String,
     pi_bin: String,
@@ -624,7 +602,7 @@ async fn cmd_pi(
         // Pi runs separately, so its in-process engine needs a session-only
         // transport. An ephemeral loopback port cannot collide with :8000.
         let (listener, app, bound_addr, _boot_s) =
-            boot_local_server(title, "127.0.0.1", 0, mode, model_dir, max_num_seqs).await?;
+            boot_local_server(title, "127.0.0.1", 0, mode, max_num_seqs).await?;
         (format!("http://{bound_addr}/v1"), Some((listener, app)))
     };
     if !model_ids.contains(&model) {
@@ -737,7 +715,6 @@ async fn connect_or_boot(
     port: u16,
     force_local: bool,
     mode: EngineMode,
-    model_dir: Option<PathBuf>,
 ) -> Result<Backend> {
     if !force_local {
         let base_url = url
@@ -769,7 +746,7 @@ async fn connect_or_boot(
     }
 
     // Boot local in-process engine with live ticking-seconds startup sequence!
-    let model_dir = model_dir.unwrap_or_else(ds_config::default_model_dir);
+    let model_dir = ds_config::require_model_dir()?;
     let startup = StartupSequence::start(
         "ds · DeepSeek-V4.1-Flash-1017",
         if force_local {

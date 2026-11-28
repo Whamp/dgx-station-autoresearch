@@ -7,3 +7,6 @@ results/*.json
 *.o
 *.a
 .DS_Store
+
+# Local checkpoint links and any model directory contents are never versioned.
+/models/

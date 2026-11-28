@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-/// Exact snapshot path on this DGX Station GB300 host.
-pub const DEFAULT_MODEL_DIR: &str = "/home/user/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170";
+/// Fixed checkpoint symlink, relative to the repository root. Run commands there.
+pub const DEFAULT_MODEL_DIR: &str = "models/deepseek-4.1-flash-1017";
 
 /// Verified UUID of this host's NVIDIA GB300 (Blackwell Ultra, SM 10.3, ATS-coherent).
 pub const GB300_UUID: &str = "GPU-266a22fe-380a-3200-afa4-40faf996ff4a";
@@ -243,10 +243,39 @@ impl SafetensorsIndex {
     }
 }
 
+/// No environment overrides, cache discovery, or automatic downloads.
 pub fn default_model_dir() -> PathBuf {
-    std::env::var_os("DS_MODEL_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL_DIR))
+    PathBuf::from(DEFAULT_MODEL_DIR)
+}
+
+/// Validate the fixed entry before any local tokenizer or GPU initialization.
+/// Keep the symlink path so all model files are opened through the same entry.
+pub fn require_model_dir() -> Result<PathBuf> {
+    let path = default_model_dir();
+    validate_model_symlink(&path)?;
+    Ok(path)
+}
+
+fn validate_model_symlink(path: &Path) -> Result<()> {
+    let entry = fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "missing model symlink {}; run from the repository root and link it to the checkpoint directory",
+            path.display()
+        )
+    })?;
+    ensure!(
+        entry.file_type().is_symlink(),
+        "model entry {} must be a symlink to a checkpoint directory",
+        path.display()
+    );
+    let target = fs::metadata(path)
+        .with_context(|| format!("broken or inaccessible model symlink {}", path.display()))?;
+    ensure!(
+        target.is_dir(),
+        "model symlink {} must point to a checkpoint directory",
+        path.display()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -254,8 +283,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_location_is_fixed_and_relative() {
+        assert_eq!(
+            default_model_dir(),
+            PathBuf::from("models/deepseek-4.1-flash-1017")
+        );
+    }
+
+    #[test]
+    fn model_entry_must_be_a_live_directory_symlink() {
+        let root = std::env::temp_dir().join(format!("ds-config-path-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let entry = root.join("model");
+        assert!(
+            validate_model_symlink(&entry)
+                .unwrap_err()
+                .to_string()
+                .contains("missing model symlink")
+        );
+        fs::create_dir(&entry).unwrap();
+        assert!(
+            validate_model_symlink(&entry)
+                .unwrap_err()
+                .to_string()
+                .contains("must be a symlink")
+        );
+        fs::remove_dir(&entry).unwrap();
+        std::os::unix::fs::symlink("checkpoint", &entry).unwrap();
+        assert!(
+            validate_model_symlink(&entry)
+                .unwrap_err()
+                .to_string()
+                .contains("broken")
+        );
+        fs::write(root.join("checkpoint"), b"not a directory").unwrap();
+        assert!(
+            validate_model_symlink(&entry)
+                .unwrap_err()
+                .to_string()
+                .contains("must point to a checkpoint directory")
+        );
+        fs::remove_file(root.join("checkpoint")).unwrap();
+        fs::create_dir(root.join("checkpoint")).unwrap();
+        validate_model_symlink(&entry).unwrap();
+    }
+
+    #[test]
     fn loads_real_deepseek_v41_config() {
-        let dir = default_model_dir();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(DEFAULT_MODEL_DIR);
         if !dir.join("config.json").exists() {
             return;
         }
@@ -264,7 +348,10 @@ mod tests {
         assert_eq!(cfg.text_config.hidden_size, ds41::HIDDEN_SIZE);
         assert_eq!(cfg.text_config.num_hidden_layers, ds41::NUM_HIDDEN_LAYERS);
         assert_eq!(cfg.text_config.n_routed_experts, ds41::N_ROUTED_EXPERTS);
-        assert_eq!(cfg.text_config.num_experts_per_tok, ds41::NUM_EXPERTS_PER_TOK);
+        assert_eq!(
+            cfg.text_config.num_experts_per_tok,
+            ds41::NUM_EXPERTS_PER_TOK
+        );
         assert_eq!(cfg.text_config.engram_layer_ids, ds41::ENGRAM_LAYER_IDS);
         assert_eq!(cfg.text_config.hc_mult, ds41::HC_MULT);
         assert_eq!(cfg.text_config.dspark_block_size, ds41::DSPARK_BLOCK_SIZE);

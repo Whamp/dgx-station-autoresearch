@@ -15,6 +15,9 @@ impl ModelFixture {
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&path).unwrap();
+        std::fs::create_dir(path.join("models")).unwrap();
+        // Exercise the production fixed path with no model-path override.
+        std::os::unix::fs::symlink("..", path.join(ds_config::DEFAULT_MODEL_DIR)).unwrap();
         // Mock generation uses text overrides; a tiny tokenizer suffices for prompts.
         std::fs::write(
             path.join("tokenizer.json"),
@@ -32,9 +35,9 @@ impl ModelFixture {
 
     fn command(&self, subcommand: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ds"));
-        cmd.arg(subcommand)
-            .args(["--engine", "mock", "--model-dir"])
-            .arg(&self.0);
+        cmd.current_dir(&self.0)
+            .arg(subcommand)
+            .args(["--engine", "mock"]);
         cmd
     }
 }
@@ -132,6 +135,67 @@ fn missing_local_model_fails_instead_of_using_a_server() {
         assert!(!output.status.success());
         assert!(stderr.contains("tokenizer.json"), "{stderr}");
         assert!(!stderr.contains("/health"), "{stderr}");
+    }
+}
+
+#[test]
+fn legacy_model_path_flags_are_rejected() {
+    for subcommand in ["query", "chat", "pi", "serve"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ds"))
+            .args([subcommand, "--model-dir", "/tmp/not-a-model"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--model-dir'")
+        );
+    }
+}
+
+#[test]
+fn legacy_environment_override_is_ignored() {
+    let model = ModelFixture::new();
+    let output = model
+        .local_command("query")
+        .env("DS_MODEL_DIR", "/nonexistent/legacy/model")
+        .arg("Hello")
+        .output()
+        .unwrap();
+    successful_output(output);
+}
+
+#[test]
+fn invalid_model_entries_fail_before_starting_local_inference() {
+    let model = ModelFixture::new();
+    let entry = model.0.join(ds_config::DEFAULT_MODEL_DIR);
+    std::fs::remove_file(&entry).unwrap();
+    for state in ["missing", "broken", "directory", "file"] {
+        match state {
+            "broken" => std::os::unix::fs::symlink("missing-checkpoint", &entry).unwrap(),
+            "directory" => std::fs::create_dir(&entry).unwrap(),
+            "file" => std::fs::write(&entry, b"not a model").unwrap(),
+            _ => {}
+        }
+        for subcommand in ["query", "chat", "pi", "serve"] {
+            let mut cmd = model.command(subcommand);
+            if subcommand != "serve" {
+                cmd.arg("--local");
+            }
+            if matches!(subcommand, "query" | "chat") {
+                cmd.arg("Hello");
+            }
+            let output = cmd.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{state}: {subcommand}");
+            assert!(stderr.contains(ds_config::DEFAULT_MODEL_DIR), "{stderr}");
+            assert!(stderr.contains("symlink"), "{stderr}");
+            assert!(!stderr.contains("Loading DeepSeek"), "{stderr}");
+        }
+        if state == "directory" {
+            std::fs::remove_dir(&entry).unwrap();
+        } else if state != "missing" {
+            std::fs::remove_file(&entry).unwrap();
+        }
     }
 }
 

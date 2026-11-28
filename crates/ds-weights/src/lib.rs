@@ -175,7 +175,7 @@ impl SafetensorsStore {
 
     pub fn open_default() -> Result<Self> {
         Self::open(
-            ds_config::default_model_dir(),
+            ds_config::require_model_dir()?,
             hw::DEFAULT_HOT_EXPERTS_PER_LAYER,
         )
     }
@@ -264,7 +264,9 @@ mod tests {
 
     #[test]
     fn opens_real_checkpoint_and_plans_gb300_residency() {
-        let dir = ds_config::default_model_dir();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(ds_config::DEFAULT_MODEL_DIR);
         if !dir.join("model.safetensors.index.json").exists() {
             return;
         }

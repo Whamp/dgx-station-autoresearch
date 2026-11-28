@@ -395,7 +395,9 @@ mod tests {
 
     #[test]
     fn engram_real_tokenizer_and_gather_from_mmap() {
-        let dir = ds_config::default_model_dir();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(ds_config::DEFAULT_MODEL_DIR);
         if !dir.join("tokenizer.json").exists() {
             return;
         }
@@ -409,7 +411,8 @@ mod tests {
         }
 
         // Gather real bytes from the 189 GiB mmap'd safetensors table with zero HBM!
-        let store = SafetensorsStore::open_default().expect("open store");
+        let store = SafetensorsStore::open(&dir, ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER)
+            .expect("open store");
         let tables = EngramTables::from_store(&store).expect("engram tables");
         let mut out = vec![bf16::ZERO; 4 * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
         hasher

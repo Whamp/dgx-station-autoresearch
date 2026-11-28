@@ -13,6 +13,13 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 mkdir -p results
 
+# Run external API/agent benchmarks through the same hard wall-clock guard.
+# The command owns its structured receipts, just as ds-bench does below.
+if [[ "${1:-}" == "--command" ]]; then
+  shift
+  exec timeout --signal=TERM --kill-after=5 295 "$@"
+fi
+
 echo "=== deepseek-scratch test cycle (cap=${MAX_CYCLE_SECONDS}s, mode=${MODE}) ==="
 export START_TS="$(date +%s)"
 
