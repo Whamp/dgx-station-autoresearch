@@ -61,6 +61,20 @@ __device__ __forceinline__ uint32_t mega_atom_acq_rel_add(uint32_t* p, uint32_t 
     return old;
 }
 
+__device__ __forceinline__ void mega_st_f32_cg(float* ptr, float val) {
+    asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(ptr), "f"(val) : "memory");
+}
+
+__device__ __forceinline__ float mega_ld_f32_cg(const float* ptr) {
+    float val;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void mega_st_u32_cg(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.global.cg.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
 __device__ __forceinline__ uint4 mega_ld128_na(const uint4* ptr) {
     uint4 v;
     asm("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -101,7 +115,7 @@ __device__ __forceinline__ void run_one_tok_sinkhorn_20(
         const float* pr = hc_partials + (static_cast<size_t>(tok) * 25 + lane) * MEGA_HC_SPLITS;
         float s = 0.0f;
 #pragma unroll
-        for (int sp = 0; sp < MEGA_HC_SPLITS; ++sp) s += pr[sp];
+        for (int sp = 0; sp < MEGA_HC_SPLITS; ++sp) s += mega_ld_f32_cg(pr + sp);
         s_mix_row[lane] = s;
     }
     __syncwarp();
@@ -211,13 +225,13 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
             float tot = 0.0f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-            gate_logits_f32[static_cast<size_t>(lane) * 384 + row] = tot;
+            mega_st_f32_cg(gate_logits_f32 + static_cast<size_t>(lane) * 384 + row, tot);
         }
         __syncthreads();
         if (tid == 0) {
             uint32_t old = mega_atom_acq_rel_add(&sync->gate_done, 1u);
             if (old == 383u) {
-                sync->gate_done = 0u;
+                mega_st_u32_cg(&sync->gate_done, 0u);
                 s_is_last = 1;
             } else {
                 s_is_last = 0;
@@ -254,7 +268,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
 #pragma unroll
                 for (int i = 0; i < 12; ++i) {
                     int e = lane + i * 32;
-                    reg_sc[i] = __ldg(lrow + e);
+                    reg_sc[i] = mega_ld_f32_cg(lrow + e);
                     reg_bi[i] = __ldg(gate_bias_f32 + e);
                 }
 #pragma unroll
@@ -427,13 +441,14 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
             float tot = 0.0f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-            hc_partials[(static_cast<size_t>(lane) * 25 + row) * MEGA_HC_SPLITS + split] = tot;
+            mega_st_f32_cg(
+                hc_partials + (static_cast<size_t>(lane) * 25 + row) * MEGA_HC_SPLITS + split, tot);
         }
         __syncthreads();
         if (tid == 0) {
             uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
             if (old == 199u) {
-                sync->hc_done = 0u;
+                mega_st_u32_cg(&sync->hc_done, 0u);
                 s_is_last = 1;
             } else {
                 s_is_last = 0;
@@ -522,14 +537,15 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
                 float tot = 0.0f;
 #pragma unroll
                 for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-                gate_logits_f32[static_cast<size_t>(base_m + lane) * 384 + row] = tot;
+                mega_st_f32_cg(
+                    gate_logits_f32 + static_cast<size_t>(base_m + lane) * 384 + row, tot);
             }
             __syncthreads();
         }
         if (tid == 0) {
             uint32_t old = mega_atom_acq_rel_add(&sync->gate_done, 1u);
             if (old == 383u) {
-                sync->gate_done = 0u;
+                mega_st_u32_cg(&sync->gate_done, 0u);
                 s_is_last = 1;
             } else {
                 s_is_last = 0;
@@ -567,7 +583,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
 #pragma unroll
                 for (int i = 0; i < 12; ++i) {
                     int e = lane + i * 32;
-                    reg_sc[i] = __ldg(lrow + e);
+                    reg_sc[i] = mega_ld_f32_cg(lrow + e);
                     reg_bi[i] = __ldg(gate_bias_f32 + e);
                 }
 #pragma unroll
@@ -744,14 +760,16 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
                 float tot = 0.0f;
 #pragma unroll
                 for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-                hc_partials[(static_cast<size_t>(base_m + lane) * 25 + row) * MEGA_HC_SPLITS + split] = tot;
+                mega_st_f32_cg(
+                    hc_partials + (static_cast<size_t>(base_m + lane) * 25 + row) * MEGA_HC_SPLITS + split,
+                    tot);
             }
             __syncthreads();
         }
         if (tid == 0) {
             uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
             if (old == 199u) {
-                sync->hc_done = 0u;
+                mega_st_u32_cg(&sync->hc_done, 0u);
                 s_is_last = 1;
             } else {
                 s_is_last = 0;
@@ -852,13 +870,14 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_kernel(
         float tot = 0.0f;
 #pragma unroll
         for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-        hc_partials[(static_cast<size_t>(lane) * 25 + row) * MEGA_HC_SPLITS + split] = tot;
+        mega_st_f32_cg(
+            hc_partials + (static_cast<size_t>(lane) * 25 + row) * MEGA_HC_SPLITS + split, tot);
     }
     __syncthreads();
     if (tid == 0) {
         uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
         if (old == 199u) {
-            sync->hc_done = 0u;
+            mega_st_u32_cg(&sync->hc_done, 0u);
             s_is_last = 1;
         } else {
             s_is_last = 0;
@@ -959,14 +978,16 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_16_kernel(
             float tot = 0.0f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-            hc_partials[(static_cast<size_t>(base_m + lane) * 25 + row) * MEGA_HC_SPLITS + split] = tot;
+            mega_st_f32_cg(
+                hc_partials + (static_cast<size_t>(base_m + lane) * 25 + row) * MEGA_HC_SPLITS + split,
+                tot);
         }
         __syncthreads();
     }
     if (tid == 0) {
         uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
         if (old == 199u) {
-            sync->hc_done = 0u;
+            mega_st_u32_cg(&sync->hc_done, 0u);
             s_is_last = 1;
         } else {
             s_is_last = 0;

@@ -1511,8 +1511,32 @@ fn write_receipt(results_dir: &Path, report: &CycleReport) -> Result<(PathBuf, P
     Ok((json_path, md_path, md))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("ERROR: failed to build tokio runtime: {err:?}");
+            return std::process::ExitCode::from(1);
+        }
+    };
+    let result = rt.block_on(run_main());
+    // Explicitly shut down the runtime (cancelling any lingering per-connection Axum tasks and
+    // dropping Arc<AppState> -> EngineHandle -> EngineCore::drop -> ds-engine-core join) BEFORE
+    // returning to libc exit() / CUDA atexit teardown on BOTH success and failure exit codes.
+    drop(rt);
+    match result {
+        Ok(code) => std::process::ExitCode::from(code),
+        Err(err) => {
+            eprintln!("ERROR: {err:?}");
+            std::process::ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_main() -> Result<u8> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1591,7 +1615,7 @@ async fn main() -> Result<()> {
         } else {
             requested_concurrencies.iter().copied().max().unwrap_or(8).max(8)
         };
-        let (url, _server_handle) = if let Some(ext) = args.url.clone() {
+        let (url, server_shutdown) = if let Some(ext) = args.url.clone() {
             (ext, None)
         } else {
             let model_dir = ds_config::require_model_dir()?;
@@ -1613,12 +1637,17 @@ async fn main() -> Result<()> {
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
             let handle = tokio::spawn(async move {
-                let _ = axum::serve(listener, build_router(state)).await;
+                let _ = axum::serve(listener, build_router(state))
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
             });
             let local_url = format!("http://{addr}/v1/responses");
             target_url = Some(sanitize_url_for_receipt(&local_url));
-            (local_url, Some(handle))
+            (local_url, Some((shutdown_tx, handle)))
         };
 
         let client = reqwest::Client::new();
@@ -1692,6 +1721,25 @@ async fn main() -> Result<()> {
                     "Responses API sweep incomplete/failed: {}",
                     row_failures.join("; ")
                 ));
+            }
+        }
+        drop(client);
+        if let Some((shutdown_tx, mut handle)) = server_shutdown {
+            let _ = shutdown_tx.send(());
+            let join_res = match tokio::time::timeout(Duration::from_secs(5), &mut handle).await {
+                Ok(res) => res,
+                Err(_) => {
+                    eprintln!(
+                        "WARN: in-process server graceful shutdown timed out after 5s; aborting server task"
+                    );
+                    handle.abort();
+                    handle.await
+                }
+            };
+            if let Err(e) = join_res {
+                if !e.is_cancelled() {
+                    eprintln!("WARN: in-process server task join error during shutdown: {e}");
+                }
             }
         }
     }
@@ -1900,9 +1948,9 @@ async fn main() -> Result<()> {
         if let Some(err) = failure {
             eprintln!("ERROR: {err}");
         }
-        std::process::exit(exit_code);
+        return Ok(exit_code as u8);
     }
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

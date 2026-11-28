@@ -121,9 +121,27 @@ struct ActiveSeq {
     scripted_chunks: Option<VecDeque<String>>,
 }
 
+struct EngineCore {
+    submit_tx: Option<mpsc::UnboundedSender<PendingJob>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for EngineCore {
+    fn drop(&mut self) {
+        // Close the submission channel first so ds-engine-core exits its loop and drops
+        // GPU/CUDA resources cleanly before process exit / libcudart atexit teardown.
+        self.submit_tx.take();
+        if let Some(handle) = self.join.take() {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EngineHandle {
-    submit_tx: mpsc::UnboundedSender<PendingJob>,
+    core: Arc<EngineCore>,
     mode: EngineMode,
     pub model_name: String,
     pub max_num_seqs: usize,
@@ -209,7 +227,7 @@ impl EngineHandle {
         let engram_hasher_for_thread = runner.as_ref().and_then(|r| r.engram_hasher.clone());
         let tok_for_thread = tokenizer.map(Arc::new);
 
-        thread::Builder::new()
+        let join = thread::Builder::new()
             .name("ds-engine-core".to_string())
             .spawn(move || {
                 let mut kv = PagedKvAllocator::new(65_536);
@@ -376,7 +394,10 @@ impl EngineHandle {
             })?;
 
         Ok(Self {
-            submit_tx,
+            core: Arc::new(EngineCore {
+                submit_tx: Some(submit_tx),
+                join: Some(join),
+            }),
             mode,
             model_name: "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
             max_num_seqs: max_batch,
@@ -401,7 +422,10 @@ impl EngineHandle {
             anyhow::bail!(msg);
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        self.submit_tx
+        self.core
+            .submit_tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("engine scheduler shut down"))?
             .send(PendingJob { req, tx })
             .map_err(|_| anyhow::anyhow!("engine scheduler shut down"))?;
         Ok(rx)
