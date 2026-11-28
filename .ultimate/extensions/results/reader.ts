@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { lstat, open, readdir } from 'node:fs/promises'
+import { open, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
   BaselineEntry,
@@ -464,7 +464,11 @@ function classifyLatestMd(text: string, mtimeMs: number): LatestMd {
   if (modeMatch) {
     const m = modeMatch[1].toLowerCase()
     if (m === 'gb300' || m === 'full') {
-      return { text, mtimeMs, firstHeading, isRealModelResult: true, kindHint: `Full-model cycle summary (${modeMatch[1]})` }
+      const hasInference =
+        /##\s+.*(responses api|coherence|throughput)/i.test(text) && !/not measured/i.test(head)
+      return hasInference
+        ? { text, mtimeMs, firstHeading, isRealModelResult: true, kindHint: `Full-model cycle summary (${modeMatch[1]})` }
+        : { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: `${modeMatch[1]} mode (inference not recorded)` }
     }
     if (m === 'mock') {
       return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Mock mode (not real-model)' }
@@ -490,23 +494,34 @@ function classifyLatestMd(text: string, mtimeMs: number): LatestMd {
   return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Unclassified latest.md note' }
 }
 
-async function resolveRealResultsDir(projectRoot: string): Promise<string | null> {
+const OPEN_DIR_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
+const OPEN_FILE_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+
+async function withPinnedResultsDir<T>(
+  projectRoot: string,
+  fn: (dirPath: string) => Promise<T>,
+): Promise<T | null> {
   const resultsDir = join(projectRoot, 'results')
+  let dirFh
   try {
-    const st = await lstat(resultsDir)
-    if (!st.isDirectory() || st.isSymbolicLink()) return null
-    return resultsDir
+    dirFh = await open(resultsDir, OPEN_DIR_FLAGS)
   } catch {
     return null
+  }
+  try {
+    const pinnedPath = `/proc/self/fd/${dirFh.fd}`
+    return await fn(pinnedPath)
+  } finally {
+    await dirFh.close()
   }
 }
 
 async function readRegularNoFollow(
-  resultsDir: string,
+  pinnedDir: string,
   file: string,
   maxBytes?: number,
 ): Promise<{ buf: Buffer; mtimeMs: number; truncated: boolean }> {
-  const fh = await open(join(resultsDir, file), constants.O_RDONLY | constants.O_NOFOLLOW)
+  const fh = await open(join(pinnedDir, file), OPEN_FILE_FLAGS)
   try {
     const st = await fh.stat()
     if (!st.isFile()) throw new Error('Refusing to read non-regular file in results/')
@@ -538,87 +553,65 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
   const receipts: ReceiptSummary[] = []
   let latestMd: LatestMd | null = null
 
-  const realDir = await resolveRealResultsDir(projectRoot)
-  if (!realDir) {
-    return {
-      resultsDir,
-      scannedAtMs: Date.now(),
-      baselines,
-      latestRealModel: null,
-      latestAgentEval: null,
-      latestProbe: null,
-      receipts,
-      counts,
-      latestMd,
-    }
-  }
-
-  let entries: string[]
-  try {
-    entries = await readdir(realDir)
-  } catch {
-    return {
-      resultsDir,
-      scannedAtMs: Date.now(),
-      baselines,
-      latestRealModel: null,
-      latestAgentEval: null,
-      latestProbe: null,
-      receipts,
-      counts,
-      latestMd,
-    }
-  }
-
-  const jsonFiles = entries.filter((f) => SAFE_JSON_FILE.test(f))
-  await Promise.all(
-    jsonFiles.map(async (file) => {
-      try {
-        const { buf, mtimeMs } = await readRegularNoFollow(realDir, file)
-        const { receipt, baseline } = parseReceipt(file, buf.toString('utf8'), mtimeMs)
-        receipts.push(receipt)
-        if (baseline) baselines.push(baseline)
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code
-        if (code === 'ELOOP' || code === 'EISDIR') return
-        const msg = err instanceof Error ? err.message : String(err)
-        receipts.push({
-          file,
-          kind: 'malformed',
-          status: 'error',
-          label: `${file} (read error)`,
-          timestampMs: null,
-          timestampText: null,
-          elapsedSeconds: null,
-          gb300FreeGib: null,
-          gb300TotalGib: null,
-          realModelSweep: [],
-          probeLayer0: [],
-          kernels: [],
-          hasProbeApi: false,
-          coherence: 'not_run',
-          qualitySummary: 'unreadable file',
-          contextKvValidation: 'not recorded',
-          blockers: [`Read error: ${msg}`],
-          parseError: msg,
-        })
-      }
-    }),
-  )
-
-  // Deterministic sort: newest timestamp first, then filename descending.
-  receipts.sort((a, b) => (b.timestampMs ?? 0) - (a.timestampMs ?? 0) || b.file.localeCompare(a.file))
-  baselines.sort((a, b) => a.file.localeCompare(b.file))
-  for (const r of receipts) counts[r.kind]++
-
-  if (entries.includes('latest.md')) {
+  await withPinnedResultsDir(projectRoot, async (pinnedDir) => {
+    let entries: string[]
     try {
-      const { buf, mtimeMs } = await readRegularNoFollow(realDir, 'latest.md')
-      latestMd = classifyLatestMd(buf.toString('utf8'), mtimeMs)
+      entries = await readdir(pinnedDir)
     } catch {
-      latestMd = null
+      return
     }
-  }
+
+    const jsonFiles = entries.filter((f) => SAFE_JSON_FILE.test(f))
+    await Promise.all(
+      jsonFiles.map(async (file) => {
+        try {
+          const { buf, mtimeMs } = await readRegularNoFollow(pinnedDir, file)
+          const { receipt, baseline } = parseReceipt(file, buf.toString('utf8'), mtimeMs)
+          receipts.push(receipt)
+          if (baseline) baselines.push(baseline)
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code
+          if (code === 'ELOOP' || code === 'EISDIR') return
+          const msg = err instanceof Error ? err.message : String(err)
+          if (msg.includes('non-regular file')) return
+          receipts.push({
+            file,
+            kind: 'malformed',
+            status: 'error',
+            label: `${file} (read error)`,
+            timestampMs: null,
+            timestampText: null,
+            elapsedSeconds: null,
+            gb300FreeGib: null,
+            gb300TotalGib: null,
+            realModelSweep: [],
+            probeLayer0: [],
+            kernels: [],
+            hasProbeApi: false,
+            coherence: 'not_run',
+            qualitySummary: 'unreadable file',
+            contextKvValidation: 'not recorded',
+            blockers: [`Read error: ${msg}`],
+            parseError: msg,
+          })
+        }
+      }),
+    )
+
+    // Deterministic sort: newest timestamp first, then filename descending.
+    receipts.sort((a, b) => (b.timestampMs ?? 0) - (a.timestampMs ?? 0) || b.file.localeCompare(a.file))
+    baselines.sort((a, b) => a.file.localeCompare(b.file))
+    for (const r of receipts) counts[r.kind]++
+
+    if (entries.includes('latest.md')) {
+      try {
+        const { buf, mtimeMs } = await readRegularNoFollow(pinnedDir, 'latest.md')
+        latestMd = classifyLatestMd(buf.toString('utf8'), mtimeMs)
+      } catch {
+        latestMd = null
+      }
+    }
+  })
 
   return {
     resultsDir,
@@ -637,22 +630,20 @@ export async function readReceiptDetail(projectRoot: string, file: unknown): Pro
   if (typeof file !== 'string' || !SAFE_JSON_FILE.test(file)) {
     throw new Error('Expected a safe JSON filename in results/')
   }
-  const realDir = await resolveRealResultsDir(projectRoot)
-  if (!realDir) {
+  const result = await withPinnedResultsDir(projectRoot, async (pinnedDir) => {
+    try {
+      return await readRegularNoFollow(pinnedDir, file, MAX_DETAIL_BYTES)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+        throw new Error('Refusing to read symlink in results/')
+      }
+      throw err
+    }
+  })
+  if (!result) {
     throw new Error('Refusing to read: results/ is missing or is a symlink')
   }
-  let buf: Buffer
-  let truncated: boolean
-  try {
-    const res = await readRegularNoFollow(realDir, file, MAX_DETAIL_BYTES)
-    buf = res.buf
-    truncated = res.truncated
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
-      throw new Error('Refusing to read symlink in results/')
-    }
-    throw err
-  }
+  const { buf, truncated } = result
   const text = buf.toString('utf8')
   if (truncated) {
     return { file, parseError: null, raw: text, truncated: true }

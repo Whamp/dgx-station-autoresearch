@@ -51,7 +51,8 @@ function matchesFilter(r: ReceiptSummary, f: string): boolean {
       r.kind === 'malformed' ||
       r.status === 'fail' ||
       r.status === 'timeout' ||
-      r.status === 'error'
+      r.status === 'error' ||
+      (r.status === 'partial' && r.blockers.length > 0)
     )
   return r.kind === f
 }
@@ -108,7 +109,12 @@ function ResultsSurface() {
     if (d.latestRealModel) push(d.latestRealModel.file, d.latestRealModel.blockers)
     if (d.latestAgentEval) push(d.latestAgentEval.file, d.latestAgentEval.blockers)
     const newest = d.receipts[0]
-    if (newest && (newest.status === 'fail' || newest.status === 'timeout')) {
+    if (
+      newest &&
+      (newest.status === 'fail' ||
+        newest.status === 'timeout' ||
+        (newest.status === 'partial' && newest.blockers.length > 0))
+    ) {
       push(newest.file, newest.blockers.length ? newest.blockers : [`${newest.label} (${newest.status})`])
     }
     for (const r of d.receipts) {

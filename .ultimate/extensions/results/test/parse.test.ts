@@ -154,8 +154,15 @@ test('handles empty/missing results dir, latest.md classification, and detail pa
       await rm(linkedProject, { recursive: true, force: true })
     }
 
-    // ds-bench markdown mode line recognition (`- **Mode**: \`Gb300\`` and \`Mock\`)
-    await writeFile(join(dir, 'results', 'latest.md'), '# Cycle Report\n\n- **Mode**: `Gb300`\n')
+    // ds-bench markdown mode line recognition (`- **Mode**: \`Gb300\`` with/without inference, and \`Mock\`)
+    await writeFile(join(dir, 'results', 'latest.md'), '# Cycle Report\n\n- **Mode**: `Gb300`\n\n## Kernel Benchmarks\n')
+    const gpuOnlyMd = (await readResultsSummary(dir)).latestMd
+    assert.equal(gpuOnlyMd?.isRealModelResult, false)
+    assert.match(gpuOnlyMd?.kindHint ?? '', /inference not recorded/i)
+    await writeFile(
+      join(dir, 'results', 'latest.md'),
+      '# Cycle Report\n\n- **Mode**: `Gb300`\n\n## OpenAI Responses API Sweep\n',
+    )
     assert.equal((await readResultsSummary(dir)).latestMd?.isRealModelResult, true)
     await writeFile(join(dir, 'results', 'latest.md'), '# Cycle Report\n\n- **Mode**: `Mock`\n')
     const mockMd = (await readResultsSummary(dir)).latestMd
