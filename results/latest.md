@@ -1,14 +1,17 @@
-# Model path cycle — 20261128-065438
+# Worktree setup verification — 20261128-145824
 
-- Exit: 0; elapsed: 21s (300s hard outer cap)
-- Build: passed; CPU/mock tests: passed; real-tokenizer mock smoke: passed; Git ignore: passed
-- GPU kernel tests not run. TTFT/ITL/TPS, concurrency, HBM/C2C benchmarks not measured.
-- No GPU allocations or live-service changes.
-- Receipts: results/cycle-20261128-065438.json; results/model-path-20261128-065438.log
-
-Live GPU memory (UUID, free MiB, used MiB):
-
-```text
-GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00, 15811 MiB, 18 MiB
-GPU-266a22fe-380a-3200-afa4-40faf996ff4a, 2597 MiB, 252892 MiB
-```
+- Passed through `./scripts/run_test_cycle.sh --command` (295-second timeout).
+- Fresh detached numeric worktree: setup succeeded twice; offline locked Cargo
+  metadata succeeded; copied Cargo.lock matched source; checkpoint symlink
+  resolved to the source target. No target/ was created. Scratch tree removed.
+- No build, unit tests, CUDA tests, inference, or benchmarks run. TTFT, ITL,
+  throughput, concurrency, kernel counters, HBM/C2C, and live GPU/service state
+  not measured: setup-only change; no GPU allocation or service changes.
+- Runner gap: --command does not produce receipts or elapsed time automatically;
+  the companion JSON records observed checks, with elapsed time unavailable.
+- Separate Ultimate instance started and `/api/models` responded successfully;
+  instance stopped. Browser verification was not completed: initial Playwright
+  import path and subsequent Chromium executable path were unavailable.
+- Preview startup warned `spawn ai-proxy-headers ENOENT`; API readiness passed.
+- Receipt: `results/cycle-20261128-145824.json` (ignored local result).
+- Prior model-path cycle remains at `results/cycle-20261128-065438.json`.
