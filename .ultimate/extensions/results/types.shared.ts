@@ -92,3 +92,20 @@ export type ReceiptDetail = {
   raw: string
   truncated: boolean
 }
+
+export type QueueBannerJob = {
+  id: string
+  kind: string
+  status: string
+  commit: string
+  result?: { reason?: string } | null
+}
+
+export type QueueBannerSummary = {
+  paused: boolean
+  pauseReason: string | null
+  blockedReason: string | null
+  queuedCount: number
+  running: QueueBannerJob | null
+  recentFinished: QueueBannerJob[]
+}

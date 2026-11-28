@@ -29,9 +29,15 @@ import {
   useExtensionUiState,
 } from '@/sdk/solid'
 import { fmtNum, KIND_LABEL, pointAt, ReceiptInspector, statusTone } from './detail.solid.tsx'
-import type { ConcurrencyPoint, ReceiptSummary, ResultsSummary } from './types.shared.ts'
+import type {
+  ConcurrencyPoint,
+  QueueBannerSummary,
+  ReceiptSummary,
+  ResultsSummary,
+} from './types.shared.ts'
 
 const SummaryAction = actionRef<null, ResultsSummary>('results', 'summary')
+const QueueStatusAction = actionRef<null, QueueBannerSummary>('bench-queue', 'status')
 const CONCURRENCIES = [1, 4, 6, 8] as const
 
 const FILTERS = [
@@ -78,8 +84,67 @@ function SweepCell(props: { point: ConcurrencyPoint | undefined }) {
   )
 }
 
+function QueueStatusBanner(props: { queue: QueueBannerSummary }) {
+  const badge = createMemo(() => {
+    const q = props.queue
+    if (q.blockedReason) return { label: 'blocked', cls: 'border-error/40 bg-error/10 text-error' }
+    if (q.paused) return { label: 'paused', cls: 'border-warning/30 bg-warning/10 text-warning' }
+    if (q.running) return { label: 'running', cls: 'border-brand/40 bg-brand/10 text-brand' }
+    return { label: 'idle', cls: 'border-border/70 bg-muted text-muted-foreground' }
+  })
+
+  const detail = createMemo(() => {
+    const q = props.queue
+    if (q.running) {
+      return `${q.running.id} (${q.running.kind} · ${q.running.commit.slice(0, 7)})`
+    }
+    if (q.blockedReason) return q.blockedReason
+    if (q.paused) return q.pauseReason ?? 'Paused'
+    const last = q.recentFinished[0]
+    if (last) {
+      const reason = last.status === 'failed' && last.result?.reason ? ` (${last.result.reason})` : ''
+      return `last ${last.id} ${last.status}${reason}`
+    }
+    return 'no active jobs'
+  })
+
+  const lastFailed = createMemo(() => {
+    const q = props.queue
+    if (!q.paused && !q.blockedReason) return null
+    const last = q.recentFinished[0]
+    return last && last.status === 'failed' ? last : null
+  })
+
+  return (
+    <div
+      aria-label="GB300 benchmark queue status"
+      class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-md border border-border/70 bg-card px-3 py-1.5 text-[11px]"
+    >
+      <div class="flex min-w-0 items-center gap-2">
+        <span class="shrink-0 font-medium text-foreground">GB300 queue</span>
+        <span class={cn('shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px]', badge().cls)}>
+          {badge().label}
+        </span>
+        <span class="truncate font-mono text-muted-foreground">{detail()}</span>
+      </div>
+      <div class="flex shrink-0 items-center gap-2 font-mono text-[10px] text-muted-foreground">
+        <span>{props.queue.queuedCount} queued</span>
+        <Show when={lastFailed()}>
+          {(f) => (
+            <span class="text-error">
+              · last {f().id} failed
+              {f().result?.reason ? ` (${f().result!.reason})` : ''}
+            </span>
+          )}
+        </Show>
+      </div>
+    </div>
+  )
+}
+
 function ResultsSurface() {
   const summary = useAction(SummaryAction, null, { every: 10_000, focus: true })
+  const queueStatus = useAction(QueueStatusAction, null, { every: 5_000, focus: true })
   const filterState = useExtensionUiState('filter', 'all')
   const [selected, setSelected] = useExtensionUiState<string | null>('selected', null)
   const latestMdOpen = useExtensionUiState('latestMdOpen', false)
@@ -144,7 +209,10 @@ function ResultsSurface() {
             </div>
             <Button
               aria-label="Refresh results"
-              onClick={() => void summary.refetch()}
+              onClick={() => {
+                void summary.refetch()
+                void queueStatus.refetch()
+              }}
               size="sm"
               variant="ghost"
             >
@@ -213,6 +281,10 @@ function ResultsSurface() {
                 <h1 class="text-[15px] font-medium text-foreground">DeepSeek-V4.1-Flash-1017 · GB300 Results</h1>
                 <span class="font-mono text-[11px] text-muted-foreground">Read-only · C=1, 4, 6, 8 full-model TPS</span>
               </div>
+
+              <Show when={queueStatus.data()}>
+                {(q) => <QueueStatusBanner queue={q()} />}
+              </Show>
 
               <Show when={summary.data() && !summary.data()!.latestRealModel}>
                 <div class="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px] text-warning">
