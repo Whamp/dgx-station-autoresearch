@@ -6,5 +6,8 @@ pub mod model;
 pub mod scheduler;
 
 pub use kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
-pub use model::Gb300ModelRunner;
-pub use scheduler::{EngineHandle, EngineMode, GenerationRequest, StreamEvent};
+pub use model::{GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS};
+pub use scheduler::{
+    EngineHandle, EngineMode, GenerationRequest, StreamEvent, actual_max_context_tokens,
+    validate_admission_bounds,
+};
