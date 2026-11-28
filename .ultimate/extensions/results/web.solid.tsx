@@ -118,16 +118,16 @@ function QueueStatusBanner(props: { queue: QueueBannerSummary }) {
   return (
     <div
       aria-label="GB300 benchmark queue status"
-      class="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-md border border-border/70 bg-card px-3 py-1.5 text-[11px]"
+      class="flex min-w-0 max-w-full flex-col gap-1 rounded-md border border-border/70 bg-card px-3 py-1.5 text-[11px] sm:flex-row sm:items-center sm:justify-between sm:gap-x-3"
     >
-      <div class="flex min-w-0 max-w-full flex-1 items-center gap-2">
+      <div class="flex min-w-0 items-center gap-2">
         <span class="shrink-0 font-medium text-foreground">GB300 queue</span>
         <span class={cn('shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px]', badge().cls)}>
           {badge().label}
         </span>
         <span class="min-w-0 truncate font-mono text-muted-foreground">{detail()}</span>
       </div>
-      <div class="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-muted-foreground">
+      <div class="flex min-w-0 shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-muted-foreground">
         <span class="shrink-0">{props.queue.queuedCount} queued</span>
         <Show when={lastFailed()}>
           {(f) => (

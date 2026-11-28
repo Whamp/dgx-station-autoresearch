@@ -573,12 +573,59 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
       return
     }
 
-    const jsonFiles = entries.filter((f) => SAFE_JSON_FILE.test(f))
+    // Load authoritative bench-queue sidecars so crashed outer exits (e.g. exit 139 after receipt)
+    // are never displayed as passing or selected as latestRealModel/latestProbe.
+    const failedSidecarByReceipt = new Map<string, string>()
+    const sidecarFiles = entries.filter(
+      (f) => SAFE_JSON_FILE.test(f) && f.startsWith('bench-queue-'),
+    )
+    await Promise.all(
+      sidecarFiles.map(async (file) => {
+        try {
+          const { buf } = await readRegularNoFollow(pinnedDir, file)
+          const parsed = rec(JSON.parse(buf.toString('utf8')))
+          if (!parsed) return
+          const receiptFile = str(parsed.receiptFile)
+          const outcome = str(parsed.authoritativeOutcome)
+          if (receiptFile && outcome === 'failed') {
+            const jobId = str(parsed.jobId) ?? file
+            const sig = str(parsed.exitSignal)
+            const code = num(parsed.exitCode)
+            const detail = sig
+              ? `signal ${sig}`
+              : code !== null
+                ? `exit ${code}`
+                : parsed.timedOut === true
+                  ? 'timed out'
+                  : 'failed'
+            failedSidecarByReceipt.set(
+              receiptFile,
+              `Authoritative queue sidecar (${jobId}) marked run failed (${detail})`,
+            )
+          }
+        } catch {
+          // Ignore unreadable/non-regular sidecars.
+        }
+      }),
+    )
+
+    // Exclude bench-queue sidecars and quarantine forensic copies from normal receipt selection.
+    const jsonFiles = entries.filter(
+      (f) => SAFE_JSON_FILE.test(f) && !f.startsWith('bench-queue-') && !f.startsWith('quarantine-'),
+    )
     await Promise.all(
       jsonFiles.map(async (file) => {
         try {
           const { buf, mtimeMs } = await readRegularNoFollow(pinnedDir, file)
           const { receipt, baseline } = parseReceipt(file, buf.toString('utf8'), mtimeMs)
+          const sidecarFailure = failedSidecarByReceipt.get(file)
+          if (sidecarFailure) {
+            receipt.status = 'fail'
+            receipt.kind = 'failed'
+            if (!receipt.blockers.includes(sidecarFailure)) {
+              receipt.blockers.push(sidecarFailure)
+            }
+          }
           receipts.push(receipt)
           if (baseline) baselines.push(baseline)
         } catch (err) {
