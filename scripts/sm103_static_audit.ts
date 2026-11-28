@@ -14,7 +14,7 @@
 
 import { createHash } from "crypto";
 import { spawn, spawnSync } from "child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
 
 const CUDA_BIN = "/usr/local/cuda/bin";
@@ -56,6 +56,7 @@ interface PtxasKernel {
   regs: number;
   barriers: number;
   smemBytes: number;
+  cumulativeStackBytes: number;
   stackFrameBytes: number;
   spillStoreBytes: number;
   spillLoadBytes: number;
@@ -65,6 +66,7 @@ interface PtxasKernel {
 interface SassStats {
   name: string;
   insts: number;
+  encodedWords: number;
   ldl: number;
   stl: number;
   ldg: number;
@@ -76,6 +78,7 @@ interface SassStats {
   shfl: number;
   mufu: number;
   mma: number;
+  ldgsts: number;
   tma: number;
   f2fpE2m1: number;
   hfma2: number;
@@ -126,6 +129,7 @@ function parsePtxasLog(txt: string): PtxasKernel[] {
         regs: 0,
         barriers: 0,
         smemBytes: 0,
+        cumulativeStackBytes: 0,
         stackFrameBytes: 0,
         spillStoreBytes: 0,
         spillLoadBytes: 0,
@@ -141,12 +145,17 @@ function parsePtxasLog(txt: string): PtxasKernel[] {
       cur.spillStoreBytes = Number(m[2]);
       cur.spillLoadBytes = Number(m[3]);
     }
-    m = line.match(/Used (\d+) registers(?:, used (\d+) barriers)?(?:, (\d+) bytes smem)?(?:, (.*))?/);
-    if (m) {
-      cur.regs = Number(m[1]);
-      if (m[2]) cur.barriers = Number(m[2]);
-      if (m[3]) cur.smemBytes = Number(m[3]);
-      if (m[4]) cur.cmem = m[4].trim();
+    if (line.includes("Used ") && line.includes("registers")) {
+      const regM = line.match(/Used (\d+) registers/);
+      if (regM) cur.regs = Number(regM[1]);
+      const barM = line.match(/used (\d+) barriers/);
+      if (barM) cur.barriers = Number(barM[1]);
+      const cumM = line.match(/(\d+) bytes cumulative stack size/);
+      if (cumM) cur.cumulativeStackBytes = Number(cumM[1]);
+      const smemM = line.match(/(\d+) bytes smem/);
+      if (smemM) cur.smemBytes = Number(smemM[1]);
+      const cmemParts = [...line.matchAll(/(\d+ bytes cmem\[\d+\])/g)].map((x) => x[1]);
+      if (cmemParts.length > 0) cur.cmem = cmemParts.join(", ");
     }
   }
   return kernels;
@@ -155,11 +164,17 @@ function parsePtxasLog(txt: string): PtxasKernel[] {
 function parseSass(txt: string): Record<string, SassStats> {
   const funcs: Record<string, SassStats> = {};
   let cur: SassStats | null = null;
-  let curInstLines: string[] = [];
+  let curEncodedWords: string[] = [];
 
   const finalize = () => {
     if (cur) {
-      cur.sassSha256 = sha256Text(curInstLines.join("\n"));
+      if (cur.insts === 0 || curEncodedWords.length !== cur.insts * 2) {
+        throw new Error(
+          `Incomplete SASS parse for ${cur.name}: insts=${cur.insts}, encodedWords=${curEncodedWords.length} (expected ${cur.insts * 2})`,
+        );
+      }
+      cur.encodedWords = curEncodedWords.length;
+      cur.sassSha256 = sha256Text(curEncodedWords.join("\n"));
     }
   };
 
@@ -170,6 +185,7 @@ function parseSass(txt: string): Record<string, SassStats> {
       cur = {
         name: fm[1],
         insts: 0,
+        encodedWords: 0,
         ldl: 0,
         stl: 0,
         ldg: 0,
@@ -181,6 +197,7 @@ function parseSass(txt: string): Record<string, SassStats> {
         shfl: 0,
         mufu: 0,
         mma: 0,
+        ldgsts: 0,
         tma: 0,
         f2fpE2m1: 0,
         hfma2: 0,
@@ -190,19 +207,21 @@ function parseSass(txt: string): Record<string, SassStats> {
         bra: 0,
         sassSha256: "",
       };
-      curInstLines = [];
+      curEncodedWords = [];
       funcs[fm[1]] = cur;
       continue;
     }
     if (!cur) continue;
-    const im = line.match(/^\s*\/\*[0-9a-f]+\*\/\s+(.*?)\s*;/);
+    // Instruction line with low 64-bit encoding word: /*addr*/ OP ... ; /* 0x... */
+    const im = line.match(/^\s*\/\*[0-9a-f]+\*\/\s+(.*?)\s*;\s*\/\*\s*(0x[0-9a-fA-F]+)\s*\*\//);
     if (im) {
       const raw = im[1].trim();
-      curInstLines.push(raw);
+      curEncodedWords.push(im[2].toLowerCase());
       const op = raw.replace(/^@!?P\d+\s+/, "").trim();
       cur.insts++;
       if (/^LDL(\b|\.)/.test(op)) cur.ldl++;
       else if (/^STL(\b|\.)/.test(op)) cur.stl++;
+      else if (/^LDGSTS(\b|\.)/.test(op)) cur.ldgsts++;
       else if (/^LDG(\b|\.)/.test(op)) cur.ldg++;
       else if (/^STG(\b|\.)/.test(op)) cur.stg++;
       else if (/^LDS\.128\b/.test(op)) cur.lds128++;
@@ -212,13 +231,19 @@ function parseSass(txt: string): Record<string, SassStats> {
       else if (/^SHFL\b/.test(op)) cur.shfl++;
       else if (/^MUFU\b/.test(op)) cur.mufu++;
       else if (/^(HMMA|IMMA|QMMA|OMMA|DMMA|BMMA|UTCMMA|UTCQMMA|UTCHMMA|UTCOMMA|TCGEN)/.test(op)) cur.mma++;
-      else if (/^(UTMA|TMA|LDGSTS|CPASYNC)/.test(op)) cur.tma++;
+      else if (/^(UTMA|TMA)\b/.test(op)) cur.tma++;
       else if (/^F2FP\.F16\.E2M1/.test(op)) cur.f2fpE2m1++;
       else if (/^HFMA2\b/.test(op)) cur.hfma2++;
       else if (/^SHF\./.test(op)) cur.shf++;
       else if (/^LOP3\b/.test(op)) cur.lop3++;
       else if (/^PRMT\b/.test(op)) cur.prmt++;
       else if (/^BRA\b/.test(op)) cur.bra++;
+      continue;
+    }
+    // Continuation line with high 64-bit scheduling/control word: /* 0x... */
+    const cm = line.match(/^\s*\/\*\s*(0x[0-9a-fA-F]{16})\s*\*\/\s*$/);
+    if (cm) {
+      curEncodedWords.push(cm[1].toLowerCase());
     }
   }
   finalize();
@@ -245,19 +270,11 @@ function parseArgs(argv: string[]) {
 async function main() {
   const { outDir, workDir, compareLineinfo } = parseArgs(process.argv.slice(2));
 
-  // Strict no-clobber: refuse if outDir already exists and is non-empty
-  if (existsSync(outDir) && readdirSync(outDir).length > 0) {
-    throw new Error(`Refusing to clobber existing non-empty --out-dir: ${outDir}`);
-  }
-  mkdirSync(join(outDir, "raw"), { recursive: true });
-
-  const runWorkDir = join(workDir, `run-${Date.now()}-${process.pid}`);
-  const baseDir = join(runWorkDir, "baseline");
-  const verbDir = join(runWorkDir, "verbose");
-  const liDir = join(runWorkDir, "lineinfo");
-  mkdirSync(baseDir, { recursive: true });
-  mkdirSync(verbDir, { recursive: true });
-  if (compareLineinfo) mkdirSync(liDir, { recursive: true });
+  // Capture git provenance and compiler/source metadata BEFORE creating any output files
+  const gitSha = runCmdSync("git", ["rev-parse", "HEAD"]);
+  const gitStatus = runCmdSync("git", ["status", "--porcelain"]);
+  const gitDirty = gitStatus.length > 0;
+  const gitDiffDsCuda = gitDirty ? runCmdSync("git", ["diff", "HEAD", "--", "crates/ds-cuda/"]) : "";
 
   const compilerVersions = {
     nvcc: runCmdSync(NVCC, ["--version"]),
@@ -265,20 +282,6 @@ async function main() {
     cuobjdump: runCmdSync(CUOBJDUMP, ["--version"]),
     nvdisasm: runCmdSync(join(CUDA_BIN, "nvdisasm"), ["--version"]),
   };
-  writeFileSync(
-    join(outDir, "raw", "compiler_versions.txt"),
-    Object.entries(compilerVersions)
-      .map(([k, v]) => `=== ${k} ===\n${v}\n`)
-      .join("\n"),
-  );
-
-  const gitSha = runCmdSync("git", ["rev-parse", "HEAD"]);
-  const gitStatus = runCmdSync("git", ["status", "--porcelain"]);
-  const gitDirty = gitStatus.length > 0;
-  if (gitDirty) {
-    const diff = spawnSync("git", ["diff", "--", "crates/ds-cuda/"], { encoding: "utf8" }).stdout || "";
-    writeFileSync(join(outDir, "raw", "git_diff_ds_cuda.patch"), diff);
-  }
 
   const sourceHashes: Record<string, string> = {};
   for (const h of COMMON_HEADERS) sourceHashes[h] = sha256File(h);
@@ -288,105 +291,151 @@ async function main() {
   }
   sourceHashes["crates/ds-cuda/build.rs"] = sha256File("crates/ds-cuda/build.rs");
 
-  // Compile all 6 TUs in parallel (CPU-only)
-  const compileTasks: Promise<void>[] = [];
-  const warnings: Record<string, string> = {};
-
-  for (const stem of CU_STEMS) {
-    const src = `crates/ds-cuda/csrc/${stem}.cu`;
-    compileTasks.push(
-      runAsync(NVCC, ["-c", src, "-o", join(baseDir, `${stem}.o`), ...BUILD_RS_NVCC_FLAGS]).then((r) => {
-        if (r.code !== 0) throw new Error(`nvcc baseline failed for ${stem}:\n${r.stderr}`);
-        if (r.stderr.trim()) warnings[stem] = r.stderr.trim();
-      }),
-    );
-    compileTasks.push(
-      runAsync(NVCC, ["-c", src, "-o", join(verbDir, `${stem}.o`), ...BUILD_RS_NVCC_FLAGS, "-Xptxas=-v"]).then((r) => {
-        if (r.code !== 0) throw new Error(`nvcc -Xptxas=-v failed for ${stem}:\n${r.stderr}`);
-        writeFileSync(join(outDir, "raw", `${stem}.ptxas.log`), r.stderr);
-      }),
-    );
-    if (compareLineinfo) {
-      compileTasks.push(
-        runAsync(NVCC, [
-          "-c",
-          src,
-          "-o",
-          join(liDir, `${stem}.o`),
-          ...BUILD_RS_NVCC_FLAGS,
-          "-Xptxas=-v",
-          "-lineinfo",
-        ]).then((r) => {
-          if (r.code !== 0) throw new Error(`nvcc -lineinfo failed for ${stem}:\n${r.stderr}`);
-          writeFileSync(join(outDir, "raw", `${stem}.lineinfo.ptxas.log`), r.stderr);
-        }),
-      );
-    }
+  // Strict atomic no-clobber: refuse existing non-empty outDir and claim raw/ non-recursively
+  if (existsSync(outDir) && readdirSync(outDir).length > 0) {
+    throw new Error(`Refusing to clobber existing non-empty --out-dir: ${outDir}`);
   }
-  await Promise.all(compileTasks);
+  mkdirSync(outDir, { recursive: true });
+  try {
+    mkdirSync(join(outDir, "raw"));
+  } catch (err) {
+    throw new Error(`Refusing to clobber --out-dir (failed to exclusively create raw/): ${String(err)}`);
+  }
 
-  // Extract cuobjdump resource usage and SASS in parallel
+  writeFileSync(
+    join(outDir, "raw", "compiler_versions.txt"),
+    Object.entries(compilerVersions)
+      .map(([k, v]) => `=== ${k} ===\n${v}\n`)
+      .join("\n"),
+  );
+  if (gitDirty) {
+    writeFileSync(join(outDir, "raw", "git_diff_ds_cuda.patch"), gitDiffDsCuda + (gitDiffDsCuda ? "\n" : ""));
+  }
+
+  mkdirSync(workDir, { recursive: true });
+  const runWorkDir = mkdtempSync(join(workDir, "run-"));
+  const baseDir = join(runWorkDir, "baseline");
+  const verbDir = join(runWorkDir, "verbose");
+  const liDir = join(runWorkDir, "lineinfo");
+
   const objectHashes: Record<string, { baselineObj: string; verboseObj: string; lineinfoObj?: string }> = {};
-  const kernels: Array<PtxasKernel & SassStats & { tu: string; verboseSassMatch: boolean; lineinfoSassMatch?: boolean }> =
-    [];
+  const kernels: Array<
+    PtxasKernel &
+      SassStats & {
+        tu: string;
+        verboseSassSha256: string;
+        verboseSassMatch: boolean;
+        lineinfoSassSha256?: string;
+        lineinfoSassMatch?: boolean;
+      }
+  > = [];
   const verboseDiffs: string[] = [];
   const lineinfoDiffs: string[] = [];
+  const warnings: Record<string, string> = {};
 
-  for (const stem of CU_STEMS) {
-    const bObj = join(baseDir, `${stem}.o`);
-    const vObj = join(verbDir, `${stem}.o`);
-    const liObj = join(liDir, `${stem}.o`);
+  try {
+    mkdirSync(baseDir, { recursive: true });
+    mkdirSync(verbDir, { recursive: true });
+    if (compareLineinfo) mkdirSync(liDir, { recursive: true });
 
-    objectHashes[stem] = {
-      baselineObj: sha256File(bObj),
-      verboseObj: sha256File(vObj),
-      ...(compareLineinfo ? { lineinfoObj: sha256File(liObj) } : {}),
-    };
-
-    const [resOut, bSassOut, vSassOut, liSassOut] = await Promise.all([
-      runAsync(CUOBJDUMP, ["--dump-resource-usage", bObj]),
-      runAsync(CUOBJDUMP, ["-sass", bObj]),
-      runAsync(CUOBJDUMP, ["-sass", vObj]),
-      compareLineinfo ? runAsync(CUOBJDUMP, ["-sass", liObj]) : Promise.resolve({ stdout: "", stderr: "", code: 0 }),
-    ]);
-    if (resOut.code !== 0 || bSassOut.code !== 0 || vSassOut.code !== 0 || liSassOut.code !== 0) {
-      throw new Error(`cuobjdump failed for ${stem}`);
-    }
-    writeFileSync(join(outDir, "raw", `${stem}.res.txt`), resOut.stdout);
-
-    const ptxKernels = parsePtxasLog(readFileSync(join(outDir, "raw", `${stem}.ptxas.log`), "utf8"));
-    const bSass = parseSass(bSassOut.stdout);
-    const vSass = parseSass(vSassOut.stdout);
-    const liSass = compareLineinfo ? parseSass(liSassOut.stdout) : {};
-
-    for (const pk of ptxKernels) {
-      const bs = bSass[pk.name];
-      const vs = vSass[pk.name];
-      const ls = compareLineinfo ? liSass[pk.name] : undefined;
-      if (!bs || !vs) {
-        throw new Error(`Missing SASS for ${pk.name} in ${stem}`);
-      }
-      const verboseSassMatch = bs.sassSha256 === vs.sassSha256;
-      if (!verboseSassMatch) verboseDiffs.push(`${stem}:${pk.name}`);
-
-      let lineinfoSassMatch: boolean | undefined;
+    // Compile all 6 TUs in parallel (CPU-only); always settle all child processes before throwing
+    const compileTasks: Promise<void>[] = [];
+    for (const stem of CU_STEMS) {
+      const src = `crates/ds-cuda/csrc/${stem}.cu`;
+      compileTasks.push(
+        runAsync(NVCC, ["-c", src, "-o", join(baseDir, `${stem}.o`), ...BUILD_RS_NVCC_FLAGS]).then((r) => {
+          if (r.code !== 0) throw new Error(`nvcc baseline failed for ${stem}:\n${r.stderr}`);
+          if (r.stderr.trim()) warnings[stem] = r.stderr.trim();
+        }),
+      );
+      compileTasks.push(
+        runAsync(NVCC, ["-c", src, "-o", join(verbDir, `${stem}.o`), ...BUILD_RS_NVCC_FLAGS, "-Xptxas=-v"]).then(
+          (r) => {
+            if (r.code !== 0) throw new Error(`nvcc -Xptxas=-v failed for ${stem}:\n${r.stderr}`);
+            writeFileSync(join(outDir, "raw", `${stem}.ptxas.log`), r.stderr);
+          },
+        ),
+      );
       if (compareLineinfo) {
-        lineinfoSassMatch = Boolean(ls && bs.sassSha256 === ls.sassSha256);
-        if (!lineinfoSassMatch) lineinfoDiffs.push(`${stem}:${pk.name}`);
+        compileTasks.push(
+          runAsync(NVCC, [
+            "-c",
+            src,
+            "-o",
+            join(liDir, `${stem}.o`),
+            ...BUILD_RS_NVCC_FLAGS,
+            "-Xptxas=-v",
+            "-lineinfo",
+          ]).then((r) => {
+            if (r.code !== 0) throw new Error(`nvcc -lineinfo failed for ${stem}:\n${r.stderr}`);
+            writeFileSync(join(outDir, "raw", `${stem}.lineinfo.ptxas.log`), r.stderr);
+          }),
+        );
       }
-
-      kernels.push({
-        tu: stem,
-        ...pk,
-        ...bs,
-        verboseSassMatch,
-        ...(compareLineinfo ? { lineinfoSassMatch } : {}),
-      });
     }
-  }
+    const settled = await Promise.allSettled(compileTasks);
+    const rejected = settled.filter((s): s is PromiseRejectedResult => s.status === "rejected");
+    if (rejected.length > 0) {
+      throw rejected[0].reason;
+    }
 
-  // Clean up private scratch work directory
-  rmSync(runWorkDir, { recursive: true, force: true });
+    // Extract cuobjdump resource usage and full encoded SASS in parallel per TU
+    for (const stem of CU_STEMS) {
+      const bObj = join(baseDir, `${stem}.o`);
+      const vObj = join(verbDir, `${stem}.o`);
+      const liObj = join(liDir, `${stem}.o`);
+
+      objectHashes[stem] = {
+        baselineObj: sha256File(bObj),
+        verboseObj: sha256File(vObj),
+        ...(compareLineinfo ? { lineinfoObj: sha256File(liObj) } : {}),
+      };
+
+      const [resOut, bSassOut, vSassOut, liSassOut] = await Promise.all([
+        runAsync(CUOBJDUMP, ["--dump-resource-usage", bObj]),
+        runAsync(CUOBJDUMP, ["-sass", bObj]),
+        runAsync(CUOBJDUMP, ["-sass", vObj]),
+        compareLineinfo ? runAsync(CUOBJDUMP, ["-sass", liObj]) : Promise.resolve({ stdout: "", stderr: "", code: 0 }),
+      ]);
+      if (resOut.code !== 0 || bSassOut.code !== 0 || vSassOut.code !== 0 || liSassOut.code !== 0) {
+        throw new Error(`cuobjdump failed for ${stem}`);
+      }
+      writeFileSync(join(outDir, "raw", `${stem}.res.txt`), resOut.stdout);
+
+      const ptxKernels = parsePtxasLog(readFileSync(join(outDir, "raw", `${stem}.ptxas.log`), "utf8"));
+      const bSass = parseSass(bSassOut.stdout);
+      const vSass = parseSass(vSassOut.stdout);
+      const liSass = compareLineinfo ? parseSass(liSassOut.stdout) : {};
+
+      for (const pk of ptxKernels) {
+        const bs = bSass[pk.name];
+        const vs = vSass[pk.name];
+        const ls = compareLineinfo ? liSass[pk.name] : undefined;
+        if (!bs || !vs) {
+          throw new Error(`Missing SASS for ${pk.name} in ${stem}`);
+        }
+        const verboseSassMatch = bs.sassSha256 === vs.sassSha256;
+        if (!verboseSassMatch) verboseDiffs.push(`${stem}:${pk.name}`);
+
+        let lineinfoSassMatch: boolean | undefined;
+        if (compareLineinfo) {
+          lineinfoSassMatch = Boolean(ls && bs.sassSha256 === ls.sassSha256);
+          if (!lineinfoSassMatch) lineinfoDiffs.push(`${stem}:${pk.name}`);
+        }
+
+        kernels.push({
+          tu: stem,
+          ...pk,
+          ...bs,
+          verboseSassSha256: vs.sassSha256,
+          verboseSassMatch,
+          ...(compareLineinfo ? { lineinfoSassSha256: ls?.sassSha256, lineinfoSassMatch } : {}),
+        });
+      }
+    }
+  } finally {
+    rmSync(runWorkDir, { recursive: true, force: true });
+  }
 
   kernels.sort(
     (a, b) =>
@@ -403,7 +452,7 @@ async function main() {
     caveats: [
       "Static local-memory stack frame allocation is not dynamic local-memory traffic.",
       "Register counts and zero static spills do not prove stall-free execution on hardware.",
-      "Object (.o) SHA-256 hashes include host ELF metadata/timestamps; GPU codegen identity is verified via per-kernel SASS SHA-256.",
+      "Object (.o) SHA-256 hashes include host ELF metadata/timestamps; GPU codegen identity is verified via full 128-bit encoded per-kernel SASS SHA-256 (opcode + scheduling/control words).",
     ],
     revision: { git_sha: gitSha, git_dirty: gitDirty },
     nvcc_flags: BUILD_RS_NVCC_FLAGS,
@@ -440,13 +489,13 @@ async function main() {
     "",
     "## Top Kernels (by spill, stack, registers, SASS insts)",
     "",
-    "| TU | Regs | Stack B | Spill S/L B | Smem B | Insts | LDL/STL | LDS/LDS128 | BAR | MMA | F2FP.E2M1 | SHF/LOP3/PRMT | Kernel |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    "| TU | Regs | Stack B | Spill S/L B | Smem B | Insts | LDL/STL | LDS/LDS128 | BAR | MMA | LDGSTS/TMA | F2FP.E2M1 | SHF/LOP3/PRMT | Kernel |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
   ];
 
   for (const k of kernels.slice(0, 35)) {
     mdLines.push(
-      `| \`${k.tu}\` | ${k.regs} | ${k.stackFrameBytes} | ${k.spillStoreBytes}/${k.spillLoadBytes} | ${k.smemBytes} | ${k.insts} | ${k.ldl}/${k.stl} | ${k.lds}/${k.lds128} | ${k.bar} | ${k.mma} | ${k.f2fpE2m1} | ${k.shf}/${k.lop3}/${k.prmt} | \`${k.name}\` |`,
+      `| \`${k.tu}\` | ${k.regs} | ${k.stackFrameBytes} | ${k.spillStoreBytes}/${k.spillLoadBytes} | ${k.smemBytes} | ${k.insts} | ${k.ldl}/${k.stl} | ${k.lds}/${k.lds128} | ${k.bar} | ${k.mma} | ${k.ldgsts}/${k.tma} | ${k.f2fpE2m1} | ${k.shf}/${k.lop3}/${k.prmt} | \`${k.name}\` |`,
     );
   }
   mdLines.push("");
