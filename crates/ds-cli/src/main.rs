@@ -1020,6 +1020,7 @@ async fn run_turn_local(
         prompt_tokens,
         max_output_tokens: max_tokens,
         temperature,
+        top_p: req.top_p.unwrap_or(0.95),
         ignore_eos: false,
         has_tools: false,
         thinking_enabled,

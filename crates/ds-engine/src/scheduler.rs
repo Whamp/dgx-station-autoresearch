@@ -34,9 +34,20 @@ pub struct GenerationRequest {
     pub prompt_tokens: Vec<u32>,
     pub max_output_tokens: usize,
     pub temperature: f32,
+    pub top_p: f32,
     pub ignore_eos: bool,
     pub has_tools: bool,
     pub thinking_enabled: bool,
+}
+
+#[inline]
+pub(crate) fn effective_cached_tokens(mode: EngineMode, matched_cached_tokens: usize) -> usize {
+    match mode {
+        // Gb300Full currently starts every sequence at pos=0, prefill_idx=0 and does not
+        // pass kv_blocks to Gb300ModelRunner; never report GPU prefix reuse that did not occur.
+        EngineMode::Gb300Full => 0,
+        EngineMode::Gb300Probe | EngineMode::Mock => matched_cached_tokens,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -172,7 +183,12 @@ impl EngineHandle {
                         let Some(job) = waiting.pop_front() else {
                             break;
                         };
-                        let (mut blocks, cached_tokens) = kv.match_prefix(&job.req.prompt_tokens);
+                        if job.tx.is_closed() {
+                            continue;
+                        }
+                        let (mut blocks, matched_cached_tokens) =
+                            kv.match_prefix(&job.req.prompt_tokens);
+                        let cached_tokens = effective_cached_tokens(mode, matched_cached_tokens);
                         // Allocate remaining prompt KV blocks
                         let total_prompt_blocks =
                             job.req.prompt_tokens.len().div_ceil(KV_BLOCK_TOKENS);
@@ -230,6 +246,18 @@ impl EngineHandle {
                         });
                     }
 
+                    // Cancel any active sequences whose client disconnected (covers both prefill and decode)
+                    let mut c_idx = 0usize;
+                    while c_idx < active.len() {
+                        if active[c_idx].tx.is_closed() {
+                            let cancelled = active.swap_remove(c_idx);
+                            kv.release_blocks(&cancelled.kv_blocks);
+                            free_slots.push_back(cancelled.seq_slot);
+                        } else {
+                            c_idx += 1;
+                        }
+                    }
+
                     if active.is_empty() {
                         continue;
                     }
@@ -239,7 +267,8 @@ impl EngineHandle {
                     let mut batch_pos = step_arena.new_vec_with_capacity::<i32>(active.len());
                     let mut batch_slots = step_arena.new_vec_with_capacity::<i32>(active.len());
                     let mut batch_hist = step_arena.new_vec_with_capacity::<[i64; 3]>(active.len());
-                    let mut batch_temp = 0.0f32;
+                    let mut batch_temps = step_arena.new_vec_with_capacity::<f32>(active.len());
+                    let mut batch_top_ps = step_arena.new_vec_with_capacity::<f32>(active.len());
                     for seq in &active {
                         let tok = if mode == EngineMode::Gb300Full
                             && seq.prefill_idx < seq.req.prompt_tokens.len()
@@ -253,7 +282,11 @@ impl EngineHandle {
                         batch_slots.push(seq.seq_slot as i32);
                         batch_hist.push(seq.engram_hist);
                         if seq.prefill_idx + 1 >= seq.req.prompt_tokens.len() {
-                            batch_temp = batch_temp.max(seq.req.temperature);
+                            batch_temps.push(seq.req.temperature);
+                            batch_top_ps.push(seq.req.top_p);
+                        } else {
+                            batch_temps.push(0.0);
+                            batch_top_ps.push(1.0);
                         }
                     }
 
@@ -265,8 +298,8 @@ impl EngineHandle {
                                 &batch_pos,
                                 &batch_slots,
                                 &batch_hist,
-                                batch_temp,
-                                0.95,
+                                &batch_temps,
+                                &batch_top_ps,
                                 &mut rng_state,
                             )
                         } else {
@@ -285,6 +318,8 @@ impl EngineHandle {
                                 drop(batch_pos);
                                 drop(batch_slots);
                                 drop(batch_hist);
+                                drop(batch_temps);
+                                drop(batch_top_ps);
                                 step_arena.reset();
                                 continue;
                             }
@@ -311,6 +346,8 @@ impl EngineHandle {
                     drop(batch_pos);
                     drop(batch_slots);
                     drop(batch_hist);
+                    drop(batch_temps);
+                    drop(batch_top_ps);
                     step_arena.reset();
 
                     // Emit tokens and retire finished sequences
@@ -471,3 +508,102 @@ fn build_coding_agent_chunks(
 }
 
 pub fn _keep_duration_import(_: Duration) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn effective_cached_tokens_is_zero_for_gb300_full_and_matches_in_mock() {
+        assert_eq!(effective_cached_tokens(EngineMode::Gb300Full, 64), 0);
+        assert_eq!(effective_cached_tokens(EngineMode::Mock, 64), 64);
+
+        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 1, None)
+            .expect("spawn mock engine");
+        let shared_prompt: Vec<u32> = (10..50).collect(); // 40 tokens -> 2 full blocks (32 tokens)
+
+        let mut rx1 = engine
+            .submit(GenerationRequest {
+                request_id: "r1".into(),
+                prompt_tokens: shared_prompt.clone(),
+                max_output_tokens: 2,
+                temperature: 0.0,
+                top_p: 1.0,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+            })
+            .unwrap();
+        let mut cached1 = None;
+        while let Some(ev) = rx1.blocking_recv() {
+            if let StreamEvent::Finished { cached_tokens, .. } = ev {
+                cached1 = Some(cached_tokens);
+            }
+        }
+        assert_eq!(cached1, Some(0));
+
+        let mut rx2 = engine
+            .submit(GenerationRequest {
+                request_id: "r2".into(),
+                prompt_tokens: shared_prompt,
+                max_output_tokens: 2,
+                temperature: 0.0,
+                top_p: 1.0,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+            })
+            .unwrap();
+        let mut cached2 = None;
+        while let Some(ev) = rx2.blocking_recv() {
+            if let StreamEvent::Finished { cached_tokens, .. } = ev {
+                cached2 = Some(cached_tokens);
+            }
+        }
+        assert_eq!(cached2, Some(32));
+    }
+
+    #[test]
+    fn scheduler_cancels_dropped_receiver_and_frees_slot_for_next_request() {
+        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 1, None)
+            .expect("spawn mock engine with 1 slot");
+
+        let rx_cancelled = engine
+            .submit(GenerationRequest {
+                request_id: "cancelled".into(),
+                prompt_tokens: vec![1, 2, 3],
+                max_output_tokens: 64,
+                temperature: 0.0,
+                top_p: 1.0,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: true,
+            })
+            .unwrap();
+        // Drop immediately before draining any tokens.
+        drop(rx_cancelled);
+
+        let mut rx_next = engine
+            .submit(GenerationRequest {
+                request_id: "next".into(),
+                prompt_tokens: vec![4, 5, 6],
+                max_output_tokens: 4,
+                temperature: 0.0,
+                top_p: 1.0,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+            })
+            .unwrap();
+
+        let mut finished = false;
+        while let Some(ev) = rx_next.blocking_recv() {
+            if let StreamEvent::Finished { output_tokens, .. } = ev {
+                assert!(output_tokens > 0);
+                finished = true;
+            }
+        }
+        assert!(finished, "second request should acquire freed slot and finish");
+    }
+}

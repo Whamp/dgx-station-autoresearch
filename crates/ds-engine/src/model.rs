@@ -2117,8 +2117,8 @@ impl Gb300ModelRunner {
         pos_ids: &[i32],
         seq_slots: &[i32],
         engram_histories: &[[i64; 3]],
-        temperature: f32,
-        top_p: f32,
+        temperatures: &[f32],
+        top_ps: &[f32],
         rng_state: &mut u64,
     ) -> Result<Vec<u32>> {
         let b = token_ids.len();
@@ -2126,6 +2126,8 @@ impl Gb300ModelRunner {
         assert_eq!(pos_ids.len(), b);
         assert_eq!(seq_slots.len(), b);
         assert_eq!(engram_histories.len(), b);
+        assert_eq!(temperatures.len(), b);
+        assert_eq!(top_ps.len(), b);
 
         // 1. Grace-CPU parallel Engram gather into UVA pinned staging (0 HBM, zero PCIe copy!)
         if let (Some(store), Some(hasher)) = (&self.store, &self.engram_hasher) {
@@ -2178,17 +2180,14 @@ impl Gb300ModelRunner {
 
         let mut next_tokens = vec![0u32; b];
         if self.head_weight.is_some() {
-            if temperature <= 1e-4 {
+            if temperatures.iter().all(|&t| t <= 1e-4) {
                 next_tokens.copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
             } else {
                 let vocab = ds41::VOCAB_SIZE;
                 let mut host_logits = vec![0.0f32; b * vocab];
                 self.scratch.logits.copy_to_host(&mut host_logits, &self.stream)?;
                 self.stream.sync()?;
-                for i in 0..b {
-                    let row = &host_logits[i * vocab..(i + 1) * vocab];
-                    next_tokens[i] = sample_top_p(row, temperature, top_p, rng_state);
-                }
+                next_tokens = sample_batch_logits(&host_logits, vocab, temperatures, top_ps, rng_state);
             }
         }
         self.step_arena.reset();
@@ -2208,8 +2207,8 @@ impl Gb300ModelRunner {
             &[0],
             &[0],
             &[[pad, pad, pad]],
-            0.0,
-            1.0,
+            &[0.0],
+            &[1.0],
             &mut rng,
         )?;
         self.scratch.window_kv.zero_async(&self.stream)?;
@@ -2510,4 +2509,145 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
         }
     }
     probs[keep - 1].1
+}
+
+fn argmax_logits(logits: &[f32]) -> u32 {
+    let mut best_idx = 0u32;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_finite() && v > best_val {
+            best_val = v;
+            best_idx = i as u32;
+        }
+    }
+    best_idx
+}
+
+pub(crate) fn sample_batch_logits(
+    logits: &[f32],
+    vocab: usize,
+    temperatures: &[f32],
+    top_ps: &[f32],
+    rng_state: &mut u64,
+) -> Vec<u32> {
+    let b = temperatures.len();
+    assert_eq!(top_ps.len(), b);
+    assert_eq!(logits.len(), b * vocab);
+    let mut out = Vec::with_capacity(b);
+    for i in 0..b {
+        let row = &logits[i * vocab..(i + 1) * vocab];
+        let tok = if temperatures[i] <= 1e-4 {
+            argmax_logits(row)
+        } else {
+            sample_top_p(row, temperatures[i], top_ps[i], rng_state)
+        };
+        out.push(tok);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_batch_logits_keeps_per_request_temperature_and_top_p() {
+        // 3 sequences in one batch sharing identical logits where token 2 is highest (1.0)
+        // and tokens 0, 1, 3 are close behind (0.95).
+        // Seq 0: greedy (temp=0.0) -> must ALWAYS pick token 2 even with stochastic batchmates.
+        // Seq 1: narrow nucleus (temp=1.0, top_p=0.01) -> must ALWAYS pick token 2.
+        // Seq 2: full stochastic (temp=1.0, top_p=1.0) -> must sample non-argmax tokens across draws.
+        let vocab = 4usize;
+        let row = [0.95f32, 0.95, 1.0, 0.95];
+        let mut logits = Vec::with_capacity(3 * vocab);
+        for _ in 0..3 {
+            logits.extend_from_slice(&row);
+        }
+        let temps = [0.0f32, 1.0, 1.0];
+        let top_ps = [1.0f32, 0.01, 1.0];
+
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut seq2_saw_non_argmax = false;
+        for _ in 0..64 {
+            let toks = sample_batch_logits(&logits, vocab, &temps, &top_ps, &mut rng);
+            assert_eq!(toks[0], 2, "greedy sequence must not inherit batchmate temperature");
+            assert_eq!(toks[1], 2, "top_p=0.01 must stay on highest-probability token");
+            if toks[2] != 2 {
+                seq2_saw_non_argmax = true;
+            }
+        }
+        assert!(
+            seq2_saw_non_argmax,
+            "stochastic sequence with temp=1.0, top_p=1.0 should sample beyond argmax"
+        );
+    }
+
+    #[test]
+    fn seq_slot_reuse_write_before_read_invariants_hold_from_pos_zero() {
+        // Mirrors the exact index formulas in ds_norm_rope.cu across two back-to-back sequences
+        // reusing the same seq_slot (no buffer zeroing between sequences):
+        // - window_kv: writes pos % 128, reads (pos - t) % 128 for t <= pos
+        // - comp_kv_state (ratio=2): writes pos & 1; at odd pos reads slot 0
+        // - compress_kv/index_k: writes pos / ratio when (pos + 1) % ratio == 0,
+        //   reads 0..min((pos + 1) / ratio, max_comp_len)
+        const WIN: usize = ds41::SLIDING_WINDOW;
+        const MAX_COMP: usize = 4096;
+
+        // Generation tags written by sequence 1 (tag=1) then reused by sequence 2 (tag=2).
+        let mut win_tag = vec![0u8; WIN];
+        let mut comp_state_tag = [0u8; 2];
+        let mut comp_kv_r2_tag = vec![0u8; MAX_COMP];
+        let mut comp_kv_r1_tag = vec![0u8; MAX_COMP];
+
+        for (seq_tag, seq_len) in [(1u8, 300usize), (2u8, 260usize)] {
+            for pos in 0..seq_len {
+                // 1. Sliding window write-then-read
+                win_tag[pos % WIN] = seq_tag;
+                for t in 0..WIN {
+                    if t <= pos {
+                        let ring_slot = (pos - t) % WIN;
+                        assert_eq!(
+                            win_tag[ring_slot], seq_tag,
+                            "stale window_kv read at seq={seq_tag} pos={pos} t={t}"
+                        );
+                    }
+                }
+
+                // 2. Compressor ratio=2 pair state + compressed KV write-then-read
+                let pair_slot = pos & 1;
+                comp_state_tag[pair_slot] = seq_tag;
+                if pair_slot == 1 {
+                    assert_eq!(
+                        comp_state_tag[0], seq_tag,
+                        "stale comp_kv_state[0] read at seq={seq_tag} pos={pos}"
+                    );
+                }
+                if (pos + 1) % 2 == 0 {
+                    let comp_slot = pos / 2;
+                    if comp_slot < MAX_COMP {
+                        comp_kv_r2_tag[comp_slot] = seq_tag;
+                    }
+                }
+                let comp_len_r2 = ((pos + 1) / 2).min(MAX_COMP);
+                for c in 0..comp_len_r2 {
+                    assert_eq!(
+                        comp_kv_r2_tag[c], seq_tag,
+                        "stale compress_kv(ratio=2) read at seq={seq_tag} pos={pos} c={c}"
+                    );
+                }
+
+                // 3. Compressor ratio=1 compressed KV write-then-read
+                if pos < MAX_COMP {
+                    comp_kv_r1_tag[pos] = seq_tag;
+                }
+                let comp_len_r1 = (pos + 1).min(MAX_COMP);
+                for c in 0..comp_len_r1 {
+                    assert_eq!(
+                        comp_kv_r1_tag[c], seq_tag,
+                        "stale compress_kv(ratio=1) read at seq={seq_tag} pos={pos} c={c}"
+                    );
+                }
+            }
+        }
+    }
 }

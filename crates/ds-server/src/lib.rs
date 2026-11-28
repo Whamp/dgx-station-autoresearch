@@ -134,6 +134,7 @@ async fn create_response(
         prompt_tokens,
         max_output_tokens: req.max_output_tokens.unwrap_or(4096),
         temperature: req.temperature.unwrap_or(0.6),
+        top_p: req.top_p.unwrap_or(0.95),
         ignore_eos: req.ignore_eos.unwrap_or(false),
         has_tools: !req.tools.is_empty(),
         thinking_enabled,
@@ -332,7 +333,8 @@ fn stream_responses_sse(
         let emit = |sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
                     seq: &mut u64,
                     event_type: &'static str,
-                    body: Value| {
+                    body: Value|
+         -> bool {
             let payload = SequencedSseEvent {
                 event_type,
                 sequence_number: *seq,
@@ -340,7 +342,11 @@ fn stream_responses_sse(
             };
             *seq += 1;
             if let Ok(data) = serde_json::to_string(&payload) {
-                let _ = sse_tx.send(Ok(Event::default().event(event_type).data(data)));
+                sse_tx
+                    .send(Ok(Event::default().event(event_type).data(data)))
+                    .is_ok()
+            } else {
+                !sse_tx.is_closed()
             }
         };
 
@@ -365,18 +371,22 @@ fn stream_responses_sse(
         };
 
         // response.created & response.in_progress
-        emit(
+        if !emit(
             &sse_tx,
             &mut seq,
             "response.created",
             json!({"response": base_resp("in_progress", vec![], String::new(), None, None)}),
-        );
-        emit(
+        ) {
+            return;
+        }
+        if !emit(
             &sse_tx,
             &mut seq,
             "response.in_progress",
             json!({"response": base_resp("in_progress", vec![], String::new(), None, None)}),
-        );
+        ) {
+            return;
+        }
 
         let mut dec = tokenizer.incremental_decoder();
         let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
@@ -476,7 +486,15 @@ fn stream_responses_sse(
         let mut final_status = "completed";
         let mut final_incomplete = None;
 
-        while let Some(ev) = rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = sse_tx.closed() => return,
+                ev = rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                }
+            };
             match ev {
                 StreamEvent::Token {
                     token_id,
@@ -486,6 +504,9 @@ fn stream_responses_sse(
                     parsed_events.clear();
                     parser.push(&piece, &mut parsed_events);
                     for pe in parsed_events.drain(..) {
+                        if sse_tx.is_closed() {
+                            return;
+                        }
                         match pe {
                             ParsedEvent::ReasoningDelta(delta) => {
                                 reasoning_tokens += 1;
@@ -728,4 +749,42 @@ fn unix_ts() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn sse_client_disconnect_drops_engine_receiver() {
+        let model_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(ds_config::DEFAULT_MODEL_DIR);
+        if !model_dir.join("tokenizer.json").exists() {
+            return;
+        }
+        let tokenizer = DeepSeekTokenizer::from_model_dir(&model_dir).expect("load tokenizer");
+        let (engine_tx, engine_rx) = mpsc::unbounded_channel::<StreamEvent>();
+
+        let response = stream_responses_sse(
+            "resp_disconnect_test".to_string(),
+            0,
+            "current".to_string(),
+            None,
+            false,
+            tokenizer,
+            engine_rx,
+        )
+        .into_response();
+
+        // Simulate client disconnecting by dropping the HTTP SSE response body.
+        drop(response);
+
+        // The spawned SSE bridge must exit promptly and drop `engine_rx`, closing `engine_tx`.
+        tokio::time::timeout(Duration::from_secs(2), engine_tx.closed())
+            .await
+            .expect("SSE disconnect must close engine receiver promptly");
+    }
 }
