@@ -23,6 +23,7 @@ import {
 import { recoverRunningJobProcess } from './proc-guard.ts'
 import {
   cancelJob,
+  clonePlain,
   createInitialQueueState,
   markJobQueued,
   markRunningJobsInterrupted,
@@ -118,13 +119,13 @@ export const actions = {
   async status(_args: JsonValue, ctx: ActionCtx): Promise<QueueStatusSummary> {
     return ctx.host.harness().commit(async (tx) => {
       const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
-      return summarizeQueue(state)
+      return clonePlain(summarizeQueue(state))
     }, BACKGROUND_CONTEXT)
   },
   async list(_args: JsonValue, ctx: ActionCtx): Promise<BenchJob[]> {
     return ctx.host.harness().commit(async (tx) => {
       const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
-      return state.jobs.map((j) => ({ ...j }))
+      return clonePlain(state.jobs)
     }, BACKGROUND_CONTEXT)
   },
 }
@@ -191,10 +192,10 @@ export default function benchQueueExtension(host: ExtensionHost) {
         const selection = await host.harness().commit(async (tx) => {
           const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
           const selected = selectNextQueuedJob(state)
-          return {
-            nextJob: selected ? { ...selected } : null,
-            lastBuilt: state.lastBuilt ? { ...state.lastBuilt } : null,
-          }
+          return clonePlain({
+            nextJob: selected,
+            lastBuilt: state.lastBuilt,
+          })
         }, BACKGROUND_CONTEXT)
 
         const { nextJob, lastBuilt } = selection
@@ -230,7 +231,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
                 error: buildCheck.error,
               }
               trimFinishedJobs(state)
-              return { ...target }
+              return clonePlain(target)
             }, BACKGROUND_CONTEXT)
 
             if (failedJob) {
@@ -305,10 +306,28 @@ export default function benchQueueExtension(host: ExtensionHost) {
           target.runToken = runToken
           if (preflightSnapshot) state.lastPreflight = preflightSnapshot
           state.blockedReason = null
-          return { ...target }
+          return clonePlain(target)
         }, BACKGROUND_CONTEXT)
 
         if (!claimed) continue
+
+        // If closed or reloaded while awaiting the claim commit (nothing spawned yet),
+        // revert the claimed job back to queued (fenced by runToken) and exit drain cleanly.
+        if (closed || runtime.generation !== myGeneration) {
+          await host.harness().commit(async (tx) => {
+            const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
+            const target = state.jobs.find(
+              (j) => j.id === claimed.id && j.status === 'running' && j.runToken === runToken,
+            )
+            if (!target) return
+            target.status = 'queued'
+            target.startedAt = null
+            target.runToken = null
+            target.preflight = null
+            target.cancelRequested = false
+          }, BACKGROUND_CONTEXT)
+          break
+        }
 
         const abortController = new AbortController()
         runtime.activeAbort = abortController
@@ -403,8 +422,11 @@ export default function benchQueueExtension(host: ExtensionHost) {
             (j) => j.id === claimed.id && j.status === 'running' && j.runToken === runToken,
           )
           if (!target) return null
-          target.proc = null
-          target.runToken = null
+          // When cleanup is uncertain, preserve proc/runToken/pinRef ownership evidence until resolved.
+          if (!jobResult.cleanupUncertain) {
+            target.proc = null
+            target.runToken = null
+          }
           target.finishedAt = Date.now()
           target.result = jobResult
 
@@ -437,12 +459,14 @@ export default function benchQueueExtension(host: ExtensionHost) {
           }
 
           trimFinishedJobs(state)
-          return { ...target }
+          return clonePlain(target)
         }, BACKGROUND_CONTEXT)
 
-        // Only unpin after process cleanup and fenced terminal state commit succeeded.
+        // Only unpin after process cleanup is confirmed and fenced terminal state commit succeeded.
         if (finishedJob) {
-          await unpinCommit(host.projectRoot, finishedJob.id, finishedJob.commit)
+          if (!jobResult.cleanupUncertain) {
+            await unpinCommit(host.projectRoot, finishedJob.id, finishedJob.commit)
+          }
 
           const summaryMsg = [
             `bench-queue job ${finishedJob.id} finished: ${finishedJob.status}`,
@@ -502,7 +526,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
       const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
       const reconciled = reconcileSubmittingJobs(state, Date.now())
       if (reconciled.length > 0) trimFinishedJobs(state)
-      return reconciled
+      return clonePlain(reconciled)
     }, BACKGROUND_CONTEXT)
     for (const job of stuckSubmitting) {
       await unpinCommit(host.projectRoot, job.id, job.commit)
@@ -514,7 +538,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
     // 2. Crash recovery: inspect any job left in `running` state before this open.
     const runningJobs = await host.harness().commit(async (tx) => {
       const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
-      return state.jobs.filter((j) => j.status === 'running').map((j) => ({ ...j }))
+      return clonePlain(state.jobs.filter((j) => j.status === 'running'))
     }, BACKGROUND_CONTEXT)
 
     if (runningJobs.length > 0) {
@@ -527,14 +551,17 @@ export default function benchQueueExtension(host: ExtensionHost) {
         const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
         const list = markRunningJobsInterrupted(state, Date.now(), details)
         trimFinishedJobs(state)
-        return list
+        return clonePlain(list)
       }, BACKGROUND_CONTEXT)
 
       // Quarantine any uncollected receipts/logs left behind in the runner worktree.
       quarantineRunnerResults(runnerDir, canonicalResultsDir)
 
       for (const job of interrupted) {
-        await unpinCommit(host.projectRoot, job.id, job.commit)
+        const detail = details.get(job.id)
+        if (!detail?.uncertain) {
+          await unpinCommit(host.projectRoot, job.id, job.commit)
+        }
         host.notice(
           `bench-queue job ${job.id} marked failed (interrupted_by_restart) after host restart; not retried automatically.`,
         )
@@ -585,7 +612,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
           if (args.action === 'status') {
             const summary = await api.commit(async (tx) => {
               const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
-              return summarizeQueue(state)
+              return clonePlain(summarizeQueue(state))
             }, ctx)
             return { output: [{ type: 'text', text: formatStatusText(summary) }] }
           }
@@ -593,7 +620,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
           if (args.action === 'list') {
             const jobs = await api.commit(async (tx) => {
               const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
-              return state.jobs.map((j) => ({ ...j }))
+              return clonePlain(state.jobs)
             }, ctx)
             const text =
               jobs.length === 0
@@ -606,7 +633,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
             const summary = await api.commit(async (tx) => {
               const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
               pauseQueue(state, args.reason)
-              return summarizeQueue(state)
+              return clonePlain(summarizeQueue(state))
             }, ctx)
             return { output: [{ type: 'text', text: formatStatusText(summary) }] }
           }
@@ -615,7 +642,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
             const summary = await api.commit(async (tx) => {
               const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
               resumeQueue(state)
-              return summarizeQueue(state)
+              return clonePlain(summarizeQueue(state))
             }, ctx)
             scheduleDrain(runtime.generation)
             return { output: [{ type: 'text', text: formatStatusText(summary) }] }
@@ -625,7 +652,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
             if (!args.jobId) throw new Error('jobId is required for cancel')
             const { job, wasRunning } = await api.commit(async (tx) => {
               const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
-              return cancelJob(state, args.jobId!)
+              return clonePlain(cancelJob(state, args.jobId!))
             }, ctx)
 
             if (wasRunning) {
@@ -678,12 +705,14 @@ export default function benchQueueExtension(host: ExtensionHost) {
               contextFloorTokens: args.contextFloorTokens,
               unmeasured: args.unmeasured,
             })
-            return job
+            return clonePlain(job)
           }, ctx)
 
           // Step 2: Atomically create & verify git ref pin; roll back on failure.
+          let pinCreated = false
           try {
             await pinCommit(host.projectRoot, submitting.id, submitting.commit)
+            pinCreated = true
           } catch (err) {
             await api.commit(async (tx) => {
               const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
@@ -709,16 +738,26 @@ export default function benchQueueExtension(host: ExtensionHost) {
                 trimFinishedJobs(state)
               }
             }, ctx)
-            await unpinCommit(host.projectRoot, submitting.id, submitting.commit)
+            if (pinCreated) {
+              await unpinCommit(host.projectRoot, submitting.id, submitting.commit)
+            }
             throw err
           }
 
           // Step 3: Transition 'submitting' -> 'queued' now that the pin is verified.
-          const queued = await api.commit(async (tx) => {
-            const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
-            const job = markJobQueued(state, submitting.id)
-            return { job, paused: state.paused }
-          }, ctx)
+          let queued: { job: BenchJob; paused: boolean }
+          try {
+            queued = await api.commit(async (tx) => {
+              const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
+              const job = markJobQueued(state, submitting.id)
+              return clonePlain({ job, paused: state.paused })
+            }, ctx)
+          } catch (err) {
+            if (pinCreated) {
+              await unpinCommit(host.projectRoot, submitting.id, submitting.commit)
+            }
+            throw err
+          }
 
           if (!queued.paused) {
             scheduleDrain(runtime.generation)

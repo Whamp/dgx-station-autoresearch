@@ -32,6 +32,18 @@ const HEX_SHA_40 = /^[0-9a-f]{40}$/i
 const ALLOWED_CONCURRENCY_SET = new Set<number>(ALLOWED_CONCURRENCIES)
 const NCU_BIN = '/usr/local/cuda-13.2/bin/ncu'
 
+export const ALLOWED_WORKLOADS_BY_KIND: Record<JobKind, readonly JobWorkload[]> = {
+  correctness: ['gpu_only', 'coherence_only', 'fullmodel_correctness'],
+  kernel: ['gpu_only'],
+  fullmodel: ['fullmodel_sweep'],
+  profile: ['ncu_probe'],
+}
+
+export function clonePlain<T>(value: T): T {
+  if (value === undefined) return value
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
 export function createInitialQueueState(): BenchQueueState {
   return {
     nextSeq: 1,
@@ -331,6 +343,12 @@ export function validateSubmitInput(input: BenchJobSubmitInput): ValidatedSubmit
   if (!JOB_WORKLOADS.includes(workload)) {
     throw new Error(`workload must be one of: ${JOB_WORKLOADS.join(', ')}`)
   }
+  const allowedWorkloads = ALLOWED_WORKLOADS_BY_KIND[input.kind]
+  if (!allowedWorkloads.includes(workload)) {
+    throw new Error(
+      `workload '${workload}' is not allowed for kind '${input.kind}'; allowed: ${allowedWorkloads.join(', ')}`,
+    )
+  }
 
   const commit = normalizeHexSha40(input.commit, 'commit')
   const baseCommit =
@@ -510,7 +528,7 @@ export function submitJob(
     runToken: null,
   }
   state.jobs.push(job)
-  return { ...job }
+  return clonePlain(job)
 }
 
 export function markJobQueued(state: BenchQueueState, jobId: string): BenchJob {
@@ -520,7 +538,7 @@ export function markJobQueued(state: BenchQueueState, jobId: string): BenchJob {
     throw new Error(`Job ${jobId} is ${job.status}, expected submitting`)
   }
   job.status = 'queued'
-  return { ...job }
+  return clonePlain(job)
 }
 
 export function reconcileSubmittingJobs(
@@ -549,7 +567,7 @@ export function reconcileSubmittingJobs(
       reason: 'incomplete_submission',
       error: 'Submission did not complete git ref pinning before host restart.',
     }
-    reconciled.push({ ...job })
+    reconciled.push(clonePlain(job))
   }
   return reconciled
 }
@@ -560,7 +578,7 @@ export function selectNextQueuedJob(state: BenchQueueState): BenchJob | null {
   const queued = state.jobs.filter((j) => j.status === 'queued')
   if (queued.length === 0) return null
   queued.sort(compareQueuedJobs)
-  return queued[0] ?? null
+  return queued[0] ? clonePlain(queued[0]) : null
 }
 
 export function cancelJob(
@@ -570,13 +588,16 @@ export function cancelJob(
 ): { job: BenchJob; wasRunning: boolean } {
   const job = state.jobs.find((j) => j.id === jobId)
   if (!job) throw new Error(`No bench-queue job ${jobId}`)
+  if (job.status === 'submitting') {
+    throw new Error('Job is still submitting; retry cancel once queued')
+  }
   if (job.status === 'complete' || job.status === 'failed' || job.status === 'cancelled') {
     throw new Error(`Job ${jobId} is already ${job.status}`)
   }
   if (job.status === 'running') {
     // Do NOT mark a running job terminal or unpin its ref until process cleanup is confirmed.
     job.cancelRequested = true
-    return { job: { ...job }, wasRunning: true }
+    return { job: clonePlain(job), wasRunning: true }
   }
   job.status = 'cancelled'
   job.finishedAt = now
@@ -594,7 +615,7 @@ export function cancelJob(
     binarySha256: null,
     reason: 'cancelled',
   }
-  return { job: { ...job }, wasRunning: false }
+  return { job: clonePlain(job), wasRunning: false }
 }
 
 export function pauseQueue(state: BenchQueueState, reason?: string): void {
@@ -638,7 +659,7 @@ export function markRunningJobsInterrupted(
       reason: 'interrupted_by_restart',
       error: detail?.reason ?? 'Interrupted by Ultimate host restart; not retried automatically.',
     }
-    interrupted.push({ ...job })
+    interrupted.push(clonePlain(job))
     if (detail?.uncertain) {
       uncertainPauseReason = `Paused after restart: uncertain cleanup for ${job.id} (${detail.reason})`
     }
@@ -672,28 +693,26 @@ export function summarizeQueue(state: BenchQueueState): QueueStatusSummary {
   const queued = state.jobs
     .filter((j) => j.status === 'queued')
     .sort(compareQueuedJobs)
-    .map((j) => ({ ...j }))
   const recentFinished = state.jobs
     .filter((j) => j.status === 'complete' || j.status === 'failed' || j.status === 'cancelled')
     .sort((a, b) => (b.finishedAt ?? b.submittedAt) - (a.finishedAt ?? a.submittedAt))
     .slice(0, 10)
-    .map((j) => ({ ...j }))
 
-  return {
+  return clonePlain({
     paused: state.paused,
     pauseReason: state.pauseReason,
     blockedReason: state.blockedReason,
     queuedCount: queued.length,
-    running: running ? { ...running } : null,
+    running,
     queued,
     recentFinished,
-    lastPreflight: state.lastPreflight ? { ...state.lastPreflight } : null,
-    lastBuilt: state.lastBuilt ? { ...state.lastBuilt } : null,
+    lastPreflight: state.lastPreflight,
+    lastBuilt: state.lastBuilt,
     limits: {
       maxQueuedTotal: MAX_QUEUED_TOTAL,
       maxQueuedPerSubmitter: MAX_QUEUED_PER_SUBMITTER,
       maxCycleSeconds: MAX_CYCLE_SECONDS,
       minContextFloorTokens: MIN_CONTEXT_FLOOR_TOKENS,
     },
-  }
+  })
 }

@@ -44,6 +44,8 @@ const execFile = promisify(execFileCb)
 const FLOCK_BIN = '/usr/bin/flock'
 const MAX_LOG_BYTES = 8 * 1024 * 1024
 const PREFLIGHT_TIMEOUT_MS = 10_000
+const ESCALATION_GRACE_RESERVE_MS = 3_000
+const POST_TERMINATE_SETTLE_MS = 1_500
 
 export function sha256Buffer(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex')
@@ -216,6 +218,7 @@ function findLatestCycleReceipt(runnerResultsDir: string): string | null {
 }
 
 export type PublishedArtifacts = {
+  authoritativeOutcome: 'complete' | 'failed'
   receiptFile: string | null
   receiptSha256: string | null
   logFile: string
@@ -238,6 +241,7 @@ export function publishJobArtifacts(params: {
   exitCode: number | null
   exitSignal?: string | null
   timedOut: boolean
+  abortRequested?: boolean
   durationMs: number
   binaryPath?: string
   now?: number
@@ -250,6 +254,7 @@ export function publishJobArtifacts(params: {
     exitCode,
     exitSignal = null,
     timedOut,
+    abortRequested = false,
     durationMs,
     binaryPath,
     now = Date.now(),
@@ -270,6 +275,7 @@ export function publishJobArtifacts(params: {
       )
     }
     return {
+      authoritativeOutcome: existing.authoritativeOutcome,
       receiptFile: existing.receiptFile ?? null,
       receiptSha256: existing.receiptSha256 ?? null,
       logFile: existing.logFile ?? `bench-queue-${job.id}.log`,
@@ -321,9 +327,10 @@ export function publishJobArtifacts(params: {
   const binarySha256 = sha256FileIfExists(effectiveBinaryPath)
 
   // 4. Write provenance sidecar (atomic no-clobber).
-  // Authoritative outcome requires exitCode === 0, no signal, no timeout, AND a published cycle receipt.
+  // Authoritative outcome is computed ONCE here and reused for both sidecar and BenchJobResult:
+  // requires no timeout, no cancellation/abort, exitCode === 0, no signal, AND a published cycle receipt.
   const authoritativeOutcome: 'complete' | 'failed' =
-    !timedOut && exitCode === 0 && exitSignal === null && receiptFile !== null
+    !timedOut && !abortRequested && exitCode === 0 && exitSignal === null && receiptFile !== null
       ? 'complete'
       : 'failed'
   const sidecar: SidecarProvenance = {
@@ -353,6 +360,7 @@ export function publishJobArtifacts(params: {
   writeFileAtomicNoClobber(sidecarPath, sidecarBuf)
 
   return {
+    authoritativeOutcome,
     receiptFile,
     receiptSha256,
     logFile,
@@ -370,6 +378,7 @@ export async function executeJobInRunner(params: {
   lockPath?: string
   onProcStarted: (proc: ProcIdentity) => Promise<void>
   signal?: AbortSignal
+  postTerminateSettleMs?: number
 }): Promise<BenchJobResult> {
   const {
     job,
@@ -378,6 +387,7 @@ export async function executeJobInRunner(params: {
     lockPath = GB300_LOCK_PATH,
     onProcStarted,
     signal,
+    postTerminateSettleMs = POST_TERMINATE_SETTLE_MS,
   } = params
 
   // Never launch a child if cancellation was already requested.
@@ -463,11 +473,23 @@ export async function executeJobInRunner(params: {
   let capturedIdentity: ProcIdentity | null = null
   let terminationPromise: Promise<TerminateResult> | null = null
 
+  // Reserve escalation grace inside expectedSeconds * 1000 so termination finishes within the <=300s budget.
+  const escalationReserveMs = job.expectedSeconds > 4 ? ESCALATION_GRACE_RESERVE_MS : 0
+  const termGraceMs = escalationReserveMs > 0 ? 2000 : 0
+
+  let resolveTerminationStarted: ((p: Promise<TerminateResult>) => void) | null = null
+  const terminationStartedPromise = new Promise<Promise<TerminateResult>>((resolve) => {
+    resolveTerminationStarted = resolve
+  })
+
   const triggerTermination = (): Promise<TerminateResult> => {
     if (!terminationPromise) {
       // NEVER call process.kill(-child.pid, ...) without verified ownership;
       // always terminate via verified identity + BENCH_QUEUE_JOB_ID /proc env scan.
-      terminationPromise = terminateJobProcesses(capturedIdentity, job.id)
+      terminationPromise = terminateJobProcesses(capturedIdentity, job.id, {
+        graceMs: termGraceMs,
+      })
+      resolveTerminationStarted?.(terminationPromise)
     }
     return terminationPromise
   }
@@ -486,26 +508,36 @@ export async function executeJobInRunner(params: {
     },
   })
 
-  // Attach stdout/stderr and error/close listeners synchronously IMMEDIATELY after spawn(),
+  // Attach stdout/stderr and error/exit/close listeners synchronously IMMEDIATELY after spawn(),
   // BEFORE awaiting onProcStarted, so a fast-exiting child can never wedge the queue.
   child.stdout?.on('data', (d: Buffer) => appendChunk(d))
   child.stderr?.on('data', (d: Buffer) => appendChunk(d))
 
-  const exitPromise = new Promise<{
+  let observedExitCode: number | null = null
+  let observedExitSignal: string | null = null
+  child.once('exit', (code, sig) => {
+    observedExitCode = code
+    observedExitSignal = sig
+  })
+
+  let closeSettled = false
+  const closePromise = new Promise<{
     exitCode: number | null
     exitSignal: string | null
   }>((resolve) => {
     child.once('error', (err) => {
+      closeSettled = true
       appendChunk(Buffer.from(`\n[bench-queue] spawn error: ${err.message}\n`, 'utf8'))
       resolve({ exitCode: null, exitSignal: null })
     })
     child.once('close', (code, sig) => {
+      closeSettled = true
       resolve({ exitCode: code, exitSignal: sig })
     })
   })
 
-  // Enforce actual <=300s deadline at expectedSeconds * 1000.
-  const outerTimeoutMs = job.expectedSeconds * 1000
+  // Enforce actual <=300s deadline by firing SIGTERM with escalation reserve inside expectedSeconds * 1000.
+  const outerTimeoutMs = Math.max(0, job.expectedSeconds * 1000 - escalationReserveMs)
   const timeoutHandle = setTimeout(() => {
     timedOut = true
     void triggerTermination()
@@ -529,35 +561,72 @@ export async function executeJobInRunner(params: {
     }
   }
 
-  const { exitCode, exitSignal } = await exitPromise
+  // Race closePromise against bounded post-termination settle so a surviving grandchild
+  // holding stdout/stderr pipes open after termination can never wedge the drain loop or reload.
+  let settleTimer: ReturnType<typeof setTimeout> | null = null
+  const postTermSettlePromise = terminationStartedPromise.then(async (termP) => {
+    const termRes = await termP
+    if (closeSettled) {
+      return { kind: 'term_after_close' as const, termRes }
+    }
+    await new Promise<void>((resolve) => {
+      settleTimer = setTimeout(resolve, postTerminateSettleMs)
+    })
+    return { kind: 'settle_timeout' as const, termRes }
+  })
+
+  const raceResult = await Promise.race([
+    closePromise.then((res) => ({ kind: 'closed' as const, ...res })),
+    postTermSettlePromise,
+  ])
+  if (settleTimer) clearTimeout(settleTimer)
 
   clearTimeout(timeoutHandle)
   signal?.removeEventListener('abort', onAbort)
 
+  let exitCode: number | null
+  let exitSignal: string | null
   let cleanupUncertain = false
   let cleanupUncertainReason: string | undefined
 
-  const activeTermination = terminationPromise as Promise<TerminateResult> | null
-  if (activeTermination) {
-    const termRes = await activeTermination
-    if (termRes.uncertain) {
-      cleanupUncertain = true
-      cleanupUncertainReason = termRes.reason
-    } else if (!capturedIdentity) {
-      cleanupUncertain = true
-      cleanupUncertainReason = `process identity was not captured before termination (${termRes.reason})`
-    }
+  if (raceResult.kind === 'settle_timeout') {
+    child.stdout?.destroy()
+    child.stderr?.destroy()
+    exitCode = observedExitCode
+    exitSignal = observedExitSignal
+    cleanupUncertain = true
+    cleanupUncertainReason = raceResult.termRes.uncertain
+      ? `child stdio pipes remained open after termination (${raceResult.termRes.reason})`
+      : 'child stdio pipes remained open after termination'
   } else {
-    // Even after normal exit, verify no tagged descendant processes leaked behind.
-    const postScan = findJobTaggedPids(job.id)
-    if (postScan.uncertain) {
-      cleanupUncertain = true
-      cleanupUncertainReason = postScan.reason
-    } else if (postScan.pids.length > 0) {
-      const cleanupRes = await terminateJobProcesses(capturedIdentity, job.id)
-      if (cleanupRes.uncertain) {
+    const closedRes = raceResult.kind === 'closed' ? raceResult : await closePromise
+    exitCode = closedRes.exitCode
+    exitSignal = closedRes.exitSignal
+
+    const activeTermination = terminationPromise as Promise<TerminateResult> | null
+    if (activeTermination) {
+      const termRes = await activeTermination
+      if (termRes.uncertain) {
         cleanupUncertain = true
-        cleanupUncertainReason = cleanupRes.reason
+        cleanupUncertainReason = termRes.reason
+      } else if (!capturedIdentity) {
+        cleanupUncertain = true
+        cleanupUncertainReason = `process identity was not captured before termination (${termRes.reason})`
+      }
+    } else {
+      // Even after normal exit, verify no tagged descendant processes leaked behind.
+      const postScan = findJobTaggedPids(job.id, {
+        minStartTicks: capturedIdentity?.startTicks,
+      })
+      if (!postScan.scanComplete || postScan.uncertain) {
+        cleanupUncertain = true
+        cleanupUncertainReason = postScan.reason
+      } else if (postScan.matched.length > 0) {
+        const cleanupRes = await terminateJobProcesses(capturedIdentity, job.id)
+        if (cleanupRes.uncertain) {
+          cleanupUncertain = true
+          cleanupUncertainReason = cleanupRes.reason
+        }
       }
     }
   }
@@ -583,6 +652,7 @@ export async function executeJobInRunner(params: {
       exitCode,
       exitSignal,
       timedOut,
+      abortRequested,
       durationMs,
     })
   } catch (err) {
@@ -611,12 +681,9 @@ export async function executeJobInRunner(params: {
     cleanupRunnerResults(runnerDir)
   }
 
+  const authoritativeOutcome = published.authoritativeOutcome
   const missingReceipt =
     !timedOut && !abortRequested && exitCode === 0 && exitSignal === null && published.receiptFile === null
-  const authoritativeOutcome: 'complete' | 'failed' =
-    !timedOut && !abortRequested && exitCode === 0 && exitSignal === null && published.receiptFile !== null
-      ? 'complete'
-      : 'failed'
 
   return {
     authoritativeOutcome,

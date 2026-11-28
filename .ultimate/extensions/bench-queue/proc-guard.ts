@@ -220,8 +220,16 @@ export async function terminateOwnedProcessGroup(
   return { terminated: true, uncertain: false, reason: 'terminated_by_sigkill' }
 }
 
+export type MatchedProc = {
+  pid: number
+  startTicks: number
+}
+
 export type TaggedPidScan = {
+  matched: MatchedProc[]
   pids: number[]
+  scanComplete: boolean
+  unreadableSameUidCount: number
   uncertain: boolean
   reason: string
 }
@@ -230,6 +238,8 @@ export type TaggedPidScan = {
  * Scan `<procRoot>/<pid>/environ` for all same-UID processes carrying
  * `BENCH_QUEUE_JOB_ID=<jobId>`. Catches grandchildren even when GNU `timeout`
  * starts a new process group.
+ * Tracks `unreadableSameUidCount` for EACCES/EPERM on same-UID PIDs so callers
+ * never treat an incomplete observation as verified absence.
  */
 export function findJobTaggedPids(
   jobId: string,
@@ -237,11 +247,13 @@ export function findJobTaggedPids(
     procRoot?: string
     uid?: number
     selfPid?: number
+    minStartTicks?: number
   },
 ): TaggedPidScan {
   const procRoot = options?.procRoot ?? '/proc'
   const targetUid = options?.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 0)
   const selfPid = options?.selfPid ?? process.pid
+  const minStartTicks = options?.minStartTicks
   const needle = `${BENCH_QUEUE_JOB_ID_ENV}=${jobId}`
 
   let entries: string[]
@@ -249,10 +261,19 @@ export function findJobTaggedPids(
     entries = readdirSync(procRoot)
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
-    return { pids: [], uncertain: true, reason: `proc_scan_failed: ${detail}` }
+    return {
+      matched: [],
+      pids: [],
+      scanComplete: false,
+      unreadableSameUidCount: 0,
+      uncertain: true,
+      reason: `proc_scan_failed: ${detail}`,
+    }
   }
 
-  const pids: number[] = []
+  const matched: MatchedProc[] = []
+  let unreadableSameUidCount = 0
+
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue
     const pid = Number(entry)
@@ -268,37 +289,119 @@ export function findJobTaggedPids(
         continue
       }
       const detail = err instanceof Error ? err.message : String(err)
-      return { pids: [], uncertain: true, reason: `proc_stat_failed(${pid}): ${detail}` }
+      return {
+        matched: [],
+        pids: [],
+        scanComplete: false,
+        unreadableSameUidCount,
+        uncertain: true,
+        reason: `proc_stat_failed(${pid}): ${detail}`,
+      }
     }
     if (st.uid !== targetUid) continue
+
+    // When minStartTicks is provided (from the job's root ProcIdentity), any process that
+    // started strictly before the job cannot be a descendant of this job (e.g. pre-existing
+    // systemd/sshd/gpg-agent daemons whose /proc/<pid>/environ is non-dumpable).
+    let preReadStartTicks: number | null | undefined
+    if (minStartTicks !== undefined) {
+      try {
+        preReadStartTicks = readProcStartTicks(pid, procRoot)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code
+        if (code === 'EACCES' || code === 'EPERM') {
+          unreadableSameUidCount += 1
+          continue
+        }
+        const detail = err instanceof Error ? err.message : String(err)
+        return {
+          matched: [],
+          pids: [],
+          scanComplete: false,
+          unreadableSameUidCount,
+          uncertain: true,
+          reason: `proc_stat_failed(${pid}): ${detail}`,
+        }
+      }
+      if (preReadStartTicks === null || preReadStartTicks < minStartTicks) {
+        continue
+      }
+    }
 
     let environRaw: string
     try {
       environRaw = readFileSync(join(pidDir, 'environ'), 'utf8')
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code
-      if (code === 'ENOENT' || code === 'ESRCH' || code === 'EACCES' || code === 'EPERM') {
+      if (code === 'ENOENT' || code === 'ESRCH') {
+        continue
+      }
+      if (code === 'EACCES' || code === 'EPERM') {
+        unreadableSameUidCount += 1
         continue
       }
       const detail = err instanceof Error ? err.message : String(err)
-      return { pids: [], uncertain: true, reason: `proc_environ_failed(${pid}): ${detail}` }
+      return {
+        matched: [],
+        pids: [],
+        scanComplete: false,
+        unreadableSameUidCount,
+        uncertain: true,
+        reason: `proc_environ_failed(${pid}): ${detail}`,
+      }
     }
 
     if (environRaw.split('\0').includes(needle)) {
-      pids.push(pid)
+      let startTicks: number | null
+      if (preReadStartTicks !== undefined) {
+        startTicks = preReadStartTicks
+      } else {
+        try {
+          startTicks = readProcStartTicks(pid, procRoot)
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code
+          if (code === 'EACCES' || code === 'EPERM') {
+            unreadableSameUidCount += 1
+            continue
+          }
+          const detail = err instanceof Error ? err.message : String(err)
+          return {
+            matched: [],
+            pids: [],
+            scanComplete: false,
+            unreadableSameUidCount,
+            uncertain: true,
+            reason: `proc_stat_failed(${pid}): ${detail}`,
+          }
+        }
+      }
+      if (startTicks !== null) {
+        matched.push({ pid, startTicks })
+      }
     }
   }
 
-  return { pids, uncertain: false, reason: 'ok' }
+  const scanComplete = unreadableSameUidCount === 0
+  return {
+    matched,
+    pids: matched.map((m) => m.pid),
+    scanComplete,
+    unreadableSameUidCount,
+    uncertain: !scanComplete,
+    reason: scanComplete
+      ? 'ok'
+      : `proc_scan_incomplete: ${unreadableSameUidCount} same-UID process(es) had unreadable environ/stat`,
+  }
 }
 
 /**
  * Terminate all processes belonging to a bench-queue job:
  * 1. Scans `/proc/<pid>/environ` for all same-UID processes carrying `BENCH_QUEUE_JOB_ID=<jobId>`.
- * 2. Sends SIGTERM to all matched PIDs plus verified `-pgid` (if `identity` matches `bootId` + `startTicks`).
- * 3. Polls up to `graceMs`, then sends SIGKILL to any remaining matched PIDs / verified `-pgid`.
- * 4. Re-scans `/proc` to confirm ZERO processes still carry `BENCH_QUEUE_JOB_ID=<jobId>`.
- * Returns `{ uncertain: true }` if any tagged process survives, signaling fails, or `/proc` scan fails.
+ * 2. Re-verifies each matched PID's `startTicks` right before signaling to prevent PID-reuse kills.
+ * 3. Sends SIGTERM to all matched PIDs plus verified `-pgid` (if `identity` matches `bootId` + `startTicks`).
+ * 4. Polls up to `graceMs`, then sends SIGKILL to any remaining matched PIDs / verified `-pgid`.
+ * 5. Re-scans `/proc` to confirm ZERO processes still carry `BENCH_QUEUE_JOB_ID=<jobId>` with `scanComplete === true`.
+ * Returns `{ uncertain: true }` if any tagged process survives, signaling fails, or `/proc` scan is incomplete.
  */
 export async function terminateJobProcesses(
   identity: ProcIdentity | null,
@@ -316,10 +419,15 @@ export async function terminateJobProcesses(
   const killFn = options?.killFn ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal))
   const graceMs = options?.graceMs ?? 2000
   const pollMs = options?.pollMs ?? 100
-  const scanOpts = { procRoot, uid: options?.uid, selfPid: options?.selfPid }
+  const scanOpts = {
+    procRoot,
+    uid: options?.uid,
+    selfPid: options?.selfPid,
+    minStartTicks: identity?.startTicks,
+  }
 
   const initialScan = findJobTaggedPids(jobId, scanOpts)
-  if (initialScan.uncertain) {
+  if (initialScan.uncertain && initialScan.matched.length === 0) {
     return { terminated: false, uncertain: true, reason: initialScan.reason }
   }
   const initialIdentity = identity ? verifyProcOwnership(identity, procRoot) : null
@@ -328,7 +436,10 @@ export async function terminateJobProcesses(
   }
 
   const hasOwnedGroup = Boolean(identity && initialIdentity?.alive && initialIdentity?.owned)
-  if (initialScan.pids.length === 0 && !hasOwnedGroup) {
+  if (initialScan.matched.length === 0 && !hasOwnedGroup) {
+    if (!initialScan.scanComplete) {
+      return { terminated: false, uncertain: true, reason: initialScan.reason }
+    }
     return {
       terminated: false,
       uncertain: false,
@@ -339,7 +450,7 @@ export async function terminateJobProcesses(
   const sendSignalToTargets = (
     signal: NodeJS.Signals,
     groupActive: boolean,
-    pids: number[],
+    targets: MatchedProc[],
   ): string | null => {
     if (groupActive && identity) {
       try {
@@ -352,21 +463,32 @@ export async function terminateJobProcesses(
         }
       }
     }
-    for (const pid of pids) {
+    for (const target of targets) {
+      let currentTicks: number | null
       try {
-        killFn(pid, signal)
+        currentTicks = readProcStartTicks(target.pid, procRoot)
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err)
+        return `${signal.toLowerCase()}_pid_${target.pid}_stat_failed: ${detail}`
+      }
+      if (currentTicks === null || currentTicks !== target.startTicks) {
+        // Process exited or PID was reused between scan and signal; refuse to signal.
+        continue
+      }
+      try {
+        killFn(target.pid, signal)
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code
         if (code !== 'ESRCH') {
           const detail = err instanceof Error ? err.message : String(err)
-          return `${signal.toLowerCase()}_pid_${pid}_failed: ${detail}`
+          return `${signal.toLowerCase()}_pid_${target.pid}_failed: ${detail}`
         }
       }
     }
     return null
   }
 
-  const termErr = sendSignalToTargets('SIGTERM', hasOwnedGroup, initialScan.pids)
+  const termErr = sendSignalToTargets('SIGTERM', hasOwnedGroup, initialScan.matched)
   if (termErr) {
     return { terminated: false, uncertain: true, reason: termErr }
   }
@@ -375,21 +497,21 @@ export async function terminateJobProcesses(
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, pollMs))
     const scan = findJobTaggedPids(jobId, scanOpts)
-    if (scan.uncertain) {
-      return { terminated: false, uncertain: true, reason: scan.reason }
-    }
     const idCheck = identity ? verifyProcOwnership(identity, procRoot) : null
     if (idCheck?.uncertain) {
       return { terminated: false, uncertain: true, reason: idCheck.reason }
     }
     const groupStillAlive = Boolean(identity && idCheck?.alive && idCheck?.owned)
-    if (scan.pids.length === 0 && !groupStillAlive) {
+    if (scan.matched.length === 0 && !groupStillAlive) {
+      if (!scan.scanComplete) {
+        return { terminated: false, uncertain: true, reason: scan.reason }
+      }
       return { terminated: true, uncertain: false, reason: 'terminated_by_sigterm' }
     }
   }
 
   const beforeKillScan = findJobTaggedPids(jobId, scanOpts)
-  if (beforeKillScan.uncertain) {
+  if (beforeKillScan.uncertain && beforeKillScan.matched.length === 0) {
     return { terminated: false, uncertain: true, reason: beforeKillScan.reason }
   }
   const beforeKillId = identity ? verifyProcOwnership(identity, procRoot) : null
@@ -397,25 +519,28 @@ export async function terminateJobProcesses(
     return { terminated: false, uncertain: true, reason: beforeKillId.reason }
   }
   const groupBeforeKill = Boolean(identity && beforeKillId?.alive && beforeKillId?.owned)
-  if (beforeKillScan.pids.length === 0 && !groupBeforeKill) {
+  if (beforeKillScan.matched.length === 0 && !groupBeforeKill) {
+    if (!beforeKillScan.scanComplete) {
+      return { terminated: false, uncertain: true, reason: beforeKillScan.reason }
+    }
     return { terminated: true, uncertain: false, reason: 'terminated_by_sigterm' }
   }
 
-  const killErr = sendSignalToTargets('SIGKILL', groupBeforeKill, beforeKillScan.pids)
+  const killErr = sendSignalToTargets('SIGKILL', groupBeforeKill, beforeKillScan.matched)
   if (killErr) {
     return { terminated: false, uncertain: true, reason: killErr }
   }
 
   await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, 100)))
   const finalScan = findJobTaggedPids(jobId, scanOpts)
-  if (finalScan.uncertain) {
+  if (!finalScan.scanComplete) {
     return { terminated: false, uncertain: true, reason: finalScan.reason }
   }
   const finalId = identity ? verifyProcOwnership(identity, procRoot) : null
   if (finalId?.uncertain) {
     return { terminated: false, uncertain: true, reason: finalId.reason }
   }
-  if (finalScan.pids.length > 0) {
+  if (finalScan.matched.length > 0) {
     return {
       terminated: false,
       uncertain: true,

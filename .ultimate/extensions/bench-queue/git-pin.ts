@@ -2,6 +2,7 @@ import { execFile as execFileCb } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   closeSync,
+  copyFileSync,
   existsSync,
   fsyncSync,
   linkSync,
@@ -200,6 +201,13 @@ export function quarantineRunnerResults(
   return quarantined
 }
 
+function syncCargoLock(projectRoot: string, runnerDir: string): void {
+  const srcLock = join(projectRoot, 'Cargo.lock')
+  if (existsSync(srcLock)) {
+    copyFileSync(srcLock, join(runnerDir, 'Cargo.lock'))
+  }
+}
+
 export async function ensureRunnerWorktree(
   projectRoot: string,
   runnerDir: string,
@@ -219,6 +227,7 @@ export async function ensureRunnerWorktree(
     }
     await runGit(['-C', projectRoot, 'worktree', 'add', '--detach', runnerDir, normalized], 60_000)
     await runWorktreeSetupIfPresent(projectRoot, runnerDir)
+    syncCargoLock(projectRoot, runnerDir)
     return
   }
 
@@ -228,14 +237,28 @@ export async function ensureRunnerWorktree(
   }
 
   await runGit(['-C', runnerDir, 'reset', '--hard'])
-  // Preserve runner's target/ and models/ across runs while removing stale untracked artifacts.
-  await runGit(['-C', runnerDir, 'clean', '-fdx', '-e', 'target', '-e', 'models'])
+  // Preserve runner's target/, models/, results/, and Cargo.lock across runs while removing stale untracked artifacts.
+  await runGit([
+    '-C',
+    runnerDir,
+    'clean',
+    '-fdx',
+    '-e',
+    'target',
+    '-e',
+    'models',
+    '-e',
+    'results',
+    '-e',
+    'Cargo.lock',
+  ])
   await runGit(['-C', runnerDir, 'checkout', '--detach', normalized])
 
   const modelLink = join(runnerDir, 'models', 'deepseek-4.1-flash-1017')
   if (!existsSync(modelLink)) {
     await runWorktreeSetupIfPresent(projectRoot, runnerDir)
   }
+  syncCargoLock(projectRoot, runnerDir)
 }
 
 async function runWorktreeSetupIfPresent(projectRoot: string, runnerDir: string): Promise<void> {
