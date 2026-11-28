@@ -46,7 +46,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
-        "engine_mode": format!("{:?}", state.engine.mode),
+        "engine_mode": format!("{:?}", state.engine.mode()),
         "model": state.engine.model_name,
         "max_num_seqs": state.engine.max_num_seqs,
     }))
@@ -884,10 +884,10 @@ mod tests {
         let prompt_len = tokenizer.encode(formatted.as_str()).unwrap().len();
         assert!(prompt_len > 0 && prompt_len < 8_192);
 
-        // 1. Real-engine mode (Gb300Full, tested without GPU allocation via mock channel):
+        // 1. Real-engine mode (Gb300Full, tested without GPU allocation via immutable test fixture):
         //    8191 and 8192 pass admission; 8193 and usize::MAX overflow fail fast with HTTP 400.
-        let mut real_engine = mock_engine.clone();
-        real_engine.mode = EngineMode::Gb300Full;
+        let real_engine = EngineHandle::spawn_mock_for_admission_test(EngineMode::Gb300Full, 2)
+            .expect("spawn admission test engine");
         let real_state = Arc::new(AppState {
             engine: real_engine,
             tokenizer: tokenizer.clone(),
@@ -949,7 +949,7 @@ mod tests {
                 .contains("overflow")
         );
 
-        // 2. Mock mode preserves unconstrained admission (> 8192 still returns HTTP 200).
+        // 2. Mock mode preserves unconstrained admission (> 8192 and usize::MAX still complete HTTP 200).
         let mock_state = Arc::new(AppState {
             engine: mock_engine,
             tokenizer,
@@ -957,7 +957,7 @@ mod tests {
             served_models: vec!["current".to_string()],
         });
         let resp_mock = create_response(
-            State(mock_state),
+            State(mock_state.clone()),
             Json(make_req("hello", Some(16_384))),
         )
         .await;
@@ -965,6 +965,16 @@ mod tests {
             resp_mock.status(),
             StatusCode::OK,
             "Mock mode must preserve >8192 behavior"
+        );
+        let resp_mock_max = create_response(
+            State(mock_state),
+            Json(make_req("hello", Some(usize::MAX))),
+        )
+        .await;
+        assert_eq!(
+            resp_mock_max.status(),
+            StatusCode::OK,
+            "Mock mode must preserve bounded scripted completion even for max_output_tokens=usize::MAX"
         );
     }
 }

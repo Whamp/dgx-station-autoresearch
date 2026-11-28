@@ -124,12 +124,28 @@ struct ActiveSeq {
 #[derive(Clone)]
 pub struct EngineHandle {
     submit_tx: mpsc::UnboundedSender<PendingJob>,
-    pub mode: EngineMode,
+    mode: EngineMode,
     pub model_name: String,
     pub max_num_seqs: usize,
 }
 
 impl EngineHandle {
+    #[inline]
+    pub fn mode(&self) -> EngineMode {
+        self.mode
+    }
+
+    /// Spawns a zero-GPU mock worker whose immutable admission mode is `admission_mode`.
+    /// Intended strictly for CPU-only HTTP/admission tests in downstream crates.
+    #[doc(hidden)]
+    pub fn spawn_mock_for_admission_test(
+        admission_mode: EngineMode,
+        max_num_seqs: usize,
+    ) -> Result<Self> {
+        let mut handle = Self::spawn(EngineMode::Mock, std::path::PathBuf::new(), max_num_seqs, None)?;
+        handle.mode = admission_mode;
+        Ok(handle)
+    }
     pub fn spawn(
         mode: EngineMode,
         model_dir: std::path::PathBuf,
@@ -440,6 +456,21 @@ fn build_coding_agent_chunks(
     chunks
 }
 
+fn effective_output_budget(mode: EngineMode, req: &GenerationRequest) -> usize {
+    match mode {
+        EngineMode::Mock => {
+            let scripted_len = build_coding_agent_chunks(
+                req.has_tools,
+                req.thinking_enabled,
+                req.max_output_tokens,
+            )
+            .len();
+            scripted_len.min(req.max_output_tokens)
+        }
+        EngineMode::Gb300Full | EngineMode::Gb300Probe => req.max_output_tokens,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn admit_waiting_sequences(
     waiting: &mut VecDeque<PendingJob>,
@@ -451,10 +482,11 @@ fn admit_waiting_sequences(
     mode: EngineMode,
     pad_cid: i64,
 ) {
-    while active.len() < max_batch {
-        let Some(job) = waiting.pop_front() else {
-            break;
-        };
+    // Pass 1: Classify waiting jobs independently of slot/block availability so impossible
+    // requests reject immediately and zero-output requests complete without scheduling a
+    // decode row (preventing e.g. probe pos=8192 from failing a batch or HOL blocking).
+    let mut ready = VecDeque::with_capacity(waiting.len());
+    while let Some(job) = waiting.pop_front() {
         if job.tx.is_closed() {
             continue;
         }
@@ -466,25 +498,25 @@ fn admit_waiting_sequences(
             let _ = job.tx.send(StreamEvent::Error(msg));
             continue;
         }
-        let Some(total_tokens) = job
-            .req
-            .prompt_tokens
-            .len()
-            .checked_add(job.req.max_output_tokens)
-        else {
+        if job.req.max_output_tokens == 0 {
+            let _ = job.tx.send(StreamEvent::Finished {
+                finish_reason: "length",
+                prompt_tokens: job.req.prompt_tokens.len(),
+                cached_tokens: 0,
+                output_tokens: 0,
+            });
+            continue;
+        }
+        let eff_out = effective_output_budget(mode, &job.req);
+        let Some(total_tokens) = job.req.prompt_tokens.len().checked_add(eff_out) else {
             let _ = job.tx.send(StreamEvent::Error(format!(
                 "context length overflow: prompt_tokens ({}) + max_output_tokens ({}) overflows usize",
                 job.req.prompt_tokens.len(),
-                job.req.max_output_tokens
+                eff_out
             )));
             continue;
         };
-
-        let total_prompt_blocks = job.req.prompt_tokens.len().div_ceil(KV_BLOCK_TOKENS);
         let total_blocks = total_tokens.div_ceil(KV_BLOCK_TOKENS);
-        let decode_blocks_needed = total_blocks.saturating_sub(total_prompt_blocks);
-
-        // Reject requests that can never fit even in an empty KV pool so they cannot deadlock waiting.
         if total_blocks > kv.num_blocks() {
             let _ = job.tx.send(StreamEvent::Error(format!(
                 "KV cache capacity exceeded: request requires {total_blocks} blocks ({total_tokens} tokens) but pool has {} blocks ({} tokens)",
@@ -493,6 +525,25 @@ fn admit_waiting_sequences(
             )));
             continue;
         }
+        ready.push_back(job);
+    }
+
+    // Pass 2: Bounded admission pass over ready jobs; retain transiently deferred jobs
+    // in FIFO order so smaller fitting requests behind a large deferred head can proceed.
+    let mut deferred = VecDeque::new();
+    while active.len() < max_batch {
+        let Some(job) = ready.pop_front() else {
+            break;
+        };
+        if job.tx.is_closed() {
+            continue;
+        }
+
+        let eff_out = effective_output_budget(mode, &job.req);
+        let total_tokens = job.req.prompt_tokens.len().saturating_add(eff_out);
+        let total_prompt_blocks = job.req.prompt_tokens.len().div_ceil(KV_BLOCK_TOKENS);
+        let total_blocks = total_tokens.div_ceil(KV_BLOCK_TOKENS);
+        let decode_blocks_needed = total_blocks.saturating_sub(total_prompt_blocks);
 
         let (mut blocks, matched_cached_tokens) = kv.match_prefix(&job.req.prompt_tokens);
         let cached_tokens = effective_cached_tokens(mode, matched_cached_tokens);
@@ -508,8 +559,8 @@ fn admit_waiting_sequences(
                 )));
                 continue;
             }
-            waiting.push_front(job);
-            break;
+            deferred.push_back(job);
+            continue;
         }
 
         // Allocate remaining prompt KV blocks; never silently drop alloc_block() == None.
@@ -543,13 +594,13 @@ fn admit_waiting_sequences(
                     .send(StreamEvent::Error("KV cache pool exhausted during admission".to_string()));
                 continue;
             }
-            waiting.push_front(job);
-            break;
+            deferred.push_back(job);
+            continue;
         }
 
         let Some(seq_slot) = free_slots.pop_front() else {
             kv.release_blocks(&blocks);
-            waiting.push_front(job);
+            deferred.push_back(job);
             break;
         };
 
@@ -585,6 +636,12 @@ fn admit_waiting_sequences(
             scripted_chunks: scripted,
         });
     }
+
+    // Restore deferred jobs ahead of any unexamined ready jobs in FIFO order.
+    while let Some(job) = ready.pop_front() {
+        deferred.push_back(job);
+    }
+    *waiting = deferred;
 }
 
 fn prune_cancelled_waiting(waiting: &mut VecDeque<PendingJob>) {
@@ -1165,5 +1222,160 @@ mod tests {
         assert!(active.is_empty());
         assert_eq!(kv.free_blocks(), 1);
         assert_eq!(free_slots.into_iter().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[test]
+    fn zero_output_8192_probe_completes_without_scheduling_or_failing_live_peer() {
+        let mut kv = PagedKvAllocator::new(600);
+        let mut free_slots: VecDeque<usize> = (0..2).collect();
+        let mut waiting: VecDeque<PendingJob> = VecDeque::new();
+        let mut active: Vec<ActiveSeq> = Vec::new();
+        let mut reserved_decode_blocks = 0usize;
+
+        let (tx_zero, mut rx_zero) = mpsc::unbounded_channel();
+        let (tx_peer, _rx_peer) = mpsc::unbounded_channel();
+        waiting.push_back(PendingJob {
+            req: GenerationRequest {
+                request_id: "probe-8192-zero".into(),
+                prompt_tokens: vec![3; 8_192],
+                max_output_tokens: 0,
+                temperature: 0.0,
+                top_p: 1.0,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+            },
+            tx: tx_zero,
+        });
+        waiting.push_back(PendingJob {
+            req: GenerationRequest {
+                request_id: "live-peer".into(),
+                prompt_tokens: vec![4; 32],
+                max_output_tokens: 4,
+                temperature: 0.0,
+                top_p: 1.0,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+            },
+            tx: tx_peer,
+        });
+
+        admit_waiting_sequences(
+            &mut waiting,
+            &mut active,
+            &mut kv,
+            &mut free_slots,
+            &mut reserved_decode_blocks,
+            2,
+            EngineMode::Gb300Probe,
+            2,
+        );
+
+        assert!(matches!(
+            rx_zero.try_recv().unwrap(),
+            StreamEvent::Finished {
+                finish_reason: "length",
+                prompt_tokens: 8_192,
+                output_tokens: 0,
+                ..
+            }
+        ));
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].req.request_id, "live-peer");
+        assert!(active[0].pos < GB300_ACTUAL_MAX_CONTEXT_TOKENS);
+    }
+
+    #[test]
+    fn deferred_queue_head_does_not_block_impossible_rejection_or_smaller_fitting_job() {
+        // Pool with 4 blocks (64 tokens), batch capacity 3.
+        let mut kv = PagedKvAllocator::new(4);
+        let mut free_slots: VecDeque<usize> = (0..3).collect();
+        let mut waiting: VecDeque<PendingJob> = VecDeque::new();
+        let mut active: Vec<ActiveSeq> = Vec::new();
+        let mut reserved_decode_blocks = 0usize;
+
+        let make_job = |id: &str, prompt_len: usize, max_out: usize| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (
+                PendingJob {
+                    req: GenerationRequest {
+                        request_id: id.to_string(),
+                        prompt_tokens: vec![9; prompt_len],
+                        max_output_tokens: max_out,
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        ignore_eos: true,
+                        has_tools: false,
+                        thinking_enabled: false,
+                    },
+                    tx,
+                },
+                rx,
+            )
+        };
+
+        // A holds 2 blocks (1 prompt + 1 decode), leaving 2 blocks free.
+        let (job_a, _rx_a) = make_job("A", 16, 16);
+        // B needs 3 blocks -> must be deferred (2 free < 3).
+        let (job_b, mut rx_b) = make_job("B-deferred", 16, 32);
+        // C needs 5 blocks (> 4 pool total) -> must be rejected immediately despite B ahead of it.
+        let (job_c, mut rx_c) = make_job("C-impossible", 65, 1);
+        // D needs 2 blocks -> fits in remaining 2 free blocks despite B deferred ahead of it!
+        let (job_d, _rx_d) = make_job("D-small", 16, 16);
+
+        waiting.push_back(job_a);
+        waiting.push_back(job_b);
+        waiting.push_back(job_c);
+        waiting.push_back(job_d);
+
+        admit_waiting_sequences(
+            &mut waiting,
+            &mut active,
+            &mut kv,
+            &mut free_slots,
+            &mut reserved_decode_blocks,
+            3,
+            EngineMode::Gb300Full,
+            2,
+        );
+
+        assert!(matches!(rx_c.try_recv().unwrap(), StreamEvent::Error(_)));
+        assert!(rx_b.try_recv().is_err(), "B must remain deferred");
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].req.request_id, "B-deferred");
+        let active_ids: Vec<&str> = active.iter().map(|s| s.req.request_id.as_str()).collect();
+        assert_eq!(active_ids, vec!["A", "D-small"]);
+    }
+
+    #[test]
+    fn mock_submit_completes_with_usize_max_output_budget() {
+        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 1, None)
+            .expect("spawn mock engine");
+        let mut rx = engine
+            .submit(GenerationRequest {
+                request_id: "mock-max".into(),
+                prompt_tokens: vec![1, 2, 3, 4],
+                max_output_tokens: usize::MAX,
+                temperature: 0.0,
+                top_p: 1.0,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+            })
+            .expect("mock submit must accept usize::MAX");
+
+        let mut finished = false;
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                StreamEvent::Error(e) => panic!("mock must not error on usize::MAX: {e}"),
+                StreamEvent::Finished { output_tokens, .. } => {
+                    assert!(output_tokens > 0 && output_tokens <= 64);
+                    finished = true;
+                }
+                StreamEvent::Token { .. } => {}
+            }
+        }
+        assert!(finished);
     }
 }

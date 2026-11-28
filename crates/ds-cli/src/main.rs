@@ -263,7 +263,7 @@ async fn main() -> Result<()> {
             let mut backend = connect_or_boot(url, port, local, engine.into()).await?;
             let target = match &backend {
                 Backend::Remote { base_url, .. } => format!("remote · {base_url}"),
-                Backend::Local { engine, .. } => format!("in-process · {:?}", engine.mode),
+                Backend::Local { engine, .. } => format!("in-process · {:?}", engine.mode()),
             };
             let mut thinking = !no_think;
             let mut show_think = !hide_think && !no_think;
@@ -1030,7 +1030,7 @@ async fn run_turn_local(
     let mut decoder = tokenizer.incremental_decoder();
     let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
     let mut printer = StreamPrinter::new(show_thinking);
-    printer.print_header(&format!("in-process ({:?})", engine.mode));
+    printer.print_header(&format!("in-process ({:?})", engine.mode()));
 
     let mut answer_acc = String::new();
     let mut out_toks = 0usize;

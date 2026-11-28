@@ -2184,6 +2184,11 @@ impl Gb300ModelRunner {
         let b = token_ids.len();
         let mut next_tokens = vec![0u32; b];
 
+        // Write validated ATS-coherent UVA inputs BEFORE any cold-graph warm-up/capture
+        // so RoPE/KV indexing never reads uninitialized pinned host memory.
+        self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
+        self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
+
         if !self.graphs.contains_key(&b) {
             let n_layers = self.layers.len();
             for lid in 0..n_layers {
@@ -2203,9 +2208,6 @@ impl Gb300ModelRunner {
         }
 
         {
-            self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
-            self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
-
             self.graphs[&b].launch(&self.stream)?;
             self.stream.sync()?;
 
