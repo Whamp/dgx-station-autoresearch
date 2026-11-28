@@ -985,6 +985,7 @@ impl<T: Copy> DeviceBuf<T> {
                 },
                 "memcpy_d2h",
             )?;
+            stream.sync()?;
         }
         Ok(())
     }

@@ -2188,7 +2188,6 @@ impl Gb300ModelRunner {
                 self.scratch
                     .logits
                     .copy_prefix_to_host(&mut host_logits, &self.stream)?;
-                self.stream.sync()?;
                 next_tokens = sample_batch_logits(&host_logits, vocab, temperatures, top_ps, rng_state);
             }
         }
