@@ -154,11 +154,18 @@ test('handles empty/missing results dir, latest.md classification, and detail pa
       await rm(linkedProject, { recursive: true, force: true })
     }
 
-    // ds-bench markdown mode line recognition (`- **Mode**: \`Gb300\`` with/without inference, and \`Mock\`)
+    // ds-bench markdown mode line recognition (`- **Mode**: \`Gb300\`` gpu-only, coherence-only, full, and \`Mock\`)
     await writeFile(join(dir, 'results', 'latest.md'), '# Cycle Report\n\n- **Mode**: `Gb300`\n\n## Kernel Benchmarks\n')
     const gpuOnlyMd = (await readResultsSummary(dir)).latestMd
     assert.equal(gpuOnlyMd?.isRealModelResult, false)
     assert.match(gpuOnlyMd?.kindHint ?? '', /inference not recorded/i)
+    await writeFile(
+      join(dir, 'results', 'latest.md'),
+      '# Cycle Report\n\n- **Mode**: `Gb300`\n- **Python Coherence**: PASSED\n',
+    )
+    const cohOnlyMd = (await readResultsSummary(dir)).latestMd
+    assert.equal(cohOnlyMd?.isRealModelResult, false)
+    assert.match(cohOnlyMd?.kindHint ?? '', /coherence recorded; throughput not measured/i)
     await writeFile(
       join(dir, 'results', 'latest.md'),
       '# Cycle Report\n\n- **Mode**: `Gb300`\n\n## OpenAI Responses API Sweep\n',
@@ -232,4 +239,18 @@ test('rejects modeless sweeps as full_model, parses fixed-UUID gpu_state, and fl
   assert.equal(failedVerify.kind, 'verification')
   assert.equal(failedVerify.status, 'fail')
   assert.ok(failedVerify.blockers.some((b) => b.includes('build failed') && b.includes('exit 101')))
+
+  const gpuOnlyJson = parseReceipt(
+    'cycle-gb300-gpu-only.json',
+    JSON.stringify({
+      mode: 'Gb300',
+      coherence: null,
+      kernels: [{ name: 'mxfp4_expert_w1', tier: 'HBM3e', avg_us: 5.7, effective_gb_s: 1094.6 }],
+      responses_api: [],
+    }),
+    10003,
+  ).receipt
+  assert.equal(gpuOnlyJson.kind, 'probe')
+  assert.match(gpuOnlyJson.label, /kernel-only/i)
+  assert.equal(gpuOnlyJson.realModelSweep.length, 0)
 })

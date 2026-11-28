@@ -359,9 +359,8 @@ export function parseReceipt(
   const mode = str(d.mode)
   const modeLower = mode?.toLowerCase() ?? ''
   if (modeLower === 'gb300' || modeLower === 'full' || modeLower === 'probe' || modeLower === 'mock') {
-    const isFullModel = modeLower === 'gb300' || modeLower === 'full'
+    const isFullMode = modeLower === 'gb300' || modeLower === 'full'
     const isMock = modeLower === 'mock'
-    const kind: ReceiptKind = isFullModel ? 'full_model' : isMock ? 'verification' : 'probe'
     const coh = rec(d.coherence)
     const coherence: 'passed' | 'failed' | 'not_run' = coh
       ? coh.passed === true
@@ -369,8 +368,12 @@ export function parseReceipt(
         : 'failed'
       : 'not_run'
     const kernels = extractKernels(d.kernels)
-    const probeLayer0 = isFullModel ? [] : extractLayer0(d.layer0_probe)
     const allSweepRows = extractSweep(d.sweep ?? d.responses_api)
+    const hasInferenceEvidence = allSweepRows.length > 0 || coherence !== 'not_run'
+    const isFullModel = isFullMode && hasInferenceEvidence
+    const isGpuOnlyFull = isFullMode && !hasInferenceEvidence
+    const kind: ReceiptKind = isFullModel ? 'full_model' : isMock ? 'verification' : 'probe'
+    const probeLayer0 = isFullModel ? [] : extractLayer0(d.layer0_probe)
     const realModelSweep = isFullModel ? allSweepRows : []
     const hasProbeApi = !isFullModel && Array.isArray(d.responses_api) && d.responses_api.length > 0
     const incompleteRows = allSweepRows.filter((p) => p.requestsOk !== null && p.requestsOk < p.concurrency)
@@ -399,9 +402,11 @@ export function parseReceipt(
           ? 'Python coherence failed'
           : isFullModel
             ? 'Coherence not recorded'
-            : isMock
-              ? 'Mock engine only (not real-model inference)'
-              : 'Probe only (coherence not run)'
+            : isGpuOnlyFull
+              ? 'Kernel-only run (coherence & API not run)'
+              : isMock
+                ? 'Mock engine only (not real-model inference)'
+                : 'Probe only (coherence not run)'
 
     return {
       receipt: {
@@ -410,9 +415,11 @@ export function parseReceipt(
         status,
         label: isFullModel
           ? `Full-model ${mode}`
-          : isMock
-            ? 'Mock cycle (not real-model)'
-            : `SM103 Probe${hasProbeApi ? ' + mock API' : ''}`,
+          : isGpuOnlyFull
+            ? `${mode} kernel-only (no inference)`
+            : isMock
+              ? 'Mock cycle (not real-model)'
+              : `SM103 Probe${hasProbeApi ? ' + mock API' : ''}`,
         timestampMs: ts.ms,
         timestampText: ts.text,
         elapsedSeconds,
@@ -464,11 +471,16 @@ function classifyLatestMd(text: string, mtimeMs: number): LatestMd {
   if (modeMatch) {
     const m = modeMatch[1].toLowerCase()
     if (m === 'gb300' || m === 'full') {
-      const hasInference =
-        /##\s+.*(responses api|coherence|throughput)/i.test(text) && !/not measured/i.test(head)
-      return hasInference
-        ? { text, mtimeMs, firstHeading, isRealModelResult: true, kindHint: `Full-model cycle summary (${modeMatch[1]})` }
-        : { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: `${modeMatch[1]} mode (inference not recorded)` }
+      const hasThroughput =
+        /##\s+.*(responses api|throughput)/i.test(text) && !/not measured/i.test(head)
+      if (hasThroughput) {
+        return { text, mtimeMs, firstHeading, isRealModelResult: true, kindHint: `Full-model cycle summary (${modeMatch[1]})` }
+      }
+      const hasCoherence = /-\s+\*\*[^*]*coherence\*\*\s*:/i.test(text) || /##\s+.*coherence/i.test(text)
+      if (hasCoherence) {
+        return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: `${modeMatch[1]} mode (coherence recorded; throughput not measured)` }
+      }
+      return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: `${modeMatch[1]} mode (inference not recorded)` }
     }
     if (m === 'mock') {
       return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Mock mode (not real-model)' }
