@@ -1,6 +1,8 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ProcIdentity } from './types.shared.ts'
+
+export const BENCH_QUEUE_JOB_ID_ENV = 'BENCH_QUEUE_JOB_ID' as const
 
 export function readBootId(procRoot: string = '/proc'): string {
   const raw = readFileSync(join(procRoot, 'sys/kernel/random/boot_id'), 'utf8').trim()
@@ -216,4 +218,243 @@ export async function terminateOwnedProcessGroup(
     return { terminated: false, uncertain: true, reason: 'still_alive_after_sigkill' }
   }
   return { terminated: true, uncertain: false, reason: 'terminated_by_sigkill' }
+}
+
+export type TaggedPidScan = {
+  pids: number[]
+  uncertain: boolean
+  reason: string
+}
+
+/**
+ * Scan `<procRoot>/<pid>/environ` for all same-UID processes carrying
+ * `BENCH_QUEUE_JOB_ID=<jobId>`. Catches grandchildren even when GNU `timeout`
+ * starts a new process group.
+ */
+export function findJobTaggedPids(
+  jobId: string,
+  options?: {
+    procRoot?: string
+    uid?: number
+    selfPid?: number
+  },
+): TaggedPidScan {
+  const procRoot = options?.procRoot ?? '/proc'
+  const targetUid = options?.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 0)
+  const selfPid = options?.selfPid ?? process.pid
+  const needle = `${BENCH_QUEUE_JOB_ID_ENV}=${jobId}`
+
+  let entries: string[]
+  try {
+    entries = readdirSync(procRoot)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    return { pids: [], uncertain: true, reason: `proc_scan_failed: ${detail}` }
+  }
+
+  const pids: number[] = []
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue
+    const pid = Number(entry)
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === selfPid) continue
+
+    const pidDir = join(procRoot, entry)
+    let st
+    try {
+      st = statSync(pidDir)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ESRCH' || code === 'EACCES' || code === 'EPERM') {
+        continue
+      }
+      const detail = err instanceof Error ? err.message : String(err)
+      return { pids: [], uncertain: true, reason: `proc_stat_failed(${pid}): ${detail}` }
+    }
+    if (st.uid !== targetUid) continue
+
+    let environRaw: string
+    try {
+      environRaw = readFileSync(join(pidDir, 'environ'), 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ESRCH' || code === 'EACCES' || code === 'EPERM') {
+        continue
+      }
+      const detail = err instanceof Error ? err.message : String(err)
+      return { pids: [], uncertain: true, reason: `proc_environ_failed(${pid}): ${detail}` }
+    }
+
+    if (environRaw.split('\0').includes(needle)) {
+      pids.push(pid)
+    }
+  }
+
+  return { pids, uncertain: false, reason: 'ok' }
+}
+
+/**
+ * Terminate all processes belonging to a bench-queue job:
+ * 1. Scans `/proc/<pid>/environ` for all same-UID processes carrying `BENCH_QUEUE_JOB_ID=<jobId>`.
+ * 2. Sends SIGTERM to all matched PIDs plus verified `-pgid` (if `identity` matches `bootId` + `startTicks`).
+ * 3. Polls up to `graceMs`, then sends SIGKILL to any remaining matched PIDs / verified `-pgid`.
+ * 4. Re-scans `/proc` to confirm ZERO processes still carry `BENCH_QUEUE_JOB_ID=<jobId>`.
+ * Returns `{ uncertain: true }` if any tagged process survives, signaling fails, or `/proc` scan fails.
+ */
+export async function terminateJobProcesses(
+  identity: ProcIdentity | null,
+  jobId: string,
+  options?: {
+    procRoot?: string
+    uid?: number
+    selfPid?: number
+    killFn?: (pid: number, signal: NodeJS.Signals) => void
+    graceMs?: number
+    pollMs?: number
+  },
+): Promise<TerminateResult> {
+  const procRoot = options?.procRoot ?? '/proc'
+  const killFn = options?.killFn ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal))
+  const graceMs = options?.graceMs ?? 2000
+  const pollMs = options?.pollMs ?? 100
+  const scanOpts = { procRoot, uid: options?.uid, selfPid: options?.selfPid }
+
+  const initialScan = findJobTaggedPids(jobId, scanOpts)
+  if (initialScan.uncertain) {
+    return { terminated: false, uncertain: true, reason: initialScan.reason }
+  }
+  const initialIdentity = identity ? verifyProcOwnership(identity, procRoot) : null
+  if (initialIdentity?.uncertain) {
+    return { terminated: false, uncertain: true, reason: initialIdentity.reason }
+  }
+
+  const hasOwnedGroup = Boolean(identity && initialIdentity?.alive && initialIdentity?.owned)
+  if (initialScan.pids.length === 0 && !hasOwnedGroup) {
+    return {
+      terminated: false,
+      uncertain: false,
+      reason: initialIdentity ? initialIdentity.reason : 'no_matching_processes',
+    }
+  }
+
+  const sendSignalToTargets = (
+    signal: NodeJS.Signals,
+    groupActive: boolean,
+    pids: number[],
+  ): string | null => {
+    if (groupActive && identity) {
+      try {
+        killFn(-Math.abs(identity.pgid), signal)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code
+        if (code !== 'ESRCH') {
+          const detail = err instanceof Error ? err.message : String(err)
+          return `${signal.toLowerCase()}_pgid_failed: ${detail}`
+        }
+      }
+    }
+    for (const pid of pids) {
+      try {
+        killFn(pid, signal)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code
+        if (code !== 'ESRCH') {
+          const detail = err instanceof Error ? err.message : String(err)
+          return `${signal.toLowerCase()}_pid_${pid}_failed: ${detail}`
+        }
+      }
+    }
+    return null
+  }
+
+  const termErr = sendSignalToTargets('SIGTERM', hasOwnedGroup, initialScan.pids)
+  if (termErr) {
+    return { terminated: false, uncertain: true, reason: termErr }
+  }
+
+  const deadline = Date.now() + graceMs
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, pollMs))
+    const scan = findJobTaggedPids(jobId, scanOpts)
+    if (scan.uncertain) {
+      return { terminated: false, uncertain: true, reason: scan.reason }
+    }
+    const idCheck = identity ? verifyProcOwnership(identity, procRoot) : null
+    if (idCheck?.uncertain) {
+      return { terminated: false, uncertain: true, reason: idCheck.reason }
+    }
+    const groupStillAlive = Boolean(identity && idCheck?.alive && idCheck?.owned)
+    if (scan.pids.length === 0 && !groupStillAlive) {
+      return { terminated: true, uncertain: false, reason: 'terminated_by_sigterm' }
+    }
+  }
+
+  const beforeKillScan = findJobTaggedPids(jobId, scanOpts)
+  if (beforeKillScan.uncertain) {
+    return { terminated: false, uncertain: true, reason: beforeKillScan.reason }
+  }
+  const beforeKillId = identity ? verifyProcOwnership(identity, procRoot) : null
+  if (beforeKillId?.uncertain) {
+    return { terminated: false, uncertain: true, reason: beforeKillId.reason }
+  }
+  const groupBeforeKill = Boolean(identity && beforeKillId?.alive && beforeKillId?.owned)
+  if (beforeKillScan.pids.length === 0 && !groupBeforeKill) {
+    return { terminated: true, uncertain: false, reason: 'terminated_by_sigterm' }
+  }
+
+  const killErr = sendSignalToTargets('SIGKILL', groupBeforeKill, beforeKillScan.pids)
+  if (killErr) {
+    return { terminated: false, uncertain: true, reason: killErr }
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, 100)))
+  const finalScan = findJobTaggedPids(jobId, scanOpts)
+  if (finalScan.uncertain) {
+    return { terminated: false, uncertain: true, reason: finalScan.reason }
+  }
+  const finalId = identity ? verifyProcOwnership(identity, procRoot) : null
+  if (finalId?.uncertain) {
+    return { terminated: false, uncertain: true, reason: finalId.reason }
+  }
+  if (finalScan.pids.length > 0) {
+    return {
+      terminated: false,
+      uncertain: true,
+      reason: `tagged_processes_survived_sigkill: [${finalScan.pids.join(', ')}]`,
+    }
+  }
+  if (identity && finalId?.alive && finalId?.owned) {
+    return { terminated: false, uncertain: true, reason: 'still_alive_after_sigkill' }
+  }
+  return { terminated: true, uncertain: false, reason: 'terminated_by_sigkill' }
+}
+
+/**
+ * Crash-recovery helper for a job found in `running` state on `onOpen`.
+ * Always scans `/proc` for `BENCH_QUEUE_JOB_ID=<jobId>` and terminates any surviving
+ * processes; if `proc === null`, always marks cleanup `uncertain: true` so the queue
+ * pauses rather than resuming without verified process ownership.
+ */
+export async function recoverRunningJobProcess(
+  proc: ProcIdentity | null,
+  jobId: string,
+  options?: {
+    procRoot?: string
+    uid?: number
+    selfPid?: number
+    killFn?: (pid: number, signal: NodeJS.Signals) => void
+    graceMs?: number
+    pollMs?: number
+  },
+): Promise<{ uncertain: boolean; reason: string }> {
+  const term = await terminateJobProcesses(proc, jobId, options)
+  if (proc === null) {
+    return {
+      uncertain: true,
+      reason: `Interrupted by restart before process identity was recorded (${term.reason})`,
+    }
+  }
+  return {
+    uncertain: term.uncertain,
+    reason: `Interrupted by restart (${term.reason})`,
+  }
 }

@@ -1,22 +1,26 @@
 import { execFile as execFileCb, spawn } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
   closeSync,
   existsSync,
   fsyncSync,
-  linkSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
   statSync,
-  unlinkSync,
   writeSync,
 } from 'node:fs'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
-import { cleanupRunnerResults } from './git-pin.ts'
-import { captureProcIdentity, terminateOwnedProcessGroup } from './proc-guard.ts'
+import { cleanupRunnerResults, writeFileAtomicNoClobber } from './git-pin.ts'
+import {
+  BENCH_QUEUE_JOB_ID_ENV,
+  captureProcIdentity,
+  findJobTaggedPids,
+  terminateJobProcesses,
+} from './proc-guard.ts'
+import type { TerminateResult } from './proc-guard.ts'
 import {
   CUDA_DEVICE_MODALITY,
   CUDA_HOME,
@@ -28,9 +32,12 @@ import type {
   BenchJobResult,
   GpuComputeApp,
   GpuPreflightSnapshot,
+  LastBuiltInfo,
   ProcIdentity,
   SidecarProvenance,
 } from './types.shared.ts'
+
+export { writeFileAtomicNoClobber }
 
 const execFile = promisify(execFileCb)
 
@@ -45,6 +52,37 @@ export function sha256Buffer(data: Buffer): string {
 export function sha256FileIfExists(filePath: string): string | null {
   if (!existsSync(filePath)) return null
   return sha256Buffer(readFileSync(filePath))
+}
+
+export function checkMatchingBuild(
+  lastBuilt: LastBuiltInfo | null,
+  commit: string,
+  runnerDir: string,
+): { ok: true; binarySha256: string } | { ok: false; reason: 'missing_matching_build'; error: string } {
+  if (!lastBuilt) {
+    return {
+      ok: false,
+      reason: 'missing_matching_build',
+      error: `No recorded build in runner worktree for commit ${commit}; run a matching phase 'build' or 'combined' job first`,
+    }
+  }
+  if (lastBuilt.commit !== commit) {
+    return {
+      ok: false,
+      reason: 'missing_matching_build',
+      error: `Runner binary was built for commit ${lastBuilt.commit}, not ${commit}; refusing to eval stale binary`,
+    }
+  }
+  const binaryPath = join(runnerDir, 'target', 'release', 'ds-bench')
+  const currentSha = sha256FileIfExists(binaryPath)
+  if (!currentSha || currentSha !== lastBuilt.binarySha256) {
+    return {
+      ok: false,
+      reason: 'missing_matching_build',
+      error: `Runner binary digest mismatch at ${binaryPath} (expected ${lastBuilt.binarySha256}, found ${currentSha ?? 'missing'}); refusing to eval stale binary`,
+    }
+  }
+  return { ok: true, binarySha256: currentSha }
 }
 
 export function parseNvidiaSmiMemoryCsv(stdout: string): {
@@ -164,53 +202,6 @@ export async function probeAdvisoryLock(lockPath: string = GB300_LOCK_PATH): Pro
   }
 }
 
-/**
- * Atomically write `data` to `targetPath` without ever overwriting an existing file.
- * Uses a unique temp file in the same directory + POSIX `link(2)` (which fails with
- * EEXIST if `targetPath` already exists) + cleanup of the temp file.
- */
-export function writeFileAtomicNoClobber(
-  targetPath: string,
-  data: Buffer,
-): { written: boolean; existed: boolean } {
-  if (existsSync(targetPath)) {
-    return { written: false, existed: true }
-  }
-  const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`
-  let fd: number | null = null
-  try {
-    fd = openSync(tmpPath, 'wx', 0o644)
-    let offset = 0
-    while (offset < data.length) {
-      offset += writeSync(fd, data, offset, data.length - offset)
-    }
-    fsyncSync(fd)
-    closeSync(fd)
-    fd = null
-    linkSync(tmpPath, targetPath)
-    return { written: true, existed: false }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code
-    if (code === 'EEXIST') {
-      return { written: false, existed: true }
-    }
-    throw err
-  } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd)
-      } catch {
-        // ignore
-      }
-    }
-    try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath)
-    } catch {
-      // ignore
-    }
-  }
-}
-
 function findLatestCycleReceipt(runnerResultsDir: string): string | null {
   if (!existsSync(runnerResultsDir)) return null
   const candidates = readdirSync(runnerResultsDir)
@@ -270,9 +261,14 @@ export function publishJobArtifacts(params: {
   const sidecarPath = join(canonicalResultsDir, sidecarName)
 
   // Idempotent no-clobber: if this job's sidecar already exists in canonical results,
-  // return its recorded metadata without modifying any host file.
+  // verify provenance matches this exact job & commit before returning its metadata.
   if (existsSync(sidecarPath)) {
     const existing = JSON.parse(readFileSync(sidecarPath, 'utf8')) as SidecarProvenance
+    if (existing.jobId !== job.id || existing.commit !== job.commit) {
+      throw new Error(
+        `Existing sidecar ${sidecarName} provenance mismatch: expected jobId=${job.id} commit=${job.commit}, found jobId=${String(existing.jobId)} commit=${String(existing.commit)}`,
+      )
+    }
     return {
       receiptFile: existing.receiptFile ?? null,
       receiptSha256: existing.receiptSha256 ?? null,
@@ -325,10 +321,11 @@ export function publishJobArtifacts(params: {
   const binarySha256 = sha256FileIfExists(effectiveBinaryPath)
 
   // 4. Write provenance sidecar (atomic no-clobber).
-  // Authoritative outcome is strictly governed by outer process exit/signal/timeout,
-  // never promoted to complete solely because the child wrote a cycle-*.json receipt.
+  // Authoritative outcome requires exitCode === 0, no signal, no timeout, AND a published cycle receipt.
   const authoritativeOutcome: 'complete' | 'failed' =
-    !timedOut && exitCode === 0 && exitSignal === null ? 'complete' : 'failed'
+    !timedOut && exitCode === 0 && exitSignal === null && receiptFile !== null
+      ? 'complete'
+      : 'failed'
   const sidecar: SidecarProvenance = {
     jobId: job.id,
     authoritativeOutcome,
@@ -383,8 +380,59 @@ export async function executeJobInRunner(params: {
     signal,
   } = params
 
+  // Never launch a child if cancellation was already requested.
+  if (signal?.aborted) {
+    return {
+      authoritativeOutcome: 'failed',
+      exitCode: null,
+      exitSignal: null,
+      timedOut: false,
+      durationMs: 0,
+      receiptFile: null,
+      receiptSha256: null,
+      logFile: null,
+      logSha256: null,
+      sidecarFile: null,
+      binarySha256: null,
+      reason: 'cancelled',
+    }
+  }
+
   // Clear stale runner results before running this job so only fresh receipts are picked up.
   cleanupRunnerResults(runnerDir)
+
+  // Open a durable log file in runnerDir/results/ so stdout/stderr survives host crashes.
+  const runnerResultsDir = join(runnerDir, 'results')
+  mkdirSync(runnerResultsDir, { recursive: true })
+  const runnerLogPath = join(runnerResultsDir, `bench-queue-${job.id}.log`)
+  let runnerLogFd: number | null = openSync(runnerLogPath, 'w', 0o644)
+
+  const writeToDurableLog = (buf: Buffer) => {
+    if (runnerLogFd === null) return
+    try {
+      let offset = 0
+      while (offset < buf.length) {
+        offset += writeSync(runnerLogFd, buf, offset, buf.length - offset)
+      }
+    } catch {
+      // Best-effort durable log write; in-memory buffer still captures output.
+    }
+  }
+
+  const closeDurableLog = () => {
+    if (runnerLogFd === null) return
+    try {
+      fsyncSync(runnerLogFd)
+    } catch {
+      // ignore
+    }
+    try {
+      closeSync(runnerLogFd)
+    } catch {
+      // ignore
+    }
+    runnerLogFd = null
+  }
 
   const useFlock = job.phase !== 'build'
   const spawnBin = useFlock ? FLOCK_BIN : job.command[0]!
@@ -401,18 +449,28 @@ export async function executeJobInRunner(params: {
       return
     }
     const remaining = MAX_LOG_BYTES - capturedBytes
-    if (chunk.length <= remaining) {
-      chunks.push(chunk)
-      capturedBytes += chunk.length
-    } else {
-      chunks.push(chunk.subarray(0, remaining))
-      capturedBytes += remaining
+    const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining)
+    chunks.push(slice)
+    capturedBytes += slice.length
+    writeToDurableLog(slice)
+    if (chunk.length > remaining) {
       logTruncated = true
     }
   }
 
   let timedOut = false
+  let abortRequested = false
   let capturedIdentity: ProcIdentity | null = null
+  let terminationPromise: Promise<TerminateResult> | null = null
+
+  const triggerTermination = (): Promise<TerminateResult> => {
+    if (!terminationPromise) {
+      // NEVER call process.kill(-child.pid, ...) without verified ownership;
+      // always terminate via verified identity + BENCH_QUEUE_JOB_ID /proc env scan.
+      terminationPromise = terminateJobProcesses(capturedIdentity, job.id)
+    }
+    return terminationPromise
+  }
 
   const child = spawn(spawnBin, spawnArgs, {
     cwd: runnerDir,
@@ -424,49 +482,16 @@ export async function executeJobInRunner(params: {
       CUDA_DEVICE_MODALITY: CUDA_DEVICE_MODALITY,
       CUDA_HOME: CUDA_HOME,
       MAX_CYCLE_SECONDS: String(job.expectedSeconds),
+      [BENCH_QUEUE_JOB_ID_ENV]: job.id,
     },
   })
 
-  if (child.pid !== undefined) {
-    try {
-      capturedIdentity = captureProcIdentity(child.pid, child.pid)
-      await onProcStarted(capturedIdentity)
-    } catch {
-      // Child may have exited immediately (e.g. flock -n contention); handled on exit.
-    }
-  }
-
+  // Attach stdout/stderr and error/close listeners synchronously IMMEDIATELY after spawn(),
+  // BEFORE awaiting onProcStarted, so a fast-exiting child can never wedge the queue.
   child.stdout?.on('data', (d: Buffer) => appendChunk(d))
   child.stderr?.on('data', (d: Buffer) => appendChunk(d))
 
-  const outerTimeoutMs = (job.expectedSeconds + 15) * 1000
-  const timeoutHandle = setTimeout(() => {
-    timedOut = true
-    if (capturedIdentity) {
-      void terminateOwnedProcessGroup(capturedIdentity)
-    } else if (child.pid !== undefined) {
-      try {
-        process.kill(-child.pid, 'SIGTERM')
-      } catch {
-        // ignore
-      }
-    }
-  }, outerTimeoutMs)
-
-  const onAbort = () => {
-    if (capturedIdentity) {
-      void terminateOwnedProcessGroup(capturedIdentity)
-    } else if (child.pid !== undefined) {
-      try {
-        process.kill(-child.pid, 'SIGTERM')
-      } catch {
-        // ignore
-      }
-    }
-  }
-  signal?.addEventListener('abort', onAbort, { once: true })
-
-  const { exitCode, exitSignal } = await new Promise<{
+  const exitPromise = new Promise<{
     exitCode: number | null
     exitSignal: string | null
   }>((resolve) => {
@@ -479,32 +504,119 @@ export async function executeJobInRunner(params: {
     })
   })
 
+  // Enforce actual <=300s deadline at expectedSeconds * 1000.
+  const outerTimeoutMs = job.expectedSeconds * 1000
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true
+    void triggerTermination()
+  }, outerTimeoutMs)
+
+  const onAbort = () => {
+    abortRequested = true
+    void triggerTermination()
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
+  if (signal?.aborted) {
+    onAbort()
+  }
+
+  if (child.pid !== undefined) {
+    try {
+      capturedIdentity = captureProcIdentity(child.pid, child.pid)
+      await onProcStarted(capturedIdentity)
+    } catch {
+      // Child may have exited immediately (e.g. flock -n contention or fast exit); handled on exit.
+    }
+  }
+
+  const { exitCode, exitSignal } = await exitPromise
+
   clearTimeout(timeoutHandle)
   signal?.removeEventListener('abort', onAbort)
 
-  if (logTruncated) {
-    chunks.push(Buffer.from('\n[bench-queue] log output truncated at 8 MiB\n', 'utf8'))
+  let cleanupUncertain = false
+  let cleanupUncertainReason: string | undefined
+
+  const activeTermination = terminationPromise as Promise<TerminateResult> | null
+  if (activeTermination) {
+    const termRes = await activeTermination
+    if (termRes.uncertain) {
+      cleanupUncertain = true
+      cleanupUncertainReason = termRes.reason
+    } else if (!capturedIdentity) {
+      cleanupUncertain = true
+      cleanupUncertainReason = `process identity was not captured before termination (${termRes.reason})`
+    }
+  } else {
+    // Even after normal exit, verify no tagged descendant processes leaked behind.
+    const postScan = findJobTaggedPids(job.id)
+    if (postScan.uncertain) {
+      cleanupUncertain = true
+      cleanupUncertainReason = postScan.reason
+    } else if (postScan.pids.length > 0) {
+      const cleanupRes = await terminateJobProcesses(capturedIdentity, job.id)
+      if (cleanupRes.uncertain) {
+        cleanupUncertain = true
+        cleanupUncertainReason = cleanupRes.reason
+      }
+    }
   }
+
+  if (logTruncated) {
+    const notice = Buffer.from('\n[bench-queue] log output truncated at 8 MiB\n', 'utf8')
+    chunks.push(notice)
+    writeToDurableLog(notice)
+  }
+  closeDurableLog()
+
   const logBuffer = Buffer.concat(chunks)
   const durationMs = Math.max(0, Date.now() - startedAt)
 
   // Publish raw receipt + log + provenance sidecar BEFORE cleaning runner results.
-  const published = publishJobArtifacts({
-    job,
-    runnerDir,
-    canonicalResultsDir,
-    logBuffer,
-    exitCode,
-    exitSignal,
-    timedOut,
-    durationMs,
-  })
+  let published: PublishedArtifacts
+  try {
+    published = publishJobArtifacts({
+      job,
+      runnerDir,
+      canonicalResultsDir,
+      logBuffer,
+      exitCode,
+      exitSignal,
+      timedOut,
+      durationMs,
+    })
+  } catch (err) {
+    // Do NOT call cleanupRunnerResults on publication failure so receipts/logs remain intact for inspection.
+    const detail = err instanceof Error ? err.message : String(err)
+    return {
+      authoritativeOutcome: 'failed',
+      exitCode,
+      exitSignal,
+      timedOut,
+      durationMs,
+      receiptFile: null,
+      receiptSha256: null,
+      logFile: null,
+      logSha256: null,
+      sidecarFile: null,
+      binarySha256: null,
+      reason: 'publication_error',
+      error: detail,
+      ...(cleanupUncertain ? { cleanupUncertain, cleanupUncertainReason } : {}),
+    }
+  }
 
-  // Safe to clean runner worktree results only AFTER canonical publication succeeded.
-  cleanupRunnerResults(runnerDir)
+  // Safe to clean runner worktree results only AFTER canonical publication succeeded and cleanup is certain.
+  if (!cleanupUncertain) {
+    cleanupRunnerResults(runnerDir)
+  }
 
+  const missingReceipt =
+    !timedOut && !abortRequested && exitCode === 0 && exitSignal === null && published.receiptFile === null
   const authoritativeOutcome: 'complete' | 'failed' =
-    !timedOut && exitCode === 0 && exitSignal === null ? 'complete' : 'failed'
+    !timedOut && !abortRequested && exitCode === 0 && exitSignal === null && published.receiptFile !== null
+      ? 'complete'
+      : 'failed'
 
   return {
     authoritativeOutcome,
@@ -518,12 +630,17 @@ export async function executeJobInRunner(params: {
     logSha256: published.logSha256,
     sidecarFile: published.sidecarFile,
     binarySha256: published.binarySha256,
-    reason: timedOut
-      ? 'timed_out'
-      : authoritativeOutcome === 'complete'
-        ? 'ok'
-        : exitSignal !== null
-          ? `signal_${exitSignal}`
-          : `exit_code_${String(exitCode)}`,
+    reason: abortRequested
+      ? 'cancelled'
+      : timedOut
+        ? 'timed_out'
+        : missingReceipt
+          ? 'missing_receipt'
+          : authoritativeOutcome === 'complete'
+            ? 'ok'
+            : exitSignal !== null
+              ? `signal_${exitSignal}`
+              : `exit_code_${String(exitCode)}`,
+    ...(cleanupUncertain ? { cleanupUncertain, cleanupUncertainReason } : {}),
   }
 }

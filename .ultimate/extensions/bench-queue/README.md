@@ -36,27 +36,45 @@ dedicated detached worktree (`<host.home>/bench-runner`).
 
 - **Priority order:** `correctness` (0) > `kernel` (1) > `fullmodel` (2) >
   `profile` (3), FIFO within each priority class.
-- **Phases:** `combined` (default), `build` (CPU workspace release build in the
-  runner worktree), `eval` (runs pre-built `./target/release/ds-bench` directly
-  through `./scripts/run_test_cycle.sh --command`).
+- **Phases:** `combined` (default, rejected for `profile`), `build` (CPU
+  workspace release build in the runner worktree), `eval` (runs pre-built
+  `./target/release/ds-bench` directly through `./scripts/run_test_cycle.sh
+  --command`, verifying `lastBuilt.commit` and binary SHA-256 match before
+  running).
+- **HBM admission floor:** `hbmBoundGib` defaults to the built-in minimum for
+  `(kind, phase, workload)` (e.g. `220 GiB` for `fullmodel`, `2 GiB` for probe
+  eval, `0 GiB` for `build`) and cannot be lowered below that floor.
 - **Backlog caps:** Maximum 12 queued jobs total, maximum 2 queued jobs per
   submitting conversation.
 - **Context floor:** Optional `contextFloorTokens` (default `null` = full
   native context). If specified, must be an integer `>= 500_000`.
 - **Concurrencies:** Subset of `[1, 4, 6, 8]` (deduped, sorted).
-- **Commit pinning:** `commit` (and optional `baseCommit`) must be verified
-  40-hex commit SHAs. Queued jobs are pinned at `refs/bench-queue/<jobId>` and
-  unpinned when they reach a terminal state.
+- **Atomic commit pinning & cycle protocol check:** `commit` (and optional
+  `baseCommit`) must be verified 40-hex commit SHAs, and `commit`'s
+  `scripts/run_test_cycle.sh` must support `emit_fallback_receipt` and
+  `EXTRA_BENCH_ARGS`. Jobs enter `submitting` while create-only CAS ref
+  `refs/bench-queue/bq-<seq>-<hex>` is created and verified, then transition to
+  `queued`, and compare-and-delete unpin when terminal.
 
 ## Crash Recovery & Artifact Publication
 
-- **PID ownership:** Each spawned process group records `{ bootId, pid, pgid,
-  startTicks }` from `/proc/sys/kernel/random/boot_id` and `/proc/<pid>/stat`
-  before waiting. On host restart (`onOpen`), any `running` job is verified for
-  PID ownership before signaling `-pgid`, marked `failed` with
-  `reason: 'interrupted_by_restart'` (never silently retried or marked
-  `complete`), and pauses the queue if cleanup/ownership is uncertain.
-- **Canonical receipt, log & sidecar publication:** Before resetting or
+- **PID ownership & full tree termination:** Each spawned job carries
+  `BENCH_QUEUE_JOB_ID=<jobId>` and records `{ bootId, pid, pgid, startTicks }`
+  from `/proc/sys/kernel/random/boot_id` and `/proc/<pid>/stat`. Outer
+  termination starts at `expectedSeconds * 1000` (never exceeding 300s) and
+  scans `/proc/<pid>/environ` for all same-UID tagged processes plus verified
+  `-pgid`. On host restart (`onOpen`), stuck `submitting` jobs are marked
+  `failed` (`incomplete_submission`), any `running` job is terminated via
+  `BENCH_QUEUE_JOB_ID` + verified identity, marked `failed`
+  (`interrupted_by_restart`, never silently retried), and pauses the queue if
+  cleanup is uncertain or `proc === null`.
+- **Durable streaming logs, quarantine & canonical publication:** Child
+  stdout/stderr streams directly to `runnerDir/results/bench-queue-<jobId>.log`.
+  Uncollected `cycle-*.json` and `bench-queue-*.log` files are quarantined
+  (no-clobber) into `<projectRoot>/results/quarantine-*` before `git clean` or
+  during `onOpen` recovery. Outcomes require a published raw `cycle-*.json`
+  receipt (`missing_receipt` otherwise) and are recorded durably in
+  `BenchQueueDoc` with `host.notice(...)` (zero LLM turns). Before resetting or
   cleaning up the runner worktree, the runner publishes to
   `<projectRoot>/results/`:
   1. Raw `cycle-*.json` copied **byte-for-byte unchanged** (atomic no-clobber;

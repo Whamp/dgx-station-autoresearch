@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
 import type { Context } from '@earendil-works/chord/context'
@@ -8,16 +9,25 @@ import {
   defineTool,
   ROOT_CONVERSATION_ID,
 } from '@earendil-works/pi-durable'
-import type { CheckpointInfo, ConversationId, Tx } from '@earendil-works/pi-durable'
+import type { CheckpointInfo, Tx } from '@earendil-works/pi-durable'
 import { arr, int, num, obj, oneOf, opt, str } from '@earendil-works/pi-schema'
 import type { Annotations, Schema } from '@earendil-works/pi-schema'
-import { ensureRunnerWorktree, pinCommit, unpinCommit, verifyCommit } from './git-pin.ts'
-import { terminateOwnedProcessGroup } from './proc-guard.ts'
+import {
+  ensureRunnerWorktree,
+  pinCommit,
+  quarantineRunnerResults,
+  unpinCommit,
+  verifyCommit,
+  verifyCycleProtocol,
+} from './git-pin.ts'
+import { recoverRunningJobProcess } from './proc-guard.ts'
 import {
   cancelJob,
   createInitialQueueState,
+  markJobQueued,
   markRunningJobsInterrupted,
   pauseQueue,
+  reconcileSubmittingJobs,
   resumeQueue,
   selectNextQueuedJob,
   submitJob,
@@ -25,6 +35,7 @@ import {
   trimFinishedJobs,
 } from './queue.ts'
 import {
+  checkMatchingBuild,
   evaluatePreflight,
   executeJobInRunner,
   probeAdvisoryLock,
@@ -42,6 +53,7 @@ import {
 } from './types.shared.ts'
 import type {
   BenchJob,
+  BenchJobResult,
   BenchQueueState,
   CacheState,
   GpuPreflightSnapshot,
@@ -51,26 +63,12 @@ import type {
   QueueStatusSummary,
 } from './types.shared.ts'
 
-type MessagesService = {
-  send(
-    from: ConversationId,
-    input: { to: string; text: string; reply: false },
-    requestId: string,
-    ctx: Context,
-  ): Promise<number>
-}
-
-const MessagesApiRef: { readonly name: 'messages'; readonly service?: MessagesService } = {
-  name: 'messages',
-}
-
 type ExtensionHost = {
   projectRoot: string
   home: string
   harness(): {
     commit<T>(fn: (tx: Tx) => Promise<T>, ctx: Context): Promise<T>
   }
-  want<S>(api: { readonly name: string; readonly service?: S }): S | undefined
   resource<T>(key: string, create: () => T): T
   onOpen(
     cb: (opened: { defer(fn: () => void | Promise<void>): void }) => void | Promise<void>,
@@ -84,6 +82,8 @@ type ActionCtx = {
 
 type BenchQueueRuntime = {
   draining: boolean
+  drainPromise: Promise<void> | null
+  generation: number
   activeAbort: AbortController | null
   activeJobId: string | null
 }
@@ -129,26 +129,6 @@ export const actions = {
   },
 }
 
-async function notifyConversation(
-  host: ExtensionHost,
-  to: string,
-  text: string,
-  requestId: string,
-): Promise<void> {
-  const messages = host.want(MessagesApiRef)
-  if (!messages) return
-  try {
-    await messages.send(
-      ROOT_CONVERSATION_ID,
-      { to, text, reply: false },
-      requestId,
-      BACKGROUND_CONTEXT,
-    )
-  } catch {
-    // Non-fatal: notification failure must not break queue progression.
-  }
-}
-
 function formatJobSummaryLine(job: BenchJob): string {
   const shortCommit = job.commit.slice(0, 12)
   const suffix =
@@ -188,10 +168,14 @@ function formatStatusText(summary: QueueStatusSummary): string {
 export default function benchQueueExtension(host: ExtensionHost) {
   const runtime = host.resource<BenchQueueRuntime>('bench-queue.runtime', () => ({
     draining: false,
+    drainPromise: null,
+    generation: 0,
     activeAbort: null,
     activeJobId: null,
   }))
   runtime.draining ??= false
+  runtime.drainPromise ??= null
+  runtime.generation ??= 0
   runtime.activeAbort ??= null
   runtime.activeJobId ??= null
 
@@ -199,18 +183,65 @@ export default function benchQueueExtension(host: ExtensionHost) {
   const runnerDir = join(host.home, 'bench-runner')
   const canonicalResultsDir = join(host.projectRoot, 'results')
 
-  async function drainQueue(): Promise<void> {
-    if (closed || runtime.draining) return
+  async function drainQueue(myGeneration: number): Promise<void> {
+    if (closed || runtime.draining || runtime.generation !== myGeneration) return
     runtime.draining = true
     try {
-      while (!closed) {
-        const nextJob = await host.harness().commit(async (tx) => {
+      while (!closed && runtime.generation === myGeneration) {
+        const selection = await host.harness().commit(async (tx) => {
           const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
           const selected = selectNextQueuedJob(state)
-          return selected ? { ...selected } : null
+          return {
+            nextJob: selected ? { ...selected } : null,
+            lastBuilt: state.lastBuilt ? { ...state.lastBuilt } : null,
+          }
         }, BACKGROUND_CONTEXT)
 
+        const { nextJob, lastBuilt } = selection
         if (!nextJob) break
+
+        // Verify matching build + binary digest BEFORE executing any phase: 'eval' job.
+        if (nextJob.phase === 'eval') {
+          const buildCheck = checkMatchingBuild(lastBuilt, nextJob.commit, runnerDir)
+          if (!buildCheck.ok) {
+            const failedJob = await host.harness().commit(async (tx) => {
+              const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
+              const target = state.jobs.find((j) => j.id === nextJob.id && j.status === 'queued')
+              if (!target) return null
+              const now = Date.now()
+              target.status = 'failed'
+              target.startedAt = now
+              target.finishedAt = now
+              target.proc = null
+              target.runToken = null
+              target.result = {
+                authoritativeOutcome: 'failed',
+                exitCode: null,
+                exitSignal: null,
+                timedOut: false,
+                durationMs: 0,
+                receiptFile: null,
+                receiptSha256: null,
+                logFile: null,
+                logSha256: null,
+                sidecarFile: null,
+                binarySha256: null,
+                reason: buildCheck.reason,
+                error: buildCheck.error,
+              }
+              trimFinishedJobs(state)
+              return { ...target }
+            }, BACKGROUND_CONTEXT)
+
+            if (failedJob) {
+              await unpinCommit(host.projectRoot, failedJob.id, failedJob.commit)
+              host.notice(
+                `bench-queue job ${failedJob.id} failed (${buildCheck.reason}): ${buildCheck.error}`,
+              )
+            }
+            continue
+          }
+        }
 
         // Passive GPU preflight and advisory lock check for non-build jobs.
         let preflightSnapshot: GpuPreflightSnapshot | null = null
@@ -224,13 +255,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
               state.pauseReason = reason
               state.blockedReason = reason
             }, BACKGROUND_CONTEXT)
-            host.notice(`bench-queue paused: ${reason}`)
-            await notifyConversation(
-              host,
-              `#${nextJob.submittedBy}`,
-              `bench-queue paused before ${nextJob.id}: ${reason}. Job remains queued.`,
-              `bench-queue:blocked:${nextJob.id}:${Date.now()}`,
-            )
+            host.notice(`bench-queue paused before ${nextJob.id}: ${reason}`)
             break
           }
 
@@ -259,18 +284,15 @@ export default function benchQueueExtension(host: ExtensionHost) {
               state.pauseReason = reason
               state.blockedReason = reason
             }, BACKGROUND_CONTEXT)
-            host.notice(`bench-queue paused: ${reason}`)
-            await notifyConversation(
-              host,
-              `#${nextJob.submittedBy}`,
-              `bench-queue paused before ${nextJob.id}: ${reason}. Job remains queued.`,
-              `bench-queue:preflight:${nextJob.id}:${Date.now()}`,
-            )
+            host.notice(`bench-queue paused before ${nextJob.id}: ${reason}`)
             break
           }
         }
 
-        // Transition job to running in durable state.
+        if (closed || runtime.generation !== myGeneration) break
+
+        // Transition job to running in durable state with a unique per-run fence token.
+        const runToken = randomBytes(8).toString('hex')
         const claimed = await host.harness().commit(async (tx) => {
           const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
           if (state.paused) return null
@@ -279,6 +301,8 @@ export default function benchQueueExtension(host: ExtensionHost) {
           target.status = 'running'
           target.startedAt = Date.now()
           target.preflight = preflightSnapshot
+          target.cancelRequested = false
+          target.runToken = runToken
           if (preflightSnapshot) state.lastPreflight = preflightSnapshot
           state.blockedReason = null
           return { ...target }
@@ -290,27 +314,68 @@ export default function benchQueueExtension(host: ExtensionHost) {
         runtime.activeAbort = abortController
         runtime.activeJobId = claimed.id
 
-        let jobResult
+        let jobResult: BenchJobResult
         try {
-          await ensureRunnerWorktree(host.projectRoot, runnerDir, claimed.commit)
-          jobResult = await executeJobInRunner({
-            job: claimed,
-            runnerDir,
-            canonicalResultsDir,
-            lockPath: GB300_LOCK_PATH,
-            signal: abortController.signal,
-            onProcStarted: async (proc) => {
-              await host.harness().commit(async (tx) => {
-                const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
-                const running = state.jobs.find((j) => j.id === claimed.id)
-                if (running) running.proc = proc
-              }, BACKGROUND_CONTEXT)
-            },
-          })
+          if (abortController.signal.aborted) {
+            jobResult = {
+              authoritativeOutcome: 'failed',
+              exitCode: null,
+              exitSignal: null,
+              timedOut: false,
+              durationMs: 0,
+              receiptFile: null,
+              receiptSha256: null,
+              logFile: null,
+              logSha256: null,
+              sidecarFile: null,
+              binarySha256: null,
+              reason: 'cancelled',
+            }
+          } else {
+            await ensureRunnerWorktree(
+              host.projectRoot,
+              runnerDir,
+              claimed.commit,
+              canonicalResultsDir,
+            )
+            if (abortController.signal.aborted) {
+              jobResult = {
+                authoritativeOutcome: 'failed',
+                exitCode: null,
+                exitSignal: null,
+                timedOut: false,
+                durationMs: claimed.startedAt ? Math.max(0, Date.now() - claimed.startedAt) : 0,
+                receiptFile: null,
+                receiptSha256: null,
+                logFile: null,
+                logSha256: null,
+                sidecarFile: null,
+                binarySha256: null,
+                reason: 'cancelled',
+              }
+            } else {
+              jobResult = await executeJobInRunner({
+                job: claimed,
+                runnerDir,
+                canonicalResultsDir,
+                lockPath: GB300_LOCK_PATH,
+                signal: abortController.signal,
+                onProcStarted: async (proc) => {
+                  await host.harness().commit(async (tx) => {
+                    const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
+                    const running = state.jobs.find(
+                      (j) => j.id === claimed.id && j.status === 'running' && j.runToken === runToken,
+                    )
+                    if (running) running.proc = proc
+                  }, BACKGROUND_CONTEXT)
+                },
+              })
+            }
+          }
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err)
           jobResult = {
-            authoritativeOutcome: 'failed' as const,
+            authoritativeOutcome: 'failed',
             exitCode: null,
             exitSignal: null,
             timedOut: false,
@@ -325,27 +390,60 @@ export default function benchQueueExtension(host: ExtensionHost) {
             error: detail,
           }
         } finally {
-          runtime.activeAbort = null
-          runtime.activeJobId = null
+          if (runtime.activeAbort === abortController) {
+            runtime.activeAbort = null
+            runtime.activeJobId = null
+          }
         }
 
+        // Fence terminal state write by runToken so a stale drain can never overwrite interrupted_by_restart.
         const finishedJob = await host.harness().commit(async (tx) => {
           const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
-          const target = state.jobs.find((j) => j.id === claimed.id)
+          const target = state.jobs.find(
+            (j) => j.id === claimed.id && j.status === 'running' && j.runToken === runToken,
+          )
           if (!target) return null
           target.proc = null
+          target.runToken = null
           target.finishedAt = Date.now()
           target.result = jobResult
-          if (target.status !== 'cancelled') {
+
+          if (target.cancelRequested || abortController.signal.aborted) {
+            target.status = 'cancelled'
+          } else {
             target.status = jobResult.authoritativeOutcome
           }
+
+          // Update lastBuilt only on completed build/combined jobs with a verified binary digest.
+          if (
+            target.status === 'complete' &&
+            (target.phase === 'build' || target.phase === 'combined') &&
+            jobResult.authoritativeOutcome === 'complete' &&
+            jobResult.binarySha256 !== null
+          ) {
+            state.lastBuilt = {
+              commit: target.commit,
+              binarySha256: jobResult.binarySha256,
+              builtAt: target.finishedAt,
+            }
+          }
+
+          if (jobResult.reason === 'publication_error') {
+            state.paused = true
+            state.pauseReason = `Paused: artifact publication failed for ${claimed.id} (${jobResult.error ?? 'unknown error'}); inspect runner results before resuming`
+          } else if (jobResult.cleanupUncertain) {
+            state.paused = true
+            state.pauseReason = `Paused: uncertain process cleanup for ${claimed.id} (${jobResult.cleanupUncertainReason ?? 'unknown'}); inspect GB300 before resuming`
+          }
+
           trimFinishedJobs(state)
           return { ...target }
         }, BACKGROUND_CONTEXT)
 
-        await unpinCommit(host.projectRoot, claimed.id)
-
+        // Only unpin after process cleanup and fenced terminal state commit succeeded.
         if (finishedJob) {
+          await unpinCommit(host.projectRoot, finishedJob.id, finishedJob.commit)
+
           const summaryMsg = [
             `bench-queue job ${finishedJob.id} finished: ${finishedJob.status}`,
             `kind=${finishedJob.kind}/${finishedJob.phase}/${finishedJob.workload} commit=${finishedJob.commit.slice(0, 12)}`,
@@ -361,12 +459,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
             .filter(Boolean)
             .join(' | ')
 
-          await notifyConversation(
-            host,
-            `#${finishedJob.submittedBy}`,
-            summaryMsg,
-            `bench-queue:done:${finishedJob.id}`,
-          )
+          host.notice(summaryMsg)
         }
       }
     } finally {
@@ -374,18 +467,51 @@ export default function benchQueueExtension(host: ExtensionHost) {
     }
   }
 
-  function scheduleDrain(): void {
-    if (closed || runtime.draining) return
-    void drainQueue()
+  function scheduleDrain(myGeneration: number): void {
+    if (closed || runtime.draining || runtime.generation !== myGeneration) return
+    const p = drainQueue(myGeneration).finally(() => {
+      if (runtime.drainPromise === p) {
+        runtime.drainPromise = null
+      }
+    })
+    runtime.drainPromise = p
   }
 
   host.onOpen(async (opened) => {
     closed = false
-    opened.defer(() => {
+    runtime.generation += 1
+    const myGeneration = runtime.generation
+
+    opened.defer(async () => {
       closed = true
+      runtime.activeAbort?.abort()
+      if (runtime.drainPromise) {
+        await runtime.drainPromise
+      }
     })
 
-    // Crash recovery: inspect any job left in `running` state before this open.
+    // Wait for any prior reload's drain to settle before running crash recovery.
+    if (runtime.drainPromise) {
+      runtime.activeAbort?.abort()
+      await runtime.drainPromise
+    }
+    if (closed || runtime.generation !== myGeneration) return
+
+    // 1. Reconcile any leftover 'submitting' jobs whose git ref pin did not finish.
+    const stuckSubmitting = await host.harness().commit(async (tx) => {
+      const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
+      const reconciled = reconcileSubmittingJobs(state, Date.now())
+      if (reconciled.length > 0) trimFinishedJobs(state)
+      return reconciled
+    }, BACKGROUND_CONTEXT)
+    for (const job of stuckSubmitting) {
+      await unpinCommit(host.projectRoot, job.id, job.commit)
+      host.notice(
+        `bench-queue job ${job.id} marked failed (incomplete_submission) during startup reconciliation.`,
+      )
+    }
+
+    // 2. Crash recovery: inspect any job left in `running` state before this open.
     const runningJobs = await host.harness().commit(async (tx) => {
       const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
       return state.jobs.filter((j) => j.status === 'running').map((j) => ({ ...j }))
@@ -394,18 +520,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
     if (runningJobs.length > 0) {
       const details = new Map<string, { uncertain: boolean; reason: string }>()
       for (const job of runningJobs) {
-        if (job.proc) {
-          const term = await terminateOwnedProcessGroup(job.proc)
-          details.set(job.id, {
-            uncertain: term.uncertain,
-            reason: `Interrupted by restart (${term.reason})`,
-          })
-        } else {
-          details.set(job.id, {
-            uncertain: false,
-            reason: 'Interrupted by restart before process identity was recorded',
-          })
-        }
+        details.set(job.id, await recoverRunningJobProcess(job.proc, job.id))
       }
 
       const interrupted = await host.harness().commit(async (tx) => {
@@ -415,16 +530,21 @@ export default function benchQueueExtension(host: ExtensionHost) {
         return list
       }, BACKGROUND_CONTEXT)
 
+      // Quarantine any uncollected receipts/logs left behind in the runner worktree.
+      quarantineRunnerResults(runnerDir, canonicalResultsDir)
+
       for (const job of interrupted) {
-        await unpinCommit(host.projectRoot, job.id)
-        await notifyConversation(
-          host,
-          `#${job.submittedBy}`,
+        await unpinCommit(host.projectRoot, job.id, job.commit)
+        host.notice(
           `bench-queue job ${job.id} marked failed (interrupted_by_restart) after host restart; not retried automatically.`,
-          `bench-queue:interrupted:${job.id}`,
         )
       }
+    } else {
+      // Quarantine any stray uncollected receipts/logs from a previous crash even if no job is marked running.
+      quarantineRunnerResults(runnerDir, canonicalResultsDir)
     }
+
+    if (closed || runtime.generation !== myGeneration) return
 
     // Never auto-drain while paused (default initial state is paused: true).
     const isPaused = await host.harness().commit(async (tx) => {
@@ -432,7 +552,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
       return state.paused
     }, BACKGROUND_CONTEXT)
     if (!isPaused) {
-      scheduleDrain()
+      scheduleDrain(myGeneration)
     }
   })
 
@@ -497,7 +617,7 @@ export default function benchQueueExtension(host: ExtensionHost) {
               resumeQueue(state)
               return summarizeQueue(state)
             }, ctx)
-            scheduleDrain()
+            scheduleDrain(runtime.generation)
             return { output: [{ type: 'text', text: formatStatusText(summary) }] }
           }
 
@@ -511,11 +631,18 @@ export default function benchQueueExtension(host: ExtensionHost) {
             if (wasRunning) {
               if (runtime.activeJobId === job.id && runtime.activeAbort) {
                 runtime.activeAbort.abort()
-              } else if (job.proc) {
-                await terminateOwnedProcessGroup(job.proc)
+              }
+              return {
+                output: [
+                  {
+                    type: 'text',
+                    text: `Cancel requested for running job ${formatJobSummaryLine(job)} (will finalize and unpin after process cleanup completes)`,
+                  },
+                ],
               }
             }
-            await unpinCommit(host.projectRoot, job.id)
+
+            await unpinCommit(host.projectRoot, job.id, job.commit)
             return {
               output: [{ type: 'text', text: `Cancelled ${formatJobSummaryLine(job)}` }],
             }
@@ -527,11 +654,13 @@ export default function benchQueueExtension(host: ExtensionHost) {
           if (!args.label) throw new Error('label is required for submit')
 
           const verifiedCommit = await verifyCommit(host.projectRoot, args.commit)
+          await verifyCycleProtocol(host.projectRoot, verifiedCommit)
           const verifiedBase = args.baseCommit
             ? await verifyCommit(host.projectRoot, args.baseCommit)
             : null
 
-          const submitted = await api.commit(async (tx) => {
+          // Step 1: Commit job in 'submitting' state (not runnable until git pin succeeds).
+          const submitting = await api.commit(async (tx) => {
             const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
             const job = submitJob(state, {
               kind: args.kind as JobKind,
@@ -549,32 +678,60 @@ export default function benchQueueExtension(host: ExtensionHost) {
               contextFloorTokens: args.contextFloorTokens,
               unmeasured: args.unmeasured,
             })
-            return { job, paused: state.paused }
+            return job
           }, ctx)
 
+          // Step 2: Atomically create & verify git ref pin; roll back on failure.
           try {
-            await pinCommit(host.projectRoot, submitted.job.id, submitted.job.commit)
+            await pinCommit(host.projectRoot, submitting.id, submitting.commit)
           } catch (err) {
-            // Roll back queued job if pinning fails so no unpinned job runs.
             await api.commit(async (tx) => {
               const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
-              cancelJob(state, submitted.job.id)
+              const target = state.jobs.find((j) => j.id === submitting.id && j.status === 'submitting')
+              if (target) {
+                target.status = 'failed'
+                target.finishedAt = Date.now()
+                target.result = {
+                  authoritativeOutcome: 'failed',
+                  exitCode: null,
+                  exitSignal: null,
+                  timedOut: false,
+                  durationMs: 0,
+                  receiptFile: null,
+                  receiptSha256: null,
+                  logFile: null,
+                  logSha256: null,
+                  sidecarFile: null,
+                  binarySha256: null,
+                  reason: 'incomplete_submission',
+                  error: err instanceof Error ? err.message : String(err),
+                }
+                trimFinishedJobs(state)
+              }
             }, ctx)
+            await unpinCommit(host.projectRoot, submitting.id, submitting.commit)
             throw err
           }
 
-          if (!submitted.paused) {
-            scheduleDrain()
+          // Step 3: Transition 'submitting' -> 'queued' now that the pin is verified.
+          const queued = await api.commit(async (tx) => {
+            const state = await tx.doc(BenchQueueDoc, ROOT_CONVERSATION_ID)
+            const job = markJobQueued(state, submitting.id)
+            return { job, paused: state.paused }
+          }, ctx)
+
+          if (!queued.paused) {
+            scheduleDrain(runtime.generation)
           }
 
-          const note = submitted.paused
+          const note = queued.paused
             ? ' (queue is currently PAUSED; job will wait until resumed)'
             : ''
           return {
             output: [
               {
                 type: 'text',
-                text: `Queued ${formatJobSummaryLine(submitted.job)}${note}`,
+                text: `Queued ${formatJobSummaryLine(queued.job)}${note}`,
               },
             ],
           }

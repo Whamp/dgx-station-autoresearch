@@ -34,7 +34,14 @@ export type JobWorkload = (typeof JOB_WORKLOADS)[number]
 export const CACHE_STATES = ['cold', 'warm', 'mixed', 'unspecified'] as const
 export type CacheState = (typeof CACHE_STATES)[number]
 
-export const JOB_STATUSES = ['queued', 'running', 'complete', 'failed', 'cancelled'] as const
+export const JOB_STATUSES = [
+  'submitting',
+  'queued',
+  'running',
+  'complete',
+  'failed',
+  'cancelled',
+] as const
 export type JobStatus = (typeof JOB_STATUSES)[number]
 
 export const JOB_PRIORITY: Record<JobKind, number> = {
@@ -69,6 +76,12 @@ export type GpuPreflightSnapshot = {
   vllmServiceState: string
 }
 
+export type LastBuiltInfo = {
+  commit: string
+  binarySha256: string
+  builtAt: number
+}
+
 export type BenchJobResult = {
   authoritativeOutcome: 'complete' | 'failed'
   exitCode: number | null
@@ -83,6 +96,8 @@ export type BenchJobResult = {
   binarySha256: string | null
   reason?: string
   error?: string
+  cleanupUncertain?: boolean
+  cleanupUncertainReason?: string
 }
 
 export type BenchJob = {
@@ -111,6 +126,8 @@ export type BenchJob = {
   proc: ProcIdentity | null
   preflight: GpuPreflightSnapshot | null
   result: BenchJobResult | null
+  cancelRequested?: boolean
+  runToken?: string | null
 }
 
 export type BenchQueueState = {
@@ -120,6 +137,7 @@ export type BenchQueueState = {
   blockedReason: string | null
   jobs: BenchJob[]
   lastPreflight: GpuPreflightSnapshot | null
+  lastBuilt: LastBuiltInfo | null
 }
 
 export type BenchJobSubmitInput = {
@@ -148,6 +166,7 @@ export type QueueStatusSummary = {
   queued: BenchJob[]
   recentFinished: BenchJob[]
   lastPreflight: GpuPreflightSnapshot | null
+  lastBuilt: LastBuiltInfo | null
   limits: {
     maxQueuedTotal: number
     maxQueuedPerSubmitter: number

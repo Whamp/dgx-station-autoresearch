@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import {
   ALLOWED_CONCURRENCIES,
   CACHE_STATES,
@@ -39,6 +40,7 @@ export function createInitialQueueState(): BenchQueueState {
     blockedReason: null,
     jobs: [],
     lastPreflight: null,
+    lastBuilt: null,
   }
 }
 
@@ -142,6 +144,12 @@ export function buildAllowlistedCommand(params: {
 
   if (phase === 'build') {
     return ['./scripts/run_test_cycle.sh', '--command', 'cargo', 'build', '--release', '--workspace']
+  }
+
+  if (kind === 'profile' && phase === 'combined') {
+    throw new Error(
+      "kind 'profile' cannot use phase 'combined'; submit a matching phase 'build' followed by phase 'eval'",
+    )
   }
 
   const evalMaxSeconds = String(Math.max(10, expectedSeconds - 15))
@@ -314,6 +322,11 @@ export function validateSubmitInput(input: BenchJobSubmitInput): ValidatedSubmit
   if (!JOB_PHASES.includes(phase)) {
     throw new Error(`phase must be one of: ${JOB_PHASES.join(', ')}`)
   }
+  if (input.kind === 'profile' && phase === 'combined') {
+    throw new Error(
+      "kind 'profile' cannot use phase 'combined'; submit a matching phase 'build' followed by phase 'eval'",
+    )
+  }
   const workload: JobWorkload = input.workload ?? defaultWorkloadForKind(input.kind)
   if (!JOB_WORKLOADS.includes(workload)) {
     throw new Error(`workload must be one of: ${JOB_WORKLOADS.join(', ')}`)
@@ -382,9 +395,20 @@ export function validateSubmitInput(input: BenchJobSubmitInput): ValidatedSubmit
     throw new Error(`cacheState must be one of: ${CACHE_STATES.join(', ')}`)
   }
 
-  const hbmBoundGib = input.hbmBoundGib ?? defaultHbmBoundGib(input.kind, phase, workload)
-  if (typeof hbmBoundGib !== 'number' || !Number.isFinite(hbmBoundGib) || hbmBoundGib < 0 || hbmBoundGib > 256) {
+  const minHbmBoundGib = defaultHbmBoundGib(input.kind, phase, workload)
+  const hbmBoundGib = input.hbmBoundGib ?? minHbmBoundGib
+  if (
+    typeof hbmBoundGib !== 'number' ||
+    !Number.isFinite(hbmBoundGib) ||
+    hbmBoundGib < 0 ||
+    hbmBoundGib > 256
+  ) {
     throw new Error('hbmBoundGib must be a finite number between 0 and 256')
+  }
+  if (hbmBoundGib < minHbmBoundGib) {
+    throw new Error(
+      `hbmBoundGib (${hbmBoundGib}) cannot be below the minimum ${minHbmBoundGib} GiB for ${input.kind}/${phase}/${workload}`,
+    )
   }
 
   const concurrencies = normalizeConcurrencies(input.kind, workload, input.concurrencies)
@@ -443,11 +467,11 @@ export function submitJob(
 ): BenchJob {
   const validated = validateSubmitInput(input)
 
-  const queued = state.jobs.filter((j) => j.status === 'queued')
-  if (queued.length >= MAX_QUEUED_TOTAL) {
+  const pending = state.jobs.filter((j) => j.status === 'queued' || j.status === 'submitting')
+  if (pending.length >= MAX_QUEUED_TOTAL) {
     throw new Error(`Queue backlog full: maximum ${MAX_QUEUED_TOTAL} queued jobs reached`)
   }
-  const bySubmitter = queued.filter((j) => j.submittedBy === validated.submittedBy)
+  const bySubmitter = pending.filter((j) => j.submittedBy === validated.submittedBy)
   if (bySubmitter.length >= MAX_QUEUED_PER_SUBMITTER) {
     throw new Error(
       `Submitter #${validated.submittedBy} already has ${MAX_QUEUED_PER_SUBMITTER} queued jobs (per-submitter cap)`,
@@ -455,14 +479,14 @@ export function submitJob(
   }
 
   const seq = state.nextSeq++
-  const id = `bq-${seq}`
+  const id = `bq-${seq}-${randomBytes(4).toString('hex')}`
   const job: BenchJob = {
     id,
     seq,
     kind: validated.kind,
     phase: validated.phase,
     workload: validated.workload,
-    status: 'queued',
+    status: 'submitting',
     commit: validated.commit,
     baseCommit: validated.baseCommit,
     label: validated.label,
@@ -482,9 +506,52 @@ export function submitJob(
     proc: null,
     preflight: null,
     result: null,
+    cancelRequested: false,
+    runToken: null,
   }
   state.jobs.push(job)
   return { ...job }
+}
+
+export function markJobQueued(state: BenchQueueState, jobId: string): BenchJob {
+  const job = state.jobs.find((j) => j.id === jobId)
+  if (!job) throw new Error(`No bench-queue job ${jobId}`)
+  if (job.status !== 'submitting') {
+    throw new Error(`Job ${jobId} is ${job.status}, expected submitting`)
+  }
+  job.status = 'queued'
+  return { ...job }
+}
+
+export function reconcileSubmittingJobs(
+  state: BenchQueueState,
+  now: number = Date.now(),
+): BenchJob[] {
+  const reconciled: BenchJob[] = []
+  for (const job of state.jobs) {
+    if (job.status !== 'submitting') continue
+    job.status = 'failed'
+    job.finishedAt = now
+    job.proc = null
+    job.runToken = null
+    job.result = {
+      authoritativeOutcome: 'failed',
+      exitCode: null,
+      exitSignal: null,
+      timedOut: false,
+      durationMs: 0,
+      receiptFile: null,
+      receiptSha256: null,
+      logFile: null,
+      logSha256: null,
+      sidecarFile: null,
+      binarySha256: null,
+      reason: 'incomplete_submission',
+      error: 'Submission did not complete git ref pinning before host restart.',
+    }
+    reconciled.push({ ...job })
+  }
+  return reconciled
 }
 
 export function selectNextQueuedJob(state: BenchQueueState): BenchJob | null {
@@ -506,7 +573,11 @@ export function cancelJob(
   if (job.status === 'complete' || job.status === 'failed' || job.status === 'cancelled') {
     throw new Error(`Job ${jobId} is already ${job.status}`)
   }
-  const wasRunning = job.status === 'running'
+  if (job.status === 'running') {
+    // Do NOT mark a running job terminal or unpin its ref until process cleanup is confirmed.
+    job.cancelRequested = true
+    return { job: { ...job }, wasRunning: true }
+  }
   job.status = 'cancelled'
   job.finishedAt = now
   job.result ??= {
@@ -514,7 +585,7 @@ export function cancelJob(
     exitCode: null,
     exitSignal: null,
     timedOut: false,
-    durationMs: job.startedAt !== null ? Math.max(0, now - job.startedAt) : 0,
+    durationMs: 0,
     receiptFile: null,
     receiptSha256: null,
     logFile: null,
@@ -523,7 +594,7 @@ export function cancelJob(
     binarySha256: null,
     reason: 'cancelled',
   }
-  return { job: { ...job }, wasRunning }
+  return { job: { ...job }, wasRunning: false }
 }
 
 export function pauseQueue(state: BenchQueueState, reason?: string): void {
@@ -551,6 +622,7 @@ export function markRunningJobsInterrupted(
     job.status = 'failed'
     job.finishedAt = now
     job.proc = null
+    job.runToken = null
     job.result = {
       authoritativeOutcome: 'failed',
       exitCode: null,
@@ -584,7 +656,9 @@ export function trimFinishedJobs(
   state: BenchQueueState,
   maxHistory: number = MAX_HISTORY_JOBS,
 ): void {
-  const active = state.jobs.filter((j) => j.status === 'queued' || j.status === 'running')
+  const active = state.jobs.filter(
+    (j) => j.status === 'submitting' || j.status === 'queued' || j.status === 'running',
+  )
   const terminal = state.jobs
     .filter((j) => j.status === 'complete' || j.status === 'failed' || j.status === 'cancelled')
     .sort((a, b) => (b.finishedAt ?? b.submittedAt) - (a.finishedAt ?? a.submittedAt))
@@ -614,6 +688,7 @@ export function summarizeQueue(state: BenchQueueState): QueueStatusSummary {
     queued,
     recentFinished,
     lastPreflight: state.lastPreflight ? { ...state.lastPreflight } : null,
+    lastBuilt: state.lastBuilt ? { ...state.lastBuilt } : null,
     limits: {
       maxQueuedTotal: MAX_QUEUED_TOTAL,
       maxQueuedPerSubmitter: MAX_QUEUED_PER_SUBMITTER,
