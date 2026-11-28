@@ -6,6 +6,7 @@
 //! - `ds query "text"`        Stream a query; reuse localhost:8000 or load in-process (--local to force)
 //! - `ds chat ["first"]`      Interactive chat; reuse localhost:8000 or load once in-process (--local to force)
 
+mod cache;
 mod ui;
 
 use std::io::{self, BufRead};
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use cache::{CacheTracker, CacheUsage};
 use clap::{Parser, Subcommand, ValueEnum};
 use ds_arena::{ArenaPool, BumpArena};
 use ds_engine::{EngineHandle, EngineMode, GenerationRequest, StreamEvent};
@@ -172,6 +174,11 @@ struct ChatTurn {
     text: String,
 }
 
+struct TurnResult {
+    answer: String,
+    cache: Option<CacheUsage>,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -274,12 +281,13 @@ async fn main() -> Result<()> {
                     ("Backend".into(), target),
                     (
                         "Controls".into(),
-                        "/think (toggle)  /clear (reset)  /quit or Ctrl-D".into(),
+                        "/think (toggle)  /clear (history)  /cache (stats)  /quit or Ctrl-D".into(),
                     ),
                 ],
                 Color::Cyan,
             );
 
+            let mut cache_tracker = CacheTracker::default();
             let mut history: Vec<ChatTurn> = Vec::new();
             if !first_query.is_empty() {
                 let first = first_query.join(" ");
@@ -297,10 +305,11 @@ async fn main() -> Result<()> {
                     show_think,
                 )
                 .await?;
-                if !reply.is_empty() {
+                cache_tracker.record(reply.cache);
+                if !reply.answer.is_empty() {
                     history.push(ChatTurn {
                         role: "assistant",
-                        text: reply,
+                        text: reply.answer,
                     });
                 }
             }
@@ -325,13 +334,14 @@ async fn main() -> Result<()> {
                         eprintln!("  ↺ conversation cleared");
                         continue;
                     }
+                    "/cache" => {
+                        eprintln!("  {}", cache_tracker.summary());
+                        continue;
+                    }
                     "/think" => {
                         thinking = !thinking;
                         show_think = thinking && !hide_think;
-                        eprintln!(
-                            "  ◆ thinking mode: {}",
-                            if thinking { "on" } else { "off" }
-                        );
+                        eprintln!("  ◆ thinking mode: {}", if thinking { "on" } else { "off" });
                         continue;
                     }
                     _ => {}
@@ -353,10 +363,11 @@ async fn main() -> Result<()> {
                 .await
                 {
                     Ok(reply) => {
-                        if !reply.is_empty() {
+                        cache_tracker.record(reply.cache);
+                        if !reply.answer.is_empty() {
                             history.push(ChatTurn {
                                 role: "assistant",
-                                text: reply,
+                                text: reply.answer,
                             });
                         }
                     }
@@ -366,6 +377,7 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            eprintln!("  {}", cache_tracker.summary());
             Ok(())
         }
     }
@@ -407,7 +419,9 @@ async fn boot_local_server(
         }
     };
 
-    startup.phase(format!("Binding OpenAI Responses API on http://{host}:{port}"));
+    startup.phase(format!(
+        "Binding OpenAI Responses API on http://{host}:{port}"
+    ));
     let arenas = ArenaPool::new(4 * 1024 * 1024, max_num_seqs.min(32), 64);
     let state = Arc::new(AppState {
         engine,
@@ -429,9 +443,7 @@ async fn boot_local_server(
     };
     let bound_addr = listener.local_addr()?;
 
-    let total_s = startup.finish(Some(&format!(
-        "Ready on http://{bound_addr}/v1/responses"
-    )));
+    let total_s = startup.finish(Some(&format!("Ready on http://{bound_addr}/v1/responses")));
     Ok((listener, app, bound_addr, total_s))
 }
 
@@ -449,9 +461,18 @@ async fn cmd_serve(host: String, port: u16, mode: EngineMode, max_num_seqs: usiz
         "DeepSeek-V4.1-Flash Server Ready",
         vec![
             ("Endpoint".into(), format!("http://{addr}/v1/responses")),
-            ("Models".into(), "current · deepseek-ai/DeepSeek-V4.1-Flash-1017".into()),
-            ("Engine".into(), format!("{mode:?} · max_seqs={max_num_seqs} · boot={total_s:.1}s")),
-            ("Quick try".into(), format!("ds query -p {} \"Write a Rust ring buffer\"", addr.port())),
+            (
+                "Models".into(),
+                "current · deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
+            ),
+            (
+                "Engine".into(),
+                format!("{mode:?} · max_seqs={max_num_seqs} · boot={total_s:.1}s"),
+            ),
+            (
+                "Quick try".into(),
+                format!("ds query -p {} \"Write a Rust ring buffer\"", addr.port()),
+            ),
         ],
         Color::LightGreen,
     );
@@ -795,7 +816,7 @@ async fn run_turn(
     temperature: f32,
     thinking: bool,
     show_thinking: bool,
-) -> Result<String> {
+) -> Result<TurnResult> {
     match backend {
         Backend::Remote { base_url, client } => {
             run_turn_remote(
@@ -841,7 +862,7 @@ async fn run_turn_remote(
     temperature: f32,
     thinking: bool,
     show_thinking: bool,
-) -> Result<String> {
+) -> Result<TurnResult> {
     let input_items: Vec<Value> = history
         .iter()
         .map(|t| {
@@ -884,7 +905,7 @@ async fn run_turn_remote(
     let mut answer_acc = String::new();
     let mut prompt_tokens = 0usize;
     let mut output_tokens = 0usize;
-    let mut cached_tokens = 0usize;
+    let mut cache_usage = None;
 
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
@@ -936,18 +957,13 @@ async fn run_turn_remote(
                     }
                     "response.completed" | "response.incomplete" => {
                         if let Some(u) = v.pointer("/response/usage") {
-                            prompt_tokens = u
-                                .get("input_tokens")
-                                .and_then(|x| x.as_u64())
-                                .unwrap_or(0) as usize;
-                            output_tokens = u
-                                .get("output_tokens")
-                                .and_then(|x| x.as_u64())
-                                .unwrap_or(0) as usize;
-                            cached_tokens = u
-                                .pointer("/input_tokens_details/cached_tokens")
-                                .and_then(|x| x.as_u64())
-                                .unwrap_or(0) as usize;
+                            prompt_tokens =
+                                u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0)
+                                    as usize;
+                            output_tokens =
+                                u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0)
+                                    as usize;
+                            cache_usage = CacheUsage::from_response_usage(u);
                         }
                     }
                     "response.failed" => {
@@ -963,8 +979,11 @@ async fn run_turn_remote(
         }
     }
 
-    printer.finish(prompt_tokens, output_tokens, cached_tokens);
-    Ok(answer_acc)
+    printer.finish(prompt_tokens, output_tokens, cache_usage);
+    Ok(TurnResult {
+        answer: answer_acc,
+        cache: cache_usage,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -978,7 +997,7 @@ async fn run_turn_local(
     temperature: f32,
     thinking: bool,
     show_thinking: bool,
-) -> Result<String> {
+) -> Result<TurnResult> {
     arena.reset();
     let items: Vec<ResponseInputItem> = history
         .iter()
@@ -1034,7 +1053,7 @@ async fn run_turn_local(
 
     let mut answer_acc = String::new();
     let mut out_toks = 0usize;
-    let mut cached_toks = 0usize;
+    let mut cache_usage = None;
     let mut parsed_events: Vec<ParsedEvent> = Vec::with_capacity(8);
 
     while let Some(ev) = rx.recv().await {
@@ -1067,12 +1086,13 @@ async fn run_turn_local(
                 }
             }
             StreamEvent::Finished {
+                prompt_tokens,
                 output_tokens,
                 cached_tokens,
                 ..
             } => {
                 out_toks = output_tokens;
-                cached_toks = cached_tokens;
+                cache_usage = CacheUsage::new(prompt_tokens, cached_tokens);
                 let tail = decoder.flush();
                 parsed_events.clear();
                 if !tail.is_empty() {
@@ -1096,6 +1116,9 @@ async fn run_turn_local(
         }
     }
 
-    printer.finish(prompt_len, out_toks, cached_toks);
-    Ok(answer_acc)
+    printer.finish(prompt_len, out_toks, cache_usage);
+    Ok(TurnResult {
+        answer: answer_acc,
+        cache: cache_usage,
+    })
 }

@@ -122,6 +122,117 @@ fn chat_loads_once_for_multiple_turns_and_controls() {
 }
 
 #[test]
+fn chat_tracks_local_and_remote_cache_hits_across_history_clear() {
+    for remote in [false, true] {
+        let model = ModelFixture::new();
+        let server = remote.then(|| MockServer::start(&model));
+        let mut cmd = if let Some(server) = &server {
+            let mut cmd = model.command("chat");
+            cmd.args(["--url", &format!("http://127.0.0.1:{}", server.port)]);
+            cmd
+        } else {
+            model.local_command("chat")
+        };
+        // More than one KV block of shared system tokens exercises real mock
+        // prefix bookkeeping, without weights or any GPU allocation.
+        cmd.args(["--system", &"shared ".repeat(140), "First turn"]);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"Second turn\n/cache\n/clear\nThird turn\n/cache\n/quit\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stdout.matches("cache miss 0/").count(), 1, "{stdout}");
+        assert_eq!(stdout.matches("cache hit ").count(), 2, "{stdout}");
+        assert!(stderr.contains("1/2 cache-hit turns (50.0%)"), "{stderr}");
+        assert!(stderr.contains("2/3 cache-hit turns (66.7%)"), "{stderr}");
+        assert!(stderr.contains("0 unreported turns"), "{stderr}");
+        assert!(stderr.contains("conversation cleared"), "{stderr}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_does_not_count_unreported_remote_usage_as_a_miss() {
+    use axum::{
+        Router,
+        routing::{get, post},
+    };
+    use std::sync::Arc;
+    let next = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/v1/responses", post(move || {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let mut usage = serde_json::json!({"input_tokens": 100, "output_tokens": 1});
+                if index < 2 {
+                    usage["input_tokens_details"] = serde_json::json!({
+                        "cached_tokens": if index == 0 { 0 } else { 75 },
+                    });
+                }
+                let completed = serde_json::json!({"response": {"usage": usage}});
+                format!(
+                    "event: response.output_text.delta\ndata: {{\"delta\":\"Hello\"}}\n\nevent: {}\ndata: {completed}\n\ndata: [DONE]\n\n",
+                    if index == 1 { "response.incomplete" } else { "response.completed" },
+                )
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let output = tokio::task::spawn_blocking(move || {
+        let model = ModelFixture::new();
+        std::fs::remove_file(model.0.join("tokenizer.json")).unwrap();
+        let mut child = model
+            .command("chat")
+            .args(["--url", &format!("http://{addr}"), "First"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"Second\nThird\n/cache\n/quit\n")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("cache miss 0/100 tokens (0.0%)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("cache hit 75/100 tokens (75.0%)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("cache unreported"), "{stdout}");
+    assert!(stderr.contains("1/2 cache-hit turns (50.0%)"), "{stderr}");
+    assert!(
+        stderr.contains("75/200 cached input tokens (37.5%)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("1 unreported turns"), "{stderr}");
+}
+
+#[test]
 fn missing_local_model_fails_instead_of_using_a_server() {
     let model = ModelFixture::new();
     std::fs::remove_file(model.0.join("tokenizer.json")).unwrap();
@@ -189,6 +300,18 @@ fn invalid_model_entries_fail_before_starting_local_inference() {
             assert!(!output.status.success(), "{state}: {subcommand}");
             assert!(stderr.contains(ds_config::DEFAULT_MODEL_DIR), "{stderr}");
             assert!(stderr.contains("symlink"), "{stderr}");
+            if matches!(state, "missing" | "broken") {
+                assert!(
+                    stderr.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+                    "{stderr}"
+                );
+                assert!(
+                    stderr.contains("./models/deepseek-4.1-flash-1017"),
+                    "{stderr}"
+                );
+            } else {
+                assert!(!stderr.contains("hf download"), "{stderr}");
+            }
             assert!(!stderr.contains("Loading DeepSeek"), "{stderr}");
         }
         if state == "directory" {

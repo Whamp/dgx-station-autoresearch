@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 /// Fixed checkpoint symlink, relative to the repository root. Run commands there.
 pub const DEFAULT_MODEL_DIR: &str = "models/deepseek-4.1-flash-1017";
 
+/// Recovery instructions only: inference never runs a downloader or scans caches.
+const MODEL_DOWNLOAD_HELP: &str = "\
+Download the checkpoint manually:\n  hf download deepseek-ai/DeepSeek-V4.1-Flash-1017\n\
+If hf is unavailable: uvx hf download deepseek-ai/DeepSeek-V4.1-Flash-1017\n\
+Link the downloaded directory directly at ./models/deepseek-4.1-flash-1017.\n\
+Preserve valid existing links.";
+
 /// Verified UUID of this host's NVIDIA GB300 (Blackwell Ultra, SM 10.3, ATS-coherent).
 pub const GB300_UUID: &str = "GPU-266a22fe-380a-3200-afa4-40faf996ff4a";
 
@@ -259,8 +266,9 @@ pub fn require_model_dir() -> Result<PathBuf> {
 fn validate_model_symlink(path: &Path) -> Result<()> {
     let entry = fs::symlink_metadata(path).with_context(|| {
         format!(
-            "missing model symlink {}; run from the repository root and link it to the checkpoint directory",
-            path.display()
+            "missing model symlink {}; run from the repository root and link it to the checkpoint directory\n{}",
+            path.display(),
+            MODEL_DOWNLOAD_HELP
         )
     })?;
     ensure!(
@@ -268,8 +276,13 @@ fn validate_model_symlink(path: &Path) -> Result<()> {
         "model entry {} must be a symlink to a checkpoint directory",
         path.display()
     );
-    let target = fs::metadata(path)
-        .with_context(|| format!("broken or inaccessible model symlink {}", path.display()))?;
+    let target = fs::metadata(path).with_context(|| {
+        format!(
+            "broken or inaccessible model symlink {}\n{}",
+            path.display(),
+            MODEL_DOWNLOAD_HELP
+        )
+    })?;
     ensure!(
         target.is_dir(),
         "model symlink {} must point to a checkpoint directory",
@@ -308,6 +321,12 @@ mod tests {
                 .to_string()
                 .contains("missing model symlink")
         );
+        assert!(
+            validate_model_symlink(&entry)
+                .unwrap_err()
+                .to_string()
+                .contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017")
+        );
         fs::create_dir(&entry).unwrap();
         assert!(
             validate_model_symlink(&entry)
@@ -323,6 +342,9 @@ mod tests {
                 .to_string()
                 .contains("broken")
         );
+        let error = validate_model_symlink(&entry).unwrap_err().to_string();
+        assert!(error.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+        assert!(error.contains("./models/deepseek-4.1-flash-1017"));
         fs::write(root.join("checkpoint"), b"not a directory").unwrap();
         assert!(
             validate_model_symlink(&entry)
@@ -333,6 +355,17 @@ mod tests {
         fs::remove_file(root.join("checkpoint")).unwrap();
         fs::create_dir(root.join("checkpoint")).unwrap();
         validate_model_symlink(&entry).unwrap();
+
+        // A shared models directory may itself be a symlink; each model entry
+        // must still be a live checkpoint-directory symlink.
+        let models = root.join("models");
+        std::os::unix::fs::symlink(".", &models).unwrap();
+        validate_model_symlink(&models.join("model")).unwrap();
+        fs::remove_dir(root.join("checkpoint")).unwrap();
+        let error = validate_model_symlink(&models.join("model"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017"));
     }
 
     #[test]

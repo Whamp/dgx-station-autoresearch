@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::cache::CacheUsage;
 use crossterm::style::{Attribute, Color as CtColor, ResetColor, SetAttribute, SetForegroundColor};
 use parking_lot::Mutex;
 use ratatui::backend::CrosstermBackend;
@@ -228,7 +229,12 @@ fn draw_startup(
         for phase in &st.phases[start_idx..] {
             if let Some(done_dur) = phase.elapsed_done {
                 lines.push(Line::from(vec![
-                    Span::styled("✓ ", Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        "✓ ",
+                        Style::default()
+                            .fg(Color::LightGreen)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(
                         format!("{:>5.1}s  ", done_dur.as_secs_f64()),
                         Style::default().fg(Color::Green),
@@ -241,22 +247,33 @@ fn draw_startup(
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("{spin} "),
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         format!("{sec:>5.1}s  "),
-                        Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         phase.label.as_str(),
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
                     ),
                 ]));
             }
         }
         if let Some(ref err) = st.failed {
             lines.push(Line::from(vec![
-                Span::styled("✗ ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "✗ ",
+                    Style::default()
+                        .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(err.as_str(), Style::default().fg(Color::LightRed)),
             ]));
         }
@@ -291,7 +308,9 @@ pub fn print_inline_banner(title: &str, lines_in: Vec<(String, String)>, accent:
                 .padding(Padding::horizontal(1))
                 .title(Span::styled(
                     format!(" ◆ {title} "),
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
                 ));
             let text_lines: Vec<Line> = lines_in
                 .iter()
@@ -431,7 +450,12 @@ impl StreamPrinter {
         let _ = out.flush();
     }
 
-    pub fn finish(&mut self, prompt_tokens: usize, output_tokens: usize, cached_tokens: usize) {
+    pub fn finish(
+        &mut self,
+        prompt_tokens: usize,
+        output_tokens: usize,
+        cache: Option<CacheUsage>,
+    ) {
         if self.in_thinking {
             self.finish_reasoning();
         }
@@ -454,11 +478,12 @@ impl StreamPrinter {
 
         let mut out = io::stdout();
         let _ = writeln!(out);
-        let cache_str = if cached_tokens > 0 {
-            format!(" · {cached_tokens} cached")
-        } else {
-            String::new()
-        };
+        let cache_str = format!(
+            " · {}",
+            cache
+                .map(CacheUsage::label)
+                .unwrap_or_else(|| "cache unreported".into()),
+        );
         let _ = writeln!(
             out,
             "{}⚡ {:.1} tok/s{} {}· TTFT {:.0}ms · {} out / {} in{} · {:.2}s{}",

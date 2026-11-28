@@ -74,13 +74,24 @@ repository root. Run provider commands from the repository root. Each entry is a
 symlink to an existing checkpoint directory containing its weights, tokenizer,
 and checkpoint metadata. Do not copy weights into the repository.
 
-For the current provider:
+Model entries link **directly to Hugging Face snapshot directories**. No extra
+shared model directory is needed; HF's cache already stores the shared weights.
+No checkpoint files are moved or copied.
+
+For a fresh checkout and the current provider:
 
 ```bash
+# Manual download only; prints the checkpoint directory and reuses cached files.
+checkpoint="$(hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --quiet)"
 mkdir -p models
-ln -s /home/user/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170 \
-  models/deepseek-4.1-flash-1017
+ln -s "$checkpoint" models/deepseek-4.1-flash-1017
 ```
+
+If `hf` is not installed, use `uvx hf download` instead
+([Hugging Face CLI docs](https://huggingface.co/docs/huggingface_hub/guides/cli)).
+For an already-downloaded checkpoint, set `checkpoint` to its existing directory
+instead. Preserve valid existing links; replace only missing/broken links deliberately.
+Missing or broken model entries print the manual `hf download` command, never run it.
 
 Providers must use their fixed `models/{name}` entry: **no model-path flags,
 configuration files, environment overrides, cache scanning, or automatic
@@ -93,8 +104,19 @@ including symlinks and checkpoint contents, is excluded from Git.
 
 ## Build and use
 
+Install the `ds` CLI into Cargo's bin directory (normally `~/.cargo/bin`):
+
 ```bash
-cargo build --release --workspace
+just install
+```
+
+This builds in release mode and replaces any existing `ds` installation. Keep
+running `ds` from the repository root so it can resolve `./models/`.
+
+To build the full workspace in release mode without installing:
+
+```bash
+just build
 
 # Protocol testing without loading the full model.
 # The current server still requires local tokenizer files.
@@ -112,6 +134,13 @@ For real inference, once the GB300 has enough free memory:
 ./target/release/ds chat
 ./target/release/ds pi -- -p "Review this repository"
 ```
+
+`ds chat` shows each turn's backend-reported cache hit/miss, cached input tokens,
+and token reuse percentage. `/cache` displays session hit-turn and token-weighted
+reuse totals (also printed on exit). `/clear` resets history, not backend caches or
+session counters. Missing/invalid cache usage is shown as **unreported**, not a miss.
+Local mock/probe counts are protocol-test data, not proof of real GPU reuse; the
+current local full-model engine reports zero until its prefix reuse is implemented.
 
 `query`, `chat`, and `pi` reuse a healthy server on localhost:8000 by default.
 If none is available, they load the model **in-process**; the default local engine
