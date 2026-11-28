@@ -50,11 +50,16 @@ const KIND_NOTICE: Partial<Record<ReceiptKind, string>> = {
   verification: 'Setup / path verification only — inference throughput was not measured.',
 }
 
+function noticeFor(r: ReceiptSummary): string | null {
+  if (r.label.startsWith('Mock cycle')) return 'Mock engine cycle — not real full-model inference.'
+  return KIND_NOTICE[r.kind] ?? null
+}
+
 export function ReceiptInspector(props: { file: string; receipt: ReceiptSummary | undefined }) {
   const detail = useAction(DetailAction, () => props.file)
   const rawOpen = useExtensionUiState('rawJsonOpen', false)
   const r = () => props.receipt
-  const notice = () => (r() ? KIND_NOTICE[r()!.kind] ?? null : null)
+  const notice = () => (r() ? noticeFor(r()!) : null)
 
   return (
     <section class="space-y-3 border-t border-border/70 pt-4">
@@ -146,7 +151,12 @@ export function ReceiptInspector(props: { file: string; receipt: ReceiptSummary 
               <For each={r()?.realModelSweep} keyed={(p) => p.concurrency}>
                 {(p) => (
                   <tr>
-                    <td class="px-2.5 py-1.5 text-foreground">C={p().concurrency}</td>
+                    <td class="px-2.5 py-1.5 text-foreground">
+                      C={p().concurrency}
+                      {p().requestsOk !== null && p().requestsOk! < p().concurrency
+                        ? ` (${p().requestsOk}/${p().concurrency} ok)`
+                        : ''}
+                    </td>
                     <td class="px-2.5 py-1.5 text-foreground">{fmtNum(p().aggregateE2eTps)}</td>
                     <td class="px-2.5 py-1.5">{fmtNum(p().perStreamE2eTps)}</td>
                     <td class="px-2.5 py-1.5">{fmtNum(p().meanDecodeTps)}</td>

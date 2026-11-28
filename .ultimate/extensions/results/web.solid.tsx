@@ -66,6 +66,9 @@ function SweepCell(props: { point: ConcurrencyPoint | undefined }) {
             <div class="text-[10px] text-muted-foreground">
               {fmtNum(pt().perStreamE2eTps)}/s
               {pt().meanTtftMs !== null ? ` · ${fmtNum(pt().meanTtftMs, 0)}ms` : ''}
+              {pt().requestsOk !== null && pt().requestsOk! < pt().concurrency
+                ? ` · ${pt().requestsOk}/${pt().concurrency} ok`
+                : ''}
             </div>
           </div>
         )}
@@ -96,13 +99,21 @@ function ResultsSurface() {
     const d = summary.data()
     if (!d) return [] as string[]
     const out: string[] = []
-    const push = (items: string[]) => {
-      for (const b of items) if (!out.includes(b)) out.push(b)
+    const push = (src: string, items: string[]) => {
+      for (const b of items) {
+        const entry = `${b} (${src})`
+        if (!out.includes(entry)) out.push(entry)
+      }
     }
-    if (d.latestRealModel) push(d.latestRealModel.blockers)
-    if (d.latestAgentEval) push(d.latestAgentEval.blockers)
-    for (const r of d.receipts)
-      if (r.kind === 'malformed' || r.kind === 'failed' || r.status === 'timeout') push(r.blockers)
+    if (d.latestRealModel) push(d.latestRealModel.file, d.latestRealModel.blockers)
+    if (d.latestAgentEval) push(d.latestAgentEval.file, d.latestAgentEval.blockers)
+    const newest = d.receipts[0]
+    if (newest && (newest.kind === 'failed' || newest.status === 'timeout')) {
+      push(newest.file, newest.blockers)
+    }
+    for (const r of d.receipts) {
+      if (r.kind === 'malformed') push(r.file, r.blockers)
+    }
     return out
   })
 
@@ -286,12 +297,21 @@ function ResultsSurface() {
                   </div>
                 </div>
                 <div class="rounded-md border border-border/70 bg-card px-3 py-2">
-                  <div class="text-[11px] text-muted-foreground">GB300 HBM</div>
+                  <div class="text-[11px] text-muted-foreground">GB300 HBM (last recorded)</div>
                   <div class="mt-0.5 font-mono text-[12px] text-foreground">
                     <Show when={latestHbm()} fallback="not recorded">
-                      {(h) =>
-                        `${h().gb300FreeGib!.toFixed(1)}${h().gb300TotalGib != null ? ` / ${h().gb300TotalGib!.toFixed(1)}` : ''} GiB free`
-                      }
+                      {(h) => (
+                        <>
+                          <div>
+                            {h().gb300FreeGib!.toFixed(1)}
+                            {h().gb300TotalGib != null ? ` / ${h().gb300TotalGib!.toFixed(1)}` : ''} GiB free
+                          </div>
+                          <div class="truncate text-[10px] text-muted-foreground">
+                            {h().file}
+                            {h().timestampMs ? ` · ${formatAgo(h().timestampMs!, undefined, { ago: true })}` : ''}
+                          </div>
+                        </>
+                      )}
                     </Show>
                   </div>
                 </div>

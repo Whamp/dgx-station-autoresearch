@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { lstat, readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
   BaselineEntry,
@@ -15,6 +15,7 @@ import type {
 
 const SAFE_JSON_FILE = /^[A-Za-z0-9._-]+\.json$/
 const MAX_DETAIL_BYTES = 256 * 1024
+const GB300_UUID = 'GPU-266a22fe-380a-3200-afa4-40faf996ff4a'
 const HISTORICAL_BASELINE_NOTE =
   'Historical reported baseline — not newly validated for correctness, quality, or full context.'
 
@@ -22,6 +23,19 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
 const rec = (v: unknown): Record<string, unknown> | null =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+
+function parseCompactLocal(compact: RegExpExecArray): { ms: number; text: string } | null {
+  const dt = new Date(
+    Number(compact[1]),
+    Number(compact[2]) - 1,
+    Number(compact[3]),
+    Number(compact[4]),
+    Number(compact[5]),
+    Number(compact[6]),
+  )
+  const ms = dt.getTime()
+  return Number.isNaN(ms) ? null : { ms, text: dt.toISOString() }
+}
 
 function parseTimestamp(d: Record<string, unknown>, file: string, mtimeMs: number): { ms: number | null; text: string | null } {
   const unix = num(d.timestamp_unix)
@@ -33,20 +47,39 @@ function parseTimestamp(d: Record<string, unknown>, file: string, mtimeMs: numbe
   if (ts) {
     const compact = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/.exec(ts)
     if (compact) {
-      const iso = `${compact[1]}-${compact[2]}-${compact[3]}T${compact[4]}:${compact[5]}:${compact[6]}Z`
-      const parsed = Date.parse(iso)
-      if (!Number.isNaN(parsed)) return { ms: parsed, text: iso }
+      const parsed = parseCompactLocal(compact)
+      if (parsed) return parsed
     }
     const parsed = Date.parse(ts)
     if (!Number.isNaN(parsed)) return { ms: parsed, text: ts }
   }
   const fromName = /cycle-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(file)
   if (fromName) {
-    const iso = `${fromName[1]}-${fromName[2]}-${fromName[3]}T${fromName[4]}:${fromName[5]}:${fromName[6]}Z`
-    const parsed = Date.parse(iso)
-    if (!Number.isNaN(parsed)) return { ms: parsed, text: iso }
+    const parsed = parseCompactLocal(fromName)
+    if (parsed) return parsed
   }
   return { ms: mtimeMs, text: new Date(mtimeMs).toISOString() }
+}
+
+function extractGb300Hbm(d: Record<string, unknown>): { freeGib: number | null; totalGib: number | null } {
+  const free = num(d.gb300_free_gib)
+  const total = num(d.gb300_total_gib)
+  if (free !== null || total !== null) return { freeGib: free, totalGib: total }
+  const gpuState = str(d.gpu_state)
+  if (gpuState) {
+    for (const line of gpuState.split('\n')) {
+      if (!line.includes(GB300_UUID)) continue
+      const m = /(\d+(?:\.\d+)?)\s*MiB,\s*(\d+(?:\.\d+)?)\s*MiB/.exec(line)
+      if (m) {
+        const freeMib = Number(m[1])
+        const usedMib = Number(m[2])
+        if (Number.isFinite(freeMib) && Number.isFinite(usedMib)) {
+          return { freeGib: freeMib / 1024, totalGib: (freeMib + usedMib) / 1024 }
+        }
+      }
+    }
+  }
+  return { freeGib: null, totalGib: null }
 }
 
 function extractSweep(rows: unknown): ConcurrencyPoint[] {
@@ -58,6 +91,7 @@ function extractSweep(rows: unknown): ConcurrencyPoint[] {
     if (!r || c === null) continue
     out.push({
       concurrency: c,
+      requestsOk: num(r.requests_ok),
       aggregateE2eTps: num(r.aggregate_e2e_tps) ?? num(r.aggregate_tps),
       perStreamE2eTps: num(r.per_stream_e2e_tps) ?? num(r.mean_per_stream_tps),
       meanDecodeTps: num(r.mean_decode_tps) ?? num(r.decode_tps),
@@ -102,7 +136,7 @@ function extractLayer0(rows: unknown): ProbeLayer0Point[] {
 
 function extractContextKv(d: Record<string, unknown>): string {
   const parts: string[] = []
-  for (const key of ['context_length', 'max_context', 'kv_capacity', 'kv_cache_gib', 'precision']) {
+  for (const key of ['context_length', 'max_context', 'kv_capacity', 'kv_cache_gib', 'kv_precision']) {
     if (d[key] !== undefined && d[key] !== null) parts.push(`${key}=${String(d[key])}`)
   }
   return parts.length ? parts.join(', ') : 'not recorded in receipt'
@@ -170,8 +204,7 @@ export function parseReceipt(
 
   const ts = parseTimestamp(d, file, mtimeMs)
   const elapsedSeconds = num(d.elapsed_seconds)
-  const gb300FreeGib = num(d.gb300_free_gib)
-  const gb300TotalGib = num(d.gb300_total_gib)
+  const { freeGib: gb300FreeGib, totalGib: gb300TotalGib } = extractGb300Hbm(d)
   const contextKvValidation = extractContextKv(d)
 
   // 1. Historical baseline sweep (`baseline-*.json`)
@@ -320,13 +353,13 @@ export function parseReceipt(
     }
   }
 
-  // 5. `ds-bench` cycle (`Probe` / `Gb300` / `Full` / `Mock`) or real-model `sweep` cycle
+  // 5. `ds-bench` cycle (`Probe` / `Gb300` / `Full` / `Mock`)
   const mode = str(d.mode)
   const modeLower = mode?.toLowerCase() ?? ''
-  if (mode || Array.isArray(d.sweep)) {
-    const isFullModel =
-      modeLower === 'gb300' || modeLower === 'full' || (Array.isArray(d.sweep) && modeLower !== 'probe' && modeLower !== 'mock')
-    const kind: ReceiptKind = isFullModel ? 'full_model' : modeLower === 'mock' ? 'verification' : 'probe'
+  if (modeLower === 'gb300' || modeLower === 'full' || modeLower === 'probe' || modeLower === 'mock') {
+    const isFullModel = modeLower === 'gb300' || modeLower === 'full'
+    const isMock = modeLower === 'mock'
+    const kind: ReceiptKind = isFullModel ? 'full_model' : isMock ? 'verification' : 'probe'
     const coh = rec(d.coherence)
     const coherence: 'passed' | 'failed' | 'not_run' = coh
       ? coh.passed === true
@@ -337,15 +370,25 @@ export function parseReceipt(
     const probeLayer0 = isFullModel ? [] : extractLayer0(d.layer0_probe)
     const realModelSweep = isFullModel ? extractSweep(d.sweep ?? d.responses_api) : []
     const hasProbeApi = !isFullModel && Array.isArray(d.responses_api) && d.responses_api.length > 0
+    const incompleteRows = realModelSweep.filter((p) => p.requestsOk !== null && p.requestsOk < p.concurrency)
     const blockers: string[] = []
     if (d.timed_out === true) blockers.push('Hit 5-minute cycle cap (timed_out=true)')
     if (coherence === 'failed') blockers.push(`Coherence failed: ${str(coh?.error) ?? 'see detail'}`)
+    for (const p of incompleteRows) {
+      blockers.push(`Partial sweep at C=${p.concurrency}: ${p.requestsOk}/${p.concurrency} requests ok`)
+    }
     const verification = rec(d.verification)
     const vNote = verification ? str(verification.note) : null
     if (vNote) blockers.push(vNote)
 
     const status: ReceiptStatus =
-      d.timed_out === true ? 'timeout' : coherence === 'failed' ? 'fail' : 'pass'
+      d.timed_out === true
+        ? 'timeout'
+        : coherence === 'failed'
+          ? 'fail'
+          : incompleteRows.length > 0
+            ? 'partial'
+            : 'pass'
     const qualitySummary =
       coherence === 'passed'
         ? 'Python coherence passed (ast + exec)'
@@ -353,7 +396,9 @@ export function parseReceipt(
           ? 'Python coherence failed'
           : isFullModel
             ? 'Coherence not recorded'
-            : 'Probe only (coherence not run)'
+            : isMock
+              ? 'Mock engine only (not real-model inference)'
+              : 'Probe only (coherence not run)'
 
     return {
       receipt: {
@@ -361,8 +406,8 @@ export function parseReceipt(
         kind,
         status,
         label: isFullModel
-          ? `Full-model ${mode ?? 'sweep'}`
-          : modeLower === 'mock'
+          ? `Full-model ${mode}`
+          : isMock
             ? 'Mock cycle (not real-model)'
             : `SM103 Probe${hasProbeApi ? ' + mock API' : ''}`,
         timestampMs: ts.ms,
@@ -421,10 +466,16 @@ function classifyLatestMd(text: string, mtimeMs: number): LatestMd {
   if (lower.includes('model path')) {
     return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Model-path check (cpu/mock)' }
   }
-  if (lower.includes('probe') || lower.includes('not measured')) {
+  if (/\bmode:\s*mock\b/.test(lower) || lower.includes('mock engine')) {
+    return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Mock mode (not real-model)' }
+  }
+  if (/\bmode:\s*probe\b/.test(lower) || lower.includes('probe') || lower.includes('not measured')) {
     return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Non-full-model / partial receipt' }
   }
-  return { text, mtimeMs, firstHeading, isRealModelResult: true, kindHint: 'Latest cycle summary' }
+  if (/\bmode:\s*(gb300|full)\b/.test(lower)) {
+    return { text, mtimeMs, firstHeading, isRealModelResult: true, kindHint: 'Full-model cycle summary' }
+  }
+  return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Unclassified latest.md note' }
 }
 
 export async function readResultsSummary(projectRoot: string): Promise<ResultsSummary> {
@@ -465,7 +516,9 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
     jsonFiles.map(async (file) => {
       const fullPath = join(resultsDir, file)
       try {
-        const [raw, st] = await Promise.all([readFile(fullPath, 'utf8'), stat(fullPath)])
+        const st = await lstat(fullPath)
+        if (!st.isFile() || st.isSymbolicLink()) return
+        const raw = await readFile(fullPath, 'utf8')
         const { receipt, baseline } = parseReceipt(file, raw, st.mtimeMs)
         receipts.push(receipt)
         if (baseline) baselines.push(baseline)
@@ -503,8 +556,11 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
   if (entries.includes('latest.md')) {
     try {
       const mdPath = join(resultsDir, 'latest.md')
-      const [text, st] = await Promise.all([readFile(mdPath, 'utf8'), stat(mdPath)])
-      latestMd = classifyLatestMd(text, st.mtimeMs)
+      const st = await lstat(mdPath)
+      if (st.isFile() && !st.isSymbolicLink()) {
+        const text = await readFile(mdPath, 'utf8')
+        latestMd = classifyLatestMd(text, st.mtimeMs)
+      }
     } catch {
       latestMd = null
     }
@@ -528,6 +584,10 @@ export async function readReceiptDetail(projectRoot: string, file: unknown): Pro
     throw new Error('Expected a safe JSON filename in results/')
   }
   const fullPath = join(projectRoot, 'results', file)
+  const st = await lstat(fullPath)
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error('Refusing to read non-regular file or symlink in results/')
+  }
   const buf = await readFile(fullPath)
   const truncated = buf.byteLength > MAX_DETAIL_BYTES
   const text = buf.subarray(0, MAX_DETAIL_BYTES).toString('utf8')

@@ -12,6 +12,7 @@ export type ReceiptStatus = 'pass' | 'fail' | 'timeout' | 'partial' | 'error'
 
 export type ConcurrencyPoint = {
   concurrency: number
+  requestsOk: number | null
   aggregateE2eTps: number | null
   perStreamE2eTps: number | null
   meanDecodeTps: number | null

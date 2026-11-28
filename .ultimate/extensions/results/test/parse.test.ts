@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -135,7 +135,52 @@ test('handles empty/missing results dir, latest.md classification, and detail pa
     await assert.rejects(() => readReceiptDetail(dir, '../AGENTS.md'), /safe JSON filename/)
     await assert.rejects(() => readReceiptDetail(dir, 'sub/cycle.json'), /safe JSON filename/)
     await assert.rejects(() => readReceiptDetail(dir, 'latest.md'), /safe JSON filename/)
+
+    // Symlink confinement: symlinks inside results/ must be ignored by summary and rejected by detail.
+    await writeFile(join(dir, 'secret.txt'), 'not-a-receipt')
+    await symlink(join(dir, 'secret.txt'), join(dir, 'results', 'cycle-link.json'))
+    const withLink = await readResultsSummary(dir)
+    assert.equal(withLink.receipts.some((r) => r.file === 'cycle-link.json'), false)
+    await assert.rejects(() => readReceiptDetail(dir, 'cycle-link.json'), /symlink/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('rejects modeless sweeps as full_model, parses fixed-UUID gpu_state, and flags partial sweeps', () => {
+  const modeless = parseReceipt(
+    'cycle-mystery.json',
+    JSON.stringify({ sweep: [{ concurrency: 1, aggregate_tps: 500 }], precision: 'MXFP4' }),
+    8000,
+  ).receipt
+  assert.equal(modeless.kind, 'unknown')
+  assert.equal(modeless.realModelSweep.length, 0)
+  assert.equal(modeless.contextKvValidation, 'not recorded in receipt')
+
+  const modelPath = parseReceipt(
+    'cycle-20261128-065438.json',
+    JSON.stringify({
+      timestamp: '20261128-065438',
+      scope: 'fixed-model-path',
+      mode: 'cpu/mock',
+      exit_code: 0,
+      gpu_state: 'GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00, 15811 MiB, 18 MiB\nGPU-266a22fe-380a-3200-afa4-40faf996ff4a, 2597 MiB, 252892 MiB',
+    }),
+    9000,
+  ).receipt
+  assert.ok(modelPath.gb300FreeGib !== null && Math.abs(modelPath.gb300FreeGib - 2597 / 1024) < 0.01)
+
+  const partial = parseReceipt(
+    'cycle-partial.json',
+    JSON.stringify({
+      mode: 'Gb300',
+      timed_out: false,
+      responses_api: [{ concurrency: 8, requests_ok: 2, aggregate_tps: 100, mean_per_stream_tps: 50, mean_ttft_ms: 90 }],
+    }),
+    10000,
+  ).receipt
+  assert.equal(partial.kind, 'full_model')
+  assert.equal(partial.status, 'partial')
+  assert.equal(partial.realModelSweep[0].requestsOk, 2)
+  assert.ok(partial.blockers.some((b) => b.includes('2/8 requests ok')))
 })
