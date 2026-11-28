@@ -120,11 +120,12 @@ function ResultsSurface() {
   return (
     <>
       <Header />
-      <div class="flex min-h-0 flex-1 flex-col md:flex-row">
-        <nav
-          aria-label="Receipt history"
-          class="flex max-h-56 w-full shrink-0 flex-col border-b border-border/70 bg-sidebar md:max-h-none md:w-72 md:border-r md:border-b-0"
-        >
+      <div class="flex min-h-0 flex-1">
+        <div class="flex min-h-0 flex-1 flex-col md:flex-row">
+          <nav
+            aria-label="Receipt history"
+            class="flex max-h-56 w-full shrink-0 flex-col border-b border-border/70 bg-sidebar md:max-h-none md:w-72 md:border-r md:border-b-0"
+          >
           <div class="flex items-center justify-between gap-2 border-b border-border/70 px-3 py-2">
             <div class="min-w-0">
               <div class="text-[12px] font-medium text-foreground">Receipts</div>
@@ -373,10 +374,13 @@ function ResultsSurface() {
             </Show>
           </div>
         </main>
+        </div>
 
-        <Dock>
-          <Conversation variant="dock" />
-        </Dock>
+        <div class="hidden lg:flex">
+          <Dock>
+            <Conversation variant="dock" />
+          </Dock>
+        </div>
       </div>
       <StatusLine />
     </>
