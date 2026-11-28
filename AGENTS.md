@@ -34,6 +34,39 @@ calls, and mixed prefill/decode traffic. Aggregate TPS alone is insufficient:
 report per-stream TPS and latency too. Never buy a microbenchmark gain by removing
 serving functionality, weakening correctness checks, or degrading model quality.
 
+## Non-negotiable quality, context, and KV capacity
+
+**Never compromise output quality to improve speed or make a model fit.** These
+are hard constraints on every autoresearch experiment, including megakernel work:
+
+- **No additional quantization.** Preserve the checkpoint's native weight formats
+  and the reference model's activation, accumulation, and KV-cache precision.
+  Native checkpoint MXFP4/FP8 is allowed; requantizing weights, lowering KV or
+  activation precision, or using lossy cache compression as an optimization is
+  not. Prefer Blackwell instructions only when they preserve this contract.
+- **Full native context window.** Support the model's complete advertised context
+  with its intended positional encoding, attention rules, and native cache
+  structure. Do not lower the context limit, silently truncate prompts/history,
+  discard required KV state, or introduce approximate attention to claim a
+  performance or memory win. Model-native sliding windows and compressed MLA
+  are part of the architecture, not permission to shorten its effective context.
+- **Useful KV capacity is part of fitting the model.** Reserve an explicit memory
+  budget for KV, prefix reuse, activations, scratch, runtime overhead, and safety
+  headroom before deciding how many weights or experts to pin in HBM. Loading
+  weights while leaving only a token demonstration's worth of KV space is not
+  success. Budget for at least one full-context request, including its generation
+  allowance, and meaningful concurrent coding-agent/prefix-cache use; report
+  the actual supported concurrency and token capacity instead of assuming them.
+- Use coherent Grace memory and better weight residency/layout/scheduling to
+  recover capacity rather than quantizing or shrinking context. If full-context
+  inference and a useful KV budget cannot fit, report the memory blocker; do not
+  silently weaken these requirements or claim production readiness.
+- Gate changes on reference-model numerical checks and representative output
+  quality, including long-context retrieval/reasoning and multi-turn tool use.
+  Speculation must preserve the target distribution. Faster plausible-looking
+  output, a short-prompt smoke test, or a kernel tolerance check alone is not
+  evidence that model quality is preserved.
+
 ## Hardware contract and operational safety
 
 **This exact DGX Station GB300 + RTX PRO 2000 Blackwell machine only. No
@@ -144,8 +177,9 @@ Select kernels and memory policies in code using measured results on this box.
 - Keep model-specific tokenization, prompt formatting, cache semantics, and output
   parsing explicit. For DeepSeek, write the native prompt tokens directly rather
   than adding a Jinja interpreter. Share infrastructure only where it is useful.
-- Preserve checkpoint-native precision. Do not quantize weights below the
-  checkpoint's precision to claim a speed or memory win.
+- Preserve native precision and full-context behavior under the quality contract
+  above. No additional weight, activation, or KV quantization; no quality-reducing
+  approximations, pruning, or skipped model computation for benchmark wins.
 - Validate unsafe Rust, pointer lifetimes, alignment, CUDA synchronization, and
   Grace/UVA access. Correctness and memory safety are gates, not secondary metrics.
 - Keep changes focused. Preserve unrelated work and experiment receipts. Do not
@@ -161,7 +195,10 @@ For each experiment:
    model snapshot, workload, generation settings, concurrency, cache state,
    engine mode, and relevant hardware/service state.
 3. **Correctness gate:** run relevant unit, kernel/reference, tokenizer, and API
-   checks. Include real-weight/output validation for changes to model execution.
+   checks. Include real-weight/output validation for changes to model execution,
+   and long-context/quality checks for changes affecting precision, attention,
+   KV storage, or scheduling. Unmeasured quality or full-context behavior remains
+   unvalidated; do not treat missing evidence as a pass.
 4. **Bounded measurement:** use the capped cycle below. Compare like-for-like
    workloads; distinguish warm/cold cache, prefill/decode, and draft/verified tokens.
 5. **Decision:** retain supported improvements, revert regressions, and document
@@ -195,6 +232,10 @@ Record:
   registers, spill/local-memory traffic, on-chip memory budgets, and dominant
   measured stall reasons. Explicitly mark unavailable profiling counters.
 - Free HBM and live GPU/service state.
+- Native/supported context length, precision, and quality-validation status;
+  reserved KV bytes, usable KV token capacity at the model's native cache layout,
+  tested request concurrency/context lengths, prefix-cache allowance, and runtime
+  safety headroom. Distinguish a budget estimate from validated full-context use.
 - Correctness outcomes, mode, workload/configuration, elapsed time, and any
   timeout, skipped stage, or missing measurement.
 
