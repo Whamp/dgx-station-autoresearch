@@ -1248,45 +1248,109 @@ __global__ void indexer_score_topk_bf16_kernel(
     }
     __syncthreads();
 
-    // 14-step parallel binary search for exact top-K score threshold
+    // 24-step parallel binary search for exact top-K score threshold (FP32 precision, zero atomics)
+    __shared__ int s_warp_a[8];
+    __shared__ int s_warp_b[8];
+    __shared__ int s_warp_c[8];
     float lo = s_lo[0], hi = s_hi[0];
-    for (int iter = 0; iter < 14; ++iter) {
+    for (int iter = 0; iter < 24; ++iter) {
         float mid = 0.5f * (lo + hi);
-        if (tid == 0) s_cnt_gt = 0;
-        __syncthreads();
         int c = 0;
         for (int t = tid; t < compress_len; t += blockDim.x) {
             if (scores[t] > mid) ++c;
         }
         c = static_cast<int>(warp_reduce_sum(static_cast<float>(c)));
-        if (lane == 0 && c > 0) atomicAdd(&s_cnt_gt, c);
+        if (lane == 0) s_warp_a[warp] = c;
+        __syncthreads();
+        if (tid == 0) {
+            int tot = 0;
+            for (int w = 0; w < n_warps; ++w) tot += s_warp_a[w];
+            s_cnt_gt = tot;
+        }
         __syncthreads();
         if (s_cnt_gt >= index_topk) lo = mid; else hi = mid;
     }
     if (tid == 0) {
         s_thresh = 0.5f * (lo + hi);
-        s_out_pos = 0;
     }
     __syncthreads();
 
     float thr = s_thresh;
-    // Compact strictly greater first, then ties up to index_topk
+    // Count strictly-greater elements so ties only fill remaining slots up to index_topk.
+    int gt_local = 0;
     for (int t = tid; t < compress_len; t += blockDim.x) {
-        if (scores[t] > thr) {
-            int p = atomicAdd(&s_out_pos, 1);
-            if (p < index_topk) out_row[window_size + p] = window_size + t;
-        }
+        if (scores[t] > thr) ++gt_local;
+    }
+    gt_local = static_cast<int>(warp_reduce_sum(static_cast<float>(gt_local)));
+    if (lane == 0) s_warp_a[warp] = gt_local;
+    __syncthreads();
+    if (tid == 0) {
+        int tot = 0;
+        for (int w = 0; w < n_warps; ++w) tot += s_warp_a[w];
+        s_cnt_gt = tot;
+        s_out_pos = 0;
     }
     __syncthreads();
-    for (int t = tid; t < compress_len; t += blockDim.x) {
-        if (scores[t] <= thr && scores[t] >= lo) {
-            int p = atomicAdd(&s_out_pos, 1);
+
+    int ties_allowed = max(0, index_topk - s_cnt_gt);
+    int gt_written = 0;
+    int eq_written = 0;
+    int out_written = 0;
+    unsigned lane_lt_mask = (1u << lane) - 1u;
+
+    // Single deterministic pass in strictly ascending position order (matches model.py .sort()).
+    for (int base = 0; base < compress_len && out_written < index_topk; base += blockDim.x) {
+        int t = base + tid;
+        int is_gt = (t < compress_len && scores[t] > thr) ? 1 : 0;
+        int is_eq = (t < compress_len && !is_gt && scores[t] >= lo) ? 1 : 0;
+
+        unsigned gt_ballot = __ballot_sync(0xFFFFFFFFu, is_gt);
+        unsigned eq_ballot = __ballot_sync(0xFFFFFFFFu, is_eq);
+        int gt_w_pre = __popc(gt_ballot & lane_lt_mask);
+        int eq_w_pre = __popc(eq_ballot & lane_lt_mask);
+        if (lane == 0) {
+            s_warp_a[warp] = __popc(gt_ballot);
+            s_warp_b[warp] = __popc(eq_ballot);
+        }
+        __syncthreads();
+
+        int gt_b_pre = gt_w_pre;
+        int eq_b_pre = eq_w_pre;
+        int gt_chunk = 0;
+        int eq_chunk = 0;
+        for (int w = 0; w < n_warps; ++w) {
+            if (w < warp) {
+                gt_b_pre += s_warp_a[w];
+                eq_b_pre += s_warp_b[w];
+            }
+            gt_chunk += s_warp_a[w];
+            eq_chunk += s_warp_b[w];
+        }
+
+        int sel = ((is_gt && (gt_written + gt_b_pre) < index_topk) ||
+                   (is_eq && (eq_written + eq_b_pre) < ties_allowed)) ? 1 : 0;
+        unsigned sel_ballot = __ballot_sync(0xFFFFFFFFu, sel);
+        int sel_w_pre = __popc(sel_ballot & lane_lt_mask);
+        if (lane == 0) s_warp_c[warp] = __popc(sel_ballot);
+        __syncthreads();
+
+        int sel_b_pre = sel_w_pre;
+        int sel_chunk = 0;
+        for (int w = 0; w < n_warps; ++w) {
+            if (w < warp) sel_b_pre += s_warp_c[w];
+            sel_chunk += s_warp_c[w];
+        }
+
+        if (sel) {
+            int p = out_written + sel_b_pre;
             if (p < index_topk) out_row[window_size + p] = window_size + t;
         }
+        gt_written += gt_chunk;
+        eq_written += eq_chunk;
+        out_written += sel_chunk;
+        __syncthreads();
     }
-    __syncthreads();
-    int filled = s_out_pos;
-    for (int t = filled + tid; t < index_topk; t += blockDim.x) {
+    for (int t = out_written + tid; t < index_topk; t += blockDim.x) {
         out_row[window_size + t] = -1;
     }
 }

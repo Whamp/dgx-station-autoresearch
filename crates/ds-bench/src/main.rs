@@ -1591,7 +1591,7 @@ async fn main() -> Result<()> {
         } else {
             requested_concurrencies.iter().copied().max().unwrap_or(8).max(8)
         };
-        let (url, _server_handle) = if let Some(ext) = args.url.clone() {
+        let (url, server_shutdown) = if let Some(ext) = args.url.clone() {
             (ext, None)
         } else {
             let model_dir = ds_config::require_model_dir()?;
@@ -1613,12 +1613,17 @@ async fn main() -> Result<()> {
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
             let handle = tokio::spawn(async move {
-                let _ = axum::serve(listener, build_router(state)).await;
+                let _ = axum::serve(listener, build_router(state))
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
             });
             let local_url = format!("http://{addr}/v1/responses");
             target_url = Some(sanitize_url_for_receipt(&local_url));
-            (local_url, Some(handle))
+            (local_url, Some((shutdown_tx, handle)))
         };
 
         let client = reqwest::Client::new();
@@ -1693,6 +1698,11 @@ async fn main() -> Result<()> {
                     row_failures.join("; ")
                 ));
             }
+        }
+        drop(client);
+        if let Some((shutdown_tx, handle)) = server_shutdown {
+            let _ = shutdown_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
         }
     }
 

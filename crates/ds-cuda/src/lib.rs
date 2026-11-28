@@ -1564,4 +1564,211 @@ mod tests {
             assert!((ref_sum - got).abs() < 0.35, "cublaslt nvfp4 M=8 mismatch at m={mi}: ref={ref_sum} got={got}");
         }
     }
+
+    #[test]
+    fn gb300_deterministic_moe_m1_and_indexer_topk_above_512() {
+        let _dev = Gb300Device::init().expect("GB300 SM103 ATS init");
+        let stream = CudaStream::new().unwrap();
+
+        // 1. M=1 routed MoE W2 deterministic accumulation (6 experts, zero atomicAdd variance).
+        let hidden = 5120usize;
+        let inter = 2304usize;
+        let topk = 6usize;
+        let a_host: Vec<u16> = (0..hidden)
+            .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.05).to_bits())
+            .collect();
+        let a_dev = DeviceBuf::from_slice(&a_host, &stream).unwrap();
+
+        let mut w1_bufs = Vec::with_capacity(topk);
+        let mut w1s_bufs = Vec::with_capacity(topk);
+        let mut w2_bufs = Vec::with_capacity(topk);
+        let mut w2s_bufs = Vec::with_capacity(topk);
+        let mut w3_bufs = Vec::with_capacity(topk);
+        let mut w3s_bufs = Vec::with_capacity(topk);
+        let mut ptrs_host = Vec::with_capacity(topk);
+        for e in 0..topk {
+            // Distinct non-zero MXFP4 nibbles per expert so sum order would affect FP32 rounding under atomicAdd.
+            let nibble = ((e % 6) + 1) as u8;
+            let byte = nibble | (nibble << 4);
+            let w1 = DeviceBuf::from_slice(&vec![byte; inter * (hidden / 2)], &stream).unwrap();
+            let w1s = DeviceBuf::from_slice(&vec![125u8; inter * (hidden / 32)], &stream).unwrap();
+            let w2 = DeviceBuf::from_slice(&vec![byte; hidden * (inter / 2)], &stream).unwrap();
+            let w2s = DeviceBuf::from_slice(&vec![125u8; hidden * (inter / 32)], &stream).unwrap();
+            let w3 = DeviceBuf::from_slice(&vec![byte; inter * (hidden / 2)], &stream).unwrap();
+            let w3s = DeviceBuf::from_slice(&vec![125u8; inter * (hidden / 32)], &stream).unwrap();
+            ptrs_host.push(ffi::DsMxfp4ExpertPtrs {
+                w1: w1.as_ptr(),
+                w1_scale: w1s.as_ptr(),
+                w2: w2.as_ptr(),
+                w2_scale: w2s.as_ptr(),
+                w3: w3.as_ptr(),
+                w3_scale: w3s.as_ptr(),
+                is_hbm: 1,
+            });
+            w1_bufs.push(w1);
+            w1s_bufs.push(w1s);
+            w2_bufs.push(w2);
+            w2s_bufs.push(w2s);
+            w3_bufs.push(w3);
+            w3s_bufs.push(w3s);
+        }
+        let ptrs_dev = DeviceBuf::from_slice(&ptrs_host, &stream).unwrap();
+        let idx_dev = DeviceBuf::from_slice(&[0i32, 1, 2, 3, 4, 5], &stream).unwrap();
+        let wts_dev =
+            DeviceBuf::from_slice(&[0.31f32, 0.27, 0.23, 0.19, 0.17, 0.13], &stream).unwrap();
+        let mut act_dev = DeviceBuf::<u16>::alloc(topk * inter).unwrap();
+        let mut out_f32_dev = DeviceBuf::<f32>::alloc(hidden).unwrap();
+        let mut ws_dev = DeviceBuf::<i32>::alloc(4096).unwrap();
+
+        let mut first_out = vec![0.0f32; hidden];
+        let mut cur_out = vec![0.0f32; hidden];
+        for rep in 0..8 {
+            check_cuda(
+                unsafe {
+                    ffi::ds_moe_grouped_mxfp4_forward(
+                        a_dev.as_ptr(),
+                        ptrs_dev.as_ptr(),
+                        idx_dev.as_ptr(),
+                        wts_dev.as_ptr(),
+                        act_dev.as_mut_ptr(),
+                        out_f32_dev.as_mut_ptr(),
+                        ws_dev.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        1,
+                        topk as i32,
+                        topk as i32,
+                        hidden as i32,
+                        inter as i32,
+                        10.0,
+                        stream.raw(),
+                    )
+                },
+                "moe_m1_det",
+            )
+            .unwrap();
+            out_f32_dev.copy_to_host(&mut cur_out, &stream).unwrap();
+            stream.sync().unwrap();
+            if rep == 0 {
+                first_out.copy_from_slice(&cur_out);
+                assert!(first_out.iter().all(|v| v.is_finite()));
+            } else {
+                for i in 0..hidden {
+                    assert_eq!(
+                        first_out[i].to_bits(),
+                        cur_out[i].to_bits(),
+                        "M=1 MoE W2 non-deterministic at rep={rep} row={i}"
+                    );
+                }
+            }
+        }
+
+        // 2. Indexer score+topk at compress_len = 511, 512, 513, 600 (deterministic, sorted ascending, exact).
+        let win = 128usize;
+        let index_topk = 512usize;
+        let max_comp = 640usize;
+        let n_heads = 32usize;
+        let head_dim = 128usize;
+        let q_host = vec![bf16::from_f32(1.0).to_bits(); n_heads * head_dim];
+        let w_host = vec![1.0f32; n_heads];
+        // Make each compressed key t have distinct positive score proportional to a non-monotonic hash of t,
+        // plus explicit ties in the last 32 slots to test deterministic tie-breaking.
+        let mut k_host = vec![0u16; max_comp * head_dim];
+        let mut expected_scores = vec![0.0f32; max_comp];
+        for t in 0..max_comp {
+            let val = if t >= 568 {
+                0.5f32 // explicit tie region
+            } else {
+                0.1 + (((t * 73 + 19) % 568) as f32) * 0.002
+            };
+            let b = bf16::from_f32(val);
+            let bv = b.to_f32();
+            for j in 0..head_dim {
+                k_host[t * head_dim + j] = b.to_bits();
+            }
+            // dot = head_dim * bv * 1.0, sum over 32 heads * (1/sqrt(32*128))
+            expected_scores[t] = (head_dim as f32) * bv * (n_heads as f32) / ((n_heads * head_dim) as f32).sqrt();
+        }
+        let q_dev = DeviceBuf::from_slice(&q_host, &stream).unwrap();
+        let w_dev = DeviceBuf::from_slice(&w_host, &stream).unwrap();
+        let k_dev = DeviceBuf::from_slice(&k_host, &stream).unwrap();
+        let slots_dev = DeviceBuf::from_slice(&[0i32], &stream).unwrap();
+        let mut score_dev = DeviceBuf::<f32>::alloc(max_comp).unwrap();
+        let mut topk_dev = DeviceBuf::<i32>::alloc(win + index_topk).unwrap();
+
+        for &pos in &[510i32, 511, 512, 599] {
+            let comp_len = (pos + 1) as usize;
+            let pos_dev = DeviceBuf::from_slice(&[pos], &stream).unwrap();
+            let mut first_idxs = vec![0i32; win + index_topk];
+            let mut cur_idxs = vec![0i32; win + index_topk];
+            for rep in 0..6 {
+                check_cuda(
+                    unsafe {
+                        ffi::ds_indexer_score_topk_bf16(
+                            q_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            k_dev.as_ptr(),
+                            pos_dev.as_ptr(),
+                            slots_dev.as_ptr(),
+                            score_dev.as_mut_ptr(),
+                            topk_dev.as_mut_ptr(),
+                            1,
+                            win as i32,
+                            index_topk as i32,
+                            1,
+                            max_comp as i32,
+                            n_heads as i32,
+                            head_dim as i32,
+                            stream.raw(),
+                        )
+                    },
+                    "indexer_topk_det",
+                )
+                .unwrap();
+                topk_dev.copy_to_host(&mut cur_idxs, &stream).unwrap();
+                stream.sync().unwrap();
+                if rep == 0 {
+                    first_idxs.copy_from_slice(&cur_idxs);
+                } else {
+                    assert_eq!(
+                        first_idxs, cur_idxs,
+                        "indexer topk non-deterministic at pos={pos} rep={rep}"
+                    );
+                }
+            }
+            let comp_slice = &first_idxs[win..win + index_topk];
+            let expected_valid = comp_len.min(index_topk);
+            for i in 0..expected_valid {
+                assert!(
+                    comp_slice[i] >= win as i32 && comp_slice[i] < (win + comp_len) as i32,
+                    "invalid idx {} at pos={pos} i={i}",
+                    comp_slice[i]
+                );
+                if i > 0 {
+                    assert!(
+                        comp_slice[i] > comp_slice[i - 1],
+                        "indexer output not strictly ascending at pos={pos} i={i}: {} <= {}",
+                        comp_slice[i],
+                        comp_slice[i - 1]
+                    );
+                }
+            }
+            for i in expected_valid..index_topk {
+                assert_eq!(comp_slice[i], -1, "expected -1 padding at pos={pos} i={i}");
+            }
+            // Verify CPU reference top-K score threshold matches selected set
+            if comp_len > index_topk {
+                let mut sorted_sc: Vec<f32> = expected_scores[..comp_len].to_vec();
+                sorted_sc.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                let kth_score = sorted_sc[index_topk - 1];
+                for &idx in &comp_slice[..index_topk] {
+                    let t = (idx as usize) - win;
+                    assert!(
+                        expected_scores[t] + 1e-4 >= kth_score,
+                        "selected t={t} score={} below kth={kth_score} at pos={pos}",
+                        expected_scores[t]
+                    );
+                }
+            }
+        }
+    }
 }
