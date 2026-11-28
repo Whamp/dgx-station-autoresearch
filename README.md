@@ -1,46 +1,176 @@
-# deepseek-scratch
+# dgx-station-autoresearch
 
-From-scratch Rust 1.100.0 + SM103 CUDA inference engine for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`**, built exclusively for this **NVIDIA DGX Station GB300** (Blackwell Ultra SM 10.3 + Grace 72-core Neoverse-V2 + 256.7 GiB HBM3e + 488 GiB coherent NVLink-C2C LPDDR5x).
+Autoresearched Rust LLM inference providers for worthwhile models, built for a
+single, fixed NVIDIA DGX Station GB300 + RTX PRO 2000 Blackwell machine.
+**No hardware configuration, no portability layer, no alternate-machine support.**
 
-See [`AGENTS.md`](AGENTS.md) for the full optimization targets, hardware contract, and 5-minute test-cycle policy.
+The goal is useful local inference, not a model zoo: pick models worth running,
+implement hardware-specialized providers, and improve them through repeatable
+experiments. Optimize both **single-stream latency** for interactive work and
+**concurrent throughput** for coding agents—without sacrificing correctness,
+model quality, or serving functionality.
 
-## CLI: automatic remote reuse or in-process inference
+## Scope
 
-`query`, `chat`, and `pi` reuse a healthy server on **localhost:8000** by default.
-If none is available, they load their own model **in-process**. Pass `--local` to
-skip server discovery and always load in-process, even when port 8000 is occupied.
-Startup explicitly reports **remote inference** (with endpoint) or **in-process
-inference**. Only a successful `/health` response counts as an available server.
+- **Rust + native CUDA**, specialized for Grace Neoverse-V2 and Blackwell Ultra
+  SM 10.3 (`sm_103a`). Portability is not a goal.
+- **HBM + coherent Grace memory**: use NVLink-C2C to fit worthwhile models beyond
+  GPU memory, and measure the latency/bandwidth trade-offs.
+- **Real agent workloads**: long shared prefixes, multi-turn reasoning, tool
+  calls, streaming, and concurrent requests.
+- **Evidence-driven optimization**: bounded experiments, correctness checks,
+  reproducible benchmarks, and retained results—not unsupported TPS claims.
+
+A worthwhile model offers a meaningful capability, quality, latency, or throughput
+advantage on this machine. Adding a provider should have a concrete use case and
+a measurable baseline, not just another supported model name.
+
+## Current provider
+
+The existing workspace targets **`deepseek-ai/DeepSeek-V4.1-Flash-1017`**.
+Its crates and binaries retain the `ds-*` / `ds` names; the repository rename
+does not imply other model providers have been implemented.
+
+The workspace includes checkpoint loading, CPU Engram lookup, SM103 kernels,
+an inference engine, a CLI, and an OpenAI Responses API server. Production serving
+and performance targets are documented in [AGENTS.md](AGENTS.md); targets are not
+a claim that every path has been validated. See [results/](results/) for recorded
+experiments, including their mode and limitations.
+
+## Hardware and prerequisites
+
+This repository targets **only this exact machine**:
+
+| Component | Fixed hardware |
+| --- | --- |
+| Inference GPU | NVIDIA GB300, Blackwell Ultra SM 10.3 / `sm_103a`, 256,703 MiB HBM3e (~250.7 GiB) |
+| Inference GPU UUID | `GPU-266a22fe-380a-3200-afa4-40faf996ff4a` |
+| Display GPU | NVIDIA RTX PRO 2000 Blackwell, 16 GiB; never used for inference |
+| Display GPU UUID | `GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00` |
+| CPU | ARM Grace Neoverse-V2, 72 cores, 114 MiB L3, SVE2/BF16/I8MM |
+| System memory | 744 GiB total; roughly 488 GiB for the coherent Grace tier |
+| CPU–GPU link | ATS-coherent NVLink-C2C, Grace memory accessible through UVA |
+
+Hardware selection and tuning belong in provider code, not user configuration.
+Do not introduce GPU selectors, hardware profiles, architecture fallbacks, or
+runtime tuning files.
+
+- Rust **1.100.0**, pinned in `rust-toolchain.toml`; edition 2024.
+- CUDA **13.2** at `/usr/local/cuda`, targeting `sm_103a`.
+- Local model weights and tokenizer files, linked as described below.
+
+Providers and launchers must enforce the fixed GB300 UUID and ATS modality
+internally, before CUDA initialization. Users should not need to configure GPU
+environment variables. Never mix ATS and non-ATS devices in one CUDA process.
+
+**Do not stop `vllm-current.service` or other live inference services without
+explicit operator approval.** Full-model loading requires sufficient free HBM;
+check the live GPU state first.
+
+## Models: symlinks only
+
+Every checkpoint must be exposed through **`./models/{name}`**, relative to the
+repository root. Run provider commands from the repository root. Each entry is a
+symlink to an existing checkpoint directory containing its weights, tokenizer,
+and checkpoint metadata. Do not copy weights into the repository.
+
+For the current provider:
 
 ```bash
-ds query "Write a Rust ring buffer"      # reuse :8000, otherwise load in-process
-ds query --local "Write a Rust ring buffer"
-ds chat --local                         # load once for the chat session
-ds pi                                   # reuse :8000, otherwise own an engine
-ds pi --local -- -p "Explain this project"
+mkdir -p models
+ln -s /home/user/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170 \
+  models/deepseek-4.1-flash-1017
 ```
 
-Use `--port` to choose a different server port; `query` and `chat` also accept
-`--url` for an explicit remote endpoint (an unavailable explicit URL fails rather
-than silently loading a local model). `--url` and `--local` are mutually exclusive.
-Use `--model-dir PATH` to select a local checkpoint. `--engine mock` /
-`--engine probe` are available for testing; the default local engine is `gb300`.
+Providers must use their fixed `models/{name}` entry: **no model-path flags,
+configuration files, environment overrides, cache scanning, or automatic
+downloads**. A missing, broken, or non-symlink entry must fail with a clear error.
+Changing the symlink target is the only checkpoint-location setup.
 
-Pi runs as a separate process. In local mode, `ds pi` owns the engine and provides
-a private, session-only Responses API bridge on an OS-assigned loopback port.
-The bridge closes when Pi exits; a reused remote server is left running.
-Use `--pi-bin PATH` to select Pi and `--` to pass Pi arguments.
-`--new-server` remains an alias for `ds pi --local`.
+The CLI, server, and benchmark runner use the fixed symlink path. The old
+`--model-dir` option is rejected and `DS_MODEL_DIR` is ignored. All of `models/`,
+including symlinks and checkpoint contents, is excluded from Git.
 
-**Loading the full model locally requires free GB300 HBM.** The CLI never stops
-other inference services. Do not stop `vllm-current.service` without explicit
-operator approval. Run `ds serve --port 8000` to explicitly serve HTTP clients.
+## Build and use
 
-## Highlights
+```bash
+cargo build --release --workspace
 
-- **Goals**: Maximum single-stream TPS + maximum concurrent throughput for coding-style agentic workloads (long shared system/repo prefixes, `<think>` reasoning, DeepSeek-V4.1 DSML tool calls).
-- **Rust 1.100.0 `std::alloc::Allocator` arenas** (`ds-arena` + `ds-cuda::PinnedArena`): O(1) per-step reset over coherent Grace NVLink-C2C UVA pinned RAM and pooled per-request prompt arenas.
-- **Direct hardcoded DeepSeek-V4.1 prompt formatter**: no Jinja or template parser overhead.
-- **OpenAI Responses API only**: `POST /v1/responses` (streaming SSE + non-streaming JSON), `GET /v1/models`, `GET /health`.
-- **Native SM103 CUDA 13.2 kernels**: `uint4`-vectorized MXFP4 (`I8` + `UE8M0`) across both HBM3e and Grace C2C UVA, FP8 32x32 `UE8M0` GEMV/GEMM, Sparse MLA attention (`H=64, D=512, attn_sink`), Hyper-Connections Sinkhorn-20, YaRN RoPE, `sqrtsoftplus` top-6 MoE router, and Grace-CPU zero-HBM Engram lookup.
-- **5-minute hard-capped test cycle**: `./scripts/run_test_cycle.sh` builds, runs unit + live GB300 GPU tests, runs kernel & Responses API benchmarks, and writes `results/latest.md` + `results/cycle-<ts>.json`.
+# Protocol testing without loading the full model.
+# The current server still requires local tokenizer files.
+./target/release/ds serve --engine mock --port 8080
+
+# In another terminal: explicitly use that endpoint.
+./target/release/ds query --url http://127.0.0.1:8080 "Write a Rust ring buffer"
+```
+
+For real inference, once the GB300 has enough free memory:
+
+```bash
+./target/release/ds serve --engine gb300 --port 8000
+./target/release/ds query "Explain this project"
+./target/release/ds chat
+./target/release/ds pi -- -p "Review this repository"
+```
+
+`query`, `chat`, and `pi` reuse a healthy server on localhost:8000 by default.
+If none is available, they load the model **in-process**; the default local engine
+is `gb300`. Use `--local` to force this behavior or `--port` to change discovery.
+`query` and `chat` also accept `--url`: an unavailable explicit endpoint fails
+instead of loading locally. Model locations must follow the symlink-only contract
+above, not a configurable path.
+`--url` and `--local` are mutually exclusive.
+
+In local mode, `ds pi` owns the engine and a private loopback Responses API bridge
+for the Pi session. It closes the bridge when Pi exits and leaves reused remote
+servers alone. Use `--pi-bin PATH` to select Pi.
+
+### HTTP interface
+
+- `POST /v1/responses` — streaming SSE or non-streaming JSON.
+- `GET /v1/models` — current model identifiers.
+- `GET /health` — health check.
+
+The serving contract prioritizes reasoning and tool-call workflows through the
+Responses API. Chat Completions compatibility is not required.
+
+## Autoresearch workflow
+
+1. Choose a model or bottleneck and state a testable hypothesis.
+2. Establish a correctness and performance baseline on the actual workload.
+3. Make one focused change and run a **maximum five-minute** test cycle.
+4. Compare quality, latency, throughput, and memory use under matching conditions.
+5. Keep improvements supported by evidence; revert regressions and record why.
+
+Run the existing bounded build/test/benchmark cycle with:
+
+```bash
+./scripts/run_test_cycle.sh
+
+# Focused build + CPU/mock checks for the fixed model-path contract; no GPU loads.
+./scripts/run_model_path_cycle.sh
+```
+
+Cycles must emit structured results and preserve `results/cycle-<timestamp>.json`
+and `results/latest.md`. Report mock/probe measurements as such; they are not
+full-model inference results. Missing measurements are not passes or zeroes.
+
+## Workspace
+
+| Path | Purpose |
+| --- | --- |
+| `crates/ds-arena` | Allocation arenas and reusable buffers |
+| `crates/ds-config` | Current model configuration and hardware constants |
+| `crates/ds-weights` | Safetensors loading and tiered weight residency |
+| `crates/ds-engram` | DeepSeek-specific CPU Engram lookup |
+| `crates/ds-cuda` | SM103 kernels, device guards, and pinned memory |
+| `crates/ds-engine` | Scheduling, KV cache, and model execution |
+| `crates/ds-frontend` | Tokenization, prompt formatting, and output parsing |
+| `crates/ds-server` | OpenAI Responses API HTTP/SSE server |
+| `crates/ds-cli` | `ds` query, chat, serve, and Pi commands |
+| `crates/ds-bench` | Benchmark and verification runner |
+| `models/{name}` | Required symlinks to local model checkpoints |
+| `scripts/` | Bounded test and benchmark entry points |
+| `results/` | Experiment receipts and summaries |
+
+See [AGENTS.md](AGENTS.md) before changing providers, kernels, or benchmarks.

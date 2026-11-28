@@ -1,114 +1,284 @@
-# AGENTS.md — deepseek-scratch
+# AGENTS.md — dgx-station-autoresearch
 
-From-scratch Rust + SM103 CUDA inference engine for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`**, built exclusively for this NVIDIA DGX Station GB300 host.
+## Mission
 
-## Mission & Optimization Targets
+Build and autoresearch **Rust LLM inference providers for worthwhile models** on
+this NVIDIA DGX Station GB300. This is a hardware-specialized inference repository,
+not a generic model zoo or a wrapper around a Python serving stack.
 
-This inference system has **two primary, co-equal optimization goals**:
+**Autoresearch toward a full, persistent inference megakernel, ideally with no
+exposed stalls or register spills, shaped specifically for this machine. Prefer
+Blackwell-family hardware features over generic GPU implementation patterns.**
+This is the architectural north star; measure progress rather than claiming the
+ideal has already been reached.
 
-1. **Maximum single-stream TPS (tokens/sec)** — lowest possible inter-token latency (ITL) for interactive coding sessions (CUDA graphs, fused SM103 MXFP4/FP8 kernels, zero Python/GIL overhead, DSpark-5 speculative decoding, hot-expert HBM pinning).
-2. **Maximum concurrent throughput for coding-style agentic workloads** — high aggregate TPS under multi-agent concurrency (C = 4..24+) with:
-   - Long shared system + repository prefixes (prefix-cached paged compressed MLA KV cache).
-   - Multi-turn `<think>...</think>` reasoning + DeepSeek-V4.1 DSML tool calls (`<｜DSML｜ calls>` / `<｜DSML｜ invoke>` / `<｜DSML｜ parameter>`).
-   - Continuous batching with chunked prefill and dynamic expert residency across HBM3e + coherent Grace LPDDR5x.
+A worthwhile model has a concrete use case and a meaningful capability, quality,
+latency, or throughput advantage on this host. Before adding a provider, document
+why it matters, its checkpoint/native precision, memory budget, correctness
+reference, representative workloads, and baseline. Do not add speculative model
+support or build a generic registry ahead of a demonstrated need.
 
-## Hardware Contract (100% Fit to This Box — Zero Portability Goal)
+The existing provider is `deepseek-ai/DeepSeek-V4.1-Flash-1017`. Existing `ds-*`
+crate names and `ds` commands remain valid. Broader repository scope is not
+evidence that additional providers exist.
 
-This code will **never run on any other machine**. Optimize directly for this exact silicon, memory topology, and driver/CUDA stack:
+## Co-equal optimization goals
 
-- **Compute GPU**: `NVIDIA GB300` (Blackwell Ultra, **SM 10.3 / `sm_103a`**)
-  - UUID: `GPU-266a22fe-380a-3200-afa4-40faf996ff4a` (NVML index 1)
-  - Memory: **256,703 MiB HBM3e** (~250.7 GiB)
-  - Coherency: **ATS-coherent NVLink-C2C** with Grace CPU
-- **Display GPU (DO NOT USE FOR INFERENCE)**: `NVIDIA RTX PRO 2000 Blackwell` (16 GiB PCIe, NVML index 0, `GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00`).
-  - **CRITICAL**: Never mix GB300 (ATS) and RTX PRO (HMM/NONATS) in the same CUDA process. Always enforce `CUDA_VISIBLE_DEVICES=GPU-266a22fe-380a-3200-afa4-40faf996ff4a` and/or `CUDA_DEVICE_MODALITY=ATS`.
-- **Host CPU**: ARM **Grace Neoverse-V2**, 72 cores (`aarch64`, SVE2, BF16, I8MM), 114 MiB L3.
-- **Host Memory**: **744 GiB total system RAM** (~488 GiB coherent LPDDR5x accessible from GB300 over NVLink-C2C via UVA without PCIe copies).
-- **Toolchain**: Rust **1.100.0** (`edition = "2024"`, pinned in `rust-toolchain.toml`, using stable `std::alloc::Allocator` arenas), CUDA 13.2 (`/usr/local/cuda/bin/nvcc -arch=sm_103a`, `tileiras` also installed for future `cutile-rs` Tile IR kernels once CUDA 13.3 lands), cuBLASLt 13.3 (`/usr/local/cuda/lib64`).
-- **Memory & Zero-Churn Design**:
-  - Use custom `BumpArena` (and Grace-pinned UVA `PinnedArena`) implementing Rust 1.100's `std::alloc::Allocator` trait for per-step batch metadata, Engram gather staging, KV slot tables, and per-request prompt formatting (`Vec<T, &BumpArena>`). Reset arenas in O(1) after each decode step — zero heap allocation churn on the hot decode path.
-  - **Direct hardcoded DeepSeek-V4.1 prompt template**: no Jinja/template parser or generic model registry — write DeepSeek-V4.1 tokens (`<｜begin▁of▁sentence｜>`, `<｜System｜>`, `<｜User｜>`, `<｜Assistant｜>`, `<think>`, `</think>`, `<｜DSML｜ calls>`, `<｜DSML｜ invoke>`, `<｜DSML｜ parameter>`, `<tool_result>`) directly into the request arena.
+1. **Maximum single-stream TPS / minimum inter-token latency** for interactive
+   coding, with TTFT measured separately.
+2. **Maximum concurrent throughput** for agentic coding workloads, initially
+   testing concurrency 4–24+ where resources allow.
 
-## Target Model & Tiered Memory Layout
+Use realistic long shared system/repository prefixes, multi-turn reasoning, tool
+calls, and mixed prefill/decode traffic. Aggregate TPS alone is insufficient:
+report per-stream TPS and latency too. Never buy a microbenchmark gain by removing
+serving functionality, weakening correctness checks, or degrading model quality.
 
-Model snapshot on disk (**475.24 GiB**, 48 safetensors shards, 96,085 tensors):
-```
-/home/user/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170
-```
+## Hardware contract and operational safety
 
-Exact memory tiering for GB300 (250.7 GiB HBM3e + 488 GiB coherent Grace LPDDR5x):
+**This exact DGX Station GB300 + RTX PRO 2000 Blackwell machine only. No
+configuration.** Hardcode the known hardware contract and specialize for it.
+Do not add device selectors, hardware profiles, portable backends, architecture
+fallbacks, environment overrides, or user-authored tuning/configuration files.
+Select kernels and memory policies in code using measured results on this box.
 
-| Component | Format | Size | Placement |
-|-----------|--------|------|-----------|
-| Embeddings + LM Head + Attention + Shared Experts + HC + Norms + DSpark dense | BF16 / FP8 (32x32 UE8M0) / F32 | ~8.2 GiB | **GB300 HBM3e (pinned)** |
-| Routed Experts — Hot Tier (~295/384 per layer + DSpark MTP experts) | MXFP4 (`I8` packed E2M1 + `F8_E8M0` 1x32) | ~206 GiB | **GB300 HBM3e (pinned)** |
-| Routed Experts — Cold Tier (~89/384 per layer) | MXFP4 (`I8` + `F8_E8M0`) | ~71 GiB | **Grace LPDDR5x UVA** (zero-copy SM103 reads over NVLink-C2C; async hot-swap promotion) |
-| Engram N-Gram Tables (Layers 1 & 14, 384M rows x 256) | FP8 + E8M0 | 189.1 GiB | **Grace LPDDR5x** (parallel Neoverse-V2 lookup + dequant, 0 HBM!) |
-| KV Cache (Sliding Window 128 + 4 Compressed MLA KV Sources) + Scratch | FP8 / BF16 | ~30–36 GiB | **GB300 HBM3e** |
+| Component | Contract |
+| --- | --- |
+| Compute GPU | NVIDIA GB300, Blackwell Ultra SM 10.3, `sm_103a` |
+| Compute UUID | `GPU-266a22fe-380a-3200-afa4-40faf996ff4a` (NVML index 1) |
+| HBM | 256,703 MiB, approximately 250.7 GiB |
+| CPU | Grace Neoverse-V2, 72 ARM cores, SVE2/BF16/I8MM, 114 MiB L3 |
+| System RAM | Approximately 744 GiB total; roughly 488 GiB for the coherent Grace tier |
+| Interconnect | ATS-coherent NVLink-C2C; Grace memory accessible through UVA |
+| Display GPU | RTX PRO 2000 Blackwell, 16 GiB, NVML index 0; **not for inference** |
+| Display UUID | `GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00` |
+| Toolchain | Rust 1.100.0 / edition 2024; CUDA 13.2; cuBLASLt 13.3 |
 
-**Weight precision rule**: Never quantize weights below the checkpoint's native precision (MXFP4 for routed experts, FP8 block-32 UE8M0 for dense projections/Engram, BF16/FP32 for norms/router/HC/embeddings/head).
+- Providers/launchers must enforce the fixed GB300 UUID and ATS modality before
+  CUDA initialization. Internal launch guards may set `CUDA_VISIBLE_DEVICES` to
+  the compute UUID above and `CUDA_DEVICE_MODALITY=ATS`; these are fixed safety
+  invariants, not user configuration. Reject conflicting device state rather
+  than silently selecting another GPU.
+- Never mix the GB300 ATS device and the display GPU's HMM/non-ATS device in one
+  CUDA process. Use UUIDs rather than assuming CUDA ordinals match NVML indices.
+- Compile native kernels with `/usr/local/cuda/bin/nvcc -arch=sm_103a`.
+- **Do not stop, kill, restart, or reconfigure `vllm-current.service` or another
+  live inference service without explicit operator approval.** Do not change MIG
+  or device state to make an experiment fit.
+- Inspect current GPU use and free HBM before allocating. The live service may
+  occupy nearly all HBM; historical free-memory numbers are not a reservation.
+- Existing small tests/probes are intended to stay below 2 GiB HBM. Check the
+  actual test path and available headroom; do not assume new tests are safe.
+- Full DeepSeek model loading requires freeing substantial GB300 HBM first.
+  If approval is needed, ask instead of evicting the running service.
 
-## Non-Negotiable Production Serving Requirements
+## Model location contract — symlinks only
 
-Performance optimizations MUST preserve and advance real production serving — never trade away serving functionality for microbenchmark gains:
+- Every model must be linked at **`./models/{name}`**, relative to the repository
+  root. The entry itself must be a symlink to an existing checkpoint directory
+  containing weights, tokenizer files, and checkpoint metadata.
+- Each provider uses a fixed, documented name. The current provider's entry is
+  `./models/deepseek-4.1-flash-1017`.
+- Resolve all model files through that entry. Never bake a Hugging Face cache
+  path or snapshot hash into inference code, scan caches, download on startup,
+  or accept model-path flags, environment variables, or configuration files.
+- Fail clearly for missing/broken links, non-symlink entries, or incompatible
+  checkpoints. Do not fall back to another location or model.
+- Do not copy, move, modify, or commit checkpoint contents. Changing the symlink
+  target is the only checkpoint-location setup; validate compatibility on load.
+- Checkpoint metadata such as `config.json` is model data, not a reason to add
+  a user-authored provider configuration layer.
+- Run providers from the repository root. The CLI/server reject `--model-dir`;
+  `DS_MODEL_DIR` is ignored. Do not reintroduce either override.
+- Keep all of `models/` ignored by Git, including checkpoint symlinks and any
+  directory contents. Only the layout and setup instructions belong in Git.
 
-- **Paged KV Cache & Automatic Prefix Caching**:
-  - Full paged compressed MLA KV cache (sliding window 128 + 4 compressed MLA KV sources at layers 2, 8, 14, 20) with block-level content-hashed **prefix caching** (automatic radix/block reuse across shared system prompts, tool definitions, repo context, and multi-turn coding sessions, reporting `cached_tokens` in usage).
-  - Reference-counted LRU eviction and zero-copy KV block sharing across concurrent requests.
-- **Full Streaming & Non-Streaming OpenAI Responses API**:
-  - Speak OpenAI Responses API: `POST /v1/responses` (both real-time `stream: true` SSE and `stream: false` JSON), plus `GET /v1/models` (advertising `current` and `deepseek-ai/DeepSeek-V4.1-Flash-1017`) and `GET /health`.
-  - Real-time SSE token streaming with proper OpenAI Responses lifecycle events (`response.created`, `response.in_progress`, `response.output_item.added/done`, `response.reasoning_summary_text.delta/done`, `response.output_text.delta/done`, `response.function_call_arguments.delta/done`, `response.completed`, plus `[DONE]` / clean client disconnect cancellation).
-  - Full agentic coding features: `instructions`, `input` (string or item list with messages, `reasoning`, `function_call`, `function_call_output`), `tools`, `tool_choice`, `reasoning.effort`, streaming `<think>` reasoning items and DeepSeek-V4.1 DSML tool call items, `max_output_tokens`, stop sequences, sampling controls (`temperature`, `top_p`).
-  - `/v1/chat/completions` is NOT required (ignore or keep minimal).
-- **Continuous Batching, Chunked Prefill & Speculative Decoding**:
-  - Dynamic continuous batching mixing prefill chunks and active decode streams with zero head-of-line blocking, DSpark-5 speculative draft+verify, and Grace-CPU Engram N-Gram lookup.
+## Megakernel and Blackwell optimization direction
 
-## Test Cycle Rule — Hard 5-Minute Cap
+- Aim for a full GPU-resident inference megakernel: fuse the model execution
+  pipeline across operators and layers, retain intermediate state on chip where
+  practical, and eliminate CPU launch gaps, redundant synchronization, and
+  unnecessary HBM round trips. Persistent execution is the destination, not just
+  replacing many launches with a CUDA graph. Graphs and smaller fused kernels
+  remain useful measured stepping stones and correctness/performance baselines.
+- Prefer hardware-native Blackwell paths: Tensor Cores and native MXFP4/FP8
+  block-scaled arithmetic where compatible with checkpoint precision; evaluate
+  `tcgen05`/TMEM, TMA, asynchronous transfers and barriers, and thread-block
+  clusters/distributed shared memory where supported and beneficial on SM103.
+  Verify instruction support and constraints against the installed toolchain;
+  inspect generated code rather than assuming a high-level API uses the feature.
+- Specialize tile shapes, layouts, register lifetimes, shared-memory/TMEM budgets,
+  warp roles, pipeline depth, and work distribution for the actual model shapes
+  and this GB300. Autoresearch these choices into code, not user tuning knobs.
+  Optimize useful throughput, not occupancy or fusion depth in isolation.
+- Target **zero register spills and no exposed pipeline bubbles** in the steady
+  state. Use producer/consumer warp specialization, asynchronous pipelines,
+  double/multi-buffering, and independent work to hide memory and execution
+  latency. Overlap HBM and Grace-C2C access with compute, stage expert weights
+  and KV data deliberately, and prevent shared-memory bank conflicts and
+  avoidable serialization. Keep Grace CPU work off the critical path where
+  possible; overlap necessary Engram gathers with independent GPU work.
+- Treat spill-free/stall-free execution as an ideal to prove within a measured
+  workload, not an unconditional promise. Track compiler register and spill
+  reports, local-memory traffic, shared-memory usage, active warps, barrier/
+  scoreboard stalls, Tensor Core utilization, and HBM/C2C traffic using generated
+  code inspection and bounded profiling. Report the dominant remaining stalls
+  and resource constraints; compiler reports alone do not prove stall freedom.
+- Fusion must earn its place: reject changes that introduce spills, resource
+  pressure, excess synchronization, or end-to-end regressions. If a split stage
+  wins, keep the measured winner, record why, and research how to remove the
+  limiting constraint rather than forcing a slower monolith.
+- Persistent scheduling must remain deadlock-free under actual residency limits;
+  do not rely on unscheduled blocks reaching a global barrier. Preserve dynamic
+  batching, request cancellation, prefix caching, fairness, and prefill/decode
+  progress. A megakernel that only wins on a fixed synthetic batch is not done.
 
-- **Every test and benchmark cycle MUST be capped at 5 minutes (300 seconds)** using `./scripts/run_test_cycle.sh`.
-- Every cycle MUST output structured results to stdout AND persist:
-  - `results/cycle-<YYYYMMDD-HHMMSS>.json`
-  - `results/latest.md`
-- Always record:
-  - Build/unit/CUDA-kernel pass status
-  - Single-stream TPS (TTFT, ITL, decode TPS, e2e TPS)
-  - Concurrent agentic coding TPS (aggregate + per-stream TPS at tested concurrencies)
-  - SM103 kernel microbenchmarks (HBM vs Grace-C2C bandwidth & latency)
-  - Free HBM / live GPU state
+## Implementation principles
 
-## Live Production Service Caution
+- Keep orchestration and serving in Rust, compute-heavy GPU paths in native
+  SM103 CUDA, and CPU work appropriate to Grace. Avoid Python/GIL dependencies
+  on the inference hot path.
+- Use `ds-arena::BumpArena` and `ds-cuda::PinnedArena` for step metadata, gather
+  staging, KV tables, and request formatting. Reuse buffers and reset arenas in
+  O(1); avoid per-token heap churn.
+- Keep model-specific tokenization, prompt formatting, cache semantics, and output
+  parsing explicit. For DeepSeek, write the native prompt tokens directly rather
+  than adding a Jinja interpreter. Share infrastructure only where it is useful.
+- Preserve checkpoint-native precision. Do not quantize weights below the
+  checkpoint's precision to claim a speed or memory win.
+- Validate unsafe Rust, pointer lifetimes, alignment, CUDA synchronization, and
+  Grace/UVA access. Correctness and memory safety are gates, not secondary metrics.
+- Keep changes focused. Preserve unrelated work and experiment receipts. Do not
+  rename every crate merely to match the repository name.
 
-`vllm-current.service` may be running on GPU 1 (GB300) using ~249 GiB of HBM (~5.8 GiB free).
-- **Do NOT stop or kill `vllm-current.service` without explicit operator approval.**
-- All workspace unit tests, Responses API tests, Engram CPU tests, SM103 CUDA kernel tests, and single-layer real-weight probe tests fit inside **<2 GiB HBM** and run safely alongside `vllm-current.service`.
-- Full 40-layer model serving (`ds-server --engine gb300`) requires freeing GB300 HBM first (`systemctl --user stop vllm-current.service`), and restoring it afterwards if requested.
+## Autoresearch discipline
 
-## Workspace Layout
+For each experiment:
 
-- `crates/ds-arena` — `BumpArena` + `AlignedSlab` implementing Rust 1.100 `std::alloc::Allocator` (plus O(1) reset & arena-backed UTF-8/byte builders)
-- `crates/ds-config` — DeepSeek-V4.1-Flash-1017 config, GB300 hardware constants, safetensors index metadata
-- `crates/ds-weights` — Zero-copy mmap safetensors loader + HBM/Grace-UVA tiered residency planner
-- `crates/ds-engram` — Exact DeepSeek-V4.1 compressed-vocab normalizer, prime bucket layout, deterministic hash multipliers, Grace-CPU parallel gather
-- `crates/ds-cuda` — Native CUDA 13.2 `sm_103a` kernels (RMSNorm, HC Sinkhorn-20, YaRN RoPE, FP8 UE8M0 GEMM/GEMV, MXFP4 UE8M0 expert GEMV/GEMM, sparse MLA attention, MoE gate/SwiGLU) + GB300 ATS guard + `PinnedArena` (`Allocator` over NVLink-C2C UVA pinned RAM)
-- `crates/ds-engine` — Continuous batching scheduler, prefix-cached MLA KV cache, 40-layer + Engram + DSpark-5 forward executor using `StepArena`
-- `crates/ds-frontend` — Direct DeepSeek-V4.1 prompt formatter (no template parser), HF tokenizer + incremental decoder, streaming `<think>` + DSML tool parser (adapted from vLLM Rust frontend)
-- `crates/ds-server` — Axum OpenAI Responses API HTTP/SSE server
-- `crates/ds-bench` — 5-minute-capped benchmark & verification runner (single-stream TPS, concurrent agentic coding, SM103 kernel microbenchmarks)
-- `scripts/run_test_cycle.sh` — Enforces 300s hard cap and writes `results/`
+1. **Hypothesis:** identify the bottleneck, proposed change, primary metric, and
+   expected trade-offs. Establish a baseline before editing.
+2. **Controlled change:** test one idea at a time; record the revision/diff,
+   model snapshot, workload, generation settings, concurrency, cache state,
+   engine mode, and relevant hardware/service state.
+3. **Correctness gate:** run relevant unit, kernel/reference, tokenizer, and API
+   checks. Include real-weight/output validation for changes to model execution.
+4. **Bounded measurement:** use the capped cycle below. Compare like-for-like
+   workloads; distinguish warm/cold cache, prefill/decode, and draft/verified tokens.
+5. **Decision:** retain supported improvements, revert regressions, and document
+   inconclusive results or negative findings. Recheck noisy wins before claiming
+   them. Do not silently change the benchmark to make a change win.
 
-## Quick Commands
+Mark unavailable or unrun measurements as **not measured**, with a reason. Never
+substitute mock/probe TPS for full-model TPS, a kernel speedup for end-to-end
+speedup, or a smoke test for an agent benchmark score. Do not present targets as
+implemented or validated features.
+
+### Hard five-minute cycle cap
+
+**Every test and benchmark cycle must run through
+`./scripts/run_test_cycle.sh` and remain capped at 300 seconds.** Do not bypass
+the cap by invoking tests directly or raising the budget. Split larger evaluations
+into separately recorded bounded cycles.
+
+Each cycle must print structured results and persist:
+
+- `results/cycle-<YYYYMMDD-HHMMSS>.json`
+- `results/latest.md`
+
+Record:
+
+- Build, unit-test, and CUDA-kernel pass/fail/not-run status.
+- Single-stream TTFT, ITL, decode TPS, and end-to-end TPS.
+- Concurrent aggregate and per-stream TPS, latency, and tested concurrencies.
+- Relevant SM103 kernel bandwidth/latency, including HBM versus Grace-C2C.
+- For kernel experiments: fusion coverage, launch/synchronization overhead,
+  registers, spill/local-memory traffic, on-chip memory budgets, and dominant
+  measured stall reasons. Explicitly mark unavailable profiling counters.
+- Free HBM and live GPU/service state.
+- Correctness outcomes, mode, workload/configuration, elapsed time, and any
+  timeout, skipped stage, or missing measurement.
+
+If a build, failure, or timeout prevents later stages, say so explicitly; an old
+`results/latest.md` is not evidence for the new change. If the runner does not
+capture a required outcome, report the gap rather than inventing a result.
+
+## Serving contract
+
+Providers should support real coding-agent use through the **OpenAI Responses
+API**, preserving existing clients:
+
+- `POST /v1/responses`: streaming SSE and non-streaming JSON.
+- `GET /v1/models` and `GET /health`.
+- Instructions, string/item-list input, messages, reasoning items, function calls,
+  function-call outputs, tools/tool choice, reasoning effort, output limits, stop
+  sequences, temperature, and top-p.
+- Real-time lifecycle events: `response.created`, `response.in_progress`,
+  output-item added/done, reasoning-summary-text delta/done, output-text delta/done,
+  function-call-arguments delta/done, and `response.completed`; preserve
+  `[DONE]` handling and clean cancellation on client disconnect.
+- Paged KV storage, automatic shared-prefix reuse with `cached_tokens` reporting,
+  reference-counted sharing, bounded eviction, continuous batching, and chunked
+  prefill. Do not allow long prefills to block all active decodes.
+
+These are requirements, not a blanket validation claim. Document provider-specific
+gaps. `/v1/chat/completions` compatibility is not required.
+
+The CLI must keep automatic healthy-localhost reuse and explicit local loading.
+An explicit unavailable `--url` must fail, not silently allocate a local model.
+Session-owned Pi bridges must close on exit without stopping reused servers.
+
+## Current DeepSeek provider notes
+
+Checkpoint: **475.24 GiB**, 48 safetensors shards, 96,085 tensors.
+
+Required provider path: `./models/deepseek-4.1-flash-1017` (symlink).
+See [README.md](README.md#models-symlinks-only) for the link setup. The symlink
+target is storage location, not a configurable inference parameter.
+
+This is the intended tiering budget, not a guarantee of current free capacity:
+
+| Component | Native format | Approximate placement/budget |
+| --- | --- | --- |
+| Embeddings, head, attention, shared experts, HC, norms, DSpark dense | BF16 / FP8 block-32 UE8M0 / F32 | 8.2 GiB HBM |
+| Hot routed experts, including DSpark MTP | MXFP4 E2M1 + E8M0 scales | 206 GiB HBM; roughly 295/384 experts per layer |
+| Cold routed experts | MXFP4 + E8M0 scales | 71 GiB Grace UVA; roughly 89/384 per layer |
+| Engram tables, layers 1 and 14 | FP8 + E8M0 | 189.1 GiB Grace; CPU gather/dequantization |
+| KV and scratch | FP8 / BF16 | 30–36 GiB HBM |
+
+Preserve these model-specific requirements:
+
+- Native MXFP4 routed experts, FP8 block-32 dense/Engram weights, and BF16/FP32
+  norms/router/HC/embeddings/head.
+- Direct DeepSeek-V4.1 prompt tokens; incremental `<think>...</think>` reasoning
+  and DSML calls/invoke/parameter parsing, including tool-result round trips.
+- Sliding window 128 plus compressed MLA sources at layers 2, 8, 14, and 20,
+  with prefix-cached paged KV semantics.
+- Grace CPU Engram lookup, dynamic expert residency, and DSpark-5 draft/verify
+  as optimization targets. Speculation must preserve target-model correctness.
+- `/v1/models` identifiers `current` and
+  `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+
+## Workspace and commands
+
+See [README.md](README.md#workspace) for the crate map. Keep model-specific
+requirements close to a future provider when introducing one; keep this file
+focused on repository-wide rules and the current implementation.
 
 ```bash
-# Run a full 5-minute-capped test + microbenchmark cycle (safe alongside vllm-current.service)
+# Bounded build, tests, and benchmarks.
 ./scripts/run_test_cycle.sh
 
-# Build release binaries for Grace Neoverse-V2 + GB300 SM103
-cargo build --release
+# Build only.
+cargo build --release --workspace
 
-# Run server (mock/probe mode for API testing while vLLM holds HBM)
-cargo run --release -p ds-server -- --port 8080 --engine probe
+# API development; local tokenizer files are still required.
+./target/release/ds serve --engine mock --port 8080
 
-# Run server with full 475 GiB DeepSeek-V4.1-Flash-1017 on GB300 (requires free GB300 HBM)
-CUDA_VISIBLE_DEVICES=GPU-266a22fe-380a-3200-afa4-40faf996ff4a \
-  cargo run --release -p ds-server -- --port 8080 --engine gb300
+# Real full-model serving: only after checking capacity and obtaining any
+# required operator approval. The launcher must enforce the fixed GB300 guard.
+./target/release/ds serve --engine gb300 --port 8000
 ```
+
+Documentation-only changes do not require loading weights or running GPU
+benchmarks. Verify paths, flags, and links against the workspace, and state what
+was and was not tested.
