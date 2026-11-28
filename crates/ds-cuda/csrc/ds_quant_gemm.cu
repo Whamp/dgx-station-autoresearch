@@ -438,14 +438,6 @@ __global__ void moe_w2_m1_reduce_kernel(
     sub_out_f32[row] = sum;
 }
 
-static float* g_moe_w2_m1_partial = nullptr;
-static inline float* get_moe_w2_m1_partial() {
-    if (!g_moe_w2_m1_partial) {
-        cudaMalloc(&g_moe_w2_m1_partial, static_cast<size_t>(16) * 5120 * sizeof(float));
-    }
-    return g_moe_w2_m1_partial;
-}
-
 // Zero-spill 16-lane sub-warp (1 row/thread, 16 rows/block, M_PASS=4!) interleaved w13+SwiGLU!
 // Eliminates 68B spill stores + 84B spill loads (5,480 GB/s HBM3e!) AND handles count=1..4 in ONE weight pass!
 __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kernel(
@@ -2880,6 +2872,7 @@ int ds_moe_grouped_mxfp4_forward(
     const float* moe_weights,
     uint16_t* moe_act_bf16,
     float* sub_out_f32,
+    float* moe_w2_partial_f32,
     int32_t* group_ws,
     uint16_t* dst_add_bf16,
     int m,
@@ -2892,19 +2885,22 @@ int ds_moe_grouped_mxfp4_forward(
     if (m <= 0 || topk <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     // Bank-free zero-spill sub-warp streaming MXFP4 (16-lane w13 + 8-lane w2, interleaved HBM+UVA!)
-    if (m == 1 && hidden_dim <= 5120 && inter_dim <= 2304 && topk <= 16) {
+    // Deterministic fixed-order partial-sum reduction into caller-owned moe_w2_partial_f32 [topk, hidden_dim].
+    if (m == 1 && hidden_dim <= 5120 && inter_dim <= 2304) {
+        if (moe_w2_partial_f32 == nullptr) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
         __half* moe_act_f16 = reinterpret_cast<__half*>(moe_act_bf16);
         dim3 g1(topk, (inter_dim + 7) / 8);
         moe_routed_w13_swiglu_bf_m1_kernel<<<g1, 128, 0, st>>>(
             a_bf16, experts, moe_indices, moe_weights, moe_act_f16,
             n_loaded_experts, inter_dim, hidden_dim, swiglu_limit);
-        float* partial = get_moe_w2_m1_partial();
         dim3 g2(topk, (hidden_dim + 15) / 16);
         moe_routed_w2_bf_m1_kernel<<<g2, 128, 0, st>>>(
-            moe_act_f16, experts, moe_indices, partial,
+            moe_act_f16, experts, moe_indices, moe_w2_partial_f32,
             n_loaded_experts, hidden_dim, inter_dim);
         moe_w2_m1_reduce_kernel<<<(hidden_dim + 255) / 256, 256, 0, st>>>(
-            partial, sub_out_f32, topk, hidden_dim);
+            moe_w2_partial_f32, sub_out_f32, topk, hidden_dim);
         if (dst_add_bf16 != nullptr) {
             add_f32_to_bf16_inplace_kernel<<<(hidden_dim + 255) / 256, 256, 0, st>>>(
                 dst_add_bf16, sub_out_f32, hidden_dim);

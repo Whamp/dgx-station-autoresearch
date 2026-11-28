@@ -1206,7 +1206,6 @@ __global__ void indexer_score_topk_bf16_kernel(
     int warp = tid >> 5;
     int lane = tid & 31; // 1 lane per index head (32 heads!)
     int n_warps = blockDim.x >> 5;
-    float local_min = 1e30f, local_max = -1e30f;
 
     for (int t = warp; t < compress_len; t += n_warps) {
         const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(k_seq + static_cast<size_t>(t) * index_head_dim);
@@ -1222,42 +1221,31 @@ __global__ void indexer_score_topk_bf16_kernel(
         float sc = warp_reduce_sum(contrib);
         if (lane == 0) {
             scores[t] = sc;
-            local_min = fminf(local_min, sc);
-            local_max = fmaxf(local_max, sc);
         }
-    }
-
-    __shared__ float s_lo[8], s_hi[8];
-    if (lane == 0) {
-        s_lo[warp] = local_min;
-        s_hi[warp] = local_max;
     }
     __syncthreads();
 
-    __shared__ float s_thresh;
-    __shared__ int s_cnt_gt;
-    __shared__ int s_out_pos;
-    if (tid == 0) {
-        float lo = s_lo[0], hi = s_hi[0];
-        for (int w = 1; w < n_warps; ++w) {
-            lo = fminf(lo, s_lo[w]);
-            hi = fmaxf(hi, s_hi[w]);
-        }
-        s_lo[0] = lo;
-        s_hi[0] = hi;
-    }
-    __syncthreads();
+    // Order-preserving IEEE-754 float -> uint32_t mapping:
+    //   NaN -> 0 (strictly below -inf), -0.0f normalized to +0.0f.
+    auto score_to_key = [](float f) -> uint32_t {
+        if (isnan(f)) return 0u;
+        uint32_t u = __float_as_uint(f);
+        if (u == 0x80000000u) u = 0u;
+        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    };
 
-    // 24-step parallel binary search for exact top-K score threshold (FP32 precision, zero atomics)
+    // Exact 32-bit radix selection of the K-th largest ordered IEEE-754 key (zero atomics,
+    // exact for arbitrary dynamic range, single-ULP gaps, negative/Inf/NaN, and ties).
     __shared__ int s_warp_a[8];
     __shared__ int s_warp_b[8];
     __shared__ int s_warp_c[8];
-    float lo = s_lo[0], hi = s_hi[0];
-    for (int iter = 0; iter < 24; ++iter) {
-        float mid = 0.5f * (lo + hi);
+    __shared__ int s_cnt_gt;
+    uint32_t thresh_key = 0u;
+    for (int bit = 31; bit >= 0; --bit) {
+        uint32_t cand = thresh_key | (1u << bit);
         int c = 0;
         for (int t = tid; t < compress_len; t += blockDim.x) {
-            if (scores[t] > mid) ++c;
+            if (score_to_key(scores[t]) >= cand) ++c;
         }
         c = static_cast<int>(warp_reduce_sum(static_cast<float>(c)));
         if (lane == 0) s_warp_a[warp] = c;
@@ -1268,18 +1256,13 @@ __global__ void indexer_score_topk_bf16_kernel(
             s_cnt_gt = tot;
         }
         __syncthreads();
-        if (s_cnt_gt >= index_topk) lo = mid; else hi = mid;
+        if (s_cnt_gt >= index_topk) thresh_key = cand;
     }
-    if (tid == 0) {
-        s_thresh = 0.5f * (lo + hi);
-    }
-    __syncthreads();
 
-    float thr = s_thresh;
-    // Count strictly-greater elements so ties only fill remaining slots up to index_topk.
+    // Count strictly-greater keys so equal-key ties only fill remaining slots up to index_topk.
     int gt_local = 0;
     for (int t = tid; t < compress_len; t += blockDim.x) {
-        if (scores[t] > thr) ++gt_local;
+        if (score_to_key(scores[t]) > thresh_key) ++gt_local;
     }
     gt_local = static_cast<int>(warp_reduce_sum(static_cast<float>(gt_local)));
     if (lane == 0) s_warp_a[warp] = gt_local;
@@ -1288,7 +1271,6 @@ __global__ void indexer_score_topk_bf16_kernel(
         int tot = 0;
         for (int w = 0; w < n_warps; ++w) tot += s_warp_a[w];
         s_cnt_gt = tot;
-        s_out_pos = 0;
     }
     __syncthreads();
 
@@ -1301,8 +1283,9 @@ __global__ void indexer_score_topk_bf16_kernel(
     // Single deterministic pass in strictly ascending position order (matches model.py .sort()).
     for (int base = 0; base < compress_len && out_written < index_topk; base += blockDim.x) {
         int t = base + tid;
-        int is_gt = (t < compress_len && scores[t] > thr) ? 1 : 0;
-        int is_eq = (t < compress_len && !is_gt && scores[t] >= lo) ? 1 : 0;
+        uint32_t k = (t < compress_len) ? score_to_key(scores[t]) : 0u;
+        int is_gt = (t < compress_len && k > thresh_key) ? 1 : 0;
+        int is_eq = (t < compress_len && k == thresh_key) ? 1 : 0;
 
         unsigned gt_ballot = __ballot_sync(0xFFFFFFFFu, is_gt);
         unsigned eq_ballot = __ballot_sync(0xFFFFFFFFu, is_eq);

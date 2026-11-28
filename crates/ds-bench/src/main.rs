@@ -1700,9 +1700,23 @@ async fn main() -> Result<()> {
             }
         }
         drop(client);
-        if let Some((shutdown_tx, handle)) = server_shutdown {
+        if let Some((shutdown_tx, mut handle)) = server_shutdown {
             let _ = shutdown_tx.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+            let join_res = match tokio::time::timeout(Duration::from_secs(5), &mut handle).await {
+                Ok(res) => res,
+                Err(_) => {
+                    eprintln!(
+                        "WARN: in-process server graceful shutdown timed out after 5s; aborting server task"
+                    );
+                    handle.abort();
+                    handle.await
+                }
+            };
+            if let Err(e) = join_res {
+                if !e.is_cancelled() {
+                    eprintln!("WARN: in-process server task join error during shutdown: {e}");
+                }
+            }
         }
     }
 

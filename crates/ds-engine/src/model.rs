@@ -244,6 +244,7 @@ pub struct ScratchBuffers {
     pub ffn_act: DeviceBuf<u16>,     // [B, 2304]
     pub moe_act: DeviceBuf<u16>,     // [B, 6, 2304]
     pub sub_out_f32: DeviceBuf<f32>, // [B, 5120]
+    pub moe_w2_partial_f32: DeviceBuf<f32>, // [6, 5120] M=1 deterministic W2 partial buffer
     pub moe_group_ws: DeviceBuf<i32>,// [4096]
     pub expert_out: DeviceBuf<u16>,  // [B, 5120]
     pub window_kv: DeviceBuf<u16>,   // [num_layers, max_batch, 128, 512]
@@ -334,6 +335,7 @@ impl ScratchBuffers {
             ffn_act: DeviceBuf::alloc(max_batch * inter)?,
             moe_act: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK * inter)?,
             sub_out_f32: DeviceBuf::alloc(max_batch * d)?,
+            moe_w2_partial_f32: DeviceBuf::alloc(ds41::NUM_EXPERTS_PER_TOK * d)?,
             moe_group_ws: DeviceBuf::alloc(4096)?,
             expert_out: DeviceBuf::alloc(max_batch * d)?,
             window_kv: DeviceBuf::alloc(
@@ -1904,6 +1906,7 @@ impl Gb300ModelRunner {
                     self.scratch.moe_weights.as_ptr(),
                     self.scratch.moe_act.as_ptr() as *mut _,
                     self.scratch.sub_out_f32.as_ptr() as *mut _,
+                    self.scratch.moe_w2_partial_f32.as_ptr() as *mut _,
                     self.scratch.moe_group_ws.as_ptr() as *mut _,
                     std::ptr::null_mut(),
                     b as i32,
@@ -2551,6 +2554,7 @@ impl Gb300ModelRunner {
                 self.scratch.moe_weights.as_ptr(),
                 self.scratch.moe_act.as_mut_ptr(),
                 self.scratch.sub_out_f32.as_mut_ptr(),
+                self.scratch.moe_w2_partial_f32.as_mut_ptr(),
                 self.scratch.moe_group_ws.as_mut_ptr(),
                 self.scratch.sub_out.as_mut_ptr(),
                 b as i32,
