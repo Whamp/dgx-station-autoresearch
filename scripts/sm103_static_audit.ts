@@ -165,12 +165,13 @@ function parseSass(txt: string): Record<string, SassStats> {
   const funcs: Record<string, SassStats> = {};
   let cur: SassStats | null = null;
   let curEncodedWords: string[] = [];
+  let expectHighWord = false;
 
   const finalize = () => {
     if (cur) {
-      if (cur.insts === 0 || curEncodedWords.length !== cur.insts * 2) {
+      if (expectHighWord || cur.insts === 0 || curEncodedWords.length !== cur.insts * 2) {
         throw new Error(
-          `Incomplete SASS parse for ${cur.name}: insts=${cur.insts}, encodedWords=${curEncodedWords.length} (expected ${cur.insts * 2})`,
+          `Incomplete SASS parse for ${cur.name}: insts=${cur.insts}, encodedWords=${curEncodedWords.length}, expectHighWord=${expectHighWord}`,
         );
       }
       cur.encodedWords = curEncodedWords.length;
@@ -208,16 +209,21 @@ function parseSass(txt: string): Record<string, SassStats> {
         sassSha256: "",
       };
       curEncodedWords = [];
+      expectHighWord = false;
       funcs[fm[1]] = cur;
       continue;
     }
     if (!cur) continue;
-    // Instruction line with low 64-bit encoding word: /*addr*/ OP ... ; /* 0x... */
-    const im = line.match(/^\s*\/\*[0-9a-f]+\*\/\s+(.*?)\s*;\s*\/\*\s*(0x[0-9a-fA-F]+)\s*\*\//);
+    // Instruction line with low 64-bit encoding word: /*addr*/ OP ... ; /* 0x16hex */
+    const im = line.match(/^\s*\/\*[0-9a-f]+\*\/\s+(.*?)\s*;\s*\/\*\s*(0x[0-9a-fA-F]{16})\s*\*\//);
     if (im) {
+      if (expectHighWord) {
+        throw new Error(`Malformed SASS in ${cur.name}: encountered instruction before high control word`);
+      }
       const raw = im[1].trim();
       curEncodedWords.push(im[2].toLowerCase());
-      const op = raw.replace(/^@!?P\d+\s+/, "").trim();
+      expectHighWord = true;
+      const op = raw.replace(/^@!?U?P\d+\s+/, "").trim();
       cur.insts++;
       if (/^LDL(\b|\.)/.test(op)) cur.ldl++;
       else if (/^STL(\b|\.)/.test(op)) cur.stl++;
@@ -231,7 +237,7 @@ function parseSass(txt: string): Record<string, SassStats> {
       else if (/^SHFL\b/.test(op)) cur.shfl++;
       else if (/^MUFU\b/.test(op)) cur.mufu++;
       else if (/^(HMMA|IMMA|QMMA|OMMA|DMMA|BMMA|UTCMMA|UTCQMMA|UTCHMMA|UTCOMMA|TCGEN)/.test(op)) cur.mma++;
-      else if (/^(UTMA|TMA)\b/.test(op)) cur.tma++;
+      else if (/^(UTMA[A-Z0-9]*|TMA[A-Z0-9]*)(\b|\.)/.test(op)) cur.tma++;
       else if (/^F2FP\.F16\.E2M1/.test(op)) cur.f2fpE2m1++;
       else if (/^HFMA2\b/.test(op)) cur.hfma2++;
       else if (/^SHF\./.test(op)) cur.shf++;
@@ -240,10 +246,14 @@ function parseSass(txt: string): Record<string, SassStats> {
       else if (/^BRA\b/.test(op)) cur.bra++;
       continue;
     }
-    // Continuation line with high 64-bit scheduling/control word: /* 0x... */
+    // Continuation line with high 64-bit scheduling/control word: /* 0x16hex */
     const cm = line.match(/^\s*\/\*\s*(0x[0-9a-fA-F]{16})\s*\*\/\s*$/);
     if (cm) {
+      if (!expectHighWord) {
+        throw new Error(`Malformed SASS in ${cur.name}: unexpected high control word without preceding instruction`);
+      }
       curEncodedWords.push(cm[1].toLowerCase());
+      expectHighWord = false;
     }
   }
   finalize();
