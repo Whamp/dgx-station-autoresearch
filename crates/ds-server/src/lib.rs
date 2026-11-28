@@ -754,18 +754,31 @@ fn unix_ts() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use tokio_stream::StreamExt;
     use std::time::Duration;
 
+    fn tiny_test_tokenizer() -> DeepSeekTokenizer {
+        let json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>": 0, "hello": 1},
+                "unk_token": "<unk>"
+            }
+        }"#;
+        DeepSeekTokenizer::from_json_str(json).expect("build tiny test tokenizer")
+    }
+
     #[tokio::test]
-    async fn sse_client_disconnect_drops_engine_receiver() {
-        let model_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(ds_config::DEFAULT_MODEL_DIR);
-        if !model_dir.join("tokenizer.json").exists() {
-            return;
-        }
-        let tokenizer = DeepSeekTokenizer::from_model_dir(&model_dir).expect("load tokenizer");
+    async fn sse_client_disconnect_drops_engine_receiver_while_idle_in_prefill() {
+        let tokenizer = tiny_test_tokenizer();
         let (engine_tx, engine_rx) = mpsc::unbounded_channel::<StreamEvent>();
 
         let response = stream_responses_sse(
@@ -779,12 +792,41 @@ mod tests {
         )
         .into_response();
 
-        // Simulate client disconnecting by dropping the HTTP SSE response body.
-        drop(response);
+        let mut body = response.into_body().into_data_stream();
 
-        // The spawned SSE bridge must exit promptly and drop `engine_rx`, closing `engine_tx`.
+        // Consume initial lifecycle events (`response.created`, `response.in_progress`)
+        // so the spawned SSE task is parked inside `tokio::select!` waiting on `rx.recv()`.
+        let first = tokio::time::timeout(Duration::from_secs(2), body.next())
+            .await
+            .expect("first SSE chunk")
+            .expect("non-empty stream")
+            .expect("valid body chunk");
+        assert!(
+            std::str::from_utf8(&first)
+                .unwrap_or("")
+                .contains("response.created")
+        );
+        let second = tokio::time::timeout(Duration::from_secs(2), body.next())
+            .await
+            .expect("second SSE chunk")
+            .expect("non-empty stream")
+            .expect("valid body chunk");
+        assert!(
+            std::str::from_utf8(&second)
+                .unwrap_or("")
+                .contains("response.in_progress")
+        );
+        assert!(
+            !engine_tx.is_closed(),
+            "engine receiver must remain open while SSE client is still connected"
+        );
+
+        // Simulate client disconnecting during prefill / idle wait before any token arrives.
+        drop(body);
+
+        // The spawned SSE bridge must wake on `sse_tx.closed()` and drop `engine_rx`.
         tokio::time::timeout(Duration::from_secs(2), engine_tx.closed())
             .await
-            .expect("SSE disconnect must close engine receiver promptly");
+            .expect("SSE disconnect during prefill wait must close engine receiver promptly");
     }
 }

@@ -2185,7 +2185,9 @@ impl Gb300ModelRunner {
             } else {
                 let vocab = ds41::VOCAB_SIZE;
                 let mut host_logits = vec![0.0f32; b * vocab];
-                self.scratch.logits.copy_to_host(&mut host_logits, &self.stream)?;
+                self.scratch
+                    .logits
+                    .copy_prefix_to_host(&mut host_logits, &self.stream)?;
                 self.stream.sync()?;
                 next_tokens = sample_batch_logits(&host_logits, vocab, temperatures, top_ps, rng_state);
             }
@@ -2447,6 +2449,15 @@ impl Gb300ModelRunner {
 }
 
 fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u64) -> u32 {
+    let top_p = if top_p.is_finite() {
+        top_p.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if top_p <= 0.0 {
+        return argmax_logits(logits);
+    }
+
     let inv_t = 1.0 / temperature.max(1e-5);
     let mut max_l = f32::NEG_INFINITY;
     for &v in logits {
@@ -2457,53 +2468,49 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
     if !max_l.is_finite() {
         return 0;
     }
-    // Keep top-256 candidates for fast O(V) nucleus sampling without sorting 129k elements
-    let mut top: Vec<(f32, u32)> = Vec::with_capacity(256);
-    let cutoff = max_l - 12.0 * temperature.max(0.05);
+
+    let mut sum = 0.0f64;
+    let mut probs: Vec<(f32, u32)> = Vec::new();
     for (idx, &v) in logits.iter().enumerate() {
-        if v >= cutoff && v.is_finite() {
-            top.push((v, idx as u32));
+        if v.is_finite() {
+            let p = ((v - max_l) * inv_t).exp();
+            if p > 0.0 {
+                sum += p as f64;
+                probs.push((p, idx as u32));
+            }
         }
     }
-    if top.is_empty() {
-        return logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i as u32)
-            .unwrap_or(0);
+    if probs.is_empty() || sum <= 0.0 {
+        return argmax_logits(logits);
     }
-    top.sort_by(|a, b| b.0.total_cmp(&a.0));
-    if top.len() > 256 {
-        top.truncate(256);
-    }
-    let mut sum = 0.0f32;
-    let mut probs: Vec<(f32, u32)> = Vec::with_capacity(top.len());
-    for (v, idx) in top {
-        let p = ((v - max_l) * inv_t).exp();
-        sum += p;
-        probs.push((p, idx));
-    }
-    let p_lim = (top_p.clamp(0.01, 1.0)) * sum;
-    let mut cum = 0.0f32;
-    let mut keep = 0usize;
-    for &(p, _) in &probs {
-        cum += p;
-        keep += 1;
-        if cum >= p_lim {
-            break;
+
+    let (keep, norm_sum) = if top_p >= 1.0 {
+        (probs.len(), sum)
+    } else {
+        probs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let p_lim = (top_p as f64) * sum;
+        let mut cum = 0.0f64;
+        let mut keep = 0usize;
+        for &(p, _) in &probs {
+            cum += p as f64;
+            keep += 1;
+            if cum >= p_lim {
+                break;
+            }
         }
-    }
+        (keep.max(1), cum)
+    };
+
     // SplitMix64 PRNG
     *rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *rng_state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    let u = ((z >> 40) as f32 / ((1u32 << 24) as f32)) * cum;
-    let mut acc = 0.0f32;
+    let u = ((z >> 40) as f64 / ((1u32 << 24) as f64)) * norm_sum;
+    let mut acc = 0.0f64;
     for &(p, idx) in &probs[..keep] {
-        acc += p;
+        acc += p as f64;
         if acc >= u {
             return idx;
         }
@@ -2579,6 +2586,34 @@ mod tests {
         assert!(
             seq2_saw_non_argmax,
             "stochastic sequence with temp=1.0, top_p=1.0 should sample beyond argmax"
+        );
+    }
+
+    #[test]
+    fn sample_top_p_honors_small_and_full_nucleus_boundaries() {
+        // 1. With 256 equal logits (p = 1/256 ≈ 0.0039), top_p = 0.001 must keep only 1 token.
+        let equal_256 = vec![0.0f32; 256];
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        for _ in 0..64 {
+            let tok = sample_top_p(&equal_256, 1.0, 0.001, &mut rng);
+            assert_eq!(tok, 0, "top_p=0.001 over 256 equal logits must keep only token 0");
+        }
+
+        // 2. With 512 equal logits, top_p = 1.0 must sample across the full distribution (>= 256 included).
+        let equal_512 = vec![0.0f32; 512];
+        let mut saw_upper_half = false;
+        let mut saw_lower_half = false;
+        for _ in 0..128 {
+            let tok = sample_top_p(&equal_512, 1.0, 1.0, &mut rng);
+            if tok >= 256 {
+                saw_upper_half = true;
+            } else {
+                saw_lower_half = true;
+            }
+        }
+        assert!(
+            saw_lower_half && saw_upper_half,
+            "top_p=1.0 over 512 equal logits must not truncate at 256 candidates"
         );
     }
 

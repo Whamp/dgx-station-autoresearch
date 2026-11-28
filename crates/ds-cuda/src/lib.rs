@@ -962,6 +962,16 @@ impl<T: Copy> DeviceBuf<T> {
 
     pub fn copy_to_host(&self, dst: &mut [T], stream: &CudaStream) -> Result<()> {
         assert_eq!(dst.len(), self.len, "D2H length mismatch");
+        self.copy_prefix_to_host(dst, stream)
+    }
+
+    pub fn copy_prefix_to_host(&self, dst: &mut [T], stream: &CudaStream) -> Result<()> {
+        assert!(
+            dst.len() <= self.len,
+            "D2H prefix length {} exceeds device buffer length {}",
+            dst.len(),
+            self.len
+        );
         let bytes = std::mem::size_of_val(dst);
         if bytes > 0 {
             check_cuda(

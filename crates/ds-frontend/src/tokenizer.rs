@@ -22,6 +22,14 @@ impl DeepSeekTokenizer {
         })
     }
 
+    pub fn from_json_str(json: &str) -> Result<Self> {
+        let tok = Tokenizer::from_bytes(json.as_bytes())
+            .map_err(|e| anyhow!("failed to parse tokenizer json: {e}"))?;
+        Ok(Self {
+            inner: Arc::new(tok),
+        })
+    }
+
     pub fn inner(&self) -> &Tokenizer {
         &self.inner
     }

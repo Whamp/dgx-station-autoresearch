@@ -178,6 +178,9 @@ impl EngineHandle {
                         waiting.push_back(job);
                     }
 
+                    // Drop disconnected queued requests even while active batch is full
+                    prune_cancelled_waiting(&mut waiting);
+
                     // Admit waiting sequences up to max_batch with prefix-cache matching
                     while active.len() < max_batch {
                         let Some(job) = waiting.pop_front() else {
@@ -247,16 +250,7 @@ impl EngineHandle {
                     }
 
                     // Cancel any active sequences whose client disconnected (covers both prefill and decode)
-                    let mut c_idx = 0usize;
-                    while c_idx < active.len() {
-                        if active[c_idx].tx.is_closed() {
-                            let cancelled = active.swap_remove(c_idx);
-                            kv.release_blocks(&cancelled.kv_blocks);
-                            free_slots.push_back(cancelled.seq_slot);
-                        } else {
-                            c_idx += 1;
-                        }
-                    }
+                    prune_cancelled_active(&mut active, &mut kv, &mut free_slots);
 
                     if active.is_empty() {
                         continue;
@@ -350,86 +344,15 @@ impl EngineHandle {
                     drop(batch_top_ps);
                     step_arena.reset();
 
-                    // Emit tokens and retire finished sequences
-                    let mut i = 0usize;
-                    while i < active.len() {
-                        let seq = &mut active[i];
-                        let mut finished_reason: Option<&'static str> = None;
-
-                        if let Some(ref mut chunks) = seq.scripted_chunks {
-                            if let Some(chunk) = chunks.pop_front() {
-                                let tid = tok_for_thread
-                                    .as_deref()
-                                    .and_then(|t| t.encode(&chunk).ok())
-                                    .and_then(|v| v.first().copied())
-                                    .unwrap_or(100);
-                                seq.last_token = tid;
-                                seq.pos += 1;
-                                seq.generated += 1;
-                                if seq
-                                    .tx
-                                    .send(StreamEvent::Token {
-                                        token_id: tid,
-                                        text_override: Some(chunk),
-                                    })
-                                    .is_err()
-                                {
-                                    finished_reason = Some("cancelled");
-                                }
-                                if seq.generated >= seq.req.max_output_tokens {
-                                    finished_reason = Some("length");
-                                }
-                            } else {
-                                finished_reason = Some("stop");
-                            }
-                        } else if let Some(ref toks) = gpu_tokens {
-                            seq.pos += 1;
-                            if seq.prefill_idx + 1 < seq.req.prompt_tokens.len() {
-                                // Still prefilling prompt tokens into KV cache
-                                seq.prefill_idx += 1;
-                            } else {
-                                if seq.prefill_idx < seq.req.prompt_tokens.len() {
-                                    seq.prefill_idx = seq.req.prompt_tokens.len();
-                                }
-                                let next_tok = toks[i];
-                                seq.last_token = next_tok;
-                                seq.generated += 1;
-
-                                let is_eos = !seq.req.ignore_eos && next_tok == ds41::EOS_TOKEN_ID;
-                                if is_eos {
-                                    finished_reason = Some("stop");
-                                } else {
-                                    if seq
-                                        .tx
-                                        .send(StreamEvent::Token {
-                                            token_id: next_tok,
-                                            text_override: None,
-                                        })
-                                        .is_err()
-                                    {
-                                        finished_reason = Some("cancelled");
-                                    }
-                                    if seq.generated >= seq.req.max_output_tokens {
-                                        finished_reason = Some("length");
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some(reason) = finished_reason {
-                            let done = active.swap_remove(i);
-                            kv.release_blocks(&done.kv_blocks);
-                            free_slots.push_back(done.seq_slot);
-                            let _ = done.tx.send(StreamEvent::Finished {
-                                finish_reason: reason,
-                                prompt_tokens: done.req.prompt_tokens.len(),
-                                cached_tokens: done.cached_tokens,
-                                output_tokens: done.generated,
-                            });
-                        } else {
-                            i += 1;
-                        }
-                    }
+                    // Emit tokens and retire finished sequences in reverse index order so
+                    // swap_remove never shifts an unprocessed sequence onto an earlier batch slot.
+                    deliver_step_and_retire(
+                        &mut active,
+                        gpu_tokens.as_deref(),
+                        tok_for_thread.as_deref(),
+                        &mut kv,
+                        &mut free_slots,
+                    );
 
                     // Yield briefly in pure mock mode so we don't spin CPU unnecessarily
                     if mode == EngineMode::Mock {
@@ -507,6 +430,111 @@ fn build_coding_agent_chunks(
     chunks
 }
 
+fn prune_cancelled_waiting(waiting: &mut VecDeque<PendingJob>) {
+    waiting.retain(|job| !job.tx.is_closed());
+}
+
+fn prune_cancelled_active(
+    active: &mut Vec<ActiveSeq>,
+    kv: &mut PagedKvAllocator,
+    free_slots: &mut VecDeque<usize>,
+) {
+    let mut i = 0usize;
+    while i < active.len() {
+        if active[i].tx.is_closed() {
+            let cancelled = active.swap_remove(i);
+            kv.release_blocks(&cancelled.kv_blocks);
+            free_slots.push_back(cancelled.seq_slot);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn deliver_step_and_retire(
+    active: &mut Vec<ActiveSeq>,
+    gpu_tokens: Option<&[u32]>,
+    tokenizer: Option<&DeepSeekTokenizer>,
+    kv: &mut PagedKvAllocator,
+    free_slots: &mut VecDeque<usize>,
+) {
+    for i in (0..active.len()).rev() {
+        let seq = &mut active[i];
+        let mut finished_reason: Option<&'static str> = None;
+
+        if let Some(ref mut chunks) = seq.scripted_chunks {
+            if let Some(chunk) = chunks.pop_front() {
+                let tid = tokenizer
+                    .and_then(|t| t.encode(&chunk).ok())
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(100);
+                seq.last_token = tid;
+                seq.pos += 1;
+                seq.generated += 1;
+                if seq
+                    .tx
+                    .send(StreamEvent::Token {
+                        token_id: tid,
+                        text_override: Some(chunk),
+                    })
+                    .is_err()
+                {
+                    finished_reason = Some("cancelled");
+                }
+                if seq.generated >= seq.req.max_output_tokens {
+                    finished_reason = Some("length");
+                }
+            } else {
+                finished_reason = Some("stop");
+            }
+        } else if let Some(toks) = gpu_tokens {
+            seq.pos += 1;
+            if seq.prefill_idx + 1 < seq.req.prompt_tokens.len() {
+                // Still prefilling prompt tokens into KV cache
+                seq.prefill_idx += 1;
+            } else {
+                if seq.prefill_idx < seq.req.prompt_tokens.len() {
+                    seq.prefill_idx = seq.req.prompt_tokens.len();
+                }
+                let next_tok = toks[i];
+                seq.last_token = next_tok;
+                seq.generated += 1;
+
+                let is_eos = !seq.req.ignore_eos && next_tok == ds41::EOS_TOKEN_ID;
+                if is_eos {
+                    finished_reason = Some("stop");
+                } else {
+                    if seq
+                        .tx
+                        .send(StreamEvent::Token {
+                            token_id: next_tok,
+                            text_override: None,
+                        })
+                        .is_err()
+                    {
+                        finished_reason = Some("cancelled");
+                    }
+                    if seq.generated >= seq.req.max_output_tokens {
+                        finished_reason = Some("length");
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = finished_reason {
+            let done = active.swap_remove(i);
+            kv.release_blocks(&done.kv_blocks);
+            free_slots.push_back(done.seq_slot);
+            let _ = done.tx.send(StreamEvent::Finished {
+                finish_reason: reason,
+                prompt_tokens: done.req.prompt_tokens.len(),
+                cached_tokens: done.cached_tokens,
+                output_tokens: done.generated,
+            });
+        }
+    }
+}
+
 pub fn _keep_duration_import(_: Duration) {}
 
 #[cfg(test)]
@@ -565,45 +593,156 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_cancels_dropped_receiver_and_frees_slot_for_next_request() {
-        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 1, None)
-            .expect("spawn mock engine with 1 slot");
+    fn scheduler_prunes_cancelled_waiting_and_active_reclaiming_slots_and_kv() {
+        let mut kv = PagedKvAllocator::new(8);
+        let mut free_slots: VecDeque<usize> = VecDeque::new(); // saturated (0 free slots)
+        let mut waiting: VecDeque<PendingJob> = VecDeque::new();
 
-        let rx_cancelled = engine
-            .submit(GenerationRequest {
-                request_id: "cancelled".into(),
-                prompt_tokens: vec![1, 2, 3],
-                max_output_tokens: 64,
-                temperature: 0.0,
-                top_p: 1.0,
-                ignore_eos: false,
-                has_tools: false,
-                thinking_enabled: true,
-            })
-            .unwrap();
-        // Drop immediately before draining any tokens.
-        drop(rx_cancelled);
-
-        let mut rx_next = engine
-            .submit(GenerationRequest {
-                request_id: "next".into(),
-                prompt_tokens: vec![4, 5, 6],
-                max_output_tokens: 4,
+        // Active sequence currently in prefill (prefill_idx=0 of 4 prompt tokens) holding slot 0 and 2 KV blocks.
+        let b0 = kv.alloc_block(None).unwrap();
+        let b1 = kv.alloc_block(None).unwrap();
+        assert_eq!(kv.free_blocks(), 6);
+        let (active_tx, active_rx) = mpsc::unbounded_channel();
+        let mut active = vec![ActiveSeq {
+            req: GenerationRequest {
+                request_id: "active-prefill".into(),
+                prompt_tokens: vec![1, 2, 3, 4],
+                max_output_tokens: 16,
                 temperature: 0.0,
                 top_p: 1.0,
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
-            })
-            .unwrap();
+            },
+            tx: active_tx,
+            kv_blocks: vec![b0, b1],
+            cached_tokens: 0,
+            seq_slot: 0,
+            prefill_idx: 0,
+            engram_hist: [2; 3],
+            pos: 0,
+            generated: 0,
+            last_token: 1,
+            scripted_chunks: None,
+        }];
 
-        let mut finished = false;
-        while let Some(ev) = rx_next.blocking_recv() {
-            if let StreamEvent::Finished { output_tokens, .. } = ev {
-                assert!(output_tokens > 0);
-                finished = true;
-            }
+        // Queue two waiting requests while batch is saturated; drop the first waiting receiver.
+        let (wait_drop_tx, wait_drop_rx) = mpsc::unbounded_channel();
+        let (wait_live_tx, _wait_live_rx) = mpsc::unbounded_channel();
+        waiting.push_back(PendingJob {
+            req: GenerationRequest {
+                request_id: "wait-dropped".into(),
+                prompt_tokens: vec![10; 32],
+                max_output_tokens: 8,
+                temperature: 0.0,
+                top_p: 1.0,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+            },
+            tx: wait_drop_tx,
+        });
+        waiting.push_back(PendingJob {
+            req: GenerationRequest {
+                request_id: "wait-live".into(),
+                prompt_tokens: vec![20; 16],
+                max_output_tokens: 8,
+                temperature: 0.0,
+                top_p: 1.0,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+            },
+            tx: wait_live_tx,
+        });
+
+        drop(wait_drop_rx);
+        prune_cancelled_waiting(&mut waiting);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].req.request_id, "wait-live");
+
+        // Now drop the active prefilling request and verify slot + KV blocks are reclaimed immediately.
+        drop(active_rx);
+        prune_cancelled_active(&mut active, &mut kv, &mut free_slots);
+        assert!(active.is_empty());
+        assert_eq!(free_slots.into_iter().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(kv.free_blocks(), 8);
+    }
+
+    #[test]
+    fn deliver_step_and_retire_preserves_token_index_when_first_row_finishes() {
+        let mut kv = PagedKvAllocator::new(8);
+        let mut free_slots: VecDeque<usize> = VecDeque::new();
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let ba = kv.alloc_block(None).unwrap();
+        let bb = kv.alloc_block(None).unwrap();
+
+        let mut active = vec![
+            ActiveSeq {
+                req: GenerationRequest {
+                    request_id: "A".into(),
+                    prompt_tokens: vec![10],
+                    max_output_tokens: 1, // finishes on this step!
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    ignore_eos: false,
+                    has_tools: false,
+                    thinking_enabled: false,
+                },
+                tx: tx_a,
+                kv_blocks: vec![ba],
+                cached_tokens: 0,
+                seq_slot: 0,
+                prefill_idx: 0,
+                engram_hist: [2; 3],
+                pos: 0,
+                generated: 0,
+                last_token: 10,
+                scripted_chunks: None,
+            },
+            ActiveSeq {
+                req: GenerationRequest {
+                    request_id: "B".into(),
+                    prompt_tokens: vec![20],
+                    max_output_tokens: 2, // continues after this step
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    ignore_eos: false,
+                    has_tools: false,
+                    thinking_enabled: false,
+                },
+                tx: tx_b,
+                kv_blocks: vec![bb],
+                cached_tokens: 0,
+                seq_slot: 1,
+                prefill_idx: 0,
+                engram_hist: [2; 3],
+                pos: 0,
+                generated: 0,
+                last_token: 20,
+                scripted_chunks: None,
+            },
+        ];
+
+        // Distinct sampled tokens: row 0 (A) -> 111, row 1 (B) -> 222.
+        deliver_step_and_retire(&mut active, Some(&[111, 222]), None, &mut kv, &mut free_slots);
+
+        match rx_a.try_recv().unwrap() {
+            StreamEvent::Token { token_id, .. } => assert_eq!(token_id, 111),
+            other => panic!("expected token 111 for A, got {other:?}"),
         }
-        assert!(finished, "second request should acquire freed slot and finish");
+        assert!(matches!(rx_a.try_recv().unwrap(), StreamEvent::Finished { .. }));
+
+        match rx_b.try_recv().unwrap() {
+            StreamEvent::Token { token_id, .. } => {
+                assert_eq!(token_id, 222, "B must receive its own token 222, not A's token 111")
+            }
+            other => panic!("expected token 222 for B, got {other:?}"),
+        }
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].req.request_id, "B");
+        assert_eq!(active[0].last_token, 222);
+        assert_eq!(free_slots.into_iter().collect::<Vec<_>>(), vec![0]);
     }
 }
