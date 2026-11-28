@@ -476,7 +476,7 @@ function classifyLatestMd(text: string, mtimeMs: number): LatestMd {
       if (hasThroughput) {
         return { text, mtimeMs, firstHeading, isRealModelResult: true, kindHint: `Full-model cycle summary (${modeMatch[1]})` }
       }
-      const hasCoherence = /-\s+\*\*[^*]*coherence\*\*\s*:/i.test(text) || /##\s+.*coherence/i.test(text)
+      const hasCoherence = /-\s+\*\*[^*]*coherence[^*]*\*\*\s*:/i.test(text) || /##\s+.*coherence/i.test(text)
       if (hasCoherence) {
         return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: `${modeMatch[1]} mode (coherence recorded; throughput not measured)` }
       }

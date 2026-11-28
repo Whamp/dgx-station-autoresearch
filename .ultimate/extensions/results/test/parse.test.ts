@@ -161,7 +161,7 @@ test('handles empty/missing results dir, latest.md classification, and detail pa
     assert.match(gpuOnlyMd?.kindHint ?? '', /inference not recorded/i)
     await writeFile(
       join(dir, 'results', 'latest.md'),
-      '# Cycle Report\n\n- **Mode**: `Gb300`\n- **Python Coherence**: PASSED\n',
+      '# Cycle Report\n\n- **Mode**: `Gb300`\n- **Output Coherence Check (Python AST + Exec)**: PASSED\n',
     )
     const cohOnlyMd = (await readResultsSummary(dir)).latestMd
     assert.equal(cohOnlyMd?.isRealModelResult, false)
