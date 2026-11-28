@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # Hard 5-minute (300s) wall-clock cap per test & benchmark cycle.
+# Strict base-10 positive integer regex prevents leading-zero octal bypasses (e.g. 0900).
 RAW_CAP="${MAX_CYCLE_SECONDS:-300}"
-if ! [[ "$RAW_CAP" =~ ^[0-9]+$ ]] || (( RAW_CAP < 1 || RAW_CAP > 300 )); then
-  echo "ERROR: MAX_CYCLE_SECONDS must be an integer in 1..=300 (got: ${RAW_CAP})" >&2
+if ! [[ "$RAW_CAP" =~ ^[1-9][0-9]*$ ]] || (( RAW_CAP > 300 )); then
+  echo "ERROR: MAX_CYCLE_SECONDS must be a decimal integer in 1..=300 (got: ${RAW_CAP})" >&2
   exit 2
 fi
 export MAX_CYCLE_SECONDS="$RAW_CAP"
@@ -24,10 +25,15 @@ CYCLE_JSON="results/cycle-${CYCLE_STAMP}.json"
 LATEST_MD="results/latest.md"
 GB300_UUID="GPU-266a22fe-380a-3200-afa4-40faf996ff4a"
 
-# Leave 5s headroom on normal caps so fallback receipt emission stays <= 300s.
-if (( MAX_CYCLE_SECONDS >= 15 )); then
-  INNER_CAP=$(( MAX_CYCLE_SECONDS - 5 ))
+# Budget kill-after + bounded fallback receipt publication inside MAX_CYCLE_SECONDS.
+if (( MAX_CYCLE_SECONDS >= 20 )); then
+  KILL_AFTER=5
+  INNER_CAP=$(( MAX_CYCLE_SECONDS - 15 ))
+elif (( MAX_CYCLE_SECONDS >= 5 )); then
+  KILL_AFTER=1
+  INNER_CAP=$(( MAX_CYCLE_SECONDS - 2 ))
 else
+  KILL_AFTER=1
   INNER_CAP=$MAX_CYCLE_SECONDS
 fi
 
@@ -40,6 +46,20 @@ remaining_secs() {
     rem=0
   fi
   echo "$rem"
+}
+
+is_timeout_rc() {
+  local rc="$1"
+  local rem
+  rem="$(remaining_secs)"
+  if (( rc == 124 )); then
+    return 0
+  fi
+  # Forced SIGKILL (137) or SIGTERM (143) when budget is exhausted counts as timeout.
+  if (( (rc == 137 || rc == 143) && rem <= 0 )); then
+    return 0
+  fi
+  return 1
 }
 
 emit_fallback_receipt() {
@@ -71,7 +91,7 @@ emit_fallback_receipt() {
   fi
 
   local smi_raw="" free_gib="null" used_gib="null" total_gib="null" gpu_src="not measured (nvidia-smi unavailable)"
-  if smi_raw="$(nvidia-smi --id="$GB300_UUID" --query-gpu=memory.free,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1)"; then
+  if smi_raw="$(timeout 2 nvidia-smi --id="$GB300_UUID" --query-gpu=memory.free,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1)"; then
     if [[ "$smi_raw" =~ ^[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*,[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*,[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
       free_gib="$(awk -v m="${BASH_REMATCH[1]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
       used_gib="$(awk -v m="${BASH_REMATCH[3]}" 'BEGIN { printf "%.6f", m / 1024.0 }')"
@@ -83,7 +103,10 @@ emit_fallback_receipt() {
   fi
 
   local vllm_active=""
-  vllm_active="$(systemctl is-active vllm-current.service 2>/dev/null || true)"
+  vllm_active="$(timeout 2 systemctl is-active vllm-current.service 2>/dev/null || true)"
+
+  local tmp_json="results/.cycle-${CYCLE_STAMP}.json.tmp.$$"
+  local tmp_md="results/.latest.md.tmp.$$"
 
   jq -n \
     --arg timestamp "$CYCLE_STAMP" \
@@ -121,6 +144,7 @@ emit_fallback_receipt() {
       is_real_model: false,
       deadline_seconds: $deadline_seconds,
       elapsed_seconds: $elapsed_seconds,
+      benchmark_elapsed_seconds: null,
       timed_out: $timed_out,
       exit_code: $exit_code,
       failure: (if ($failure | length) > 0 then $failure else null end),
@@ -202,7 +226,8 @@ emit_fallback_receipt() {
       kernels: [],
       layer0_probe: [],
       responses_api: []
-    }' > "$CYCLE_JSON"
+    }' > "$tmp_json"
+  mv -f "$tmp_json" "$CYCLE_JSON"
 
   local hbm_line="not measured (${gpu_src})"
   if [[ "$free_gib" != "null" && "$total_gib" != "null" ]]; then
@@ -230,14 +255,15 @@ emit_fallback_receipt() {
     printf -- '- **KV Capacity**: `NOT MEASURED`\n'
     printf -- '- **Single-Stream & Concurrent Throughput**: `not measured`\n'
     printf -- '- **SM103 Kernel Benchmarks & Profiling**: `not measured`\n'
-  } > "$LATEST_MD"
+  } > "$tmp_md"
+  mv -f "$tmp_md" "$LATEST_MD"
 
   echo "Wrote fallback receipt ${CYCLE_JSON} and ${LATEST_MD}" >&2
 }
 
 # Run external API/agent benchmarks or verification commands through the same hard wall-clock guard.
 # If the command writes its own fresh cycle JSON and updates latest.md, preserve them; otherwise
-# emit a structured receipt so failures/timeouts never leave stale latest.md evidence.
+# emit a structured receipt (recording executable name only, never raw arguments/headers).
 if [[ "${1:-}" == "--command" ]]; then
   shift
   if (( $# == 0 )); then
@@ -246,9 +272,10 @@ if [[ "${1:-}" == "--command" ]]; then
     exit 2
   fi
 
+  CMD_BIN="$(basename -- "$1")"
   MARKER="$(mktemp)"
   set +e
-  timeout --signal=TERM --kill-after=5 "${INNER_CAP}" "$@"
+  timeout --signal=TERM --kill-after="${KILL_AFTER}" "${INNER_CAP}" "$@"
   rc=$?
   set -e
 
@@ -257,7 +284,7 @@ if [[ "${1:-}" == "--command" ]]; then
     has_fresh_json=true
   fi
   has_fresh_md=false
-  if [[ -f "$LATEST_MD" && "$LATEST_MD" -nt "$MARKER" ]]; then
+  if [[ -s "$LATEST_MD" && "$LATEST_MD" -nt "$MARKER" ]]; then
     has_fresh_md=true
   fi
   rm -f "$MARKER"
@@ -266,16 +293,16 @@ if [[ "${1:-}" == "--command" ]]; then
     timed_out=false
     fail_msg=""
     bench_st="pass"
-    if (( rc == 124 )); then
+    if is_timeout_rc "$rc"; then
       timed_out=true
       bench_st="timeout"
-      fail_msg="External --command timed out after ${INNER_CAP}s (cap=${MAX_CYCLE_SECONDS}s): $*"
+      fail_msg="External --command (${CMD_BIN}) timed out after ${INNER_CAP}s (cap=${MAX_CYCLE_SECONDS}s, exit=${rc})"
     elif (( rc != 0 )); then
       bench_st="fail"
-      fail_msg="External --command failed with exit ${rc}: $*"
+      fail_msg="External --command (${CMD_BIN}) failed with exit ${rc}"
     fi
     emit_fallback_receipt "Command" "external" "$rc" "$timed_out" "$fail_msg" \
-      "not_run" "not_run" "not_run" "not run in --command wrapper" "$bench_st" "command: $1"
+      "not_run" "not_run" "not_run" "not run in --command wrapper" "$bench_st" "command:${CMD_BIN}"
   fi
   exit "$rc"
 fi
@@ -312,7 +339,7 @@ run_bounded_step() {
     return 124
   fi
   set +e
-  timeout --signal=TERM --kill-after=10 "${rem}" "$@"
+  timeout --signal=TERM --kill-after="${KILL_AFTER}" "${rem}" "$@"
   local rc=$?
   set -e
   return "$rc"
@@ -325,10 +352,10 @@ if run_bounded_step cargo build --release --workspace; then
 else
   rc=$?
   EXIT_CODE=$rc
-  if (( rc == 124 )); then
+  if is_timeout_rc "$rc"; then
     BUILD_ST="timeout"
     TIMED_OUT=true
-    FAILURE_MSG="cargo build --release --workspace timed out within ${MAX_CYCLE_SECONDS}s cap"
+    FAILURE_MSG="cargo build --release --workspace timed out within ${MAX_CYCLE_SECONDS}s cap (exit ${rc})"
   else
     BUILD_ST="fail"
     FAILURE_MSG="cargo build --release --workspace failed (exit ${rc})"
@@ -345,10 +372,10 @@ if run_bounded_step cargo test --release --workspace --exclude ds-cuda -- --noca
 else
   rc=$?
   EXIT_CODE=$rc
-  if (( rc == 124 )); then
+  if is_timeout_rc "$rc"; then
     UNIT_ST="timeout"
     TIMED_OUT=true
-    FAILURE_MSG="CPU/mock unit tests timed out within ${MAX_CYCLE_SECONDS}s cap"
+    FAILURE_MSG="CPU/mock unit tests timed out within ${MAX_CYCLE_SECONDS}s cap (exit ${rc})"
   else
     UNIT_ST="fail"
     FAILURE_MSG="CPU/mock unit tests failed (exit ${rc})"
@@ -369,10 +396,10 @@ else
   else
     rc=$?
     EXIT_CODE=$rc
-    if (( rc == 124 )); then
+    if is_timeout_rc "$rc"; then
       CUDA_ST="timeout"
       TIMED_OUT=true
-      FAILURE_MSG="ds-cuda GPU tests timed out within ${MAX_CYCLE_SECONDS}s cap"
+      FAILURE_MSG="ds-cuda GPU tests timed out within ${MAX_CYCLE_SECONDS}s cap (exit ${rc})"
     else
       CUDA_ST="fail"
       FAILURE_MSG="ds-cuda GPU tests failed (exit ${rc})"
@@ -401,6 +428,8 @@ BENCH_CMD=(
   --max-seconds "$REMAINING"
   --results-dir results
   --cycle-stamp "$CYCLE_STAMP"
+  --cycle-start-unix "$START_TS"
+  --cycle-cap-seconds "$MAX_CYCLE_SECONDS"
   --build-status "$BUILD_ST"
   --unit-tests-status "$UNIT_ST"
   --cuda-tests-status "$CUDA_ST"
@@ -412,22 +441,29 @@ if (( ${#EXTRA_BENCH_ARGS[@]} > 0 )); then
   BENCH_CMD+=("${EXTRA_BENCH_ARGS[@]}")
 fi
 
+BENCH_MARKER="$(mktemp)"
 set +e
-timeout --signal=TERM --kill-after=10 "${REMAINING}" "${BENCH_CMD[@]}"
+timeout --signal=TERM --kill-after="${KILL_AFTER}" "${REMAINING}" "${BENCH_CMD[@]}"
 rc=$?
 set -e
 
-if [[ ! -s "$CYCLE_JSON" ]]; then
-  if (( rc == 124 )); then
+has_fresh_pair=false
+if [[ -s "$CYCLE_JSON" && "$CYCLE_JSON" -nt "$BENCH_MARKER" && -s "$LATEST_MD" && "$LATEST_MD" -nt "$BENCH_MARKER" ]]; then
+  has_fresh_pair=true
+fi
+rm -f "$BENCH_MARKER"
+
+if [[ "$has_fresh_pair" != "true" ]]; then
+  if is_timeout_rc "$rc"; then
     TIMED_OUT=true
     BENCH_ST="timeout"
-    FAILURE_MSG="ds-bench timed out after ${REMAINING}s (cap=${MAX_CYCLE_SECONDS}s)"
+    FAILURE_MSG="ds-bench timed out after ${REMAINING}s (cap=${MAX_CYCLE_SECONDS}s, exit=${rc})"
   elif (( rc != 0 )); then
     BENCH_ST="fail"
-    FAILURE_MSG="ds-bench exited with code ${rc} without emitting ${CYCLE_JSON}"
+    FAILURE_MSG="ds-bench exited with code ${rc} without publishing both ${CYCLE_JSON} and ${LATEST_MD}"
   else
     BENCH_ST="fail"
-    FAILURE_MSG="ds-bench exited 0 without emitting ${CYCLE_JSON}"
+    FAILURE_MSG="ds-bench exited 0 without publishing both ${CYCLE_JSON} and ${LATEST_MD}"
     rc=1
   fi
   emit_fallback_receipt "$MODE_TITLE" "$ENGINE_MODE" "$rc" "$TIMED_OUT" "$FAILURE_MSG" \

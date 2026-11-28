@@ -8,7 +8,7 @@
 //!    separating TTFT, ITL, decode TPS, and end-to-end TPS without fabricating absent values.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -43,7 +43,7 @@ enum ModeArg {
     about = "5-minute-capped GB300 SM103 + OpenAI Responses API benchmark"
 )]
 struct Args {
-    /// Hard wall-clock cap in seconds (must be 1..=300; default: 300s = 5 minutes).
+    /// Hard wall-clock cap in seconds for ds-bench (must be 1..=300; default: 300s = 5 minutes).
     #[arg(long, default_value_t = HARD_MAX_CYCLE_SECONDS)]
     max_seconds: u64,
     #[arg(long, value_enum, default_value_t = ModeArg::Probe)]
@@ -67,6 +67,12 @@ struct Args {
     /// Optional YYYYMMDD-HHMMSS cycle stamp (normally supplied by scripts/run_test_cycle.sh).
     #[arg(long)]
     cycle_stamp: Option<String>,
+    /// Optional runner start epoch seconds (supplied by scripts/run_test_cycle.sh for whole-cycle elapsed).
+    #[arg(long)]
+    cycle_start_unix: Option<u64>,
+    /// Optional whole-cycle cap seconds (supplied by scripts/run_test_cycle.sh; must be 1..=300).
+    #[arg(long)]
+    cycle_cap_seconds: Option<u64>,
     /// Stage status passed by scripts/run_test_cycle.sh (pass|fail|not_run|timeout).
     #[arg(long, default_value = "not_run")]
     build_status: String,
@@ -199,8 +205,8 @@ struct ConcurrencyResult {
     requests_attempted: usize,
     requests_ok: usize,
     requests_failed: usize,
-    total_output_tokens: usize,
-    total_cached_prompt_tokens: usize,
+    total_output_tokens: Option<usize>,
+    total_cached_prompt_tokens: Option<usize>,
     wall_s: f64,
     mean_ttft_ms: Option<f64>,
     p95_ttft_ms: Option<f64>,
@@ -220,10 +226,133 @@ struct RequestMetrics {
     itl_ms: Option<f64>,
     decode_tps: Option<f64>,
     e2e_tps: Option<f64>,
-    output_tokens: usize,
-    cached_tokens: usize,
+    /// Shared-clock timestamps (seconds from sweep wall start) for decode window.
+    first_decode_wall_s: Option<f64>,
+    last_decode_wall_s: Option<f64>,
+    output_tokens: Option<usize>,
+    cached_tokens: Option<usize>,
     tool_calls: usize,
     reasoning_items: usize,
+}
+
+#[derive(Debug, Default)]
+struct SseStreamTracker {
+    buf: String,
+    first_delta_req_s: Option<f64>,
+    last_delta_req_s: Option<f64>,
+    first_delta_wall_s: Option<f64>,
+    last_delta_wall_s: Option<f64>,
+    distinct_delta_chunks: usize,
+    output_tokens: Option<usize>,
+    cached_tokens: Option<usize>,
+    tool_calls: usize,
+    reasoning_items: usize,
+    saw_terminal_ok: bool,
+    terminal_error: Option<String>,
+}
+
+impl SseStreamTracker {
+    /// Process one HTTP chunk with a single chunk-level timestamp so coalesced SSE deltas
+    /// in the same HTTP chunk never fabricate a synthetic client-parse decode interval.
+    fn feed_chunk(&mut self, chunk_str: &str, chunk_req_s: f64, chunk_wall_s: f64) {
+        self.buf.push_str(chunk_str);
+        let mut saw_delta_in_chunk = false;
+        while let Some(pos) = self.buf.find('\n') {
+            let line = self.buf[..pos].trim().to_string();
+            self.buf.drain(..pos + 1);
+            if let Some(data) = line.strip_prefix("data:") {
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                    let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches!(
+                        ty,
+                        "response.reasoning_text.delta"
+                            | "response.reasoning_summary_text.delta"
+                            | "response.output_text.delta"
+                            | "response.function_call_arguments.delta"
+                    ) {
+                        saw_delta_in_chunk = true;
+                        if self.first_delta_req_s.is_none() {
+                            self.first_delta_req_s = Some(chunk_req_s);
+                            self.first_delta_wall_s = Some(chunk_wall_s);
+                        }
+                        self.last_delta_req_s = Some(chunk_req_s);
+                        self.last_delta_wall_s = Some(chunk_wall_s);
+                    }
+                    if ty == "response.function_call_arguments.done" {
+                        self.tool_calls += 1;
+                    }
+                    if matches!(
+                        ty,
+                        "response.reasoning_text.done" | "response.reasoning_summary_text.done"
+                    ) {
+                        self.reasoning_items += 1;
+                    }
+                    if ty == "response.failed" || ty == "error" {
+                        let msg = val
+                            .pointer("/response/error/message")
+                            .or_else(|| val.pointer("/error/message"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("SSE stream reported failure");
+                        self.terminal_error = Some(msg.to_string());
+                    }
+                    if ty == "response.completed" || ty == "response.incomplete" {
+                        self.saw_terminal_ok = true;
+                        if let Some(u) = val.pointer("/response/usage") {
+                            if let Some(ot) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+                                self.output_tokens = Some(ot as usize);
+                            }
+                            if let Some(ct) = u
+                                .pointer("/input_tokens_details/cached_tokens")
+                                .and_then(|v| v.as_u64())
+                            {
+                                self.cached_tokens = Some(ct as usize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if saw_delta_in_chunk {
+            self.distinct_delta_chunks += 1;
+        }
+    }
+
+    fn finish(self, total_s: f64) -> Result<RequestMetrics> {
+        if let Some(err) = self.terminal_error {
+            bail!("SSE error: {err}");
+        }
+        ensure!(
+            self.saw_terminal_ok,
+            "SSE stream ended without response.completed or response.incomplete"
+        );
+        // Require at least 2 distinct HTTP delta chunks for streaming decode interval measurement;
+        // coalesced deltas in 1 chunk cannot distinguish network/model decode time from client parsing.
+        let (first_s, last_s, first_wall_s, last_wall_s) = if self.distinct_delta_chunks >= 2 {
+            (
+                self.first_delta_req_s,
+                self.last_delta_req_s,
+                self.first_delta_wall_s,
+                self.last_delta_wall_s,
+            )
+        } else {
+            (self.first_delta_req_s, None, None, None)
+        };
+        Ok(compute_request_metrics(
+            first_s,
+            last_s,
+            first_wall_s,
+            last_wall_s,
+            total_s,
+            self.output_tokens,
+            self.cached_tokens,
+            self.tool_calls,
+            self.reasoning_items,
+        ))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -245,6 +374,7 @@ struct CycleReport {
     is_real_model: bool,
     deadline_seconds: u64,
     elapsed_seconds: f64,
+    benchmark_elapsed_seconds: f64,
     timed_out: bool,
     exit_code: i32,
     failure: Option<String>,
@@ -292,22 +422,28 @@ fn parse_concurrencies(raw: &str) -> Result<Vec<usize>> {
             out.push(val);
         }
     }
-    ensure!(!out.is_empty(), "--concurrencies must contain at least one value");
+    ensure!(
+        !out.is_empty(),
+        "--concurrencies must contain at least one value"
+    );
     Ok(out)
 }
 
 /// Compute per-request latency and throughput metrics without fabricating absent values.
 ///
 /// - `ttft_ms`: `None` if no first-token delta timestamp was observed.
-/// - `itl_ms` & `decode_tps`: `None` unless `output_tokens > 1`, first-token timestamp was
-///   observed, and positive decode span elapsed after the first token.
-/// - `e2e_tps`: `None` unless `output_tokens > 0` and `total_s > 0.0`.
+/// - `itl_ms` & `decode_tps`: `None` unless `output_tokens` is `Some(n > 1)`, first and last
+///   delta chunk timestamps were observed across distinct chunks, and `last - first > 0.0`.
+/// - `e2e_tps`: `None` unless `output_tokens` is `Some(n > 0)` and `total_s > 0.0`.
+#[allow(clippy::too_many_arguments)]
 fn compute_request_metrics(
     first_token_s: Option<f64>,
     last_token_s: Option<f64>,
+    first_decode_wall_s: Option<f64>,
+    last_decode_wall_s: Option<f64>,
     total_s: f64,
-    output_tokens: usize,
-    cached_tokens: usize,
+    output_tokens: Option<usize>,
+    cached_tokens: Option<usize>,
     tool_calls: usize,
     reasoning_items: usize,
 ) -> RequestMetrics {
@@ -315,26 +451,33 @@ fn compute_request_metrics(
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|v| v * 1e3);
 
-    let (itl_ms, decode_tps) = match (first_token_s, last_token_s) {
-        (Some(t_first), Some(t_last)) if output_tokens > 1 => {
+    let (itl_ms, decode_tps, valid_wall_window) = match (first_token_s, last_token_s, output_tokens)
+    {
+        (Some(t_first), Some(t_last), Some(ot)) if ot > 1 => {
             let decode_s = t_last - t_first;
             if decode_s.is_finite() && decode_s > 0.0 {
-                let intervals = (output_tokens - 1) as f64;
+                let intervals = (ot - 1) as f64;
+                let wall_win = match (first_decode_wall_s, last_decode_wall_s) {
+                    (Some(w0), Some(w1)) if w0.is_finite() && w1.is_finite() && w1 > w0 => {
+                        (Some(w0), Some(w1))
+                    }
+                    _ => (None, None),
+                };
                 (
                     Some((decode_s * 1e3) / intervals),
                     Some(intervals / decode_s),
+                    wall_win,
                 )
             } else {
-                (None, None)
+                (None, None, (None, None))
             }
         }
-        _ => (None, None),
+        _ => (None, None, (None, None)),
     };
 
-    let e2e_tps = if output_tokens > 0 && total_s.is_finite() && total_s > 0.0 {
-        Some(output_tokens as f64 / total_s)
-    } else {
-        None
+    let e2e_tps = match output_tokens {
+        Some(ot) if ot > 0 && total_s.is_finite() && total_s > 0.0 => Some(ot as f64 / total_s),
+        _ => None,
     };
 
     RequestMetrics {
@@ -342,6 +485,8 @@ fn compute_request_metrics(
         itl_ms,
         decode_tps,
         e2e_tps,
+        first_decode_wall_s: valid_wall_window.0,
+        last_decode_wall_s: valid_wall_window.1,
         output_tokens,
         cached_tokens,
         tool_calls,
@@ -363,10 +508,22 @@ fn p95_opt(vals: &[f64]) -> Option<f64> {
     }
     let mut sorted = vals.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    // Nearest-rank 95th percentile: ceil(0.95 * n) - 1, clamped to valid index.
     let rank = (sorted.len() * 95).div_ceil(100);
     let idx = rank.saturating_sub(1).min(sorted.len() - 1);
     Some(sorted[idx])
+}
+
+fn sum_all_known(vals: impl Iterator<Item = Option<usize>>, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let mut sum = 0usize;
+    let mut seen = 0usize;
+    for v in vals {
+        sum += v?;
+        seen += 1;
+    }
+    if seen == count { Some(sum) } else { None }
 }
 
 fn aggregate_concurrency_result(
@@ -376,8 +533,9 @@ fn aggregate_concurrency_result(
 ) -> ConcurrencyResult {
     let requests_ok = samples.len();
     let requests_failed = concurrency.saturating_sub(requests_ok);
-    let total_output_tokens: usize = samples.iter().map(|s| s.output_tokens).sum();
-    let total_cached_prompt_tokens: usize = samples.iter().map(|s| s.cached_tokens).sum();
+    let total_output_tokens = sum_all_known(samples.iter().map(|s| s.output_tokens), requests_ok);
+    let total_cached_prompt_tokens =
+        sum_all_known(samples.iter().map(|s| s.cached_tokens), requests_ok);
     let tool_calls_parsed: usize = samples.iter().map(|s| s.tool_calls).sum();
     let reasoning_items_parsed: usize = samples.iter().map(|s| s.reasoning_items).sum();
 
@@ -386,18 +544,44 @@ fn aggregate_concurrency_result(
     let decode_tps_vals: Vec<f64> = samples.iter().filter_map(|s| s.decode_tps).collect();
     let e2e_tps_vals: Vec<f64> = samples.iter().filter_map(|s| s.e2e_tps).collect();
 
+    // Shared-clock aggregate decode TPS: total decode intervals across all completed streams
+    // divided by the union wall-clock decode span [min(first_decode_wall_s), max(last_decode_wall_s)].
+    // Never sums independent per-stream rates (which would overcount staggered streams).
     let aggregate_decode_tps = if requests_ok > 0 && decode_tps_vals.len() == requests_ok {
-        Some(decode_tps_vals.iter().sum())
+        let mut min_start = f64::INFINITY;
+        let mut max_end = f64::NEG_INFINITY;
+        let mut total_intervals = 0usize;
+        let mut all_have_wall = true;
+        for s in samples {
+            match (s.first_decode_wall_s, s.last_decode_wall_s, s.output_tokens) {
+                (Some(w0), Some(w1), Some(ot)) if ot > 1 && w1 > w0 => {
+                    min_start = min_start.min(w0);
+                    max_end = max_end.max(w1);
+                    total_intervals += ot - 1;
+                }
+                _ => {
+                    all_have_wall = false;
+                    break;
+                }
+            }
+        }
+        let common_span_s = max_end - min_start;
+        if all_have_wall && total_intervals > 0 && common_span_s.is_finite() && common_span_s > 0.0
+        {
+            Some(total_intervals as f64 / common_span_s)
+        } else {
+            None
+        }
     } else {
         None
     };
 
-    let aggregate_e2e_tps =
-        if requests_ok > 0 && total_output_tokens > 0 && wall_s.is_finite() && wall_s > 0.0 {
-            Some(total_output_tokens as f64 / wall_s)
-        } else {
-            None
-        };
+    let aggregate_e2e_tps = match total_output_tokens {
+        Some(tot) if requests_ok > 0 && tot > 0 && wall_s.is_finite() && wall_s > 0.0 => {
+            Some(tot as f64 / wall_s)
+        }
+        _ => None,
+    };
 
     ConcurrencyResult {
         concurrency,
@@ -463,14 +647,12 @@ fn collect_revision_info() -> RevisionInfo {
         .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
 
     let model_symlink = ds_config::DEFAULT_MODEL_DIR.to_string();
-    let model_snapshot = fs::read_link(&model_symlink)
-        .ok()
-        .and_then(|target| {
-            target
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .or_else(|| Some(target.display().to_string()))
-        });
+    let model_snapshot = fs::read_link(&model_symlink).ok().and_then(|target| {
+        target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .or_else(|| Some(target.display().to_string()))
+    });
 
     RevisionInfo {
         git_sha,
@@ -483,8 +665,10 @@ fn collect_revision_info() -> RevisionInfo {
 
 /// Passive read-only NVML query via `nvidia-smi` (zero CUDA context, zero GPU allocation).
 fn query_gb300_hbm_passive() -> HardwareState {
-    let out = Command::new("nvidia-smi")
+    let out = Command::new("timeout")
         .args([
+            "2",
+            "nvidia-smi",
             "--id",
             ds_config::GB300_UUID,
             "--query-gpu=memory.free,memory.used,memory.total",
@@ -532,8 +716,8 @@ fn query_gb300_hbm_passive() -> HardwareState {
 }
 
 fn query_service_state() -> ServiceState {
-    let vllm_current_active = Command::new("systemctl")
-        .args(["is-active", "vllm-current.service"])
+    let vllm_current_active = Command::new("timeout")
+        .args(["2", "systemctl", "is-active", "vllm-current.service"])
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -924,8 +1108,10 @@ fn bench_real_layer0_probe(deadline: Instant) -> Result<Vec<LayerProbeResult>> {
             "- **Live GB300 HBM3e Used**: {used_gib:.2} GiB / {:.2} GiB ({free2_gib:.2} GiB free for MLA KV cache)",
             total_b as f64 / (1024.0 * 1024.0 * 1024.0)
         );
-        if let Ok(smi) = std::process::Command::new("nvidia-smi")
+        if let Ok(smi) = std::process::Command::new("timeout")
             .args([
+                "2",
+                "nvidia-smi",
                 "--id",
                 ds_config::GB300_UUID,
                 "--query-gpu=name,memory.used,memory.free,memory.total,utilization.gpu",
@@ -996,7 +1182,7 @@ async fn run_responses_concurrency(
     concurrency: usize,
     max_output_tokens: usize,
     deadline: Instant,
-) -> Result<ConcurrencyResult> {
+) -> Result<(ConcurrencyResult, Vec<String>)> {
     // Realistic coding-agent shared system + repository context prefix (~1200 tokens repeated)
     let shared_repo_ctx = "You are an expert Rust + CUDA systems coding agent working on `deepseek-scratch` on DGX Station GB300.\n\
 Repository summary:\n\
@@ -1018,7 +1204,7 @@ Repository summary:\n\
             let req_start = Instant::now();
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(anyhow::anyhow!("deadline exceeded"));
+                bail!("deadline exceeded");
             }
 
             let use_tools = idx % 2 == 1;
@@ -1053,95 +1239,44 @@ Repository summary:\n\
                 .error_for_status()?;
 
             let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
-            let mut first_token_s: Option<f64> = None;
-            let mut last_token_s: Option<f64> = None;
-            let mut output_tokens = 0usize;
-            let mut cached_tokens = 0usize;
-            let mut tool_calls = 0usize;
-            let mut reasoning_items = 0usize;
+            let mut tracker = SseStreamTracker::default();
 
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk?;
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf.drain(..pos + 1);
-                    if let Some(data) = line.strip_prefix("data:") {
-                        let data = data.trim();
-                        if data.is_empty() || data == "[DONE]" {
-                            continue;
-                        }
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
-                            let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            if matches!(
-                                ty,
-                                "response.reasoning_text.delta"
-                                    | "response.reasoning_summary_text.delta"
-                                    | "response.output_text.delta"
-                                    | "response.function_call_arguments.delta"
-                            ) {
-                                let now_s = req_start.elapsed().as_secs_f64();
-                                if first_token_s.is_none() {
-                                    first_token_s = Some(now_s);
-                                }
-                                last_token_s = Some(now_s);
-                            }
-                            if ty == "response.function_call_arguments.done" {
-                                tool_calls += 1;
-                            }
-                            if matches!(
-                                ty,
-                                "response.reasoning_text.done"
-                                    | "response.reasoning_summary_text.done"
-                            ) {
-                                reasoning_items += 1;
-                            }
-                            if ty == "response.completed" || ty == "response.incomplete" {
-                                if let Some(u) = val.pointer("/response/usage") {
-                                    output_tokens = u
-                                        .get("output_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0)
-                                        as usize;
-                                    cached_tokens = u
-                                        .pointer("/input_tokens_details/cached_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0)
-                                        as usize;
-                                }
-                            }
-                        }
-                    }
-                }
+                let now = Instant::now();
+                let chunk_req_s = now.duration_since(req_start).as_secs_f64();
+                let chunk_wall_s = now.duration_since(t_wall).as_secs_f64();
+                tracker.feed_chunk(&String::from_utf8_lossy(&bytes), chunk_req_s, chunk_wall_s);
             }
             let total_s = req_start.elapsed().as_secs_f64();
-            Ok::<_, anyhow::Error>(compute_request_metrics(
-                first_token_s,
-                last_token_s,
-                total_s,
-                output_tokens,
-                cached_tokens,
-                tool_calls,
-                reasoning_items,
-            ))
+            tracker.finish(total_s)
         }));
     }
 
     let mut samples = Vec::with_capacity(concurrency);
+    let mut errors = Vec::new();
     for t in tasks {
-        if let Ok(Ok(sample)) = t.await {
-            samples.push(sample);
+        match t.await {
+            Ok(Ok(sample)) => samples.push(sample),
+            Ok(Err(e)) => errors.push(e.to_string()),
+            Err(e) => errors.push(format!("task join error: {e}")),
         }
     }
 
     let wall_s = t_wall.elapsed().as_secs_f64();
-    Ok(aggregate_concurrency_result(concurrency, &samples, wall_s))
+    Ok((aggregate_concurrency_result(concurrency, &samples, wall_s), errors))
 }
 
-fn fmt_opt(v: Option<f64>, decimals: usize) -> String {
+fn fmt_opt_f64(v: Option<f64>, decimals: usize) -> String {
     match v {
         Some(x) => format!("{x:.decimals$}"),
+        None => "not measured".into(),
+    }
+}
+
+fn fmt_opt_usize(v: Option<usize>) -> String {
+    match v {
+        Some(x) => x.to_string(),
         None => "not measured".into(),
     }
 }
@@ -1150,18 +1285,22 @@ fn render_markdown(report: &CycleReport) -> String {
     let mut md = String::new();
     md.push_str("# deepseek-scratch Test & Benchmark Cycle Results\n\n");
     md.push_str(&format!(
-        "- **Mode**: `{}` (`engine_mode={}`, `is_real_model={}`) | **Elapsed**: `{:.2}s` / `{}s` cap (timed_out=`{}`, exit=`{}`)\n",
+        "- **Mode**: `{}` (`engine_mode={}`, `is_real_model={}`) | **Elapsed**: `{:.2}s` (bench `{:.2}s`) / `{}s` cap (timed_out=`{}`, exit=`{}`)\n",
         report.mode,
         report.engine_mode,
         report.is_real_model,
         report.elapsed_seconds,
+        report.benchmark_elapsed_seconds,
         report.deadline_seconds,
         report.timed_out,
         report.exit_code
     ));
     let hbm_str = match (report.gb300_free_gib, report.gb300_total_gib) {
         (Some(free), Some(total)) => {
-            format!("`{free:.2} GiB` free / `{total:.2} GiB` total ({})", report.hardware.gpu_state_source)
+            format!(
+                "`{free:.2} GiB` free / `{total:.2} GiB` total ({})",
+                report.hardware.gpu_state_source
+            )
         }
         _ => format!("`not measured` ({})", report.hardware.gpu_state_source),
     };
@@ -1227,9 +1366,7 @@ fn render_markdown(report: &CycleReport) -> String {
         .unwrap_or_else(|| "unknown".into());
     md.push_str(&format!(
         "- **Full Context**: `{}` (checkpoint native_context_length=`{}`, tested=`{:?}`)\n",
-        report.validation.full_context,
-        native_ctx_str,
-        report.validation.tested_context_lengths
+        report.validation.full_context, native_ctx_str, report.validation.tested_context_lengths
     ));
     md.push_str(&format!(
         "- **Output Quality**: `{}` — {}\n",
@@ -1293,15 +1430,15 @@ fn render_markdown(report: &CycleReport) -> String {
                 c.concurrency,
                 c.requests_ok,
                 c.requests_attempted,
-                c.total_output_tokens,
-                c.total_cached_prompt_tokens,
-                fmt_opt(c.mean_ttft_ms, 1),
-                fmt_opt(c.p95_ttft_ms, 1),
-                fmt_opt(c.mean_itl_ms, 2),
-                fmt_opt(c.mean_decode_tps, 1),
-                fmt_opt(c.aggregate_decode_tps, 1),
-                fmt_opt(c.per_stream_e2e_tps, 1),
-                fmt_opt(c.aggregate_e2e_tps, 1),
+                fmt_opt_usize(c.total_output_tokens),
+                fmt_opt_usize(c.total_cached_prompt_tokens),
+                fmt_opt_f64(c.mean_ttft_ms, 1),
+                fmt_opt_f64(c.p95_ttft_ms, 1),
+                fmt_opt_f64(c.mean_itl_ms, 2),
+                fmt_opt_f64(c.mean_decode_tps, 1),
+                fmt_opt_f64(c.aggregate_decode_tps, 1),
+                fmt_opt_f64(c.per_stream_e2e_tps, 1),
+                fmt_opt_f64(c.aggregate_e2e_tps, 1),
                 c.tool_calls_parsed,
                 c.reasoning_items_parsed,
             ));
@@ -1312,13 +1449,26 @@ fn render_markdown(report: &CycleReport) -> String {
     md
 }
 
-fn write_receipt(results_dir: &PathBuf, report: &CycleReport) -> Result<(PathBuf, PathBuf, String)> {
+fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("receipt");
+    let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    fs::write(&tmp, contents)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn write_receipt(results_dir: &Path, report: &CycleReport) -> Result<(PathBuf, PathBuf, String)> {
     let md = render_markdown(report);
     fs::create_dir_all(results_dir)?;
     let json_path = results_dir.join(format!("cycle-{}.json", report.timestamp));
     let md_path = results_dir.join("latest.md");
-    fs::write(&json_path, serde_json::to_string_pretty(report)?)?;
-    fs::write(&md_path, &md)?;
+    let json_str = serde_json::to_string_pretty(report)?;
+    atomic_write(&json_path, json_str.as_bytes())?;
+    atomic_write(&md_path, md.as_bytes())?;
     Ok((json_path, md_path, md))
 }
 
@@ -1333,6 +1483,10 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let max_seconds = validate_max_seconds(args.max_seconds)?;
+    let cycle_cap_seconds = match args.cycle_cap_seconds {
+        Some(cap) => validate_max_seconds(cap)?,
+        None => max_seconds,
+    };
     let requested_concurrencies = parse_concurrencies(&args.concurrencies)?;
 
     let start = Instant::now();
@@ -1384,8 +1538,10 @@ async fn main() -> Result<()> {
     }
 
     let is_mock = args.mode == ModeArg::Mock;
-    let is_real_model = args.mode == ModeArg::Gb300 && !args.gpu_only;
-    let engine_mode_str = if args.url.is_some() {
+    let is_external = args.url.is_some();
+    // Never promote an unverified external --url to real-model evidence solely from local flags.
+    let is_real_model = args.mode == ModeArg::Gb300 && !args.gpu_only && !is_external;
+    let engine_mode_str = if is_external {
         "external".to_string()
     } else {
         match args.mode {
@@ -1470,7 +1626,8 @@ async fn main() -> Result<()> {
                     let err = coh.error.clone();
                     coherence = Some(coh);
                     if !passed {
-                        failure = Some(format!("First-output Python coherence check FAILED: {err:?}"));
+                        failure =
+                            Some(format!("First-output Python coherence check FAILED: {err:?}"));
                     }
                 }
                 Err(e) => {
@@ -1480,6 +1637,7 @@ async fn main() -> Result<()> {
         }
 
         if failure.is_none() {
+            let mut row_failures = Vec::new();
             for &c in &requested_concurrencies {
                 if Instant::now() >= deadline {
                     timed_out = true;
@@ -1488,12 +1646,30 @@ async fn main() -> Result<()> {
                 match run_responses_concurrency(&client, &url, c, args.max_output_tokens, deadline)
                     .await
                 {
-                    Ok(res) => responses_api.push(res),
+                    Ok((res, errs)) => {
+                        if res.requests_failed > 0 {
+                            let sample_err = errs
+                                .first()
+                                .map(|s| format!(" ({s})"))
+                                .unwrap_or_default();
+                            row_failures.push(format!(
+                                "C={c}: {}/{} ok{sample_err}",
+                                res.requests_ok, res.requests_attempted
+                            ));
+                        }
+                        responses_api.push(res);
+                    }
                     Err(e) => {
-                        failure = Some(format!("Responses API sweep failed at C={c}: {e}"));
+                        row_failures.push(format!("C={c}: {e}"));
                         break;
                     }
                 }
+            }
+            if !row_failures.is_empty() {
+                failure = Some(format!(
+                    "Responses API sweep incomplete/failed: {}",
+                    row_failures.join("; ")
+                ));
             }
         }
     }
@@ -1513,6 +1689,16 @@ async fn main() -> Result<()> {
         124
     } else {
         0
+    };
+
+    let bench_elapsed = start.elapsed().as_secs_f64();
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(ts_unix);
+    let whole_cycle_elapsed = match args.cycle_start_unix {
+        Some(s) if now_unix >= s => (now_unix - s) as f64,
+        _ => bench_elapsed,
     };
 
     let validation = ValidationStatus {
@@ -1550,7 +1736,11 @@ async fn main() -> Result<()> {
         },
     };
 
-    let verification = if is_mock {
+    let verification = if is_external {
+        Some(VerificationNote {
+            note: "External --url endpoint: server engine, model identity, and cache state are unverified by this harness.".into(),
+        })
+    } else if is_mock {
         Some(VerificationNote {
             note: "Mock mode harness receipt only: zero CUDA init/allocations; NOT real-model inference performance or quality.".into(),
         })
@@ -1562,15 +1752,22 @@ async fn main() -> Result<()> {
         None
     };
 
+    let cache_state = if is_external {
+        "unknown_external_endpoint".to_string()
+    } else {
+        "cold_start_shared_prefix_within_process".to_string()
+    };
+
     let report = CycleReport {
         schema_version: 2,
         timestamp: cycle_stamp,
-        timestamp_unix: ts_unix,
+        timestamp_unix: now_unix,
         mode: format!("{:?}", args.mode),
         engine_mode: engine_mode_str,
         is_real_model,
-        deadline_seconds: max_seconds,
-        elapsed_seconds: start.elapsed().as_secs_f64(),
+        deadline_seconds: cycle_cap_seconds,
+        elapsed_seconds: whole_cycle_elapsed,
+        benchmark_elapsed_seconds: bench_elapsed,
         timed_out,
         exit_code,
         failure: failure.clone(),
@@ -1612,7 +1809,7 @@ async fn main() -> Result<()> {
             top_p: None,
             reasoning_effort: "medium".into(),
             shared_prefix_enabled: true,
-            cache_state: "cold_start_shared_prefix_within_process".into(),
+            cache_state,
             stream: true,
             target_url,
         },
@@ -1676,8 +1873,11 @@ async fn main() -> Result<()> {
 
     println!("Wrote {} and {}", json_path.display(), md_path.display());
 
-    if let Some(err) = failure {
-        bail!("{err}");
+    if exit_code != 0 {
+        if let Some(err) = failure {
+            eprintln!("ERROR: {err}");
+        }
+        std::process::exit(exit_code);
     }
     Ok(())
 }
@@ -1692,7 +1892,10 @@ mod tests {
         let parsed = parse_concurrencies(&args.concurrencies).unwrap();
         assert_eq!(parsed, vec![1, 4, 6, 8]);
 
-        assert_eq!(parse_concurrencies("1, 4, 6, 8, 16").unwrap(), vec![1, 4, 6, 8, 16]);
+        assert_eq!(
+            parse_concurrencies("1, 4, 6, 8, 16").unwrap(),
+            vec![1, 4, 6, 8, 16]
+        );
         assert_eq!(parse_concurrencies("1,4,4,6,8").unwrap(), vec![1, 4, 6, 8]);
         assert!(parse_concurrencies("0,4").is_err());
         assert!(parse_concurrencies("1,abc").is_err());
@@ -1708,68 +1911,207 @@ mod tests {
     }
 
     #[test]
+    fn sse_coalesced_deltas_in_one_chunk_leave_itl_and_decode_tps_null() {
+        let mut tracker = SseStreamTracker::default();
+        let coalesced = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":40}}}}\n",
+        );
+        tracker.feed_chunk(coalesced, 0.05, 0.05);
+        let m = tracker.finish(0.06).unwrap();
+        assert!((m.ttft_ms.unwrap() - 50.0).abs() < 1e-6);
+        assert_eq!(m.itl_ms, None);
+        assert_eq!(m.decode_tps, None);
+        assert_eq!(m.output_tokens, Some(10));
+        assert_eq!(m.cached_tokens, Some(40));
+        assert!(m.e2e_tps.is_some());
+    }
+
+    #[test]
+    fn sse_failed_or_missing_terminal_event_is_rejected() {
+        let mut failed = SseStreamTracker::default();
+        failed.feed_chunk(
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n",
+            0.01,
+            0.01,
+        );
+        assert!(failed.finish(0.02).is_err());
+
+        let mut truncated = SseStreamTracker::default();
+        truncated.feed_chunk(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n",
+            0.01,
+            0.01,
+        );
+        assert!(truncated.finish(0.02).is_err());
+    }
+
+    #[test]
     fn compute_request_metrics_separates_ttft_itl_decode_and_e2e_without_fabrication() {
         // 11 tokens: first token at 0.200s, last token at 1.200s (10 intervals over 1.0s), total 1.250s
-        let m = compute_request_metrics(Some(0.2), Some(1.2), 1.25, 11, 100, 1, 1);
+        let m = compute_request_metrics(
+            Some(0.2),
+            Some(1.2),
+            Some(0.2),
+            Some(1.2),
+            1.25,
+            Some(11),
+            Some(100),
+            1,
+            1,
+        );
         assert!((m.ttft_ms.unwrap() - 200.0).abs() < 1e-6);
         assert!((m.itl_ms.unwrap() - 100.0).abs() < 1e-6);
         assert!((m.decode_tps.unwrap() - 10.0).abs() < 1e-6);
         assert!((m.e2e_tps.unwrap() - 8.8).abs() < 1e-6);
 
         // No first-token delta observed -> ttft_ms, itl_ms, decode_tps MUST remain None
-        let no_delta = compute_request_metrics(None, None, 1.0, 5, 0, 0, 0);
+        let no_delta =
+            compute_request_metrics(None, None, None, None, 1.0, Some(5), None, 0, 0);
         assert_eq!(no_delta.ttft_ms, None);
         assert_eq!(no_delta.itl_ms, None);
         assert_eq!(no_delta.decode_tps, None);
         assert!((no_delta.e2e_tps.unwrap() - 5.0).abs() < 1e-6);
 
         // Single token -> ttft_ms present, but itl_ms and decode_tps MUST remain None
-        let one_tok = compute_request_metrics(Some(0.15), Some(0.15), 0.16, 1, 0, 0, 0);
+        let one_tok = compute_request_metrics(
+            Some(0.15),
+            Some(0.15),
+            Some(0.15),
+            Some(0.15),
+            0.16,
+            Some(1),
+            Some(0),
+            0,
+            0,
+        );
         assert!((one_tok.ttft_ms.unwrap() - 150.0).abs() < 1e-6);
         assert_eq!(one_tok.itl_ms, None);
         assert_eq!(one_tok.decode_tps, None);
         assert!(one_tok.e2e_tps.is_some());
 
-        // Zero output tokens -> e2e_tps, itl_ms, decode_tps all None
-        let zero_tok = compute_request_metrics(None, None, 0.5, 0, 0, 0, 0);
-        assert_eq!(zero_tok.ttft_ms, None);
-        assert_eq!(zero_tok.itl_ms, None);
-        assert_eq!(zero_tok.decode_tps, None);
-        assert_eq!(zero_tok.e2e_tps, None);
+        // Missing usage -> e2e_tps, itl_ms, decode_tps all None
+        let missing_usage = compute_request_metrics(
+            Some(0.1),
+            Some(0.5),
+            Some(0.1),
+            Some(0.5),
+            0.55,
+            None,
+            None,
+            0,
+            0,
+        );
+        assert_eq!(missing_usage.itl_ms, None);
+        assert_eq!(missing_usage.decode_tps, None);
+        assert_eq!(missing_usage.e2e_tps, None);
     }
 
     #[test]
-    fn aggregate_concurrency_keeps_absent_metrics_null_and_separates_agg_vs_per_stream() {
+    fn aggregate_decode_tps_uses_shared_clock_for_staggered_vs_overlapping_streams() {
+        // Overlapping: both decode 10 intervals in [0.1, 1.1] -> 20 intervals / 1.0s = 20.0 TPS
+        let o1 = compute_request_metrics(
+            Some(0.1),
+            Some(1.1),
+            Some(0.1),
+            Some(1.1),
+            1.15,
+            Some(11),
+            Some(50),
+            0,
+            1,
+        );
+        let o2 = compute_request_metrics(
+            Some(0.1),
+            Some(1.1),
+            Some(0.1),
+            Some(1.1),
+            1.15,
+            Some(11),
+            Some(50),
+            1,
+            1,
+        );
+        let overlap = aggregate_concurrency_result(2, &[o1, o2], 1.2);
+        assert!((overlap.mean_decode_tps.unwrap() - 10.0).abs() < 1e-6);
+        assert!((overlap.aggregate_decode_tps.unwrap() - 20.0).abs() < 1e-6);
+
+        // Staggered: stream 1 decodes [0.1, 1.1], stream 2 decodes [1.1, 2.1] -> 20 intervals / 2.0s = 10.0 TPS
+        let st1 = compute_request_metrics(
+            Some(0.1),
+            Some(1.1),
+            Some(0.1),
+            Some(1.1),
+            1.15,
+            Some(11),
+            Some(50),
+            0,
+            1,
+        );
+        let st2 = compute_request_metrics(
+            Some(0.1),
+            Some(1.1),
+            Some(1.1),
+            Some(2.1),
+            1.15,
+            Some(11),
+            Some(50),
+            1,
+            1,
+        );
+        let staggered = aggregate_concurrency_result(2, &[st1, st2], 2.2);
+        assert!((staggered.mean_decode_tps.unwrap() - 10.0).abs() < 1e-6);
+        assert!((staggered.aggregate_decode_tps.unwrap() - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn aggregate_concurrency_keeps_mixed_missing_usage_and_empty_as_null() {
         let empty = aggregate_concurrency_result(4, &[], 1.0);
         assert_eq!(empty.requests_ok, 0);
         assert_eq!(empty.requests_failed, 4);
+        assert_eq!(empty.total_output_tokens, None);
+        assert_eq!(empty.total_cached_prompt_tokens, None);
         assert_eq!(empty.mean_ttft_ms, None);
-        assert_eq!(empty.p95_ttft_ms, None);
         assert_eq!(empty.mean_itl_ms, None);
         assert_eq!(empty.mean_decode_tps, None);
         assert_eq!(empty.aggregate_decode_tps, None);
         assert_eq!(empty.per_stream_e2e_tps, None);
         assert_eq!(empty.aggregate_e2e_tps, None);
 
-        let s1 = compute_request_metrics(Some(0.1), Some(0.6), 0.65, 11, 50, 0, 1); // decode=20 tps, e2e=16.923
-        let s2 = compute_request_metrics(Some(0.2), Some(0.7), 0.75, 11, 50, 1, 1); // decode=20 tps, e2e=14.667
-        let agg = aggregate_concurrency_result(2, &[s1, s2], 0.8);
-        assert_eq!(agg.requests_ok, 2);
-        assert_eq!(agg.requests_failed, 0);
-        assert!((agg.mean_ttft_ms.unwrap() - 150.0).abs() < 1e-6);
-        assert!((agg.mean_itl_ms.unwrap() - 50.0).abs() < 1e-6);
-        assert!((agg.mean_decode_tps.unwrap() - 20.0).abs() < 1e-6);
-        assert!((agg.aggregate_decode_tps.unwrap() - 40.0).abs() < 1e-6);
-        assert!((agg.aggregate_e2e_tps.unwrap() - 27.5).abs() < 1e-6);
-        assert!(agg.per_stream_e2e_tps.unwrap() < agg.mean_decode_tps.unwrap());
+        // Mixed known + missing usage -> total_output_tokens, total_cached_prompt_tokens, aggregate_e2e_tps MUST be None
+        let known = compute_request_metrics(
+            Some(0.1),
+            Some(0.6),
+            Some(0.1),
+            Some(0.6),
+            0.65,
+            Some(11),
+            Some(50),
+            0,
+            1,
+        );
+        let unknown = compute_request_metrics(
+            Some(0.1),
+            Some(0.6),
+            Some(0.1),
+            Some(0.6),
+            0.65,
+            None,
+            None,
+            0,
+            1,
+        );
+        let mixed = aggregate_concurrency_result(2, &[known, unknown], 0.7);
+        assert_eq!(mixed.total_output_tokens, None);
+        assert_eq!(mixed.total_cached_prompt_tokens, None);
+        assert_eq!(mixed.aggregate_e2e_tps, None);
+        assert_eq!(mixed.aggregate_decode_tps, None);
 
-        // Verify JSON serializes absent fields as null rather than 0.0
-        let val = serde_json::to_value(&empty).unwrap();
-        assert!(val["mean_ttft_ms"].is_null());
-        assert!(val["mean_itl_ms"].is_null());
-        assert!(val["mean_decode_tps"].is_null());
-        assert!(val["aggregate_decode_tps"].is_null());
-        assert!(val["per_stream_e2e_tps"].is_null());
+        let val = serde_json::to_value(&mixed).unwrap();
+        assert!(val["total_output_tokens"].is_null());
+        assert!(val["total_cached_prompt_tokens"].is_null());
         assert!(val["aggregate_e2e_tps"].is_null());
+        assert!(val["aggregate_decode_tps"].is_null());
     }
 }
