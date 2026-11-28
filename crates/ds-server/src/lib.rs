@@ -46,7 +46,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
-        "engine_mode": format!("{:?}", state.engine.mode),
+        "engine_mode": format!("{:?}", state.engine.mode()),
         "model": state.engine.model_name,
         "max_num_seqs": state.engine.max_num_seqs,
     }))
@@ -129,10 +129,29 @@ async fn create_response(
         }
     };
 
+    let max_output_tokens = req.max_output_tokens.unwrap_or(4096);
+    if let Err(msg) = state
+        .engine
+        .validate_admission_bounds(prompt_tokens.len(), max_output_tokens)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": msg,
+                    "type": "invalid_request_error",
+                    "param": "input",
+                    "code": "context_length_exceeded",
+                }
+            })),
+        )
+            .into_response();
+    }
+
     let gen_req = GenerationRequest {
         request_id: response_id.clone(),
         prompt_tokens,
-        max_output_tokens: req.max_output_tokens.unwrap_or(4096),
+        max_output_tokens,
         temperature: req.temperature.unwrap_or(0.6),
         top_p: req.top_p.unwrap_or(0.95),
         ignore_eos: req.ignore_eos.unwrap_or(false),
@@ -828,5 +847,134 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), engine_tx.closed())
             .await
             .expect("SSE disconnect during prefill wait must close engine receiver promptly");
+    }
+
+    #[tokio::test]
+    async fn create_response_enforces_8192_http_400_for_real_engine_and_preserves_mock() {
+        use ds_engine::EngineMode;
+        use ds_frontend::ResponsesInput;
+        use std::path::PathBuf;
+
+        let tokenizer = tiny_test_tokenizer();
+        let mock_engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 2, None)
+            .expect("spawn mock engine");
+        let make_req = |input: &str, max_output_tokens: Option<usize>| ResponsesRequest {
+            model: Some("current".to_string()),
+            instructions: None,
+            input: ResponsesInput::Text(input.to_string()),
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: true,
+            reasoning: None,
+            stream: Some(false),
+            max_output_tokens,
+            temperature: Some(0.0),
+            top_p: Some(1.0),
+            seed: None,
+            stop: None,
+            metadata: None,
+            user: None,
+            store: None,
+            ignore_eos: Some(false),
+        };
+
+        // Measure the exact prompt token count produced by our tiny tokenizer for "hello".
+        let arena = ds_arena::BumpArena::new(64 * 1024);
+        let (formatted, _) = format_deepseek_v41_prompt(&make_req("hello", Some(1)), &arena);
+        let prompt_len = tokenizer.encode(formatted.as_str()).unwrap().len();
+        assert!(prompt_len > 0 && prompt_len < 8_192);
+
+        // 1. Real-engine mode (Gb300Full, tested without GPU allocation via immutable test fixture):
+        //    8191 and 8192 pass admission; 8193 and usize::MAX overflow fail fast with HTTP 400.
+        let real_engine = EngineHandle::spawn_mock_for_admission_test(EngineMode::Gb300Full, 2)
+            .expect("spawn admission test engine");
+        let real_state = Arc::new(AppState {
+            engine: real_engine,
+            tokenizer: tokenizer.clone(),
+            arenas: ArenaPool::new(64 * 1024, 1, 2),
+            served_models: vec!["current".to_string()],
+        });
+
+        let resp_8191 = create_response(
+            State(real_state.clone()),
+            Json(make_req("hello", Some(8_191 - prompt_len))),
+        )
+        .await;
+        assert_eq!(resp_8191.status(), StatusCode::OK, "total=8191 must pass admission");
+
+        let resp_8192 = create_response(
+            State(real_state.clone()),
+            Json(make_req("hello", Some(8_192 - prompt_len))),
+        )
+        .await;
+        assert_eq!(resp_8192.status(), StatusCode::OK, "total=8192 must pass admission");
+
+        let resp_8193 = create_response(
+            State(real_state.clone()),
+            Json(make_req("hello", Some(8_193 - prompt_len))),
+        )
+        .await;
+        assert_eq!(resp_8193.status(), StatusCode::BAD_REQUEST, "total=8193 must return HTTP 400");
+        let body_8193 = axum::body::to_bytes(resp_8193.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json_8193: Value = serde_json::from_slice(&body_8193).unwrap();
+        assert_eq!(json_8193["error"]["code"], "context_length_exceeded");
+        assert!(
+            json_8193["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("8192")
+        );
+
+        let resp_ovf = create_response(
+            State(real_state),
+            Json(make_req("hello", Some(usize::MAX))),
+        )
+        .await;
+        assert_eq!(
+            resp_ovf.status(),
+            StatusCode::BAD_REQUEST,
+            "prompt_tokens + usize::MAX overflow must return HTTP 400"
+        );
+        let body_ovf = axum::body::to_bytes(resp_ovf.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json_ovf: Value = serde_json::from_slice(&body_ovf).unwrap();
+        assert_eq!(json_ovf["error"]["code"], "context_length_exceeded");
+        assert!(
+            json_ovf["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("overflow")
+        );
+
+        // 2. Mock mode preserves unconstrained admission (> 8192 and usize::MAX still complete HTTP 200).
+        let mock_state = Arc::new(AppState {
+            engine: mock_engine,
+            tokenizer,
+            arenas: ArenaPool::new(64 * 1024, 1, 2),
+            served_models: vec!["current".to_string()],
+        });
+        let resp_mock = create_response(
+            State(mock_state.clone()),
+            Json(make_req("hello", Some(16_384))),
+        )
+        .await;
+        assert_eq!(
+            resp_mock.status(),
+            StatusCode::OK,
+            "Mock mode must preserve >8192 behavior"
+        );
+        let resp_mock_max = create_response(
+            State(mock_state),
+            Json(make_req("hello", Some(usize::MAX))),
+        )
+        .await;
+        assert_eq!(
+            resp_mock_max.status(),
+            StatusCode::OK,
+            "Mock mode must preserve bounded scripted completion even for max_output_tokens=usize::MAX"
+        );
     }
 }

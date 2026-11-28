@@ -567,6 +567,7 @@ pub mod ffi {
             moe_weights: *const f32,
             moe_act_bf16: *mut u16,
             sub_out_f32: *mut f32,
+            moe_w2_partial_f32: *mut f32,
             group_ws: *mut i32,
             dst_add_bf16: *mut u16,
             m: i32,
@@ -1563,5 +1564,314 @@ mod tests {
             let got = bf16::from_bits(c_nv_out[mi * n_inter]).to_f32();
             assert!((ref_sum - got).abs() < 0.35, "cublaslt nvfp4 M=8 mismatch at m={mi}: ref={ref_sum} got={got}");
         }
+    }
+
+    #[test]
+    fn gb300_deterministic_moe_m1_and_indexer_topk_above_512() {
+        let _dev = Gb300Device::init().expect("GB300 SM103 ATS init");
+        let stream = CudaStream::new().unwrap();
+
+        // 1. M=1 routed MoE W2 deterministic accumulation (6 experts, caller-owned partial buffer).
+        // Construct 6 experts whose per-row FP32 W2 contributions exhibit catastrophic cancellation
+        // across sum orders: large +ve, tiny +ve, large -ve, tiny +ve, etc.
+        let hidden = 5120usize;
+        let inter = 2304usize;
+        let topk = 6usize;
+        let a_host = vec![bf16::from_f32(1.0).to_bits(); hidden];
+        let a_dev = DeviceBuf::from_slice(&a_host, &stream).unwrap();
+
+        // FP4 E2M1 nibble 0x2 = +1.0, 0xA = -1.0; UE8M0 scale = 127 + exp.
+        // Choose w1/w3 = +1.0 with UE8M0=115 (2^-12) so gate = up = 5120 * 2^-12 = 1.25 (below swiglu_limit=10).
+        // Choose w2 nibbles & scales across the 6 experts to produce order-sensitive FP32 sums:
+        let w2_specs: [(u8, u8, f32); 6] = [
+            (0x22, 135, 1.0),  // +large
+            (0x22, 113, 1.0),  // +tiny (lost when added to +large before -large cancels it!)
+            (0xAA, 135, 1.0),  // -large
+            (0x22, 113, 1.0),  // +tiny (preserved after cancellation!)
+            (0x22, 115, 0.75), // +small
+            (0x22, 113, 1.0),  // +tiny
+        ];
+        let mut w1_bufs = Vec::with_capacity(topk);
+        let mut w1s_bufs = Vec::with_capacity(topk);
+        let mut w2_bufs = Vec::with_capacity(topk);
+        let mut w2s_bufs = Vec::with_capacity(topk);
+        let mut w3_bufs = Vec::with_capacity(topk);
+        let mut w3s_bufs = Vec::with_capacity(topk);
+        let mut ptrs_host = Vec::with_capacity(topk);
+        let mut wts_host = Vec::with_capacity(topk);
+        for &(w2_byte, w2_sc, rw) in &w2_specs {
+            let w1_h = vec![0x22u8; inter * (hidden / 2)];
+            let w1s_h = vec![115u8; inter * (hidden / 32)];
+            let w2_h = vec![w2_byte; hidden * (inter / 2)];
+            let w2s_h = vec![w2_sc; hidden * (inter / 32)];
+            let w3_h = vec![0x22u8; inter * (hidden / 2)];
+            let w3s_h = vec![115u8; inter * (hidden / 32)];
+            let w1 = DeviceBuf::from_slice(&w1_h, &stream).unwrap();
+            let w1s = DeviceBuf::from_slice(&w1s_h, &stream).unwrap();
+            let w2 = DeviceBuf::from_slice(&w2_h, &stream).unwrap();
+            let w2s = DeviceBuf::from_slice(&w2s_h, &stream).unwrap();
+            let w3 = DeviceBuf::from_slice(&w3_h, &stream).unwrap();
+            let w3s = DeviceBuf::from_slice(&w3s_h, &stream).unwrap();
+            stream.sync().unwrap();
+            ptrs_host.push(ffi::DsMxfp4ExpertPtrs {
+                w1: w1.as_ptr(),
+                w1_scale: w1s.as_ptr(),
+                w2: w2.as_ptr(),
+                w2_scale: w2s.as_ptr(),
+                w3: w3.as_ptr(),
+                w3_scale: w3s.as_ptr(),
+                is_hbm: 1,
+            });
+            wts_host.push(rw);
+            w1_bufs.push(w1);
+            w1s_bufs.push(w1s);
+            w2_bufs.push(w2);
+            w2s_bufs.push(w2s);
+            w3_bufs.push(w3);
+            w3s_bufs.push(w3s);
+        }
+        let ptrs_dev = DeviceBuf::from_slice(&ptrs_host, &stream).unwrap();
+        let idx_dev = DeviceBuf::from_slice(&[0i32, 1, 2, 3, 4, 5], &stream).unwrap();
+        let wts_dev = DeviceBuf::from_slice(&wts_host, &stream).unwrap();
+        let mut act_dev = DeviceBuf::<u16>::alloc(topk * inter).unwrap();
+        let mut out_f32_dev = DeviceBuf::<f32>::alloc(hidden).unwrap();
+        let mut partial_dev = DeviceBuf::<f32>::alloc(topk * hidden).unwrap();
+        let mut ws_dev = DeviceBuf::<i32>::alloc(4096).unwrap();
+
+        // Null partial buffer must fail cleanly with cudaErrorInvalidValue for M=1.
+        let null_rc = unsafe {
+            ffi::ds_moe_grouped_mxfp4_forward(
+                a_dev.as_ptr(),
+                ptrs_dev.as_ptr(),
+                idx_dev.as_ptr(),
+                wts_dev.as_ptr(),
+                act_dev.as_mut_ptr(),
+                out_f32_dev.as_mut_ptr(),
+                std::ptr::null_mut(),
+                ws_dev.as_mut_ptr(),
+                std::ptr::null_mut(),
+                1,
+                topk as i32,
+                topk as i32,
+                hidden as i32,
+                inter as i32,
+                10.0,
+                stream.raw(),
+            )
+        };
+        assert_ne!(null_rc, 0, "M=1 with null moe_w2_partial_f32 must return error");
+
+        let mut first_out = vec![0.0f32; hidden];
+        let mut cur_out = vec![0.0f32; hidden];
+        let mut partial_host = vec![0.0f32; topk * hidden];
+        for rep in 0..8 {
+            out_f32_dev.zero_async(&stream).unwrap();
+            check_cuda(
+                unsafe {
+                    ffi::ds_moe_grouped_mxfp4_forward(
+                        a_dev.as_ptr(),
+                        ptrs_dev.as_ptr(),
+                        idx_dev.as_ptr(),
+                        wts_dev.as_ptr(),
+                        act_dev.as_mut_ptr(),
+                        out_f32_dev.as_mut_ptr(),
+                        partial_dev.as_mut_ptr(),
+                        ws_dev.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        1,
+                        topk as i32,
+                        topk as i32,
+                        hidden as i32,
+                        inter as i32,
+                        10.0,
+                        stream.raw(),
+                    )
+                },
+                "moe_m1_det",
+            )
+            .unwrap();
+            out_f32_dev.copy_to_host(&mut cur_out, &stream).unwrap();
+            if rep == 0 {
+                partial_dev.copy_to_host(&mut partial_host, &stream).unwrap();
+            }
+            stream.sync().unwrap();
+            if rep == 0 {
+                first_out.copy_from_slice(&cur_out);
+                // Verify the 6 partial contributions actually distinguish sum orders in FP32,
+                // and that GPU output matches the exact fixed 0..topk sum bit-for-bit!
+                let contribs: Vec<f32> = (0..topk).map(|s| partial_host[s * hidden]).collect();
+                let fwd_sum: f32 = contribs.iter().copied().fold(0.0f32, |acc, v| acc + v);
+                let alt_sum: f32 =
+                    contribs[0] + contribs[2] + contribs[1] + contribs[3] + contribs[4] + contribs[5];
+                assert_ne!(
+                    fwd_sum.to_bits(),
+                    alt_sum.to_bits(),
+                    "test fixture must distinguish FP32 sum orders: contribs={contribs:?} fwd={fwd_sum} alt={alt_sum}"
+                );
+                for row in 0..hidden {
+                    let expected = (0..topk)
+                        .map(|s| partial_host[s * hidden + row])
+                        .fold(0.0f32, |acc, v| acc + v);
+                    assert_eq!(
+                        first_out[row].to_bits(),
+                        expected.to_bits(),
+                        "M=1 MoE W2 row={row} did not match exact fixed-order 0..topk FP32 sum"
+                    );
+                }
+            } else {
+                for i in 0..hidden {
+                    assert_eq!(
+                        first_out[i].to_bits(),
+                        cur_out[i].to_bits(),
+                        "M=1 MoE W2 non-deterministic at rep={rep} row={i}"
+                    );
+                }
+            }
+        }
+
+        // 2. Indexer exact ordered-FP32 top-512 selection vs independent CPU oracle.
+        // Tests: (a) general pos=510/511/512/599, (b) [0, 2^-30, 1, ..., 1] dynamic-range counterexample,
+        // (c) single-BF16-ULP gap around 1.0, (d) cutoff tie splitting (>512 ties), (e) all-equal 0.0 scores.
+        let win = 128usize;
+        let index_topk = 512usize;
+        let max_comp = 640usize;
+        let n_heads = 32usize;
+        let head_dim = 128usize;
+        let q_host = vec![bf16::from_f32(1.0).to_bits(); n_heads * head_dim];
+        let w_host = vec![1.0f32; n_heads];
+        let q_dev = DeviceBuf::from_slice(&q_host, &stream).unwrap();
+        let w_dev = DeviceBuf::from_slice(&w_host, &stream).unwrap();
+        let slots_dev = DeviceBuf::from_slice(&[0i32], &stream).unwrap();
+        let mut score_dev = DeviceBuf::<f32>::alloc(max_comp).unwrap();
+        let mut topk_dev = DeviceBuf::<i32>::alloc(win + index_topk).unwrap();
+
+        let score_to_key = |f: f32| -> u32 {
+            if f.is_nan() {
+                return 0;
+            }
+            let mut u = f.to_bits();
+            if u == 0x8000_0000 {
+                u = 0;
+            }
+            if (u & 0x8000_0000) != 0 {
+                !u
+            } else {
+                u ^ 0x8000_0000
+            }
+        };
+
+        let mut run_and_verify_indexer = |label: &str, k_vals: &[f32], pos: i32| {
+            let comp_len = (pos + 1) as usize;
+            assert!(k_vals.len() >= comp_len && comp_len <= max_comp);
+            let mut k_host = vec![0u16; max_comp * head_dim];
+            for t in 0..comp_len {
+                let b = bf16::from_f32(k_vals[t]).to_bits();
+                for j in 0..head_dim {
+                    k_host[t * head_dim + j] = b;
+                }
+            }
+            let k_dev = DeviceBuf::from_slice(&k_host, &stream).unwrap();
+            let pos_dev = DeviceBuf::from_slice(&[pos], &stream).unwrap();
+            let mut first_idxs = vec![0i32; win + index_topk];
+            let mut cur_idxs = vec![0i32; win + index_topk];
+            let mut gpu_scores = vec![0.0f32; max_comp];
+            for rep in 0..4 {
+                check_cuda(
+                    unsafe {
+                        ffi::ds_indexer_score_topk_bf16(
+                            q_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            k_dev.as_ptr(),
+                            pos_dev.as_ptr(),
+                            slots_dev.as_ptr(),
+                            score_dev.as_mut_ptr(),
+                            topk_dev.as_mut_ptr(),
+                            1,
+                            win as i32,
+                            index_topk as i32,
+                            1,
+                            max_comp as i32,
+                            n_heads as i32,
+                            head_dim as i32,
+                            stream.raw(),
+                        )
+                    },
+                    "indexer_topk_det",
+                )
+                .unwrap();
+                topk_dev.copy_to_host(&mut cur_idxs, &stream).unwrap();
+                if rep == 0 {
+                    score_dev.copy_to_host(&mut gpu_scores, &stream).unwrap();
+                }
+                stream.sync().unwrap();
+                if rep == 0 {
+                    first_idxs.copy_from_slice(&cur_idxs);
+                } else {
+                    assert_eq!(
+                        first_idxs, cur_idxs,
+                        "indexer topk non-deterministic in case={label} pos={pos} rep={rep}"
+                    );
+                }
+            }
+            let got = &first_idxs[win..win + index_topk];
+            let expected: Vec<i32> = if comp_len <= index_topk {
+                (0..index_topk)
+                    .map(|t| if t < comp_len { (win + t) as i32 } else { -1 })
+                    .collect()
+            } else {
+                // Independent CPU oracle on the exact GPU-computed FP32 scores:
+                // sort by (ordered_key DESC, index ASC), take top index_topk, then sort index ASC.
+                let mut pairs: Vec<(u32, usize)> = (0..comp_len)
+                    .map(|t| (score_to_key(gpu_scores[t]), t))
+                    .collect();
+                pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut sel: Vec<i32> = pairs[..index_topk]
+                    .iter()
+                    .map(|&(_, t)| (win + t) as i32)
+                    .collect();
+                sel.sort_unstable();
+                sel
+            };
+            assert_eq!(
+                got,
+                expected.as_slice(),
+                "indexer topk mismatch vs CPU oracle in case={label} pos={pos}"
+            );
+        };
+
+        // Case (a): boundaries 510/511/512/599 with non-monotonic scores
+        let general_k: Vec<f32> = (0..600)
+            .map(|t| 0.1 + (((t * 73 + 19) % 600) as f32) * 0.002)
+            .collect();
+        for &pos in &[510i32, 511, 512, 599] {
+            run_and_verify_indexer("general", &general_k, pos);
+        }
+
+        // Case (b): exact dynamic-range counterexample [0.0, 2^-30, 1.0, ..., 1.0] (len=513)
+        let mut tiny_k = vec![1.0f32; 513];
+        tiny_k[0] = 0.0;
+        tiny_k[1] = 2.0f32.powi(-30);
+        run_and_verify_indexer("tiny_2e-30_vs_0", &tiny_k, 512);
+
+        // Case (c): single-BF16-ULP gap around 1.0 (len=513)
+        let one_bits = bf16::from_f32(1.0).to_bits();
+        let mut ulp_k = vec![bf16::from_bits(one_bits + 2).to_f32(); 513];
+        ulp_k[0] = bf16::from_bits(one_bits).to_f32();
+        ulp_k[1] = bf16::from_bits(one_bits + 1).to_f32();
+        run_and_verify_indexer("single_bf16_ulp", &ulp_k, 512);
+
+        // Case (d): cutoff tie splitting (len=600: 500 > 0.5, 50 == 0.5, 50 < 0.5)
+        let mut tie_k = vec![0.25f32; 600];
+        for t in 0..500 {
+            tie_k[t] = 1.0 + (t as f32) * 0.01;
+        }
+        for t in 500..550 {
+            tie_k[t] = 0.5;
+        }
+        run_and_verify_indexer("cutoff_tie_split", &tie_k, 599);
+
+        // Case (e): all 600 identical 0.0 scores -> exact 0..512
+        let zero_k = vec![0.0f32; 600];
+        run_and_verify_indexer("all_zero_600", &zero_k, 599);
     }
 }

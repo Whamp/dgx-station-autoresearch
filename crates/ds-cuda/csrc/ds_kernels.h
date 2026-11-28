@@ -528,6 +528,7 @@ int ds_moe_grouped_mxfp4_forward(
     const float* moe_weights,            // [M, topk]
     uint16_t* moe_act_bf16,              // [M, topk, inter_dim] scratch
     float* sub_out_f32,                  // [M, hidden_dim] scratch
+    float* moe_w2_partial_f32,           // [topk, hidden_dim] caller-owned scratch for M=1 deterministic reduction
     int32_t* group_ws,                   // [2048] i32 scratch workspace on GPU
     uint16_t* dst_add_bf16,              // [M, hidden_dim] BF16 (in-place add!)
     int m,

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ds_config::ds41;
 use ds_engram::EngramHasher;
 use rayon::prelude::*;
@@ -19,6 +19,113 @@ use ds_cuda::{
 use ds_weights::SafetensorsStore;
 use half::bf16;
 use tracing::info;
+
+/// Hard SM103 kernel batch bound (`ARGMAX_MAX_M = 64` in `ds_moe.cu` and 64-entry
+/// shared-memory grouping tables in `ds_moe.cu` / `ds_megakernel.cu` / `ds_cublaslt.cu`).
+pub const MAX_RUNNER_TOKENS: usize = 64;
+
+/// Temporary Stage 1 actual GPU context bound (tokens) for the current GB300 KV/RoPE layout
+/// (`ScratchBuffers::max_seq_len = 8192` in full mode; probe RoPE table = `8192`).
+/// Native checkpoint capability is `1_048_576` tokens; this temporary safety cap does NOT
+/// satisfy the >=500k per-request floor or full native context support.
+pub const GB300_ACTUAL_MAX_CONTEXT_TOKENS: usize = 8_192;
+
+pub(crate) fn validate_forward_step_inputs(
+    token_ids: &[u32],
+    pos_ids: &[i32],
+    max_batch: usize,
+    max_pos_len: usize,
+) -> Result<()> {
+    let n_tokens = token_ids.len();
+    ensure!(
+        n_tokens > 0,
+        "runner forward_step requires n_tokens > 0 (got 0)"
+    );
+    ensure!(
+        n_tokens <= MAX_RUNNER_TOKENS,
+        "runner forward_step n_tokens ({n_tokens}) exceeds SM103 kernel bound ({MAX_RUNNER_TOKENS})"
+    );
+    ensure!(
+        n_tokens <= max_batch,
+        "runner forward_step n_tokens ({n_tokens}) exceeds runner max_batch ({max_batch})"
+    );
+    ensure!(
+        pos_ids.len() == n_tokens,
+        "runner forward_step pos_ids.len() ({}) != token_ids.len() ({n_tokens})",
+        pos_ids.len()
+    );
+    for (i, &pos) in pos_ids.iter().enumerate() {
+        ensure!(
+            pos >= 0 && (pos as usize) < max_pos_len,
+            "runner forward_step pos_ids[{i}] ({pos}) out of bounds [0, {max_pos_len})"
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_forward_real_step_inputs(
+    token_ids: &[u32],
+    pos_ids: &[i32],
+    seq_slots: &[i32],
+    engram_histories: &[[i64; 3]],
+    temperatures: &[f32],
+    top_ps: &[f32],
+    max_batch: usize,
+    max_seq_len: usize,
+) -> Result<()> {
+    let n_tokens = token_ids.len();
+    ensure!(
+        n_tokens > 0,
+        "runner forward_real_step requires n_tokens > 0 (got 0)"
+    );
+    ensure!(
+        n_tokens <= MAX_RUNNER_TOKENS,
+        "runner forward_real_step n_tokens ({n_tokens}) exceeds SM103 kernel bound ({MAX_RUNNER_TOKENS})"
+    );
+    ensure!(
+        n_tokens <= max_batch,
+        "runner forward_real_step n_tokens ({n_tokens}) exceeds runner max_batch ({max_batch})"
+    );
+    ensure!(
+        pos_ids.len() == n_tokens,
+        "runner forward_real_step pos_ids.len() ({}) != token_ids.len() ({n_tokens})",
+        pos_ids.len()
+    );
+    ensure!(
+        seq_slots.len() == n_tokens,
+        "runner forward_real_step seq_slots.len() ({}) != token_ids.len() ({n_tokens})",
+        seq_slots.len()
+    );
+    ensure!(
+        engram_histories.len() == n_tokens,
+        "runner forward_real_step engram_histories.len() ({}) != token_ids.len() ({n_tokens})",
+        engram_histories.len()
+    );
+    ensure!(
+        temperatures.len() == n_tokens,
+        "runner forward_real_step temperatures.len() ({}) != token_ids.len() ({n_tokens})",
+        temperatures.len()
+    );
+    ensure!(
+        top_ps.len() == n_tokens,
+        "runner forward_real_step top_ps.len() ({}) != token_ids.len() ({n_tokens})",
+        top_ps.len()
+    );
+    for (i, &slot) in seq_slots.iter().enumerate() {
+        ensure!(
+            slot >= 0 && (slot as usize) < max_batch,
+            "runner forward_real_step seq_slots[{i}] ({slot}) out of bounds [0, {max_batch})"
+        );
+    }
+    for (i, &pos) in pos_ids.iter().enumerate() {
+        ensure!(
+            pos >= 0 && (pos as usize) < max_seq_len,
+            "runner forward_real_step pos_ids[{i}] ({pos}) out of bounds [0, {max_seq_len})"
+        );
+    }
+    Ok(())
+}
 
 pub struct Fp8Weight {
     pub weight: DeviceBuf<u8>,         // [N, K] F8_E4M3
@@ -137,6 +244,7 @@ pub struct ScratchBuffers {
     pub ffn_act: DeviceBuf<u16>,     // [B, 2304]
     pub moe_act: DeviceBuf<u16>,     // [B, 6, 2304]
     pub sub_out_f32: DeviceBuf<f32>, // [B, 5120]
+    pub moe_w2_partial_f32: DeviceBuf<f32>, // [6, 5120] M=1 deterministic W2 partial buffer
     pub moe_group_ws: DeviceBuf<i32>,// [4096]
     pub expert_out: DeviceBuf<u16>,  // [B, 5120]
     pub window_kv: DeviceBuf<u16>,   // [num_layers, max_batch, 128, 512]
@@ -171,13 +279,17 @@ pub struct ScratchBuffers {
 
 impl ScratchBuffers {
     pub fn alloc(num_layers: usize, max_batch: usize, vocab_size: usize) -> Result<Self> {
+        ensure!(
+            max_batch > 0 && max_batch <= MAX_RUNNER_TOKENS,
+            "ScratchBuffers::alloc max_batch ({max_batch}) must be in 1..={MAX_RUNNER_TOKENS}"
+        );
         let d = ds41::HIDDEN_SIZE;
         let hc = ds41::HC_MULT;
         let inter = ds41::MOE_INTERMEDIATE_SIZE;
         let q_dim = ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM;
         let o_dim = ds41::O_GROUPS * ds41::O_LORA_RANK;
         let full = num_layers > 1;
-        let max_seq_len = if full { 8192 } else { 128 };
+        let max_seq_len = if full { GB300_ACTUAL_MAX_CONTEXT_TOKENS } else { 128 };
         let compress_max_lens = [
             max_seq_len / 2,
             max_seq_len / 2,
@@ -223,6 +335,7 @@ impl ScratchBuffers {
             ffn_act: DeviceBuf::alloc(max_batch * inter)?,
             moe_act: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK * inter)?,
             sub_out_f32: DeviceBuf::alloc(max_batch * d)?,
+            moe_w2_partial_f32: DeviceBuf::alloc(ds41::NUM_EXPERTS_PER_TOK * d)?,
             moe_group_ws: DeviceBuf::alloc(4096)?,
             expert_out: DeviceBuf::alloc(max_batch * d)?,
             window_kv: DeviceBuf::alloc(
@@ -1793,6 +1906,7 @@ impl Gb300ModelRunner {
                     self.scratch.moe_weights.as_ptr(),
                     self.scratch.moe_act.as_ptr() as *mut _,
                     self.scratch.sub_out_f32.as_ptr() as *mut _,
+                    self.scratch.moe_w2_partial_f32.as_ptr() as *mut _,
                     self.scratch.moe_group_ws.as_ptr() as *mut _,
                     std::ptr::null_mut(),
                     b as i32,
@@ -2064,9 +2178,19 @@ impl Gb300ModelRunner {
 
     /// Execute one real SM103 forward pass using ONE whole-step CUDA Graph (benchmark path).
     pub fn forward_step(&mut self, token_ids: &[u32], pos_ids: &[i32]) -> Result<Vec<u32>> {
+        let max_pos_len = if self.is_probe_mode {
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS
+        } else {
+            self.scratch.max_seq_len
+        };
+        validate_forward_step_inputs(token_ids, pos_ids, self.scratch.max_batch, max_pos_len)?;
         let b = token_ids.len();
-        assert!(b > 0 && b <= self.scratch.max_batch);
         let mut next_tokens = vec![0u32; b];
+
+        // Write validated ATS-coherent UVA inputs BEFORE any cold-graph warm-up/capture
+        // so RoPE/KV indexing never reads uninitialized pinned host memory.
+        self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
+        self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
 
         if !self.graphs.contains_key(&b) {
             let n_layers = self.layers.len();
@@ -2087,9 +2211,6 @@ impl Gb300ModelRunner {
         }
 
         {
-            self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
-            self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
-
             self.graphs[&b].launch(&self.stream)?;
             self.stream.sync()?;
 
@@ -2121,13 +2242,17 @@ impl Gb300ModelRunner {
         top_ps: &[f32],
         rng_state: &mut u64,
     ) -> Result<Vec<u32>> {
+        validate_forward_real_step_inputs(
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            temperatures,
+            top_ps,
+            self.scratch.max_batch,
+            self.scratch.max_seq_len,
+        )?;
         let b = token_ids.len();
-        assert!(b > 0 && b <= self.scratch.max_batch);
-        assert_eq!(pos_ids.len(), b);
-        assert_eq!(seq_slots.len(), b);
-        assert_eq!(engram_histories.len(), b);
-        assert_eq!(temperatures.len(), b);
-        assert_eq!(top_ps.len(), b);
 
         // 1. Grace-CPU parallel Engram gather into UVA pinned staging (0 HBM, zero PCIe copy!)
         if let (Some(store), Some(hasher)) = (&self.store, &self.engram_hasher) {
@@ -2429,6 +2554,7 @@ impl Gb300ModelRunner {
                 self.scratch.moe_weights.as_ptr(),
                 self.scratch.moe_act.as_mut_ptr(),
                 self.scratch.sub_out_f32.as_mut_ptr(),
+                self.scratch.moe_w2_partial_f32.as_mut_ptr(),
                 self.scratch.moe_group_ws.as_mut_ptr(),
                 self.scratch.sub_out.as_mut_ptr(),
                 b as i32,
@@ -2683,5 +2809,156 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn runner_bounds_reject_invalid_n_tokens_seq_slot_and_pos_before_cuda() {
+        // Boundary: n_tokens == 64 allowed when max_batch == 64; 0 and 65 rejected.
+        let tids64 = vec![1u32; MAX_RUNNER_TOKENS];
+        let pos64 = vec![0i32; MAX_RUNNER_TOKENS];
+        let slots64: Vec<i32> = (0..MAX_RUNNER_TOKENS as i32).collect();
+        let hist64 = vec![[2i64; 3]; MAX_RUNNER_TOKENS];
+        let temps64 = vec![0.0f32; MAX_RUNNER_TOKENS];
+        let top_ps64 = vec![1.0f32; MAX_RUNNER_TOKENS];
+        validate_forward_real_step_inputs(
+            &tids64,
+            &pos64,
+            &slots64,
+            &hist64,
+            &temps64,
+            &top_ps64,
+            MAX_RUNNER_TOKENS,
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+        )
+        .expect("n_tokens=64 with max_batch=64 must pass");
+        validate_forward_step_inputs(
+            &tids64,
+            &pos64,
+            MAX_RUNNER_TOKENS,
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+        )
+        .expect("forward_step n_tokens=64 must pass");
+
+        // n_tokens == 0 rejected
+        assert!(
+            validate_forward_real_step_inputs(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                8,
+                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            )
+            .is_err()
+        );
+        assert!(validate_forward_step_inputs(&[], &[], 8, GB300_ACTUAL_MAX_CONTEXT_TOKENS).is_err());
+
+        // n_tokens == 65 rejected even if max_batch >= 65
+        let tids65 = vec![1u32; MAX_RUNNER_TOKENS + 1];
+        let pos65 = vec![0i32; MAX_RUNNER_TOKENS + 1];
+        let slots65: Vec<i32> = (0..=(MAX_RUNNER_TOKENS as i32)).collect();
+        let hist65 = vec![[2i64; 3]; MAX_RUNNER_TOKENS + 1];
+        let temps65 = vec![0.0f32; MAX_RUNNER_TOKENS + 1];
+        let top_ps65 = vec![1.0f32; MAX_RUNNER_TOKENS + 1];
+        let err65 = validate_forward_real_step_inputs(
+            &tids65,
+            &pos65,
+            &slots65,
+            &hist65,
+            &temps65,
+            &top_ps65,
+            128,
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+        )
+        .unwrap_err();
+        assert!(err65.to_string().contains("64"));
+        assert!(
+            validate_forward_step_inputs(&tids65, &pos65, 128, GB300_ACTUAL_MAX_CONTEXT_TOKENS)
+                .is_err()
+        );
+
+        // n_tokens > max_batch rejected
+        assert!(
+            validate_forward_real_step_inputs(
+                &[1, 2, 3],
+                &[0, 0, 0],
+                &[0, 1, 0],
+                &[[2; 3]; 3],
+                &[0.0; 3],
+                &[1.0; 3],
+                2,
+                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            )
+            .is_err()
+        );
+
+        // seq_slot < 0 or seq_slot >= max_batch rejected
+        assert!(
+            validate_forward_real_step_inputs(
+                &[1],
+                &[0],
+                &[-1],
+                &[[2; 3]],
+                &[0.0],
+                &[1.0],
+                4,
+                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_forward_real_step_inputs(
+                &[1],
+                &[0],
+                &[4],
+                &[[2; 3]],
+                &[0.0],
+                &[1.0],
+                4,
+                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            )
+            .is_err()
+        );
+
+        // pos boundaries: 8191 ok, 8192 and -1 rejected
+        validate_forward_real_step_inputs(
+            &[1],
+            &[8191],
+            &[0],
+            &[[2; 3]],
+            &[0.0],
+            &[1.0],
+            4,
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+        )
+        .expect("pos=8191 must pass");
+        assert!(
+            validate_forward_real_step_inputs(
+                &[1],
+                &[8192],
+                &[0],
+                &[[2; 3]],
+                &[0.0],
+                &[1.0],
+                4,
+                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_forward_real_step_inputs(
+                &[1],
+                &[-1],
+                &[0],
+                &[[2; 3]],
+                &[0.0],
+                &[1.0],
+                4,
+                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            )
+            .is_err()
+        );
     }
 }

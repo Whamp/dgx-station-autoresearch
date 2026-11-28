@@ -44,12 +44,15 @@ are hard constraints on every autoresearch experiment, including megakernel work
   Native checkpoint MXFP4/FP8 is allowed; requantizing weights, lowering KV or
   activation precision, or using lossy cache compression as an optimization is
   not. Prefer Blackwell instructions only when they preserve this contract.
-- **Full native context window.** Support the model's complete advertised context
-  with its intended positional encoding, attention rules, and native cache
-  structure. Do not lower the context limit, silently truncate prompts/history,
-  discard required KV state, or introduce approximate attention to claim a
-  performance or memory win. Model-native sliding windows and compressed MLA
-  are part of the architecture, not permission to shorten its effective context.
+- **At least 500,000 tokens of supported context per request.** Prefer the
+  model's complete native context (currently 1,048,576 tokens). The operator
+  permits a lower context limit only for a measured speed benefit, never below
+  500,000 tokens including the generation allowance. This is a per-request
+  floor, not aggregate KV capacity across streams. Preserve the intended
+  positional encoding, attention rules, and native cache semantics; never
+  silently truncate prompts/history, discard required KV state, or introduce
+  approximate attention. Report the actual supported limit and validation
+  coverage. Temporary safety guards below this floor are not goal compliance.
 - **Useful KV capacity is part of fitting the model.** Reserve an explicit memory
   budget for KV, prefix reuse, activations, scratch, runtime overhead, and safety
   headroom before deciding how many weights or experts to pin in HBM. Loading
@@ -58,9 +61,12 @@ are hard constraints on every autoresearch experiment, including megakernel work
   allowance, and meaningful concurrent coding-agent/prefix-cache use; report
   the actual supported concurrency and token capacity instead of assuming them.
 - Use coherent Grace memory and better weight residency/layout/scheduling to
-  recover capacity rather than quantizing or shrinking context. If full-context
-  inference and a useful KV budget cannot fit, report the memory blocker; do not
-  silently weaken these requirements or claim production readiness.
+  recover capacity rather than quantizing or preemptively shrinking context.
+  Any permitted context/speed tradeoff above the floor needs matched measured
+  evidence; a budget estimate alone is not a reason to reduce the limit. If
+  the supported context and a useful KV budget cannot fit, report the memory
+  blocker; do not silently weaken these requirements or claim production
+  readiness.
 - Gate changes on reference-model numerical checks and representative output
   quality, including long-context retrieval/reasoning and multi-turn tool use.
   Speculation must preserve the target distribution. Faster plausible-looking
@@ -177,9 +183,10 @@ Select kernels and memory policies in code using measured results on this box.
 - Keep model-specific tokenization, prompt formatting, cache semantics, and output
   parsing explicit. For DeepSeek, write the native prompt tokens directly rather
   than adding a Jinja interpreter. Share infrastructure only where it is useful.
-- Preserve native precision and full-context behavior under the quality contract
-  above. No additional weight, activation, or KV quantization; no quality-reducing
-  approximations, pruning, or skipped model computation for benchmark wins.
+- Preserve native precision and the supported context's native behavior under
+  the quality/context contract above. No additional weight, activation, or KV
+  quantization; no quality-reducing approximations, pruning, or skipped model
+  computation for benchmark wins.
 - Validate unsafe Rust, pointer lifetimes, alignment, CUDA synchronization, and
   Grace/UVA access. Correctness and memory safety are gates, not secondary metrics.
 - Keep changes focused. Preserve unrelated work and experiment receipts. Do not
