@@ -1511,8 +1511,32 @@ fn write_receipt(results_dir: &Path, report: &CycleReport) -> Result<(PathBuf, P
     Ok((json_path, md_path, md))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("ERROR: failed to build tokio runtime: {err:?}");
+            return std::process::ExitCode::from(1);
+        }
+    };
+    let result = rt.block_on(run_main());
+    // Explicitly shut down the runtime (cancelling any lingering per-connection Axum tasks and
+    // dropping Arc<AppState> -> EngineHandle -> EngineCore::drop -> ds-engine-core join) BEFORE
+    // returning to libc exit() / CUDA atexit teardown on BOTH success and failure exit codes.
+    drop(rt);
+    match result {
+        Ok(code) => std::process::ExitCode::from(code),
+        Err(err) => {
+            eprintln!("ERROR: {err:?}");
+            std::process::ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_main() -> Result<u8> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1924,9 +1948,9 @@ async fn main() -> Result<()> {
         if let Some(err) = failure {
             eprintln!("ERROR: {err}");
         }
-        std::process::exit(exit_code);
+        return Ok(exit_code as u8);
     }
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

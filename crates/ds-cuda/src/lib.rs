@@ -1600,12 +1600,19 @@ mod tests {
         let mut ptrs_host = Vec::with_capacity(topk);
         let mut wts_host = Vec::with_capacity(topk);
         for &(w2_byte, w2_sc, rw) in &w2_specs {
-            let w1 = DeviceBuf::from_slice(&vec![0x22u8; inter * (hidden / 2)], &stream).unwrap();
-            let w1s = DeviceBuf::from_slice(&vec![115u8; inter * (hidden / 32)], &stream).unwrap();
-            let w2 = DeviceBuf::from_slice(&vec![w2_byte; hidden * (inter / 2)], &stream).unwrap();
-            let w2s = DeviceBuf::from_slice(&vec![w2_sc; hidden * (inter / 32)], &stream).unwrap();
-            let w3 = DeviceBuf::from_slice(&vec![0x22u8; inter * (hidden / 2)], &stream).unwrap();
-            let w3s = DeviceBuf::from_slice(&vec![115u8; inter * (hidden / 32)], &stream).unwrap();
+            let w1_h = vec![0x22u8; inter * (hidden / 2)];
+            let w1s_h = vec![115u8; inter * (hidden / 32)];
+            let w2_h = vec![w2_byte; hidden * (inter / 2)];
+            let w2s_h = vec![w2_sc; hidden * (inter / 32)];
+            let w3_h = vec![0x22u8; inter * (hidden / 2)];
+            let w3s_h = vec![115u8; inter * (hidden / 32)];
+            let w1 = DeviceBuf::from_slice(&w1_h, &stream).unwrap();
+            let w1s = DeviceBuf::from_slice(&w1s_h, &stream).unwrap();
+            let w2 = DeviceBuf::from_slice(&w2_h, &stream).unwrap();
+            let w2s = DeviceBuf::from_slice(&w2s_h, &stream).unwrap();
+            let w3 = DeviceBuf::from_slice(&w3_h, &stream).unwrap();
+            let w3s = DeviceBuf::from_slice(&w3s_h, &stream).unwrap();
+            stream.sync().unwrap();
             ptrs_host.push(ffi::DsMxfp4ExpertPtrs {
                 w1: w1.as_ptr(),
                 w1_scale: w1s.as_ptr(),
