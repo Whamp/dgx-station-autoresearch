@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -13,22 +14,17 @@ __device__ __forceinline__ float ue8m0_to_f32(uint8_t b) {
     return __uint_as_float(static_cast<uint32_t>(b) << 23);
 }
 
-// Fast FP8 E4M3FN -> float using CUDA 13.2 native intrinsic
-__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
-    __nv_fp8_e4m3 v;
-    v.__x = b;
-    return static_cast<float>(v);
+// Native Blackwell SM103 hardware FP8x2 E4M3 -> float2 (single cvt.rn.f16x2.e4m3x2 instruction!)
+__device__ __forceinline__ float2 fp8x2_e4m3_to_float2(uint16_t packed) {
+    __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(packed, __NV_E4M3);
+    return __half22float2(*reinterpret_cast<__half2*>(&h2));
 }
 
-// Fast FP4 E2M1FN nibble (0..15) -> float
-// Encoding: bit3=sign, bits2..1=exp (bias 1), bit0=mantissa
-// Magnitude table: 0, 0.5, 1, 1.5, 2, 3, 4, 6
-__device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t nibble) {
-    static constexpr float LUT[16] = {
-         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-    };
-    return LUT[nibble & 0xF];
+// Native Blackwell SM103 hardware FP4x2 E2M1 -> float2 (single cvt.rn.f16x2.e2m1x2 instruction!)
+// Low nibble -> .x (even k), high nibble -> .y (odd k), matching PyTorch float4_e2m1fn_x2.
+__device__ __forceinline__ float2 fp4x2_e2m1_to_float2(uint8_t packed) {
+    __half2_raw h2 = __nv_cvt_fp4x2_to_halfraw2(packed, __NV_E2M1);
+    return __half22float2(*reinterpret_cast<__half2*>(&h2));
 }
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t bits) {

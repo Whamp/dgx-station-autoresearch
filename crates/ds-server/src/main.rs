@@ -22,7 +22,7 @@ enum EngineArg {
 struct Args {
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
-    #[arg(long, default_value_t = 8080)]
+    #[arg(short = 'p', long, default_value_t = 8000)]
     port: u16,
     #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
     engine: EngineArg,

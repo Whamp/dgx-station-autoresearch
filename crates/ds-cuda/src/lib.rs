@@ -13,6 +13,36 @@ pub mod ffi {
     use std::ffi::c_void;
 
     pub type DsStream = *mut c_void;
+    pub type DsEvent = *mut c_void;
+    pub type DsGraphExec = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct DsMxfp4ExpertPtrs {
+        pub w1: *const u8,
+        pub w1_scale: *const u8,
+        pub w2: *const u8,
+        pub w2_scale: *const u8,
+        pub w3: *const u8,
+        pub w3_scale: *const u8,
+        pub is_hbm: i32,
+    }
+
+    unsafe impl Send for DsMxfp4ExpertPtrs {}
+    unsafe impl Sync for DsMxfp4ExpertPtrs {}
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct DsNvfp4ExpertPtrs {
+        pub w13: *const u8,
+        pub w13_scale_ue4m3: *const u8,
+        pub w2: *const u8,
+        pub w2_scale_ue4m3: *const u8,
+        pub is_hbm: i32,
+    }
+
+    unsafe impl Send for DsNvfp4ExpertPtrs {}
+    unsafe impl Sync for DsNvfp4ExpertPtrs {}
 
     unsafe extern "C" {
         pub fn ds_cuda_init_gb300(
@@ -50,10 +80,52 @@ pub mod ffi {
             stream: DsStream,
         ) -> i32;
         pub fn ds_cuda_stream_create(out_stream: *mut DsStream) -> i32;
+        pub fn ds_cuda_stream_create_priority(out_stream: *mut DsStream, high_priority: i32) -> i32;
         pub fn ds_cuda_stream_destroy(stream: DsStream) -> i32;
         pub fn ds_cuda_stream_sync(stream: DsStream) -> i32;
         pub fn ds_cuda_device_sync() -> i32;
         pub fn ds_cuda_last_error_str() -> *const libc::c_char;
+        pub fn ds_cuda_event_create(out_ev: *mut DsEvent) -> i32;
+        pub fn ds_cuda_event_destroy(ev: DsEvent) -> i32;
+        pub fn ds_cuda_event_record(ev: DsEvent, stream: DsStream) -> i32;
+        pub fn ds_cuda_stream_wait_event(stream: DsStream, ev: DsEvent) -> i32;
+        pub fn ds_cuda_graph_begin_capture(stream: DsStream) -> i32;
+        pub fn ds_cuda_graph_end_capture(stream: DsStream, out_exec: *mut DsGraphExec) -> i32;
+        pub fn ds_cuda_graph_launch(exec: DsGraphExec, stream: DsStream) -> i32;
+        pub fn ds_cuda_graph_destroy(exec: DsGraphExec) -> i32;
+        pub fn ds_hc_pre_rmsnorm_bf16_and_moe_f16(
+            x_hc: *const u16,
+            pre_mix: *const f32,
+            weight: *const u16,
+            out_norm: *mut u16,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_hc_pre_rmsnorm_mxfp8_bf16(
+            x_hc: *const u16,
+            pre_mix: *const f32,
+            weight: *const u16,
+            out_norm: *mut u16,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_hc_pre_rmsnorm_bf16(
+            x_hc: *const u16,
+            pre_mix: *const f32,
+            weight: *const u16,
+            out_norm: *mut u16,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
 
         pub fn ds_embed_expand_hc_bf16(
             token_ids: *const u32,
@@ -66,6 +138,16 @@ pub mod ffi {
         ) -> i32;
         pub fn ds_rmsnorm_bf16(
             x: *const u16,
+            weight: *const u16,
+            y: *mut u16,
+            n_rows: i32,
+            dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_rmsnorm_strided_bf16(
+            x: *const u16,
+            in_stride: i32,
             weight: *const u16,
             y: *mut u16,
             n_rows: i32,
@@ -93,6 +175,18 @@ pub mod ffi {
             x_hc: *const u16,
             pre_mix: *const f32,
             out: *mut u16,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_hc_post_add_f32_bf16(
+            sub_out: *const u16,
+            sub_out_f32: *mut f32,
+            residual: *const u16,
+            post_mix: *const f32,
+            comb_mix: *const f32,
+            out_hc: *mut u16,
             n_tokens: i32,
             dim: i32,
             hc_mult: i32,
@@ -131,6 +225,92 @@ pub mod ffi {
             inverse: i32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_kv_norm_rope_write_strided_bf16(
+            src_kv: *const u16,
+            in_stride: i32,
+            kv_norm_w: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            dst_kv_cur: *mut u16,
+            window_kv_slot0: *mut u16,
+            n_tokens: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_kv_norm_rope_scatter_strided_bf16(
+            src_kv: *const u16,
+            in_stride: i32,
+            kv_norm_w: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            window_kv_layer: *mut u16,
+            window_size: i32,
+            n_tokens: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_compressor_pool_norm_bf16(
+            comp_kv_f32: *const f32,
+            comp_sc_f32: *const f32,
+            norm_w: *const u16,
+            kv_state_f32: *mut f32,
+            sc_state_f32: *mut f32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            out_latent_bf16: *mut u16,
+            n_tokens: i32,
+            head_dim: i32,
+            compress_ratio: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_indexer_append_k_and_rope_latent_bf16(
+            idx_k_raw_f32: *const f32,
+            idx_k_norm_w: *const u16,
+            comp_latent: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            index_k_cache: *mut u16,
+            compress_kv_cache: *mut u16,
+            max_comp_len: i32,
+            n_tokens: i32,
+            compress_ratio: i32,
+            head_dim: i32,
+            index_head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_build_window_topk_idxs(
+            pos_ids: *const i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_indexer_score_topk_bf16(
+            q_idx_bf16: *const u16,
+            w_idx_f32: *const f32,
+            index_k_cache: *const u16,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            score_scratch: *mut f32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            index_topk: i32,
+            compress_ratio: i32,
+            max_comp_len: i32,
+            index_n_heads: i32,
+            index_head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_fp8_block32_gemm_bf16(
             a_bf16: *const u16,
             b_fp8: *const u8,
@@ -144,6 +324,25 @@ pub mod ffi {
         pub fn ds_mxfp4_gemm_bf16(
             a_bf16: *const u16,
             b_fp4: *const u8,
+            b_scale: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_bf16_gate_coop_f32(
+            a_bf16: *const u16,
+            b_bf16: *const u16,
+            c_f32: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_fp8_wqa_160t_bf16(
+            a_bf16: *const u16,
+            b_fp8: *const u8,
             b_scale: *const u8,
             c_bf16: *mut u16,
             m: i32,
@@ -171,6 +370,68 @@ pub mod ffi {
             group_in_dim: i32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_sparse_mla_attn_rope_mxfp8(
+            q_bf16: *const u16,
+            kv_bf16: *const u16,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_sparse_mla_attn_rope_dual_mxfp8(
+            q_bf16: *const u16,
+            win_kv_base: *const u16,
+            comp_kv_base: *const u16,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+            wo_a_fp8: *const u8,
+            wo_a_scale_swizzled: *const u8,
+            out_bf16: *mut u16,
+            m: i32,
+            o_groups: i32,
+            o_lora_rank: i32,
+            group_in_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_sparse_mla_attn_rope_bf16(
+            q_bf16: *const u16,
+            kv_bf16: *const u16,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            o_bf16: *mut u16,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_sparse_mla_attn_bf16(
             q_bf16: *const u16,
             kv_bf16: *const u16,
@@ -195,6 +456,61 @@ pub mod ffi {
             route_scale: f32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_moe_gate_topk_and_group(
+            logits_f32: *const f32,
+            bias_f32: *const f32,
+            experts_ptr: *const c_void,
+            hbm_mask: *const u64,
+            uva_miss_out: *mut i32,
+            out_weights: *mut f32,
+            out_indices: *mut i32,
+            group_ws: *mut i32,
+            m: i32,
+            n_experts: i32,
+            n_loaded_experts: i32,
+            topk: i32,
+            route_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_ffn_router_hc_megakernel(
+            h_norm_bf16: *const u16,
+            gate_w_bf16: *const u16,
+            gate_bias_f32: *const f32,
+            experts: *const DsMxfp4ExpertPtrs,
+            hbm_mask: *const u64,
+            uva_miss_out: *mut i32,
+            gate_logits_f32: *mut f32,
+            moe_weights_f32: *mut f32,
+            moe_indices_i32: *mut i32,
+            group_ws: *mut i32,
+            h_b_hc: *const u16,
+            hc_fn: *const f32,
+            hc_scale: *const f32,
+            hc_base: *const f32,
+            out_pre: *mut f32,
+            out_post: *mut f32,
+            out_comb: *mut f32,
+            layer_id: i32,
+            m: i32,
+            route_scale: f32,
+            norm_eps: f32,
+            hc_eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_hc_mixes_sinkhorn_fused_bf16(
+            x_hc: *const u16,
+            hc_fn: *const f32,
+            hc_scale: *const f32,
+            hc_base: *const f32,
+            out_pre: *mut f32,
+            out_post: *mut f32,
+            out_comb: *mut f32,
+            layer_id: i32,
+            m: i32,
+            norm_eps: f32,
+            hc_eps: f32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_swiglu_clamped_bf16(
             gate_bf16: *const u16,
             up_bf16: *const u16,
@@ -205,10 +521,196 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_fp8_w13_swiglu_bf16(
+            a_bf16: *const u16,
+            w1_fp8: *const u8,
+            w1_scale: *const u8,
+            w3_fp8: *const u8,
+            w3_scale: *const u8,
+            out_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_moe_routed_w13_swiglu_mxfp4(
+            a_bf16: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            out_act_bf16: *mut u16,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            inter_dim: i32,
+            k: i32,
+            swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_moe_routed_w2_reduce_mxfp4(
+            act_bf16: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_indices: *const i32,
+            dst_add_bf16: *mut u16,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_moe_grouped_mxfp4_forward(
+            a_bf16: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            moe_act_bf16: *mut u16,
+            sub_out_f32: *mut f32,
+            group_ws: *mut i32,
+            dst_add_bf16: *mut u16,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_add_f32_to_bf16_inplace(
+            dst_bf16: *mut u16,
+            src_f32: *const f32,
+            n_elems: i32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_bf16_add_inplace(
             dst: *mut u16,
             src: *const u16,
             n_elems: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_swiglu_stacked_bf16(
+            w13_out: *const u16,
+            out_bf16: *mut u16,
+            m: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_init() -> i32;
+        pub fn ds_fp8_swizzled_scale_bytes(n: i32, k: i32) -> usize;
+        pub fn ds_fp4_ue4m3_swizzled_scale_bytes(n: i32, k: i32) -> usize;
+        pub fn ds_swizzle_mxfp4_ue8m0_to_ue4m3(
+            src_ue8m0: *const u8,
+            dst_swizzled: *mut u8,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_nvfp4_gemm_bf16(
+            a_bf16: *const u16,
+            b_fp4: *const u8,
+            b_scale_ue4m3_swizzled: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_moe_nvfp4_forward(
+            a_bf16: *const u16,
+            host_experts: *const DsNvfp4ExpertPtrs,
+            host_moe_indices: *const i32,
+            host_moe_weights: *const f32,
+            sub_out_f32: *mut f32,
+            dst_add_bf16: *mut u16,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            main_stream: DsStream,
+        ) -> i32;
+        pub fn ds_swizzle_fp8_blk32_scales(
+            src_blk32: *const u8,
+            dst_swizzled: *mut u8,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_mxfp8_gemm_bf16(
+            a_bf16: *const u16,
+            b_fp8: *const u8,
+            b_scale_swizzled: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_mxfp8_gemm_bf16_prequant(
+            b_fp8: *const u8,
+            b_scale_swizzled: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+            a_bf16: *const u16,
+            in_stride: i32,
+            norm_w: *const u16,
+            b_fp8: *const u8,
+            b_scale_swizzled: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
+            a_bf16: *const u16,
+            norm_w: *const u16,
+            b_fp8: *const u8,
+            b_scale_swizzled: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_mxfp8_gemm_bf16_aux(
+            a_bf16: *const u16,
+            b_fp8: *const u8,
+            b_scale_swizzled: *const u8,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_bf16_gemm_f32(
+            a_bf16: *const u16,
+            b_bf16: *const u16,
+            c_f32: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_cublaslt_grouped_wo_a_mxfp8(
+            o_bf16: *const u16,
+            wo_a_fp8: *const u8,
+            wo_a_scale_swizzled: *const u8,
+            out_bf16: *mut u16,
+            m: i32,
+            o_groups: i32,
+            o_lora_rank: i32,
+            group_in_dim: i32,
             stream: DsStream,
         ) -> i32;
         pub fn ds_argmax_f32(
@@ -279,6 +781,10 @@ impl Gb300Device {
     pub fn create_stream(&self) -> Result<CudaStream> {
         CudaStream::new()
     }
+
+    pub fn create_stream_with_priority(&self, high_priority: bool) -> Result<CudaStream> {
+        CudaStream::new_with_priority(high_priority)
+    }
 }
 
 /// RAII non-blocking CUDA stream.
@@ -293,6 +799,15 @@ impl CudaStream {
     pub fn new() -> Result<Self> {
         let mut raw: ffi::DsStream = std::ptr::null_mut();
         check_cuda(unsafe { ffi::ds_cuda_stream_create(&mut raw) }, "stream_create")?;
+        Ok(Self { raw })
+    }
+
+    pub fn new_with_priority(high_priority: bool) -> Result<Self> {
+        let mut raw: ffi::DsStream = std::ptr::null_mut();
+        check_cuda(
+            unsafe { ffi::ds_cuda_stream_create_priority(&mut raw, if high_priority { 1 } else { 0 }) },
+            "stream_create_priority",
+        )?;
         Ok(Self { raw })
     }
 
@@ -311,6 +826,88 @@ impl Drop for CudaStream {
         if !self.raw.is_null() {
             unsafe {
                 let _ = ffi::ds_cuda_stream_destroy(self.raw);
+            }
+        }
+    }
+}
+
+pub struct CudaEvent {
+    raw: ffi::DsEvent,
+}
+
+unsafe impl Send for CudaEvent {}
+unsafe impl Sync for CudaEvent {}
+
+impl CudaEvent {
+    pub fn new() -> Result<Self> {
+        let mut raw: ffi::DsEvent = std::ptr::null_mut();
+        check_cuda(unsafe { ffi::ds_cuda_event_create(&mut raw) }, "event_create")?;
+        Ok(Self { raw })
+    }
+
+    #[inline]
+    pub fn record(&self, stream: &CudaStream) -> Result<()> {
+        check_cuda(unsafe { ffi::ds_cuda_event_record(self.raw, stream.raw()) }, "event_record")
+    }
+
+    #[inline]
+    pub fn wait_on(&self, stream: &CudaStream) -> Result<()> {
+        check_cuda(
+            unsafe { ffi::ds_cuda_stream_wait_event(stream.raw(), self.raw) },
+            "stream_wait_event",
+        )
+    }
+}
+
+impl Drop for CudaEvent {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                let _ = ffi::ds_cuda_event_destroy(self.raw);
+            }
+        }
+    }
+}
+
+/// RAII captured CUDA Graph executable (eliminates host launch overhead per layer!).
+pub struct CudaGraphExec {
+    raw: ffi::DsGraphExec,
+}
+
+unsafe impl Send for CudaGraphExec {}
+unsafe impl Sync for CudaGraphExec {}
+
+impl CudaGraphExec {
+    pub fn capture<F>(stream: &CudaStream, record: F) -> Result<Self>
+    where
+        F: FnOnce(&CudaStream) -> Result<()>,
+    {
+        check_cuda(
+            unsafe { ffi::ds_cuda_graph_begin_capture(stream.raw()) },
+            "cudaStreamBeginCapture",
+        )?;
+        let res = record(stream);
+        let mut raw: ffi::DsGraphExec = std::ptr::null_mut();
+        let end_code = unsafe { ffi::ds_cuda_graph_end_capture(stream.raw(), &mut raw) };
+        res?;
+        check_cuda(end_code, "cudaStreamEndCapture")?;
+        Ok(Self { raw })
+    }
+
+    #[inline]
+    pub fn launch(&self, stream: &CudaStream) -> Result<()> {
+        check_cuda(
+            unsafe { ffi::ds_cuda_graph_launch(self.raw, stream.raw()) },
+            "cudaGraphLaunch",
+        )
+    }
+}
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                let _ = ffi::ds_cuda_graph_destroy(self.raw);
             }
         }
     }
@@ -795,5 +1392,165 @@ mod tests {
         stream.sync().unwrap();
         // With q=0 and sink=-100, uniform weights over 3 valid kv rows (all 2.0) => output == 2.0!
         assert!((bf16::from_bits(o_out[0]).to_f32() - 2.0).abs() < 1e-2);
+
+        // 5. Batched (M=8) FP8 + MXFP4 + Fused Routed MoE numerical accuracy vs FP32 CPU ref
+        let (m8, n_inter, k_dim) = (8usize, 64usize, 128usize);
+        let a_m8: Vec<u16> = (0..m8 * k_dim)
+            .map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.1).to_bits())
+            .collect();
+        let a_m8_dev = DeviceBuf::from_slice(&a_m8, &stream).unwrap();
+        // FP8 weights: 0x38 = 1.0 in E4M3FN, scale 127 = 2^0 = 1.0
+        let b_fp8_dev = DeviceBuf::from_slice(&vec![0x38u8; n_inter * k_dim], &stream).unwrap();
+        let s_fp8_dev = DeviceBuf::from_slice(&vec![127u8; (n_inter / 32) * (k_dim / 32)], &stream).unwrap();
+        let mut c_fp8_dev = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
+        check_cuda(
+            unsafe {
+                ffi::ds_fp8_block32_gemm_bf16(
+                    a_m8_dev.as_ptr(),
+                    b_fp8_dev.as_ptr(),
+                    s_fp8_dev.as_ptr(),
+                    c_fp8_dev.as_mut_ptr(),
+                    m8 as i32,
+                    n_inter as i32,
+                    k_dim as i32,
+                    stream.raw(),
+                )
+            },
+            "fp8_m8_check",
+        )
+        .unwrap();
+        let mut c_fp8_out = vec![0u16; m8 * n_inter];
+        c_fp8_dev.copy_to_host(&mut c_fp8_out, &stream).unwrap();
+        stream.sync().unwrap();
+        for mi in 0..m8 {
+            let ref_sum: f32 = (0..k_dim)
+                .map(|ki| bf16::from_bits(a_m8[mi * k_dim + ki]).to_f32())
+                .sum();
+            let got = bf16::from_bits(c_fp8_out[mi * n_inter]).to_f32();
+            assert!((ref_sum - got).abs() < 0.25, "fp8 M=8 mismatch at m={mi}: ref={ref_sum} got={got}");
+        }
+
+        // MXFP4 M=8: 0x22 => (1.0, 1.0), scale 127 => 1.0
+        let b_fp4_dev = DeviceBuf::from_slice(&vec![0x22u8; n_inter * (k_dim / 2)], &stream).unwrap();
+        let s_fp4_dev = DeviceBuf::from_slice(&vec![127u8; n_inter * (k_dim / 32)], &stream).unwrap();
+        let mut c_fp4_dev = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
+        check_cuda(
+            unsafe {
+                ffi::ds_mxfp4_gemm_bf16(
+                    a_m8_dev.as_ptr(),
+                    b_fp4_dev.as_ptr(),
+                    s_fp4_dev.as_ptr(),
+                    c_fp4_dev.as_mut_ptr(),
+                    m8 as i32,
+                    n_inter as i32,
+                    k_dim as i32,
+                    stream.raw(),
+                )
+            },
+            "mxfp4_m8_check",
+        )
+        .unwrap();
+        let mut c_fp4_out = vec![0u16; m8 * n_inter];
+        c_fp4_dev.copy_to_host(&mut c_fp4_out, &stream).unwrap();
+        stream.sync().unwrap();
+        for mi in 0..m8 {
+            let ref_sum: f32 = (0..k_dim)
+                .map(|ki| bf16::from_bits(a_m8[mi * k_dim + ki]).to_f32())
+                .sum();
+            let got = bf16::from_bits(c_fp4_out[mi * n_inter]).to_f32();
+            assert!((ref_sum - got).abs() < 0.25, "mxfp4 M=8 mismatch at m={mi}: ref={ref_sum} got={got}");
+        }
+
+        // 6. SM103 cuBLASLt tcgen05 MXFP8 M=8 exact numerical accuracy check!
+        check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init").unwrap();
+        let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(n_inter as i32, k_dim as i32) };
+        let mut s_sw = DeviceBuf::<u8>::alloc(sw_bytes).unwrap();
+        check_cuda(
+            unsafe {
+                ffi::ds_swizzle_fp8_blk32_scales(
+                    s_fp8_dev.as_ptr(),
+                    s_sw.as_mut_ptr(),
+                    n_inter as i32,
+                    k_dim as i32,
+                    stream.raw(),
+                )
+            },
+            "swizzle_test",
+        )
+        .unwrap();
+        let mut c_lt_dev = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
+        check_cuda(
+            unsafe {
+                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                    a_m8_dev.as_ptr(),
+                    b_fp8_dev.as_ptr(),
+                    s_sw.as_ptr(),
+                    c_lt_dev.as_mut_ptr(),
+                    m8 as i32,
+                    n_inter as i32,
+                    k_dim as i32,
+                    stream.raw(),
+                )
+            },
+            "cublaslt_mxfp8_m8_check",
+        )
+        .unwrap();
+        let mut c_lt_out = vec![0u16; m8 * n_inter];
+        c_lt_dev.copy_to_host(&mut c_lt_out, &stream).unwrap();
+        stream.sync().unwrap();
+        for mi in 0..m8 {
+            let ref_sum: f32 = (0..k_dim)
+                .map(|ki| bf16::from_bits(a_m8[mi * k_dim + ki]).to_f32())
+                .sum();
+            let got = bf16::from_bits(c_lt_out[mi * n_inter]).to_f32();
+            assert!((ref_sum - got).abs() < 0.5, "cublaslt mxfp8 M=8 mismatch at m={mi}: ref={ref_sum} got={got}");
+        }
+
+        // 7. SM103 cuBLASLt tcgen05 NVFP4 (lossless shifted UE8M0 -> UE4M3!) exact accuracy check!
+        let nv_sw_bytes = unsafe { ffi::ds_fp4_ue4m3_swizzled_scale_bytes(n_inter as i32, k_dim as i32) };
+        let mut s_fp4_sw = DeviceBuf::<u8>::alloc(nv_sw_bytes).unwrap();
+        // UE8M0 = 123 => 2^(123-127) = 2^-4 = 0.0625 (right in DeepSeek-V4.1's [119..124] real range!)
+        let s_fp4_real = DeviceBuf::from_slice(&vec![123u8; n_inter * (k_dim / 32)], &stream).unwrap();
+        check_cuda(
+            unsafe {
+                ffi::ds_swizzle_mxfp4_ue8m0_to_ue4m3(
+                    s_fp4_real.as_ptr(),
+                    s_fp4_sw.as_mut_ptr(),
+                    n_inter as i32,
+                    k_dim as i32,
+                    stream.raw(),
+                )
+            },
+            "swizzle_nvfp4_test",
+        )
+        .unwrap();
+        let mut c_nv_dev = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
+        check_cuda(
+            unsafe {
+                ffi::ds_cublaslt_nvfp4_gemm_bf16(
+                    a_m8_dev.as_ptr(),
+                    b_fp4_dev.as_ptr(),
+                    s_fp4_sw.as_ptr(),
+                    c_nv_dev.as_mut_ptr(),
+                    m8 as i32,
+                    n_inter as i32,
+                    k_dim as i32,
+                    stream.raw(),
+                )
+            },
+            "cublaslt_nvfp4_m8_check",
+        )
+        .unwrap();
+        let mut c_nv_out = vec![0u16; m8 * n_inter];
+        c_nv_dev.copy_to_host(&mut c_nv_out, &stream).unwrap();
+        stream.sync().unwrap();
+        for mi in 0..m8 {
+            let ref_sum: f32 = (0..k_dim)
+                .map(|ki| bf16::from_bits(a_m8[mi * k_dim + ki]).to_f32())
+                .sum::<f32>()
+                * 0.0625f32;
+            let got = bf16::from_bits(c_nv_out[mi * n_inter]).to_f32();
+            assert!((ref_sum - got).abs() < 0.35, "cublaslt nvfp4 M=8 mismatch at m={mi}: ref={ref_sum} got={got}");
+        }
     }
 }

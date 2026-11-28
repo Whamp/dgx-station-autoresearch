@@ -238,6 +238,9 @@ pub fn classify_tensor_tier(name: &str, hot_experts_per_layer: usize) -> MemoryT
     if name.contains(".engram.embed.") {
         return MemoryTier::GraceHostCpu;
     }
+    if name == "embed.weight" {
+        return MemoryTier::GraceUva;
+    }
     if let Some(rest) = name.strip_prefix("layers.") {
         if let Some(exp_pos) = rest.find(".ffn.experts.") {
             let after = &rest[exp_pos + ".ffn.experts.".len()..];
@@ -273,8 +276,8 @@ mod tests {
         let hbm_gib = summary.hbm_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let uva_gib = summary.grace_uva_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let engram_gib = summary.grace_host_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        assert!(hbm_gib > 200.0 && hbm_gib < 230.0, "unexpected hbm_gib={hbm_gib:.2}");
-        assert!(uva_gib > 55.0 && uva_gib < 75.0, "unexpected uva_gib={uva_gib:.2}");
+        assert!(hbm_gib > 225.0 && hbm_gib < 252.0, "unexpected hbm_gib={hbm_gib:.2}");
+        assert!(uva_gib > 30.0 && uva_gib < 55.0, "unexpected uva_gib={uva_gib:.2}");
         assert!(engram_gib > 185.0 && engram_gib < 192.0, "unexpected engram_gib={engram_gib:.2}");
         // Verify zero-copy access to a real weight tensor.
         let sink = store.tensor_bytes("layers.0.attn.attn_sink").unwrap();

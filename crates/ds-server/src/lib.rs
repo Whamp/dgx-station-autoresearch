@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -37,6 +37,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
+        .route("/v1/models/{*id}", get(get_model))
         .route("/v1/responses", post(create_response))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -51,24 +52,52 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }))
 }
 
+fn model_card(state: &AppState, id: &str, created: u64) -> Value {
+    json!({
+        "id": id,
+        "object": "model",
+        "created": created,
+        "owned_by": "deepseek-scratch-gb300",
+        "root": state.engine.model_name,
+        "parent": Value::Null,
+        "max_model_len": 1_048_576usize,
+    })
+}
+
 async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let now = unix_ts();
     let data: Vec<Value> = state
         .served_models
         .iter()
-        .map(|id| {
-            json!({
-                "id": id,
-                "object": "model",
-                "created": now,
-                "owned_by": "deepseek-scratch-gb300",
-            })
-        })
+        .map(|id| model_card(&state, id, now))
         .collect();
     Json(json!({
         "object": "list",
         "data": data,
     }))
+}
+
+async fn get_model(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let requested = id.trim_start_matches('/');
+    if let Some(found) = state.served_models.iter().find(|m| m.as_str() == requested) {
+        Json(model_card(&state, found, unix_ts())).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": {
+                    "message": format!("The model '{requested}' does not exist"),
+                    "type": "invalid_request_error",
+                    "param": "model",
+                    "code": "model_not_found",
+                }
+            })),
+        )
+            .into_response()
+    }
 }
 
 async fn create_response(

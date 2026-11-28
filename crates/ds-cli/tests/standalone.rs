@@ -1,0 +1,363 @@
+//! Exercise backend selection and Pi integration without a checkpoint or GPU allocation.
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct ModelFixture(PathBuf);
+
+impl ModelFixture {
+    fn new() -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ds-cli-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        // Mock generation uses text overrides; a tiny tokenizer suffices for prompts.
+        std::fs::write(
+            path.join("tokenizer.json"),
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#,
+        )
+        .unwrap();
+        Self(path)
+    }
+
+    fn local_command(&self, subcommand: &str) -> Command {
+        let mut cmd = self.command(subcommand);
+        cmd.arg("--local");
+        cmd
+    }
+
+    fn command(&self, subcommand: &str) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ds"));
+        cmd.arg(subcommand)
+            .args(["--engine", "mock", "--model-dir"])
+            .arg(&self.0);
+        cmd
+    }
+}
+
+impl Drop for ModelFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn successful_output(output: Output) -> (String, String) {
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("in-process (Mock)"), "{stdout}");
+    assert!(!stderr.contains("No server"), "{stderr}");
+    (stdout, stderr)
+}
+
+#[test]
+fn query_streams_in_process_with_reasoning_and_metrics() {
+    let model = ModelFixture::new();
+    let output = model
+        .local_command("query")
+        .arg("Write Fibonacci")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = successful_output(output);
+    assert!(stdout.contains("Analyzing the Rust workspace"), "{stdout}");
+    assert!(stdout.contains("COHERENT_PY_OK"), "{stdout}");
+    assert!(stdout.contains("tok/s"), "{stdout}");
+    assert!(
+        stderr.contains("In-process inference (--local)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn query_preserves_reasoning_controls() {
+    let model = ModelFixture::new();
+    for flag in ["--no-think", "--hide-think"] {
+        let output = model
+            .local_command("query")
+            .args([flag, "Fibonacci"])
+            .output()
+            .unwrap();
+        let (stdout, _) = successful_output(output);
+        assert!(stdout.contains("COHERENT_PY_OK"), "{stdout}");
+        assert!(!stdout.contains("Analyzing the Rust workspace"), "{stdout}");
+    }
+}
+
+#[test]
+fn chat_loads_once_for_multiple_turns_and_controls() {
+    let model = ModelFixture::new();
+    let mut child = model
+        .local_command("chat")
+        .arg("First turn")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Second turn\n/clear\n/think\nThird turn\n/quit\n")
+        .unwrap();
+    let (stdout, stderr) = successful_output(child.wait_with_output().unwrap());
+    assert_eq!(stdout.matches("in-process (Mock)").count(), 3, "{stdout}");
+    assert_eq!(
+        stderr.matches("In-process inference (--local)").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("conversation cleared"), "{stderr}");
+    assert!(stderr.contains("thinking mode: off"), "{stderr}");
+}
+
+#[test]
+fn missing_local_model_fails_instead_of_using_a_server() {
+    let model = ModelFixture::new();
+    std::fs::remove_file(model.0.join("tokenizer.json")).unwrap();
+    for subcommand in ["query", "chat"] {
+        let output = model
+            .local_command(subcommand)
+            .arg("Hello")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(stderr.contains("tokenizer.json"), "{stderr}");
+        assert!(!stderr.contains("/health"), "{stderr}");
+    }
+}
+
+#[test]
+fn local_and_url_are_mutually_exclusive() {
+    for subcommand in ["query", "chat"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ds"))
+            .args([
+                subcommand,
+                "--local",
+                "--url",
+                "http://127.0.0.1:8000",
+                "Hello",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+    }
+}
+
+struct MockServer {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl MockServer {
+    fn start(model: &ModelFixture) -> Self {
+        use std::io::{BufRead, BufReader};
+        let mut child = model
+            .command("serve")
+            .args(["--port", "0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        let port = loop {
+            assert_ne!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "server exited: {line}"
+            );
+            if let Some(endpoint) = line.trim().strip_prefix("Endpoint: http://127.0.0.1:") {
+                break endpoint.split('/').next().unwrap().parse().unwrap();
+            }
+            line.clear();
+        };
+        Self { child, port }
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn query_and_chat_reuse_a_healthy_server_without_loading_local_weights() {
+    let model = ModelFixture::new();
+    let server = MockServer::start(&model);
+    // With no tokenizer remaining, any accidental local load will fail.
+    std::fs::remove_file(model.0.join("tokenizer.json")).unwrap();
+    for subcommand in ["query", "chat"] {
+        let output = model
+            .command(subcommand)
+            .args(["--port", &server.port.to_string(), "Hello"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("Remote inference"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("127.0.0.1:{}", server.port)),
+            "{stderr}"
+        );
+        assert!(stdout.contains("COHERENT_PY_OK"), "{stdout}");
+        assert!(!stderr.contains("Loading DeepSeek"), "{stderr}");
+    }
+}
+
+#[test]
+fn local_overrides_a_healthy_server_for_query_and_chat() {
+    let model = ModelFixture::new();
+    let server = MockServer::start(&model);
+    for subcommand in ["query", "chat"] {
+        let output = model
+            .local_command(subcommand)
+            .args(["--port", &server.port.to_string(), "Hello"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let (_, stderr) = successful_output(output);
+        assert!(
+            stderr.contains("In-process inference (--local)"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("Remote inference"), "{stderr}");
+    }
+}
+
+#[test]
+fn query_and_chat_fall_back_to_in_process_without_a_server() {
+    let model = ModelFixture::new();
+    for subcommand in ["query", "chat"] {
+        let output = model
+            .command(subcommand)
+            .args(["--port", "0", "Hello"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let (_, stderr) = successful_output(output);
+        assert!(stderr.contains("No healthy server"), "{stderr}");
+    }
+}
+
+fn fake_pi(model: &ModelFixture) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = model.0.join("fake-pi.mjs");
+    std::fs::write(&path, include_str!("fake_pi.mjs")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+fn assert_pi_report(model: &ModelFixture, local: bool) {
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(model.0.join("pi-report.json")).unwrap()).unwrap();
+    let extension = report["extensionPath"].as_str().unwrap();
+    assert!(
+        !std::path::Path::new(extension).exists(),
+        "extension was not cleaned up"
+    );
+    if local {
+        let authority = report["baseUrl"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/v1")
+            .unwrap();
+        let address = authority.parse().unwrap();
+        assert!(
+            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1))
+                .is_err(),
+            "private bridge survived Pi"
+        );
+    }
+}
+
+#[test]
+fn pi_local_owns_an_engine_and_cleans_up_on_success_and_failure() {
+    for exit_code in [0, 23] {
+        let model = ModelFixture::new();
+        let server = MockServer::start(&model);
+        let binary = fake_pi(&model);
+        let output = model
+            .local_command("pi")
+            .args(["--port", &server.port.to_string(), "--pi-bin"])
+            .arg(binary)
+            .args(["--", "--no-session"])
+            .env("DS_TEST_PI_REPORT", model.0.join("pi-report.json"))
+            .env("DS_TEST_PI_EXIT", exit_code.to_string())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(exit_code), "{stderr}");
+        assert!(
+            stderr.contains("in-process inference (--local)"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("private, session-only"), "{stderr}");
+        assert_pi_report(&model, true);
+        // The separately running server was not stopped by ds pi --local.
+        assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok());
+    }
+}
+
+#[test]
+fn pi_reuses_remote_and_does_not_load_a_local_model() {
+    let model = ModelFixture::new();
+    let server = MockServer::start(&model);
+    let binary = fake_pi(&model);
+    std::fs::remove_file(model.0.join("tokenizer.json")).unwrap();
+    let expected_base = format!("http://127.0.0.1:{}/v1", server.port);
+    let output = model
+        .command("pi")
+        .args(["--port", &server.port.to_string(), "--pi-bin"])
+        .arg(binary)
+        .args(["--", "--no-session"])
+        .env("DS_TEST_PI_REPORT", model.0.join("pi-report.json"))
+        .env("DS_TEST_PI_EXPECT_BASE", &expected_base)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("remote inference (no local model loaded)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Loading DeepSeek"), "{stderr}");
+    assert_pi_report(&model, false);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok());
+}
+
+#[test]
+fn pi_falls_back_to_its_own_engine_when_no_server_is_available() {
+    let model = ModelFixture::new();
+    let binary = fake_pi(&model);
+    let output = model
+        .command("pi")
+        .args(["--port", "0", "--pi-bin"])
+        .arg(binary)
+        .args(["--", "--no-session"])
+        .env("DS_TEST_PI_REPORT", model.0.join("pi-report.json"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("no healthy remote server; loading in-process"),
+        "{stderr}"
+    );
+    assert_pi_report(&model, true);
+}

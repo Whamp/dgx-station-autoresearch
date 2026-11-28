@@ -14,6 +14,8 @@ fn main() {
         "csrc/ds_quant_gemm.cu",
         "csrc/ds_attention.cu",
         "csrc/ds_moe.cu",
+        "csrc/ds_cublaslt.cu",
+        "csrc/ds_megakernel.cu",
     ];
 
     println!("cargo:rerun-if-changed=csrc/ds_kernels.h");
@@ -36,7 +38,7 @@ fn main() {
                 f,
                 "-o",
                 obj.to_str().unwrap(),
-                "-arch=sm_103a",
+                "-gencode=arch=compute_103a,code=sm_103a",
                 "-O3",
                 "--use_fast_math",
                 "-std=c++20",

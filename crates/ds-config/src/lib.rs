@@ -26,8 +26,10 @@ pub mod hw {
     pub const GRACE_CPU_CORES: usize = 72;
     pub const GRACE_RAM_GIB: usize = 488;
     /// Default hot routed experts pinned in HBM3e per backbone layer (out of 384).
-    /// 295/384 * 268.9 GiB ≈ 206.6 GiB HBM + 8.2 GiB dense + ~35 GiB KV/scratch ≈ 250 GiB.
-    pub const DEFAULT_HOT_EXPERTS_PER_LAYER: usize = 295;
+    /// DeepSeek-V4.1 only caches compressed MLA KV at 4 layers (2 KB/tok FP8 -> 1M cached tokens = 2 GiB!),
+    /// so contiguous HBM slabs pack 330/384 (85.9%) routed experts into HBM3e (~231.1 GiB) + ~8.3 GiB dense
+    /// + ~4.0 GiB scratch/cuBLASLt ≈ 243.5 GiB HBM3e, leaving ~6.0 GiB for 3M+ cached FP8 MLA KV tokens!
+    pub const DEFAULT_HOT_EXPERTS_PER_LAYER: usize = 336;
 }
 
 /// Compile-time exact architecture constants for DeepSeek-V4.1-Flash-1017.

@@ -21,10 +21,58 @@ int ds_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes, ds_stream_t str
 int ds_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memset_async(void* dst, int val, size_t bytes, ds_stream_t stream);
 int ds_cuda_stream_create(ds_stream_t* out_stream);
+int ds_cuda_stream_create_priority(ds_stream_t* out_stream, int high_priority);
 int ds_cuda_stream_destroy(ds_stream_t stream);
 int ds_cuda_stream_sync(ds_stream_t stream);
 int ds_cuda_device_sync(void);
 const char* ds_cuda_last_error_str(void);
+
+// CUDA Graph capture & replay (eliminates host launch overhead per layer!)
+typedef void* ds_event_t;
+int ds_cuda_event_create(ds_event_t* out_ev);
+int ds_cuda_event_destroy(ds_event_t ev);
+int ds_cuda_event_record(ds_event_t ev, ds_stream_t stream);
+int ds_cuda_stream_wait_event(ds_stream_t stream, ds_event_t ev);
+
+typedef void* ds_graph_exec_t;
+int ds_cuda_graph_begin_capture(ds_stream_t stream);
+int ds_cuda_graph_end_capture(ds_stream_t stream, ds_graph_exec_t* out_exec);
+int ds_cuda_graph_launch(ds_graph_exec_t exec, ds_stream_t stream);
+int ds_cuda_graph_destroy(ds_graph_exec_t exec);
+
+// Fused hc_pre + RMSNorm (saves 2 launches + 2 memory round-trips per layer!)
+int ds_hc_pre_rmsnorm_bf16_and_moe_f16(
+    const uint16_t* x_hc,
+    const float* pre_mix,
+    const uint16_t* weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    ds_stream_t stream);
+
+int ds_hc_pre_rmsnorm_mxfp8_bf16(
+    const uint16_t* x_hc,
+    const float* pre_mix,
+    const uint16_t* weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    ds_stream_t stream);
+
+int ds_hc_pre_rmsnorm_bf16(
+    const uint16_t* x_hc,   // [N, hc_mult, D]
+    const float* pre_mix,   // [N, hc_mult]
+    const uint16_t* weight, // [D]
+    uint16_t* out_norm,     // [N, D]
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    ds_stream_t stream);
 
 // Norm / Hyper-Connections / RoPE / Engram / Embed
 int ds_embed_expand_hc_bf16(
@@ -38,6 +86,16 @@ int ds_embed_expand_hc_bf16(
 
 int ds_rmsnorm_bf16(
     const uint16_t* x,      // [N, D]
+    const uint16_t* weight, // [D]
+    uint16_t* y,            // [N, D]
+    int n_rows,
+    int dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_rmsnorm_strided_bf16(
+    const uint16_t* x,      // [N, in_stride]
+    int in_stride,
     const uint16_t* weight, // [D]
     uint16_t* y,            // [N, D]
     int n_rows,
@@ -65,6 +123,18 @@ int ds_hc_pre_bf16(
     const uint16_t* x_hc,  // [N, hc_mult, D]
     const float* pre_mix,  // [N, hc_mult]
     uint16_t* out,         // [N, D]
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    ds_stream_t stream);
+
+int ds_hc_post_add_f32_bf16(
+    const uint16_t* sub_out,
+    float* sub_out_f32,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
     int n_tokens,
     int dim,
     int hc_mult,
@@ -103,6 +173,92 @@ int ds_rope_bf16(
     int inverse,
     ds_stream_t stream);
 
+int ds_kv_norm_rope_write_strided_bf16(
+    const uint16_t* src_kv,    // [N, in_stride] starting at kv offset
+    int in_stride,
+    const uint16_t* kv_norm_w, // [512] BF16
+    const float* cos_sin,      // [max_pos, rope_dim]
+    const int32_t* pos_ids,    // [N]
+    uint16_t* dst_kv_cur,      // [N, 512] BF16
+    uint16_t* window_kv_slot0, // [512] BF16 (receives tok 0)
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_kv_norm_rope_scatter_strided_bf16(
+    const uint16_t* src_kv,    // [N, in_stride] starting at kv offset
+    int in_stride,
+    const uint16_t* kv_norm_w, // [512] BF16
+    const float* cos_sin,      // [max_pos, rope_dim]
+    const int32_t* pos_ids,    // [N]
+    const int32_t* seq_slots,  // [N]
+    uint16_t* window_kv_layer, // [max_batch, window_size, head_dim] BF16
+    int window_size,
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_compressor_pool_norm_bf16(
+    const float* comp_kv_f32,  // [N, 512] F32
+    const float* comp_sc_f32,  // [N, 512] F32 (nullptr when ratio == 1)
+    const uint16_t* norm_w,    // [512] BF16
+    float* kv_state_f32,       // [max_batch, 2, 512] F32 (nullptr when ratio == 1)
+    float* sc_state_f32,       // [max_batch, 2, 512] F32 (nullptr when ratio == 1)
+    const int32_t* pos_ids,    // [N]
+    const int32_t* seq_slots,  // [N]
+    uint16_t* out_latent_bf16, // [N, 512] BF16 (pre-RoPE)
+    int n_tokens,
+    int head_dim,
+    int compress_ratio,
+    float eps,
+    ds_stream_t stream);
+
+int ds_indexer_append_k_and_rope_latent_bf16(
+    const float* idx_k_raw_f32,     // [N, 128] F32
+    const uint16_t* idx_k_norm_w,   // [128] BF16
+    const uint16_t* comp_latent,    // [N, 512] BF16 (pre-RoPE)
+    const float* cos_sin,           // [max_pos, rope_dim]
+    const int32_t* pos_ids,         // [N]
+    const int32_t* seq_slots,       // [N]
+    uint16_t* index_k_cache,        // [max_batch, max_comp_len, 128] BF16
+    uint16_t* compress_kv_cache,    // [max_batch, max_comp_len, 512] BF16
+    int max_comp_len,
+    int n_tokens,
+    int compress_ratio,
+    int head_dim,
+    int index_head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_build_window_topk_idxs(
+    const int32_t* pos_ids,
+    int32_t* topk_idxs,        // [N, window_size]
+    int n_tokens,
+    int window_size,
+    ds_stream_t stream);
+
+int ds_indexer_score_topk_bf16(
+    const uint16_t* q_idx_bf16,    // [N, 32, 128] BF16 (already RoPE'd)
+    const float* w_idx_f32,        // [N, 32] F32
+    const uint16_t* index_k_cache, // [max_batch, max_comp_len, 128] BF16
+    const int32_t* pos_ids,        // [N]
+    const int32_t* seq_slots,      // [N]
+    float* score_scratch,          // [N, max_comp_len] F32
+    int32_t* topk_idxs,            // [N, window_size + index_topk]
+    int n_tokens,
+    int window_size,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
 // Quantized GEMV / GEMM (SM103 FP8 32x32 UE8M0 & MXFP4 1x32 UE8M0 & BF16)
 int ds_fp8_block32_gemm_bf16(
     const uint16_t* a_bf16,    // [M, K] BF16
@@ -119,6 +275,25 @@ int ds_mxfp4_gemm_bf16(
     const uint8_t* b_fp4,      // [N, K/2] packed 2x FP4 E2M1 along K (HBM or Grace C2C UVA!)
     const uint8_t* b_scale,    // [N, K/32] F8_E8M0 (HBM or Grace C2C UVA!)
     uint16_t* c_bf16,          // [M, N] BF16
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream);
+
+int ds_bf16_gate_coop_f32(
+    const uint16_t* a_bf16,
+    const uint16_t* b_bf16,
+    float* c_f32,
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream);
+
+int ds_fp8_wqa_160t_bf16(
+    const uint16_t* a_bf16,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale,
+    uint16_t* c_bf16,
     int m,
     int n,
     int k,
@@ -145,6 +320,68 @@ int ds_grouped_wo_a_fp8_bf16(
     ds_stream_t stream);
 
 // Sparse MLA Attention (sliding window + compressed KV + attn_sink)
+int ds_sparse_mla_attn_rope_mxfp8(
+    const uint16_t* q_bf16,
+    const uint16_t* kv_bf16,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_mxfp8(
+    const uint16_t* q_bf16,       // [M, n_heads, 512]
+    const uint16_t* win_kv_base,  // [max_batch, window_size, 512]
+    const uint16_t* comp_kv_base, // [max_batch, max_comp_len, 512] (nullable if compress_ratio==0)
+    const int32_t* seq_slots,     // [M]
+    const float* attn_sink,       // [n_heads]
+    const int32_t* topk_idxs,     // [M, topk] (<window_size -> win_kv, >=window_size -> comp_kv)
+    const float* cos_sin,         // [max_pos, rope_dim]
+    const int32_t* pos_ids,       // [M]
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
+int ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+    const uint8_t* wo_a_fp8,
+    const uint8_t* wo_a_scale_swizzled,
+    uint16_t* out_bf16,
+    int m,
+    int o_groups,
+    int o_lora_rank,
+    int group_in_dim,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_bf16(
+    const uint16_t* q_bf16,
+    const uint16_t* kv_bf16,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    uint16_t* o_bf16,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
 int ds_sparse_mla_attn_bf16(
     const uint16_t* q_bf16,     // [M, n_heads, head_dim]
     const uint16_t* kv_bf16,    // [kv_len, head_dim] (shared KV across heads!)
@@ -170,6 +407,22 @@ int ds_moe_gate_topk(
     float route_scale,
     ds_stream_t stream);
 
+int ds_moe_gate_topk_and_group(
+    const float* logits_f32,
+    const float* bias_f32,
+    const void* experts_ptr,
+    const uint64_t* hbm_mask,
+    int32_t* uva_miss_out,
+    float* out_weights,
+    int32_t* out_indices,
+    int32_t* group_ws,
+    int m,
+    int n_experts,
+    int n_loaded_experts,
+    int topk,
+    float route_scale,
+    ds_stream_t stream);
+
 int ds_swiglu_clamped_bf16(
     const uint16_t* gate_bf16, // [M, inter_dim]
     const uint16_t* up_bf16,   // [M, inter_dim]
@@ -180,10 +433,246 @@ int ds_swiglu_clamped_bf16(
     float swiglu_limit,
     ds_stream_t stream);
 
+typedef struct {
+    const uint8_t* w1;
+    const uint8_t* w1_scale;
+    const uint8_t* w2;
+    const uint8_t* w2_scale;
+    const uint8_t* w3;
+    const uint8_t* w3_scale;
+    int is_hbm;
+} DsMxfp4ExpertPtrs;
+
+int ds_ffn_router_hc_megakernel(
+    const uint16_t* h_norm_bf16,
+    const uint16_t* gate_w_bf16,
+    const float* gate_bias_f32,
+    const DsMxfp4ExpertPtrs* experts,
+    const uint64_t* hbm_mask,
+    int32_t* uva_miss_out,
+    float* gate_logits_f32,
+    float* moe_weights_f32,
+    int32_t* moe_indices_i32,
+    int32_t* group_ws,
+    const uint16_t* h_b_hc,
+    const float* hc_fn,
+    const float* hc_scale,
+    const float* hc_base,
+    float* out_pre,
+    float* out_post,
+    float* out_comb,
+    int layer_id,
+    int m,
+    float route_scale,
+    float norm_eps,
+    float hc_eps,
+    ds_stream_t stream);
+
+int ds_hc_mixes_sinkhorn_fused_bf16(
+    const uint16_t* x_hc,
+    const float* hc_fn,
+    const float* hc_scale,
+    const float* hc_base,
+    float* out_pre,
+    float* out_post,
+    float* out_comb,
+    int layer_id,
+    int m,
+    float norm_eps,
+    float hc_eps,
+    ds_stream_t stream);
+
+int ds_fp8_w13_swiglu_bf16(
+    const uint16_t* a_bf16,     // [M, K] BF16
+    const uint8_t* w1_fp8,      // [N, K] F8_E4M3
+    const uint8_t* w1_scale,    // [N/32, K/32] F8_E8M0
+    const uint8_t* w3_fp8,      // [N, K] F8_E4M3
+    const uint8_t* w3_scale,    // [N/32, K/32] F8_E8M0
+    uint16_t* out_bf16,         // [M, N] BF16
+    int m,
+    int n,
+    int k,
+    float swiglu_limit,
+    ds_stream_t stream);
+
+int ds_moe_routed_w13_swiglu_mxfp4(
+    const uint16_t* a_bf16,              // [M, K] BF16
+    const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table (HBM or Grace UVA ptrs!)
+    const int32_t* moe_indices,          // [M, topk]
+    const float* moe_weights,            // [M, topk]
+    uint16_t* out_act_bf16,              // [M, topk, inter_dim] BF16
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int inter_dim,
+    int k,
+    float swiglu_limit,
+    ds_stream_t stream);
+
+int ds_moe_routed_w2_reduce_mxfp4(
+    const uint16_t* act_bf16,            // [M, topk, inter_dim] BF16
+    const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table
+    const int32_t* moe_indices,          // [M, topk]
+    uint16_t* dst_add_bf16,              // [M, hidden_dim] BF16 (in-place add!)
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    ds_stream_t stream);
+
+int ds_moe_grouped_mxfp4_forward(
+    const uint16_t* a_bf16,              // [M, K] BF16
+    const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table
+    const int32_t* moe_indices,          // [M, topk]
+    const float* moe_weights,            // [M, topk]
+    uint16_t* moe_act_bf16,              // [M, topk, inter_dim] scratch
+    float* sub_out_f32,                  // [M, hidden_dim] scratch
+    int32_t* group_ws,                   // [2048] i32 scratch workspace on GPU
+    uint16_t* dst_add_bf16,              // [M, hidden_dim] BF16 (in-place add!)
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
+
+int ds_add_f32_to_bf16_inplace(
+    uint16_t* dst_bf16,
+    const float* src_f32,
+    int n_elems,
+    ds_stream_t stream);
+
 int ds_bf16_add_inplace(
     uint16_t* dst,
     const uint16_t* src,
     int n_elems,
+    ds_stream_t stream);
+
+// SM103 cuBLASLt 13.3 tcgen05 MXFP8 (5.7 TB/s) & BF16 (6.5 TB/s) Tensor Core GEMM
+typedef struct {
+    const uint8_t* w13;             // [2 * inter_dim, hidden_dim/2] stacked w1+w3 FP4
+    const uint8_t* w13_scale_ue4m3; // Blackwell 128x4 swizzled shifted UE4M3
+    const uint8_t* w2;              // [hidden_dim, inter_dim/2] FP4
+    const uint8_t* w2_scale_ue4m3;  // Blackwell 128x4 swizzled shifted UE4M3
+    int is_hbm;
+} DsNvfp4ExpertPtrs;
+
+int ds_swiglu_stacked_bf16(
+    const uint16_t* w13_out,
+    uint16_t* out_bf16,
+    int m,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
+int ds_cublaslt_init(void);
+size_t ds_fp8_swizzled_scale_bytes(int n, int k);
+size_t ds_fp4_ue4m3_swizzled_scale_bytes(int n, int k);
+int ds_swizzle_fp8_blk32_scales(
+    const uint8_t* src_blk32,
+    uint8_t* dst_swizzled,
+    int n,
+    int k,
+    ds_stream_t stream);
+int ds_cublaslt_mxfp8_gemm_bf16(
+    const uint16_t* a_bf16,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream);
+
+int ds_cublaslt_mxfp8_gemm_bf16_prequant(
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream);
+
+int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+    const uint16_t* a_bf16,
+    int in_stride,
+    const uint16_t* norm_w,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float eps,
+    ds_stream_t stream);
+int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
+    const uint16_t* a_bf16,
+    const uint16_t* norm_w,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float eps,
+    ds_stream_t stream);
+
+int ds_cublaslt_mxfp8_gemm_bf16_aux(
+    const uint16_t* a_bf16,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream);
+int ds_cublaslt_bf16_gemm_f32(
+    const uint16_t* a_bf16,
+    const uint16_t* b_bf16,
+    float* c_f32,
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream);
+int ds_swizzle_mxfp4_ue8m0_to_ue4m3(
+    const uint8_t* src_ue8m0,
+    uint8_t* dst_swizzled,
+    int n,
+    int k,
+    ds_stream_t stream);
+int ds_cublaslt_nvfp4_gemm_bf16(
+    const uint16_t* a_bf16,
+    const uint8_t* b_fp4,
+    const uint8_t* b_scale_ue4m3_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream);
+int ds_cublaslt_moe_nvfp4_forward(
+    const uint16_t* a_bf16,
+    const DsNvfp4ExpertPtrs* host_experts,
+    const int32_t* host_moe_indices,
+    const float* host_moe_weights,
+    float* sub_out_f32,
+    uint16_t* dst_add_bf16,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t main_stream);
+int ds_cublaslt_grouped_wo_a_mxfp8(
+    const uint16_t* o_bf16,
+    const uint8_t* wo_a_fp8,
+    const uint8_t* wo_a_scale_swizzled,
+    uint16_t* out_bf16,
+    int m,
+    int o_groups,
+    int o_lora_rank,
+    int group_in_dim,
     ds_stream_t stream);
 
 int ds_argmax_f32(

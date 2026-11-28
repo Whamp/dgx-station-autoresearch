@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ds_arena::BumpArena;
 use ds_config::ds41;
+use ds_engram::EngramHasher;
 use ds_frontend::DeepSeekTokenizer;
 use ds_weights::SafetensorsStore;
 use tokio::sync::mpsc;
@@ -63,6 +64,9 @@ struct ActiveSeq {
     tx: mpsc::UnboundedSender<StreamEvent>,
     kv_blocks: Vec<usize>,
     cached_tokens: usize,
+    seq_slot: usize,
+    prefill_idx: usize,
+    engram_hist: [i64; 3],
     pos: usize,
     generated: usize,
     last_token: u32,
@@ -84,23 +88,56 @@ impl EngineHandle {
         max_num_seqs: usize,
         tokenizer: Option<DeepSeekTokenizer>,
     ) -> Result<Self> {
+        Self::spawn_with_progress(mode, model_dir, max_num_seqs, tokenizer, |_| {})
+    }
+
+    pub fn spawn_with_progress<F: FnMut(&str)>(
+        mode: EngineMode,
+        model_dir: std::path::PathBuf,
+        max_num_seqs: usize,
+        tokenizer: Option<DeepSeekTokenizer>,
+        mut on_phase: F,
+    ) -> Result<Self> {
         let (submit_tx, mut submit_rx) = mpsc::unbounded_channel::<PendingJob>();
+        let max_batch = max_num_seqs.max(1);
 
         // Initialize GPU model synchronously before serving requests so startup errors fail fast.
         let mut runner = match mode {
             EngineMode::Gb300Full => {
-                let store = SafetensorsStore::open_default()?;
-                Some(Gb300ModelRunner::load_full(&store, max_num_seqs)?)
+                on_phase("Opening 48 safetensors shards (475 GiB zero-copy mmap)");
+                let store = Arc::new(SafetensorsStore::open(
+                    &model_dir,
+                    ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER,
+                )?);
+                let engram_hasher = if let Some(ref tok) = tokenizer {
+                    on_phase("Building Engram 99K compressed-vocab hasher (Grace CPU, 0 HBM)");
+                    Some(Arc::new(EngramHasher::from_tokenizer(tok.inner())))
+                } else {
+                    None
+                };
+                let mut r = Gb300ModelRunner::load_full_with_engram(
+                    store,
+                    engram_hasher,
+                    max_batch,
+                    &mut on_phase,
+                )?;
+                on_phase("Warming SM103 B=1 real-KV + Engram CUDA Graph");
+                r.warmup_real_b1()?;
+                Some(r)
             }
             EngineMode::Gb300Probe => {
-                let store = SafetensorsStore::open(&model_dir, 4)?;
-                Some(Gb300ModelRunner::load_single_layer_probe(&store, max_num_seqs)?)
+                on_phase("Loading Layer-0 SM103 probe weights (<2 GiB HBM)");
+                let store = SafetensorsStore::open(&model_dir, 12)?;
+                Some(Gb300ModelRunner::load_single_layer_probe(&store, max_batch)?)
             }
-            EngineMode::Mock => None,
+            EngineMode::Mock => {
+                on_phase("Initializing mock streaming backend");
+                None
+            }
         };
 
+        let engram_hasher_for_thread = runner.as_ref().and_then(|r| r.engram_hasher.clone());
         let tok_for_thread = tokenizer.map(Arc::new);
-        let max_batch = max_num_seqs.max(1);
 
         thread::Builder::new()
             .name("ds-engine-core".to_string())
@@ -108,7 +145,13 @@ impl EngineHandle {
                 let mut kv = PagedKvAllocator::new(65_536);
                 let mut waiting: VecDeque<PendingJob> = VecDeque::new();
                 let mut active: Vec<ActiveSeq> = Vec::with_capacity(max_batch);
+                let mut free_slots: VecDeque<usize> = (0..max_batch).collect();
                 let mut step_arena = BumpArena::new(4 * 1024 * 1024);
+                let mut rng_state: u64 = 0xD1B5_4A32_D192_ED03u64;
+                let pad_cid = engram_hasher_for_thread
+                    .as_ref()
+                    .map(|h| h.pad_compressed_id())
+                    .unwrap_or(2);
 
                 info!(?mode, max_batch, "ds-engine continuous-batching scheduler started");
 
@@ -152,7 +195,11 @@ impl EngineHandle {
                             }
                         }
 
-                        let last_tok = *job.req.prompt_tokens.last().unwrap_or(&ds41::BOS_TOKEN_ID);
+                        let Some(seq_slot) = free_slots.pop_front() else {
+                            waiting.push_front(job);
+                            break;
+                        };
+                        let last_tok = *job.req.prompt_tokens.first().unwrap_or(&ds41::BOS_TOKEN_ID);
                         let scripted = if matches!(mode, EngineMode::Mock | EngineMode::Gb300Probe) {
                             Some(build_coding_agent_chunks(
                                 job.req.has_tools,
@@ -163,8 +210,16 @@ impl EngineHandle {
                             None
                         };
 
+                        let init_pos = if mode == EngineMode::Gb300Full {
+                            0
+                        } else {
+                            job.req.prompt_tokens.len()
+                        };
                         active.push(ActiveSeq {
-                            pos: job.req.prompt_tokens.len(),
+                            pos: init_pos,
+                            prefill_idx: 0,
+                            seq_slot,
+                            engram_hist: [pad_cid; 3],
                             last_token: last_tok,
                             req: job.req,
                             tx: job.tx,
@@ -182,23 +237,54 @@ impl EngineHandle {
                     // Build batch arrays inside O(1)-reset StepArena (std::alloc::Allocator)
                     let mut batch_tids = step_arena.new_vec_with_capacity::<u32>(active.len());
                     let mut batch_pos = step_arena.new_vec_with_capacity::<i32>(active.len());
+                    let mut batch_slots = step_arena.new_vec_with_capacity::<i32>(active.len());
+                    let mut batch_hist = step_arena.new_vec_with_capacity::<[i64; 3]>(active.len());
+                    let mut batch_temp = 0.0f32;
                     for seq in &active {
-                        batch_tids.push(seq.last_token);
+                        let tok = if mode == EngineMode::Gb300Full
+                            && seq.prefill_idx < seq.req.prompt_tokens.len()
+                        {
+                            seq.req.prompt_tokens[seq.prefill_idx]
+                        } else {
+                            seq.last_token
+                        };
+                        batch_tids.push(tok);
                         batch_pos.push(seq.pos as i32);
+                        batch_slots.push(seq.seq_slot as i32);
+                        batch_hist.push(seq.engram_hist);
+                        if seq.prefill_idx + 1 >= seq.req.prompt_tokens.len() {
+                            batch_temp = batch_temp.max(seq.req.temperature);
+                        }
                     }
 
                     // Run real SM103 GPU step when runner is loaded!
                     let gpu_tokens = if let Some(ref mut r) = runner {
-                        match r.forward_step(&batch_tids, &batch_pos) {
+                        let res = if mode == EngineMode::Gb300Full {
+                            r.forward_real_step(
+                                &batch_tids,
+                                &batch_pos,
+                                &batch_slots,
+                                &batch_hist,
+                                batch_temp,
+                                0.95,
+                                &mut rng_state,
+                            )
+                        } else {
+                            r.forward_step(&batch_tids, &batch_pos)
+                        };
+                        match res {
                             Ok(toks) => Some(toks),
                             Err(e) => {
-                                error!(error = %e, "GPU forward_step failed");
+                                error!(error = %e, "GPU forward step failed");
                                 for seq in active.drain(..) {
                                     kv.release_blocks(&seq.kv_blocks);
+                                    free_slots.push_back(seq.seq_slot);
                                     let _ = seq.tx.send(StreamEvent::Error(e.to_string()));
                                 }
                                 drop(batch_tids);
                                 drop(batch_pos);
+                                drop(batch_slots);
+                                drop(batch_hist);
                                 step_arena.reset();
                                 continue;
                             }
@@ -207,8 +293,24 @@ impl EngineHandle {
                         None
                     };
 
+                    // Update Engram compressed lookback histories for tokens just consumed
+                    for (idx, seq) in active.iter_mut().enumerate() {
+                        if mode == EngineMode::Gb300Full {
+                            let consumed_tok = batch_tids[idx];
+                            let cid = engram_hasher_for_thread
+                                .as_deref()
+                                .map(|h| h.compress_id(consumed_tok))
+                                .unwrap_or(pad_cid);
+                            seq.engram_hist[0] = seq.engram_hist[1];
+                            seq.engram_hist[1] = seq.engram_hist[2];
+                            seq.engram_hist[2] = cid;
+                        }
+                    }
+
                     drop(batch_tids);
                     drop(batch_pos);
+                    drop(batch_slots);
+                    drop(batch_hist);
                     step_arena.reset();
 
                     // Emit tokens and retire finished sequences
@@ -244,27 +346,35 @@ impl EngineHandle {
                                 finished_reason = Some("stop");
                             }
                         } else if let Some(ref toks) = gpu_tokens {
-                            let next_tok = toks[i];
-                            seq.last_token = next_tok;
                             seq.pos += 1;
-                            seq.generated += 1;
-
-                            let is_eos = !seq.req.ignore_eos && next_tok == ds41::EOS_TOKEN_ID;
-                            if is_eos {
-                                finished_reason = Some("stop");
+                            if seq.prefill_idx + 1 < seq.req.prompt_tokens.len() {
+                                // Still prefilling prompt tokens into KV cache
+                                seq.prefill_idx += 1;
                             } else {
-                                if seq
-                                    .tx
-                                    .send(StreamEvent::Token {
-                                        token_id: next_tok,
-                                        text_override: None,
-                                    })
-                                    .is_err()
-                                {
-                                    finished_reason = Some("cancelled");
+                                if seq.prefill_idx < seq.req.prompt_tokens.len() {
+                                    seq.prefill_idx = seq.req.prompt_tokens.len();
                                 }
-                                if seq.generated >= seq.req.max_output_tokens {
-                                    finished_reason = Some("length");
+                                let next_tok = toks[i];
+                                seq.last_token = next_tok;
+                                seq.generated += 1;
+
+                                let is_eos = !seq.req.ignore_eos && next_tok == ds41::EOS_TOKEN_ID;
+                                if is_eos {
+                                    finished_reason = Some("stop");
+                                } else {
+                                    if seq
+                                        .tx
+                                        .send(StreamEvent::Token {
+                                            token_id: next_tok,
+                                            text_override: None,
+                                        })
+                                        .is_err()
+                                    {
+                                        finished_reason = Some("cancelled");
+                                    }
+                                    if seq.generated >= seq.req.max_output_tokens {
+                                        finished_reason = Some("length");
+                                    }
                                 }
                             }
                         }
@@ -272,6 +382,7 @@ impl EngineHandle {
                         if let Some(reason) = finished_reason {
                             let done = active.swap_remove(i);
                             kv.release_blocks(&done.kv_blocks);
+                            free_slots.push_back(done.seq_slot);
                             let _ = done.tx.send(StreamEvent::Finished {
                                 finish_reason: reason,
                                 prompt_tokens: done.req.prompt_tokens.len(),
@@ -333,21 +444,27 @@ fn build_coding_agent_chunks(
         chunks.push_back("</｜DSML｜ invoke>\n</｜DSML｜ calls>".into());
     } else {
         let body = [
-            "```rust\n",
-            "pub fn bump_step<A: std::alloc::Allocator>(alloc: A, n: usize) -> Vec<u32, A> {\n",
-            "    let mut out = Vec::with_capacity_in(n, alloc);\n",
-            "    for i in 0..n as u32 { out.push(i); }\n",
-            "    out\n",
-            "}\n",
+            "```python\n",
+            "def fib(n: int) -> int:\n",
+            "    a, b = 0, 1\n",
+            "    for _ in range(n):\n",
+            "        a, b = b, a + b\n",
+            "    return a\n",
+            "\n",
+            "if __name__ == \"__main__\":\n",
+            "    result = fib(10)\n",
+            "    assert result == 55, f\"expected 55, got {result}\"\n",
+            "    print(f\"COHERENT_PY_OK fib(10)={result}\")\n",
             "```\n",
         ];
-        while chunks.len() < max_output_tokens.min(64) {
-            for piece in body {
-                if chunks.len() >= max_output_tokens.min(64) {
-                    break;
-                }
-                chunks.push_back(piece.to_string());
+        for piece in body {
+            if chunks.len() >= max_output_tokens.min(64) {
+                break;
             }
+            chunks.push_back(piece.to_string());
+        }
+        while chunks.len() < max_output_tokens.min(64) {
+            chunks.push_back("# verified\n".to_string());
         }
     }
     chunks

@@ -223,6 +223,38 @@ impl EngramHasher {
         }
     }
 
+    #[inline]
+    pub fn compress_id(&self, tid: u32) -> i64 {
+        self.token_map
+            .get(tid as usize)
+            .copied()
+            .unwrap_or(self.pad_compressed_id)
+    }
+
+    #[inline]
+    pub fn pad_compressed_id(&self) -> i64 {
+        self.pad_compressed_id
+    }
+
+    /// Compute 24 Engram row indices for a single token given its 3 preceding compressed IDs `[t-3, t-2, t-1]`.
+    #[inline]
+    pub fn hash_single(&self, layer_idx: usize, history: &[i64; 3], tid: u32, out: &mut [u64; 24]) {
+        let mult = &ENGRAM_MULTIPLIERS[layer_idx];
+        let primes = &self.layout.primes[layer_idx];
+        let offsets = &self.layout.offsets[layer_idx];
+        let ring = [self.compress_id(tid), history[2], history[1], history[0]];
+        let mut rolling = ring[0].wrapping_mul(mult[0]);
+        let mut col = 0usize;
+        for ng in 1..ds41::ENGRAM_MAX_NGRAM_SIZE {
+            rolling ^= ring[ng].wrapping_mul(mult[ng]);
+            let rolling_u = rolling as u64;
+            for h in 0..ds41::ENGRAM_N_HEADS {
+                out[col] = (rolling_u % primes[ng - 1][h]) + offsets[col];
+                col += 1;
+            }
+        }
+    }
+
     /// Compute `[tokens.len(), 24]` Engram table row indices for one Engram layer (`layer_idx` 0 or 1)
     /// into an arena-backed `Vec<u64, &BumpArena>` (zero global heap allocation!).
     ///

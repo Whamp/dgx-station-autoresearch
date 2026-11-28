@@ -48,11 +48,20 @@ Exact memory tiering for GB300 (250.7 GiB HBM3e + 488 GiB coherent Grace LPDDR5x
 
 **Weight precision rule**: Never quantize weights below the checkpoint's native precision (MXFP4 for routed experts, FP8 block-32 UE8M0 for dense projections/Engram, BF16/FP32 for norms/router/HC/embeddings/head).
 
-## API Contract
+## Non-Negotiable Production Serving Requirements
 
-- **Speak OpenAI Responses API only**: `POST /v1/responses` (both `stream: true` SSE and `stream: false` JSON), plus `GET /v1/models` (advertising `current` and `deepseek-ai/DeepSeek-V4.1-Flash-1017`) and `GET /health`.
-- Support full agentic coding features: `instructions`, `input` (string or item list with messages, `reasoning`, `function_call`, `function_call_output`), `tools`, `tool_choice`, `reasoning.effort`, streaming `<think>` reasoning items and DeepSeek-V4.1 DSML tool call items.
-- `/v1/chat/completions` is NOT required (ignore or keep minimal).
+Performance optimizations MUST preserve and advance real production serving — never trade away serving functionality for microbenchmark gains:
+
+- **Paged KV Cache & Automatic Prefix Caching**:
+  - Full paged compressed MLA KV cache (sliding window 128 + 4 compressed MLA KV sources at layers 2, 8, 14, 20) with block-level content-hashed **prefix caching** (automatic radix/block reuse across shared system prompts, tool definitions, repo context, and multi-turn coding sessions, reporting `cached_tokens` in usage).
+  - Reference-counted LRU eviction and zero-copy KV block sharing across concurrent requests.
+- **Full Streaming & Non-Streaming OpenAI Responses API**:
+  - Speak OpenAI Responses API: `POST /v1/responses` (both real-time `stream: true` SSE and `stream: false` JSON), plus `GET /v1/models` (advertising `current` and `deepseek-ai/DeepSeek-V4.1-Flash-1017`) and `GET /health`.
+  - Real-time SSE token streaming with proper OpenAI Responses lifecycle events (`response.created`, `response.in_progress`, `response.output_item.added/done`, `response.reasoning_summary_text.delta/done`, `response.output_text.delta/done`, `response.function_call_arguments.delta/done`, `response.completed`, plus `[DONE]` / clean client disconnect cancellation).
+  - Full agentic coding features: `instructions`, `input` (string or item list with messages, `reasoning`, `function_call`, `function_call_output`), `tools`, `tool_choice`, `reasoning.effort`, streaming `<think>` reasoning items and DeepSeek-V4.1 DSML tool call items, `max_output_tokens`, stop sequences, sampling controls (`temperature`, `top_p`).
+  - `/v1/chat/completions` is NOT required (ignore or keep minimal).
+- **Continuous Batching, Chunked Prefill & Speculative Decoding**:
+  - Dynamic continuous batching mixing prefill chunks and active decode streams with zero head-of-line blocking, DSpark-5 speculative draft+verify, and Grace-CPU Engram N-Gram lookup.
 
 ## Test Cycle Rule — Hard 5-Minute Cap
 
