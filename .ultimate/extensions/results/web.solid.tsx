@@ -108,8 +108,8 @@ function ResultsSurface() {
     if (d.latestRealModel) push(d.latestRealModel.file, d.latestRealModel.blockers)
     if (d.latestAgentEval) push(d.latestAgentEval.file, d.latestAgentEval.blockers)
     const newest = d.receipts[0]
-    if (newest && (newest.kind === 'failed' || newest.status === 'timeout')) {
-      push(newest.file, newest.blockers)
+    if (newest && (newest.status === 'fail' || newest.status === 'timeout')) {
+      push(newest.file, newest.blockers.length ? newest.blockers : [`${newest.label} (${newest.status})`])
     }
     for (const r of d.receipts) {
       if (r.kind === 'malformed') push(r.file, r.blockers)

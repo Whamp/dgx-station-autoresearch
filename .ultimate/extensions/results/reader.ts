@@ -1,4 +1,5 @@
-import { lstat, readdir, readFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { lstat, open, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
   BaselineEntry,
@@ -52,11 +53,6 @@ function parseTimestamp(d: Record<string, unknown>, file: string, mtimeMs: numbe
     }
     const parsed = Date.parse(ts)
     if (!Number.isNaN(parsed)) return { ms: parsed, text: ts }
-  }
-  const fromName = /cycle-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(file)
-  if (fromName) {
-    const parsed = parseCompactLocal(fromName)
-    if (parsed) return parsed
   }
   return { ms: mtimeMs, text: new Date(mtimeMs).toISOString() }
 }
@@ -300,6 +296,12 @@ export function parseReceipt(
     const label = str(d.kind) === 'worktree-setup' ? 'Worktree setup verification' : 'Fixed model-path verification (cpu/mock)'
     const passed = str(d.result) === 'pass' || num(d.exit_code) === 0
     const blockers: string[] = []
+    if (!passed) {
+      const reasons: string[] = []
+      if (str(d.build) === 'failed') reasons.push('build failed')
+      if (num(d.exit_code) !== null && num(d.exit_code) !== 0) reasons.push(`exit ${num(d.exit_code)}`)
+      blockers.push(`${label} failed${reasons.length ? ` (${reasons.join(', ')})` : ''}`)
+    }
     const gap = str(d.measurement_gap)
     if (gap) blockers.push(gap)
     return {
@@ -368,14 +370,15 @@ export function parseReceipt(
       : 'not_run'
     const kernels = extractKernels(d.kernels)
     const probeLayer0 = isFullModel ? [] : extractLayer0(d.layer0_probe)
-    const realModelSweep = isFullModel ? extractSweep(d.sweep ?? d.responses_api) : []
+    const allSweepRows = extractSweep(d.sweep ?? d.responses_api)
+    const realModelSweep = isFullModel ? allSweepRows : []
     const hasProbeApi = !isFullModel && Array.isArray(d.responses_api) && d.responses_api.length > 0
-    const incompleteRows = realModelSweep.filter((p) => p.requestsOk !== null && p.requestsOk < p.concurrency)
+    const incompleteRows = allSweepRows.filter((p) => p.requestsOk !== null && p.requestsOk < p.concurrency)
     const blockers: string[] = []
     if (d.timed_out === true) blockers.push('Hit 5-minute cycle cap (timed_out=true)')
     if (coherence === 'failed') blockers.push(`Coherence failed: ${str(coh?.error) ?? 'see detail'}`)
     for (const p of incompleteRows) {
-      blockers.push(`Partial sweep at C=${p.concurrency}: ${p.requestsOk}/${p.concurrency} requests ok`)
+      blockers.push(`Partial ${isFullModel ? 'sweep' : 'API sweep'} at C=${p.concurrency}: ${p.requestsOk}/${p.concurrency} requests ok`)
     }
     const verification = rec(d.verification)
     const vNote = verification ? str(verification.note) : null
@@ -456,7 +459,19 @@ export function parseReceipt(
 function classifyLatestMd(text: string, mtimeMs: number): LatestMd {
   const headingMatch = /^#\s+(.+)$/m.exec(text)
   const firstHeading = headingMatch ? headingMatch[1].trim() : null
-  const lower = `${firstHeading ?? ''}\n${text.slice(0, 600)}`.toLowerCase()
+  const head = `${firstHeading ?? ''}\n${text.slice(0, 800)}`
+  const modeMatch = /\bmode\*{0,2}\s*:\s*`?(gb300|full|probe|mock)`?/i.exec(head)
+  if (modeMatch) {
+    const m = modeMatch[1].toLowerCase()
+    if (m === 'gb300' || m === 'full') {
+      return { text, mtimeMs, firstHeading, isRealModelResult: true, kindHint: `Full-model cycle summary (${modeMatch[1]})` }
+    }
+    if (m === 'mock') {
+      return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Mock mode (not real-model)' }
+    }
+    return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'SM103 Probe (not full-model)' }
+  }
+  const lower = head.toLowerCase()
   if (lower.includes('worktree setup')) {
     return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Worktree setup verification (not speed)' }
   }
@@ -466,16 +481,45 @@ function classifyLatestMd(text: string, mtimeMs: number): LatestMd {
   if (lower.includes('model path')) {
     return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Model-path check (cpu/mock)' }
   }
-  if (/\bmode:\s*mock\b/.test(lower) || lower.includes('mock engine')) {
+  if (lower.includes('mock engine')) {
     return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Mock mode (not real-model)' }
   }
-  if (/\bmode:\s*probe\b/.test(lower) || lower.includes('probe') || lower.includes('not measured')) {
+  if (lower.includes('probe') || lower.includes('not measured')) {
     return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Non-full-model / partial receipt' }
   }
-  if (/\bmode:\s*(gb300|full)\b/.test(lower)) {
-    return { text, mtimeMs, firstHeading, isRealModelResult: true, kindHint: 'Full-model cycle summary' }
-  }
   return { text, mtimeMs, firstHeading, isRealModelResult: false, kindHint: 'Unclassified latest.md note' }
+}
+
+async function resolveRealResultsDir(projectRoot: string): Promise<string | null> {
+  const resultsDir = join(projectRoot, 'results')
+  try {
+    const st = await lstat(resultsDir)
+    if (!st.isDirectory() || st.isSymbolicLink()) return null
+    return resultsDir
+  } catch {
+    return null
+  }
+}
+
+async function readRegularNoFollow(
+  resultsDir: string,
+  file: string,
+  maxBytes?: number,
+): Promise<{ buf: Buffer; mtimeMs: number; truncated: boolean }> {
+  const fh = await open(join(resultsDir, file), constants.O_RDONLY | constants.O_NOFOLLOW)
+  try {
+    const st = await fh.stat()
+    if (!st.isFile()) throw new Error('Refusing to read non-regular file in results/')
+    if (maxBytes !== undefined && st.size > maxBytes) {
+      const buf = Buffer.allocUnsafe(maxBytes)
+      const { bytesRead } = await fh.read(buf, 0, maxBytes, 0)
+      return { buf: buf.subarray(0, bytesRead), mtimeMs: st.mtimeMs, truncated: true }
+    }
+    const buf = await fh.readFile()
+    return { buf, mtimeMs: st.mtimeMs, truncated: false }
+  } finally {
+    await fh.close()
+  }
 }
 
 export async function readResultsSummary(projectRoot: string): Promise<ResultsSummary> {
@@ -494,9 +538,24 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
   const receipts: ReceiptSummary[] = []
   let latestMd: LatestMd | null = null
 
+  const realDir = await resolveRealResultsDir(projectRoot)
+  if (!realDir) {
+    return {
+      resultsDir,
+      scannedAtMs: Date.now(),
+      baselines,
+      latestRealModel: null,
+      latestAgentEval: null,
+      latestProbe: null,
+      receipts,
+      counts,
+      latestMd,
+    }
+  }
+
   let entries: string[]
   try {
-    entries = await readdir(resultsDir)
+    entries = await readdir(realDir)
   } catch {
     return {
       resultsDir,
@@ -514,15 +573,14 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
   const jsonFiles = entries.filter((f) => SAFE_JSON_FILE.test(f))
   await Promise.all(
     jsonFiles.map(async (file) => {
-      const fullPath = join(resultsDir, file)
       try {
-        const st = await lstat(fullPath)
-        if (!st.isFile() || st.isSymbolicLink()) return
-        const raw = await readFile(fullPath, 'utf8')
-        const { receipt, baseline } = parseReceipt(file, raw, st.mtimeMs)
+        const { buf, mtimeMs } = await readRegularNoFollow(realDir, file)
+        const { receipt, baseline } = parseReceipt(file, buf.toString('utf8'), mtimeMs)
         receipts.push(receipt)
         if (baseline) baselines.push(baseline)
       } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code
+        if (code === 'ELOOP' || code === 'EISDIR') return
         const msg = err instanceof Error ? err.message : String(err)
         receipts.push({
           file,
@@ -555,12 +613,8 @@ export async function readResultsSummary(projectRoot: string): Promise<ResultsSu
 
   if (entries.includes('latest.md')) {
     try {
-      const mdPath = join(resultsDir, 'latest.md')
-      const st = await lstat(mdPath)
-      if (st.isFile() && !st.isSymbolicLink()) {
-        const text = await readFile(mdPath, 'utf8')
-        latestMd = classifyLatestMd(text, st.mtimeMs)
-      }
+      const { buf, mtimeMs } = await readRegularNoFollow(realDir, 'latest.md')
+      latestMd = classifyLatestMd(buf.toString('utf8'), mtimeMs)
     } catch {
       latestMd = null
     }
@@ -583,14 +637,23 @@ export async function readReceiptDetail(projectRoot: string, file: unknown): Pro
   if (typeof file !== 'string' || !SAFE_JSON_FILE.test(file)) {
     throw new Error('Expected a safe JSON filename in results/')
   }
-  const fullPath = join(projectRoot, 'results', file)
-  const st = await lstat(fullPath)
-  if (!st.isFile() || st.isSymbolicLink()) {
-    throw new Error('Refusing to read non-regular file or symlink in results/')
+  const realDir = await resolveRealResultsDir(projectRoot)
+  if (!realDir) {
+    throw new Error('Refusing to read: results/ is missing or is a symlink')
   }
-  const buf = await readFile(fullPath)
-  const truncated = buf.byteLength > MAX_DETAIL_BYTES
-  const text = buf.subarray(0, MAX_DETAIL_BYTES).toString('utf8')
+  let buf: Buffer
+  let truncated: boolean
+  try {
+    const res = await readRegularNoFollow(realDir, file, MAX_DETAIL_BYTES)
+    buf = res.buf
+    truncated = res.truncated
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+      throw new Error('Refusing to read symlink in results/')
+    }
+    throw err
+  }
+  const text = buf.toString('utf8')
   if (truncated) {
     return { file, parseError: null, raw: text, truncated: true }
   }

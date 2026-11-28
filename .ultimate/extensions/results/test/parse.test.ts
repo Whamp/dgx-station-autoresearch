@@ -142,6 +142,25 @@ test('handles empty/missing results dir, latest.md classification, and detail pa
     const withLink = await readResultsSummary(dir)
     assert.equal(withLink.receipts.some((r) => r.file === 'cycle-link.json'), false)
     await assert.rejects(() => readReceiptDetail(dir, 'cycle-link.json'), /symlink/)
+
+    // Directory-level symlink confinement: symlinked results/ directory must be ignored and rejected.
+    const linkedProject = await mkdtemp(join(tmpdir(), 'ds-results-dirlink-'))
+    try {
+      await symlink(join(dir, 'results'), join(linkedProject, 'results'))
+      const linkedSummary = await readResultsSummary(linkedProject)
+      assert.equal(linkedSummary.receipts.length, 0)
+      await assert.rejects(() => readReceiptDetail(linkedProject, 'cycle-bad.json'), /symlink/)
+    } finally {
+      await rm(linkedProject, { recursive: true, force: true })
+    }
+
+    // ds-bench markdown mode line recognition (`- **Mode**: \`Gb300\`` and \`Mock\`)
+    await writeFile(join(dir, 'results', 'latest.md'), '# Cycle Report\n\n- **Mode**: `Gb300`\n')
+    assert.equal((await readResultsSummary(dir)).latestMd?.isRealModelResult, true)
+    await writeFile(join(dir, 'results', 'latest.md'), '# Cycle Report\n\n- **Mode**: `Mock`\n')
+    const mockMd = (await readResultsSummary(dir)).latestMd
+    assert.equal(mockMd?.isRealModelResult, false)
+    assert.match(mockMd?.kindHint ?? '', /Mock/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -183,4 +202,27 @@ test('rejects modeless sweeps as full_model, parses fixed-UUID gpu_state, and fl
   assert.equal(partial.status, 'partial')
   assert.equal(partial.realModelSweep[0].requestsOk, 2)
   assert.ok(partial.blockers.some((b) => b.includes('2/8 requests ok')))
+
+  const partialProbe = parseReceipt(
+    'cycle-partial-probe.json',
+    JSON.stringify({
+      mode: 'Probe',
+      timed_out: false,
+      responses_api: [{ concurrency: 4, requests_ok: 2, aggregate_tps: 900, mean_per_stream_tps: 450, mean_ttft_ms: 10 }],
+    }),
+    10001,
+  ).receipt
+  assert.equal(partialProbe.kind, 'probe')
+  assert.equal(partialProbe.status, 'partial')
+  assert.equal(partialProbe.realModelSweep.length, 0)
+  assert.ok(partialProbe.blockers.some((b) => b.includes('2/4 requests ok')))
+
+  const failedVerify = parseReceipt(
+    'cycle-20261128-065350.json',
+    JSON.stringify({ scope: 'fixed-model-path', mode: 'cpu/mock', build: 'failed', exit_code: 101 }),
+    10002,
+  ).receipt
+  assert.equal(failedVerify.kind, 'verification')
+  assert.equal(failedVerify.status, 'fail')
+  assert.ok(failedVerify.blockers.some((b) => b.includes('build failed') && b.includes('exit 101')))
 })
