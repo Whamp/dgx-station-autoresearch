@@ -43,11 +43,14 @@ dedicated detached worktree (`<host.home>/bench-runner`).
   running).
 - **HBM admission floor:** `hbmBoundGib` defaults to the built-in minimum for
   `(kind, phase, workload)` (e.g. `220 GiB` for `fullmodel`, `2 GiB` for probe
-  eval, `0 GiB` for `build`) and cannot be lowered below that floor.
+  eval, `0 GiB` for `build`) and cannot be lowered below that floor. Note that
+  the `220 GiB` minimum is a safety floor, **not** the actual 336-expert launch
+  budget (~250,580 MiB process); submitters must declare actual headroom needed.
 - **Backlog caps:** Maximum 12 queued jobs total, maximum 2 queued jobs per
   submitting conversation.
-- **Context floor:** Optional `contextFloorTokens` (default `null` = full
-  native context). If specified, must be an integer `>= 500_000`.
+- **Context floor:** Optional `contextFloorTokens` (default `null` = requested
+  native context scope, **not** validated runtime capability). If specified,
+  must be an integer `>= 500_000`.
 - **Concurrencies:** Subset of `[1, 4, 6, 8]` (deduped, sorted).
 - **Atomic commit pinning & cycle protocol check:** `commit` (and optional
   `baseCommit`) must be verified 40-hex commit SHAs, and `commit`'s
