@@ -18,7 +18,10 @@ use tracing::{error, info};
 use crate::kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
 use crate::lane::{self, Lane, SeqPhase, seq_phase};
 use crate::metrics::EngineMetrics;
-use crate::model::{GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS};
+use crate::model::{
+    GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS, WINDOW_RING_CAP,
+    prefill_block_has_dspark_seed, prefill_chunk_needs_dspark_seed,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineMode {
@@ -414,14 +417,14 @@ impl EngineHandle {
                                     slot_dspark_steps[seq.seq_slot] = 0;
                                     slot_dspark_accepted[seq.seq_slot] = 0;
                                     slot_dspark_us[seq.seq_slot] = [0; 3];
-                                    if let Ok(Some((restored_len, hist))) =
+                                    if let Ok(Some((restored_len, hist, dspark_restored))) =
                                         r.restore_prefix_snapshot(seq.seq_slot, &seq.req.prompt_tokens)
                                     {
                                         seq.prefill_idx = restored_len;
                                         seq.pos = restored_len;
                                         seq.engram_hist = hist;
                                         seq.cached_tokens = restored_len;
-                                        slot_dspark_synced[seq.seq_slot] = true;
+                                        slot_dspark_synced[seq.seq_slot] = dspark_restored;
                                     }
                                 }
                             }
@@ -461,6 +464,8 @@ impl EngineHandle {
                                 }
                                 let k = highest_pow2_chunk(stop_at - cur, max_batch.min(16));
                                 let is_final = cur + k >= plen;
+                                let seed_dspark =
+                                    is_final || prefill_chunk_needs_dspark_seed(cur, k, plen, target);
                                 let temp = if is_final { seq.req.temperature } else { 0.0 };
                                 let top_p = if is_final { seq.req.top_p } else { 1.0 };
                                 let slot = seq.seq_slot as i32;
@@ -472,24 +477,42 @@ impl EngineHandle {
                                     hist,
                                     temp,
                                     top_p,
+                                    is_final,
+                                    seed_dspark,
                                     &mut rng_state,
                                 );
                                 match res {
-                                    Ok((pred_tok, new_hist)) => {
+                                    Ok((pred_tok_opt, new_hist)) => {
                                         let slot_u = active[p_idx].seq_slot;
                                         let new_pos = cur + k;
                                         active[p_idx].prefill_idx = new_pos;
                                         active[p_idx].pos = new_pos;
                                         active[p_idx].engram_hist = new_hist;
                                         if new_pos % 128 == 0 && new_pos < plen {
-                                            let _ = r.capture_prefill_window_block(slot_u, new_pos);
+                                            let capture_mtp = prefill_block_has_dspark_seed(
+                                                new_pos,
+                                                plen,
+                                                target,
+                                                active[p_idx].cached_tokens,
+                                                slot_dspark_synced[slot_u],
+                                            );
+                                            let _ = r.capture_prefill_window_block(
+                                                slot_u,
+                                                new_pos,
+                                                capture_mtp,
+                                            );
                                         }
                                         if target == Some(new_pos) && new_pos >= 64 {
                                             let snap_len = new_pos;
+                                            let save_mtp = slot_dspark_synced[slot_u]
+                                                || active[p_idx].cached_tokens == 0
+                                                || snap_len.saturating_sub(active[p_idx].cached_tokens)
+                                                    >= WINDOW_RING_CAP;
                                             let _ = r.save_prefix_snapshot(
                                                 slot_u,
                                                 &active[p_idx].req.prompt_tokens[..snap_len],
                                                 new_hist,
+                                                save_mtp,
                                             );
                                             for j in 0..active.len() {
                                                 if j == p_idx {
@@ -501,7 +524,7 @@ impl EngineHandle {
                                                         == active[p_idx].req.prompt_tokens[..snap_len];
                                                 if can_upgrade {
                                                     let o_slot = active[j].seq_slot;
-                                                    if let Ok(Some((rlen, rhist))) =
+                                                    if let Ok(Some((rlen, rhist, dspark_ok))) =
                                                         r.restore_prefix_snapshot(
                                                             o_slot,
                                                             &active[j].req.prompt_tokens,
@@ -511,13 +534,19 @@ impl EngineHandle {
                                                         active[j].pos = rlen;
                                                         active[j].engram_hist = rhist;
                                                         active[j].cached_tokens = rlen;
-                                                        slot_dspark_synced[o_slot] = true;
+                                                        slot_dspark_synced[o_slot] = dspark_ok;
                                                     }
                                                 }
                                             }
                                         }
                                         if is_final {
-                                            slot_dspark_synced[slot_u] = true;
+                                            let pred_tok = pred_tok_opt.expect(
+                                                "final prefill chunk must return predicted token",
+                                            );
+                                            slot_dspark_synced[slot_u] = slot_dspark_synced[slot_u]
+                                                || active[p_idx].cached_tokens == 0
+                                                || plen.saturating_sub(active[p_idx].cached_tokens)
+                                                    >= ds41::SLIDING_WINDOW;
                                             emit_gb300_tokens_and_retire(
                                                 &mut active,
                                                 p_idx,

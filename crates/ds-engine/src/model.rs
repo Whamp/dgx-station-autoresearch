@@ -634,6 +634,60 @@ struct PrefixSnapshot {
 const MAX_PREFIX_SNAPSHOTS: usize = 64;
 const MAX_PREFIX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB Grace UVA LRU cap
 
+/// Whether a prefill chunk `[cur .. cur + k)` must seed DSpark's 128-token sliding-window KV cache.
+///
+/// DSpark attends only to the trailing `SLIDING_WINDOW` (128) tokens at decode time, while
+/// tail-ring partial-prefix snapshots (`WINDOW_RING_CAP = 256`) can restore any strict prefix
+/// within the trailing 256 tokens of `plen - 1`. Seeding chunks that overlap
+/// `[plen - 257 .. plen)` (or `[target - 256 .. target)` for an explicit shared-prefix snapshot)
+/// keeps decode and tail-ring partial-prefix snapshots 100% bit-exact while skipping >98% of
+/// redundant `dspark_seed_kv` calls on long prompts.
+pub(crate) fn prefill_chunk_needs_dspark_seed(
+    cur: usize,
+    k: usize,
+    plen: usize,
+    shared_target: Option<usize>,
+) -> bool {
+    let end = cur.saturating_add(k);
+    if end > plen.saturating_sub(WINDOW_RING_CAP + 1) {
+        return true;
+    }
+    if let Some(t) = shared_target {
+        if cur < t && end > t.saturating_sub(WINDOW_RING_CAP) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the entire 128-token `WindowBlock` `[end_pos - 128 .. end_pos)` has valid DSpark KV
+/// seeded in `dsp.window_kv` (so `capture_prefill_window_block` never copies unseeded state and
+/// skips wasted `cudaHostAlloc` + D2H traffic on unseeded blocks).
+pub(crate) fn prefill_block_has_dspark_seed(
+    end_pos: usize,
+    plen: usize,
+    shared_target: Option<usize>,
+    cached_tokens: usize,
+    slot_dspark_synced: bool,
+) -> bool {
+    if end_pos < PREFIX_WIN_BLOCK {
+        return false;
+    }
+    let blk_start = end_pos - PREFIX_WIN_BLOCK;
+    if blk_start < cached_tokens && !slot_dspark_synced {
+        return false;
+    }
+    if blk_start >= plen.saturating_sub(WINDOW_RING_CAP + 1) {
+        return true;
+    }
+    if let Some(t) = shared_target {
+        if end_pos <= t && blk_start >= t.saturating_sub(WINDOW_RING_CAP) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Real DeepSeek-V4.1-Flash-1017 runner on NVIDIA GB300 SM103.
 pub struct Gb300ModelRunner {
     pub device: Gb300Device,
@@ -672,6 +726,10 @@ pub struct Gb300ModelRunner {
     pub graphs: HashMap<usize, CudaGraphExec>,
     /// Whole-step captured CUDA Graph per batch size (full real-KV + Engram + Indexer path!).
     pub real_graphs: HashMap<usize, CudaGraphExec>,
+    /// Intermediate-prefill CUDA Graph per chunk size (skips dead Layer 39 post-KV + LM head + argmax).
+    pub real_prefill_graphs: HashMap<usize, CudaGraphExec>,
+    /// Counter for throttling hot-swap scans during intermediate prefill chunks.
+    prefill_swap_tick: u32,
     /// Grace-CPU mmap store + Engram hasher (0 HBM for 189.1 GiB n-gram tables!).
     pub store: Option<Arc<SafetensorsStore>>,
     pub engram_hasher: Option<Arc<EngramHasher>>,
@@ -1457,6 +1515,8 @@ impl Gb300ModelRunner {
             scratch,
             graphs: HashMap::new(),
             real_graphs: HashMap::new(),
+            real_prefill_graphs: HashMap::new(),
+            prefill_swap_tick: 0,
             store: None,
             engram_hasher: None,
             engram_table_ptrs: None,
@@ -1713,6 +1773,8 @@ impl Gb300ModelRunner {
             scratch,
             graphs: HashMap::new(),
             real_graphs: HashMap::new(),
+            real_prefill_graphs: HashMap::new(),
+            prefill_swap_tick: 0,
             store: owned_store,
             engram_hasher,
             engram_table_ptrs,
@@ -3028,6 +3090,243 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
+    /// Record the last layer (Layer 39) for intermediate prefill chunks (`!is_final`):
+    /// writes ONLY the persistent state needed by later tokens / DSpark (`dsp.main_hidden[2]`
+    /// and `window_kv[lid]`), skipping dead Layer-39 attention, shared expert, MoE (including
+    /// Grace-C2C cold experts), `hc_post_ffn`, `final_norm`, `lm_head`, and `argmax`.
+    /// 100% bit-identical for all subsequent tokens and final logits!
+    fn record_last_layer_kv_only(
+        &self,
+        lid: usize,
+        b: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let d = ds41::HIDDEN_SIZE as i32;
+        let hc = ds41::HC_MULT as i32;
+        let s = stream.raw();
+        let layer = &self.layers[lid];
+        let h_a = self.scratch.h_hc.as_ptr() as *mut u16;
+        let pm_a = self.scratch.pre_mix.as_ptr() as *mut f32;
+
+        if lid == 0 {
+            check_cuda(
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2d(
+                        pm_a.cast(),
+                        self.scratch.d_init_pre.as_ptr().cast(),
+                        b * ds41::HC_MULT * 4,
+                        s,
+                    )
+                },
+                "init_pre_mix_d2d",
+            )?;
+            if let Some(ref embed) = self.embed_weight {
+                check_cuda(
+                    unsafe {
+                        ffi::ds_embed_expand_hc_bf16(
+                            self.scratch.d_token_ids.as_ptr(),
+                            embed.as_ptr(),
+                            h_a,
+                            b as i32,
+                            d,
+                            hc,
+                            s,
+                        )
+                    },
+                    "embed_expand_hc",
+                )?;
+            }
+        }
+
+        if let Some(ref eng) = layer.engram {
+            if self.engram_table_ptrs.is_some() {
+                check_cuda(
+                    unsafe {
+                        ffi::ds_wait_uva_flag_u32(
+                            self.scratch.d_engram_ready.as_ptr().add(eng.layer_hash_idx),
+                            self.scratch.d_engram_expected.as_ptr(),
+                            s,
+                        )
+                    },
+                    "engram_wait_uva_flag",
+                )?;
+            }
+            check_cuda(
+                unsafe {
+                    if b == 1 {
+                        ffi::ds_fp8_block32_gemm_bf16(
+                            self.scratch.engram_emb_uva[eng.layer_hash_idx].as_ptr(),
+                            eng.wkv.weight.as_ptr(),
+                            eng.wkv.scale.as_ptr(),
+                            self.scratch.engram_kv_proj.as_ptr() as *mut _,
+                            b as i32,
+                            eng.wkv.n as i32,
+                            eng.wkv.k as i32,
+                            s,
+                        )
+                    } else {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            self.scratch.engram_emb_uva[eng.layer_hash_idx].as_ptr(),
+                            eng.wkv.weight.as_ptr(),
+                            eng.wkv.scale_swizzled.as_ptr(),
+                            self.scratch.engram_kv_proj.as_ptr() as *mut _,
+                            b as i32,
+                            eng.wkv.n as i32,
+                            eng.wkv.k as i32,
+                            s,
+                        )
+                    }
+                },
+                "engram_wkv",
+            )?;
+            check_cuda(
+                unsafe {
+                    ffi::ds_engram_gate_bf16(
+                        h_a,
+                        self.scratch.engram_kv_proj.as_ptr(),
+                        eng.q_weight.as_ptr(),
+                        eng.k_weight.as_ptr(),
+                        b as i32,
+                        d,
+                        hc,
+                        ds41::RMS_NORM_EPS,
+                        s,
+                    )
+                },
+                "engram_gate",
+            )?;
+        }
+
+        if let Some(ref dsp) = self.dspark {
+            if lid >= 37 && lid <= 39 {
+                check_cuda(
+                    unsafe {
+                        ffi::ds_extract_hc_mean_bf16(
+                            h_a,
+                            dsp.main_hidden.as_ptr() as *mut _,
+                            (lid - 37) as i32,
+                            3,
+                            b as i32,
+                            d,
+                            hc,
+                            s,
+                        )
+                    },
+                    "dspark_extract_hc_mean",
+                )?;
+            }
+        }
+
+        let attn_norm_prefused = lid > 0 && layer.engram.is_none();
+        if !attn_norm_prefused {
+            check_cuda(
+                unsafe {
+                    if b >= 2 {
+                        ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                            h_a,
+                            pm_a,
+                            layer.attn_norm.as_ptr(),
+                            self.scratch.h_norm.as_ptr() as *mut _,
+                            b as i32,
+                            d,
+                            hc,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    } else {
+                        ffi::ds_hc_pre_rmsnorm_bf16(
+                            h_a,
+                            pm_a,
+                            layer.attn_norm.as_ptr(),
+                            self.scratch.h_norm.as_ptr() as *mut _,
+                            b as i32,
+                            d,
+                            hc,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    }
+                },
+                "hc_pre_attn_norm",
+            )?;
+        }
+
+        let win_layer_off = lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let qr_kv_stride = (ds41::Q_LORA_RANK + ds41::HEAD_DIM) as i32;
+        let rope_ptr = if layer.compress_ratio == 0 {
+            self.rope_cos_sin_sw.as_ptr()
+        } else {
+            self.rope_cos_sin.as_ptr()
+        };
+        check_cuda(
+            unsafe {
+                if b == 1 {
+                    ffi::ds_fp8_wqa_160t_bf16(
+                        self.scratch.h_norm.as_ptr(),
+                        layer.wq_a_kv.weight.as_ptr(),
+                        layer.wq_a_kv.scale.as_ptr(),
+                        self.scratch.qr.as_ptr() as *mut _,
+                        b as i32,
+                        layer.wq_a_kv.n as i32,
+                        layer.wq_a_kv.k as i32,
+                        s,
+                    )
+                } else {
+                    ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                        layer.wq_a_kv.weight.as_ptr(),
+                        layer.wq_a_kv.scale_swizzled.as_ptr(),
+                        self.scratch.qr.as_ptr() as *mut _,
+                        b as i32,
+                        layer.wq_a_kv.n as i32,
+                        layer.wq_a_kv.k as i32,
+                        s,
+                    )
+                }
+            },
+            "wq_a_kv_last_prefill",
+        )?;
+        check_cuda(
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                    self.scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                    qr_kv_stride,
+                    layer.kv_norm.as_ptr(),
+                    rope_ptr,
+                    self.scratch.d_pos_ids.as_ptr(),
+                    self.scratch.d_seq_slots.as_ptr(),
+                    (self.scratch.window_kv.as_ptr() as *mut u16).add(win_layer_off),
+                    WINDOW_RING_CAP as i32,
+                    b as i32,
+                    ds41::HEAD_DIM as i32,
+                    ds41::QK_ROPE_HEAD_DIM as i32,
+                    ds41::RMS_NORM_EPS,
+                    s,
+                )
+            },
+            "kv_norm_rope_scatter_last_prefill",
+        )?;
+        Ok(())
+    }
+
+    /// Record a complete intermediate-prefill step (layers 0..N-2 full, layer N-1 KV-only;
+    /// skips final_norm + LM head + argmax).
+    fn record_real_prefill_step(&self, b: usize, stream: &CudaStream) -> Result<()> {
+        let n_layers = self.layers.len();
+        for lid in 0..n_layers {
+            if lid + 1 == n_layers {
+                if self.layers[lid].compressor.is_none() {
+                    self.record_last_layer_kv_only(lid, b, stream)?;
+                } else {
+                    self.record_layer_pre_moe(lid, b, true, stream)?;
+                }
+            } else {
+                self.record_layer_pre_moe(lid, b, true, stream)?;
+                self.record_layer_post_moe(lid, b, true, stream)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Commit any Phase-1 background H2D expert copies whose per-swap `CudaEvent` has completed.
     /// Uses 1-launch Compute-Engine `ds_patch_expert_tables` over ATS UVA: ZERO H2D Copy-Engine blocking,
     /// ZERO pageable-memory stalls, 100% race-free 2-bank ping-pong!
@@ -3151,6 +3450,9 @@ impl Gb300ModelRunner {
                     for a in &mut layer.expert_activity {
                         *a >>= 1;
                     }
+                    for m in &mut layer.uva_miss_hits {
+                        *m >>= 1;
+                    }
                 }
             }
         }
@@ -3262,6 +3564,7 @@ impl Gb300ModelRunner {
 
                 let dst_hbm_ptr = unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * EXP_STRIDE) };
                 let src_uva_ptr = unsafe { uva_slab.as_ptr().add(cold_uva_slot * EXP_STRIDE) };
+                layer.uva_miss_hits[e_cold] = 0;
                 dma_jobs[started] = (dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot);
                 started += 1;
             }
@@ -3529,6 +3832,136 @@ impl Gb300ModelRunner {
         }
         self.step_arena.reset();
         Ok(next_tokens)
+    }
+
+    /// Execute ONE intermediate prompt-prefill chunk (`!is_final`):
+    /// - Replays `real_prefill_graphs[&b]` (skips dead Layer-39 attention/MoE, `final_norm`,
+    ///   `[b, 129280]` LM head, and `argmax` while populating exact KV/compressor/indexer/DSpark-hidden state)
+    /// - Overlaps Grace-CPU Engram gathers (L1 & L14) behind GPU L0..L13
+    /// - Commits completed hot-swaps promptly and throttles new hot-swap scans to every 4th chunk
+    ///   (`max_sw = 12, min_h = 2`) to eliminate per-chunk NVLink-C2C DMA thrashing & host scans
+    /// - Skips `out_ids` / `logits` readback and sampling completely!
+    pub fn forward_real_prefill_step(
+        &mut self,
+        token_ids: &[u32],
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+        engram_histories: &[[i64; 3]],
+    ) -> Result<()> {
+        let b = token_ids.len();
+        let dummy_temps = [0.0f32; MAX_RUNNER_TOKENS];
+        let dummy_top_ps = [1.0f32; MAX_RUNNER_TOKENS];
+        validate_forward_real_step_inputs(
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            &dummy_temps[..b.min(MAX_RUNNER_TOKENS)],
+            &dummy_top_ps[..b.min(MAX_RUNNER_TOKENS)],
+            self.scratch.max_batch,
+            self.scratch.max_seq_len,
+        )?;
+
+        self.engram_epoch = self.engram_epoch.wrapping_add(1);
+        if self.engram_epoch == 0 {
+            self.engram_epoch = 1;
+        }
+        let epoch = self.engram_epoch;
+        self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
+        self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
+        self.scratch.d_seq_slots.as_mut_slice()[..b].copy_from_slice(seq_slots);
+        unsafe {
+            uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
+        }
+
+        let gather_engram = |eng_idx: usize,
+                             ptrs: [(usize, usize, usize, usize); 2],
+                             hasher: &EngramHasher,
+                             engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
+         -> Result<()> {
+            let mut hashes_buf = [0u64; MAX_RUNNER_TOKENS * ds41::ENGRAM_HASH_COLS];
+            let hashes = &mut hashes_buf[..b * ds41::ENGRAM_HASH_COLS];
+            for i in 0..b {
+                let h24: &mut [u64; 24] = (&mut hashes[i * 24..(i + 1) * 24])
+                    .try_into()
+                    .expect("24 hash cols");
+                hasher.hash_single(eng_idx, &engram_histories[i], token_ids[i], h24);
+            }
+            let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+            // SAFETY: `self.store` owns the underlying immutable mmaps for the full lifetime of `self`.
+            let (w_bytes, s_bytes) = unsafe {
+                (
+                    std::slice::from_raw_parts(w_addr as *const u8, w_len),
+                    std::slice::from_raw_parts(s_addr as *const u8, s_len),
+                )
+            };
+            let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
+                [..b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
+            let out_bf16: &mut [bf16] = unsafe {
+                std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
+            };
+            hasher.gather_dequant_bf16(w_bytes, s_bytes, hashes, out_bf16)
+        };
+
+        if !self.real_prefill_graphs.contains_key(&b) {
+            if let (Some(ptrs), Some(hasher)) =
+                (self.engram_table_ptrs, self.engram_hasher.as_deref())
+            {
+                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+            }
+            unsafe {
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                uva_store_release(rp, epoch);
+                uva_store_release(rp.add(1), epoch);
+            }
+            self.record_real_prefill_step(b, &self.stream)?;
+            self.stream.sync()?;
+            let graph =
+                CudaGraphExec::capture(&self.stream, |st| self.record_real_prefill_step(b, st))?;
+            self.real_prefill_graphs.insert(b, graph);
+        } else {
+            if !self.pending_swaps.is_empty() {
+                self.commit_completed_hot_swaps()?;
+            }
+            self.real_prefill_graphs[&b].launch(&self.stream)?;
+            let _ = self.stream.is_idle();
+            if let (Some(ptrs), Some(hasher)) =
+                (self.engram_table_ptrs, self.engram_hasher.as_deref())
+            {
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                let mut guard = EngramFlagGuard {
+                    ready_ptr: rp,
+                    epoch,
+                    done0: false,
+                    done1: false,
+                };
+                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                unsafe {
+                    uva_store_release(rp, epoch);
+                }
+                guard.done0 = true;
+                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                unsafe {
+                    uva_store_release(rp.add(1), epoch);
+                }
+                guard.done1 = true;
+            }
+            self.stream.sync()?;
+        }
+
+        if !self.is_probe_mode && !self.in_warmup {
+            if !self.pending_swaps.is_empty() {
+                self.commit_completed_hot_swaps()?;
+            }
+            self.prefill_swap_tick = self.prefill_swap_tick.wrapping_add(1);
+            if b <= 16 && self.prefill_swap_tick % 4 == 0 {
+                self.step_async_hot_swap(12, 2)?;
+            }
+        }
+
+        self.step_arena.reset();
+        Ok(())
     }
 
     /// Record DSpark KV seeding (`main_proj + main_norm + 3x (wkv + kv_norm_rope_scatter)`).
@@ -4151,7 +4584,10 @@ impl Gb300ModelRunner {
     }
 
     /// Causal multi-token prompt prefill chunk (`tokens.len() <= 16`) for one `seq_slot`.
-    /// Returns `(last_predicted_token, final_engram_hist)` and seeds DSpark KV cache!
+    /// When `is_final == false`, takes the intermediate-prefill fast path (skipping Layer-39
+    /// post-KV, `final_norm`, LM head, argmax, and throttling hot-swap) and returns `None`.
+    /// Only seeds DSpark sliding-window KV when `seed_dspark == true`.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_real_prefill_chunk(
         &mut self,
         seq_slot: i32,
@@ -4160,15 +4596,15 @@ impl Gb300ModelRunner {
         init_hist: [i64; 3],
         temperature: f32,
         top_p: f32,
+        is_final: bool,
+        seed_dspark: bool,
         rng_state: &mut u64,
-    ) -> Result<(u32, [i64; 3])> {
+    ) -> Result<(Option<u32>, [i64; 3])> {
         let k = tokens.len();
         ensure!(k > 0 && k <= 16, "prefill chunk {k} must be in 1..=16");
         let mut pos_ids = [0i32; 16];
         let mut seq_slots = [seq_slot; 16];
         let mut hists = [[0i64; 3]; 16];
-        let mut temps = [0.0f32; 16];
-        let mut top_ps = [1.0f32; 16];
         let pad_cid = self
             .engram_hasher
             .as_ref()
@@ -4186,20 +4622,36 @@ impl Gb300ModelRunner {
                 .unwrap_or(pad_cid);
             cur_h = [cur_h[1], cur_h[2], cid];
         }
-        temps[k - 1] = temperature;
-        top_ps[k - 1] = top_p;
 
-        let preds = self.forward_real_step(
-            tokens,
-            &pos_ids[..k],
-            &seq_slots[..k],
-            &hists[..k],
-            &temps[..k],
-            &top_ps[..k],
-            rng_state,
-        )?;
-        self.dspark_seed_kv(seq_slot, start_pos as i32, k)?;
-        Ok((preds[k - 1], cur_h))
+        let pred_tok = if is_final {
+            let mut temps = [0.0f32; 16];
+            let mut top_ps = [1.0f32; 16];
+            temps[k - 1] = temperature;
+            top_ps[k - 1] = top_p;
+            let preds = self.forward_real_step(
+                tokens,
+                &pos_ids[..k],
+                &seq_slots[..k],
+                &hists[..k],
+                &temps[..k],
+                &top_ps[..k],
+                rng_state,
+            )?;
+            Some(preds[k - 1])
+        } else {
+            self.forward_real_prefill_step(
+                tokens,
+                &pos_ids[..k],
+                &seq_slots[..k],
+                &hists[..k],
+            )?;
+            None
+        };
+
+        if seed_dspark {
+            self.dspark_seed_kv(seq_slot, start_pos as i32, k)?;
+        }
+        Ok((pred_tok, cur_h))
     }
 
     /// Exact lossless greedy DSpark-5 single-stream speculative decode step:
@@ -4302,7 +4754,12 @@ impl Gb300ModelRunner {
     /// Capture one contiguous 128-token half of the 256-slot sliding-window ring buffer in Grace RAM
     /// right when prefill crosses `end_pos = 128 * m`. Enables arbitrary-length even-aligned partial
     /// prefix restore (0 HBM, ~15us async D2H over NVLink-C2C).
-    pub fn capture_prefill_window_block(&mut self, seq_slot: usize, end_pos: usize) -> Result<()> {
+    pub fn capture_prefill_window_block(
+        &mut self,
+        seq_slot: usize,
+        end_pos: usize,
+        capture_mtp: bool,
+    ) -> Result<()> {
         if self.is_probe_mode || end_pos == 0 || end_pos % PREFIX_WIN_BLOCK != 0 {
             return Ok(());
         }
@@ -4337,24 +4794,28 @@ impl Gb300ModelRunner {
                 "prefix_blk_save_win_kv",
             )?;
         }
-        let mtp_window_kv = if let Some(ref dsp) = self.dspark {
-            let mut buf = UvaPinnedBuf::<u16>::alloc(ds41::NUM_MTP_LAYERS * blk_elems)?;
-            for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                let src_off = (m_lid * max_b + seq_slot) * ring_elems + ring_half_off;
-                let dst_off = m_lid * blk_elems;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_cuda_memcpy_d2h(
-                            buf.as_mut_ptr().add(dst_off).cast(),
-                            dsp.window_kv.as_ptr().add(src_off).cast(),
-                            blk_elems * 2,
-                            s,
-                        )
-                    },
-                    "prefix_blk_save_mtp_win_kv",
-                )?;
+        let mtp_window_kv = if capture_mtp {
+            if let Some(ref dsp) = self.dspark {
+                let mut buf = UvaPinnedBuf::<u16>::alloc(ds41::NUM_MTP_LAYERS * blk_elems)?;
+                for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                    let src_off = (m_lid * max_b + seq_slot) * ring_elems + ring_half_off;
+                    let dst_off = m_lid * blk_elems;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2h(
+                                buf.as_mut_ptr().add(dst_off).cast(),
+                                dsp.window_kv.as_ptr().add(src_off).cast(),
+                                blk_elems * 2,
+                                s,
+                            )
+                        },
+                        "prefix_blk_save_mtp_win_kv",
+                    )?;
+                }
+                Some(buf)
+            } else {
+                None
             }
-            Some(buf)
         } else {
             None
         };
@@ -4378,6 +4839,7 @@ impl Gb300ModelRunner {
         seq_slot: usize,
         prefix_tokens: &[u32],
         engram_hist: [i64; 3],
+        save_mtp: bool,
     ) -> Result<()> {
         let len = prefix_tokens.len();
         if len < 64 || self.is_probe_mode {
@@ -4406,24 +4868,28 @@ impl Gb300ModelRunner {
                 "prefix_save_win_kv",
             )?;
         }
-        let mtp_window_kv = if let Some(ref dsp) = self.dspark {
-            let mut buf = UvaPinnedBuf::<u16>::alloc(ds41::NUM_MTP_LAYERS * win_elems)?;
-            for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                let src_off = (m_lid * max_b + seq_slot) * win_elems;
-                let dst_off = m_lid * win_elems;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_cuda_memcpy_d2h(
-                            buf.as_mut_ptr().add(dst_off).cast(),
-                            dsp.window_kv.as_ptr().add(src_off).cast(),
-                            win_elems * 2,
-                            s,
-                        )
-                    },
-                    "prefix_save_mtp_win_kv",
-                )?;
+        let mtp_window_kv = if save_mtp {
+            if let Some(ref dsp) = self.dspark {
+                let mut buf = UvaPinnedBuf::<u16>::alloc(ds41::NUM_MTP_LAYERS * win_elems)?;
+                for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                    let src_off = (m_lid * max_b + seq_slot) * win_elems;
+                    let dst_off = m_lid * win_elems;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2h(
+                                buf.as_mut_ptr().add(dst_off).cast(),
+                                dsp.window_kv.as_ptr().add(src_off).cast(),
+                                win_elems * 2,
+                                s,
+                            )
+                        },
+                        "prefix_save_mtp_win_kv",
+                    )?;
+                }
+                Some(buf)
+            } else {
+                None
             }
-            Some(buf)
         } else {
             None
         };
@@ -4573,7 +5039,7 @@ impl Gb300ModelRunner {
         &mut self,
         seq_slot: usize,
         prompt_tokens: &[u32],
-    ) -> Result<Option<(usize, [i64; 3])>> {
+    ) -> Result<Option<(usize, [i64; 3], bool)>> {
         if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
             v.clear();
         }
@@ -4663,6 +5129,7 @@ impl Gb300ModelRunner {
         let use_tail_ring = best_exact
             || best_len.saturating_sub(PREFIX_WIN_BLOCK)
                 >= slen.saturating_sub(WINDOW_RING_CAP);
+        let mut dspark_restored = self.dspark.is_some();
 
         if use_tail_ring {
             for lid in 0..n_layers {
@@ -4696,6 +5163,8 @@ impl Gb300ModelRunner {
                         "prefix_restore_mtp_win_kv",
                     )?;
                 }
+            } else {
+                dspark_restored = false;
             }
         } else {
             // Reconstruct the exact 128-token sliding window `[win_start .. best_len)` across
@@ -4744,6 +5213,8 @@ impl Gb300ModelRunner {
                             "prefix_restore_blk_mtp_win_kv",
                         )?;
                     }
+                } else {
+                    dspark_restored = false;
                 }
                 cur_p = b_end;
             }
@@ -4816,7 +5287,7 @@ impl Gb300ModelRunner {
         }
 
         self.stream.sync()?;
-        Ok(Some((best_len, hist)))
+        Ok(Some((best_len, hist, dspark_restored)))
     }
 
     /// Pre-warm and capture all B=1..=16 real-KV CUDA Graphs + DSpark seed/draft graphs cleanly
@@ -4873,12 +5344,22 @@ impl Gb300ModelRunner {
                 let top_ps = vec![1.0f32; wb];
                 let _ = self.forward_real_step(&tids, &pos, &slots, &hists, &temps, &top_ps, &mut rng)?;
             }
+            for &pb in &[1usize, 2, 4, 8, 16] {
+                if pb <= max_b {
+                    let tids = vec![ds41::BOS_TOKEN_ID; pb];
+                    let pos: Vec<i32> = (0..pb as i32).collect();
+                    let slots = vec![0i32; pb];
+                    let hists = vec![[pad, pad, pad]; pb];
+                    self.forward_real_prefill_step(&tids, &pos, &slots, &hists)?;
+                }
+            }
             Ok(())
         })();
         self.in_warmup = false;
         warmup_res?;
 
         self.stream.sync()?;
+        self.prefill_swap_tick = 0;
         self.scratch.d_layer_uva_miss.as_mut_slice().fill(-1);
         self.scratch.d_layer_used_mask.as_mut_slice().fill(0);
         for layer in &mut self.layers {
@@ -5564,5 +6045,37 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn prefill_dspark_seed_window_skips_early_chunks_and_covers_tail_ring() {
+        // Short prompt (<= 257 tokens): every chunk must seed DSpark.
+        assert!(prefill_chunk_needs_dspark_seed(0, 16, 64, None));
+        assert!(prefill_chunk_needs_dspark_seed(0, 16, 256, Some(255)));
+
+        // Long 16,000-token prompt with default snapshot target = plen - 1 = 15,999:
+        // tail ring covers [15,743 .. 16,000).
+        let plen = 16_000;
+        let target = Some(plen - 1);
+        assert!(!prefill_chunk_needs_dspark_seed(0, 16, plen, target));
+        assert!(!prefill_chunk_needs_dspark_seed(8_000, 16, plen, target));
+        assert!(!prefill_chunk_needs_dspark_seed(15_712, 16, plen, target)); // ends 15_728 <= 15_743
+        assert!(prefill_chunk_needs_dspark_seed(15_728, 16, plen, target)); // ends 15_744 > 15_743 (includes 15_743!)
+        assert!(prefill_chunk_needs_dspark_seed(15_984, 16, plen, target)); // final chunk
+
+        // Explicit earlier shared-prefix snapshot target at 4,096:
+        // seeds [3,840 .. 4,096) in addition to final tail [15,743 .. 16,000).
+        assert!(!prefill_chunk_needs_dspark_seed(3_824, 16, plen, Some(4_096)));
+        assert!(prefill_chunk_needs_dspark_seed(3_840, 16, plen, Some(4_096)));
+        assert!(prefill_chunk_needs_dspark_seed(4_080, 16, plen, Some(4_096)));
+        assert!(!prefill_chunk_needs_dspark_seed(4_096, 16, plen, Some(4_096)));
+
+        // WindowBlock capture predicate: skips unseeded early blocks, enables seeded tail blocks.
+        assert!(!prefill_block_has_dspark_seed(128, plen, target, 0, false));
+        assert!(!prefill_block_has_dspark_seed(15_744, plen, target, 0, false)); // starts 15_616 < 15_743
+        assert!(prefill_block_has_dspark_seed(15_872, plen, target, 0, false)); // starts 15_744 >= 15_743
+        // Unsynced partial cache hit spanning a block boundary must not capture stale mtp_window_kv.
+        assert!(!prefill_block_has_dspark_seed(256, 300, Some(299), 150, false));
+        assert!(prefill_block_has_dspark_seed(256, 300, Some(299), 150, true));
     }
 }
