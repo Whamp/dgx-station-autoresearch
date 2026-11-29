@@ -788,13 +788,15 @@ __global__ void hc_post_kernel(
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dim8) return;
 
-    const uint4* st4 = reinterpret_cast<const uint4*>(sub_out + static_cast<size_t>(tok) * dim);
+    const uint4* st4 = (sub_out != nullptr)
+        ? reinterpret_cast<const uint4*>(sub_out + static_cast<size_t>(tok) * dim)
+        : nullptr;
     const uint4* rt4 = reinterpret_cast<const uint4*>(residual + static_cast<size_t>(tok) * hc_mult * dim);
     const float* post = post_mix + static_cast<size_t>(tok) * hc_mult;
     const float* comb = comb_mix + static_cast<size_t>(tok) * hc_mult * hc_mult;
     uint4* dst4 = reinterpret_cast<uint4*>(out_hc + static_cast<size_t>(tok) * hc_mult * dim);
 
-    uint4 su = st4[idx];
+    uint4 su = (st4 != nullptr) ? st4[idx] : make_uint4(0u, 0u, 0u, 0u);
     const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&su);
     float4 fa0 = make_float4(0, 0, 0, 0), fa1 = make_float4(0, 0, 0, 0);
     if constexpr (REDUCE_TOPK) {
@@ -891,14 +893,16 @@ __global__ void hc_post_pre_rmsnorm_5120_kernel(
     constexpr int DIM = 5120;
     constexpr int DIM8 = 640;
 
-    const uint4* st4 = reinterpret_cast<const uint4*>(sub_out + static_cast<size_t>(tok) * DIM);
+    const uint4* st4 = (sub_out != nullptr)
+        ? reinterpret_cast<const uint4*>(sub_out + static_cast<size_t>(tok) * DIM)
+        : nullptr;
     const uint4* rt4 = reinterpret_cast<const uint4*>(residual + static_cast<size_t>(tok) * 4 * DIM);
     const float* post = post_mix + static_cast<size_t>(tok) * 4;
     const float* comb = comb_mix + static_cast<size_t>(tok) * 16;
     const float* pm = next_pre_mix + static_cast<size_t>(tok) * 4;
     uint4* dst4 = reinterpret_cast<uint4*>(out_hc + static_cast<size_t>(tok) * 4 * DIM);
 
-    uint4 su = __ldg(st4 + tid);
+    uint4 su = (st4 != nullptr) ? __ldg(st4 + tid) : make_uint4(0u, 0u, 0u, 0u);
     const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&su);
     float4 fa0 = make_float4(0, 0, 0, 0), fa1 = make_float4(0, 0, 0, 0);
     if constexpr (REDUCE_TOPK) {
@@ -3342,6 +3346,37 @@ int ds_hc_post_add_moe_partials_bf16(
     dim3 grid((dim8 + 127) / 128, 1);
     hc_post_kernel<false, true><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         sub_out, const_cast<float*>(moe_w2_partial_f32), residual, post_mix, comb_mix, out_hc, dim, hc_mult, topk);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void bf16_to_f32_vec8_kernel(
+    const uint16_t* __restrict__ src_bf16,
+    float* __restrict__ dst_f32,
+    int n_vec8) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_vec8) return;
+    uint4 sv = __ldg(reinterpret_cast<const uint4*>(src_bf16) + idx);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    float2 f0 = __bfloat1622float2(b2[0]);
+    float2 f1 = __bfloat1622float2(b2[1]);
+    float2 f2 = __bfloat1622float2(b2[2]);
+    float2 f3 = __bfloat1622float2(b2[3]);
+    float4* d4 = reinterpret_cast<float4*>(dst_f32);
+    d4[idx * 2] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    d4[idx * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+}
+
+int ds_bf16_to_f32(
+    const uint16_t* src_bf16,
+    float* dst_f32,
+    int n_elems,
+    ds_stream_t stream) {
+    if (n_elems <= 0) return 0;
+    int n_vec8 = n_elems >> 3;
+    if (n_vec8 > 0) {
+        bf16_to_f32_vec8_kernel<<<(n_vec8 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            src_bf16, dst_f32, n_vec8);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 

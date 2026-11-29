@@ -177,6 +177,12 @@ int ds_hc_post_add_moe_partials_bf16(
     int hc_mult,
     ds_stream_t stream);
 
+int ds_bf16_to_f32(
+    const uint16_t* src_bf16,
+    float* dst_f32,
+    int n_elems,
+    ds_stream_t stream);
+
 int ds_hc_post_add_moe_partials_batch_bf16(
     const uint16_t* sub_out,
     const float* moe_w2_partial_f32,
@@ -816,10 +822,11 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     const float* moe_weights,            // [M, topk]
     uint16_t* a_f16_ws,                  // [M, hidden_dim] FP16 scratch (caller-owned)
     uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch (caller-owned)
-    float* sub_out_f32,                  // [M, hidden_dim] FP32 output (zeroed internally)
-    int32_t* group_ws,                   // [32768] i32 workspace on GPU
+    float* sub_out_f32,                  // [M, hidden_dim] FP32 output
+    int32_t* group_ws,                   // [65536] i32 workspace on GPU
     int32_t* cold_meta_uva,              // [1 + 3*384] ATS-pinned cold metadata
     ds_event_t routes_ready_ev,          // recorded after routing, before HBM MoE
+    int zero_sub_out,                    // 1 to zero sub_out_f32, 0 if pre-seeded with shared expert
     int m,
     int topk,
     int n_loaded_experts,

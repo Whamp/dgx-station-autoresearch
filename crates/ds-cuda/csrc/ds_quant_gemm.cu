@@ -1914,8 +1914,8 @@ __global__ void __launch_bounds__(128, 4) moe_grouped_w2_async_tc_kernel(
 //     fused W13+SwiGLU + split HBM/Copy-Engine-staged cold Grace-UVA experts).
 // =============================================================================
 static constexpr int MAX_PREFILL_EXPERTS = 384;
-static constexpr int MAX_PREFILL_M = 4096;
-static constexpr int MAX_PREFILL_TILES = 1536;
+static constexpr int MAX_PREFILL_M = 8192;
+static constexpr int MAX_PREFILL_TILES = 2048;
 static constexpr int TC32_STAGES = 2;
 static constexpr size_t TC32_SMEM_BYTES =
     TC32_STAGES * (32ULL * 132ULL * 4ULL + 64ULL * 144ULL) + 128ULL;
@@ -4146,6 +4146,7 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     int32_t* group_ws,
     int32_t* cold_meta_uva,
     ds_event_t routes_ready_ev,
+    int zero_sub_out,
     int m,
     int topk,
     int n_loaded_experts,
@@ -4181,7 +4182,9 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
         a_f16, experts, nullptr, -1, -1, -1, -1, moe_weights, group_ws, moe_act_f16,
         0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
-    cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    if (zero_sub_out != 0) {
+        cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    }
     dim3 g2((hidden_dim + 63) / 64, max_tiles);
     moe_prefill_w2_tc32_kernel<<<g2, 128, TC32_SMEM_BYTES, st>>>(
         moe_act_f16, experts, nullptr, -1, -1, -1, -1, group_ws, sub_out_f32,
