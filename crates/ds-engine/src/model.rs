@@ -3944,14 +3944,6 @@ impl Gb300ModelRunner {
                              hasher: &EngramHasher,
                              engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
          -> Result<()> {
-            let mut hashes_buf = [0u64; MAX_RUNNER_TOKENS * ds41::ENGRAM_HASH_COLS];
-            let hashes = &mut hashes_buf[..b * ds41::ENGRAM_HASH_COLS];
-            for i in 0..b {
-                let h24: &mut [u64; 24] = (&mut hashes[i * 24..(i + 1) * 24])
-                    .try_into()
-                    .expect("24 hash cols");
-                hasher.hash_single(eng_idx, &engram_histories[i], token_ids[i], h24);
-            }
             let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
             // SAFETY: `self.store` owns the underlying immutable mmaps for the full lifetime of `self`.
             let (w_bytes, s_bytes) = unsafe {
@@ -3965,7 +3957,14 @@ impl Gb300ModelRunner {
             let out_bf16: &mut [bf16] = unsafe {
                 std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
             };
-            hasher.gather_dequant_bf16(w_bytes, s_bytes, hashes, out_bf16)
+            hasher.hash_and_gather_dequant_bf16(
+                eng_idx,
+                token_ids,
+                engram_histories,
+                w_bytes,
+                s_bytes,
+                out_bf16,
+            )
         };
 
         // 2. Lazily capture whole-step real-KV CUDA Graph per batch size, OR launch warm graph FIRST
@@ -4104,14 +4103,6 @@ impl Gb300ModelRunner {
                              hasher: &EngramHasher,
                              engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
          -> Result<()> {
-            let mut hashes_buf = [0u64; MAX_RUNNER_TOKENS * ds41::ENGRAM_HASH_COLS];
-            let hashes = &mut hashes_buf[..b * ds41::ENGRAM_HASH_COLS];
-            for i in 0..b {
-                let h24: &mut [u64; 24] = (&mut hashes[i * 24..(i + 1) * 24])
-                    .try_into()
-                    .expect("24 hash cols");
-                hasher.hash_single(eng_idx, &engram_histories[i], token_ids[i], h24);
-            }
             let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
             // SAFETY: `self.store` owns the underlying immutable mmaps for the full lifetime of `self`.
             let (w_bytes, s_bytes) = unsafe {
@@ -4125,7 +4116,14 @@ impl Gb300ModelRunner {
             let out_bf16: &mut [bf16] = unsafe {
                 std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
             };
-            hasher.gather_dequant_bf16(w_bytes, s_bytes, hashes, out_bf16)
+            hasher.hash_and_gather_dequant_bf16(
+                eng_idx,
+                token_ids,
+                engram_histories,
+                w_bytes,
+                s_bytes,
+                out_bf16,
+            )
         };
 
         if !self.real_prefill_graphs.contains_key(&b) {
