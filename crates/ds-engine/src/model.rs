@@ -5019,13 +5019,6 @@ impl Gb300ModelRunner {
             }
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                 for eng_idx in 0..2 {
-                    let hashes = &mut prefill.engram_hashes[..k * ds41::ENGRAM_HASH_COLS];
-                    for i in 0..k {
-                        let h24: &mut [u64; 24] = (&mut hashes[i * 24..(i + 1) * 24])
-                            .try_into()
-                            .expect("24 hash cols");
-                        hasher.hash_single(eng_idx, &hists[i], tokens[i], h24);
-                    }
                     let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
                     let (w_bytes, s_bytes) = unsafe {
                         (
@@ -5038,7 +5031,14 @@ impl Gb300ModelRunner {
                     let out_bf16: &mut [bf16] = unsafe {
                         std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
                     };
-                    hasher.gather_dequant_bf16(w_bytes, s_bytes, hashes, out_bf16)?;
+                    hasher.hash_and_gather_dequant_bf16(
+                        eng_idx,
+                        tokens,
+                        &hists[..k],
+                        w_bytes,
+                        s_bytes,
+                        out_bf16,
+                    )?;
                 }
             }
         }
