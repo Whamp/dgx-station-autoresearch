@@ -263,6 +263,12 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_bf16_to_f32(
+            src_bf16: *const u16,
+            dst_f32: *mut f32,
+            n_elems: i32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_hc_post_add_moe_partials_batch_bf16(
             sub_out: *const u16,
             moe_w2_partial_f32: *const f32,
@@ -863,6 +869,7 @@ pub mod ffi {
             group_ws: *mut i32,
             cold_meta_uva: *mut i32,
             routes_ready_ev: DsEvent,
+            zero_sub_out: i32,
             m: i32,
             topk: i32,
             n_loaded_experts: i32,

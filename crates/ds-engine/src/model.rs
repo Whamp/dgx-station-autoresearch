@@ -52,18 +52,21 @@ use tracing::info;
 /// shared-memory grouping tables in `ds_moe.cu` / `ds_megakernel.cu` / `ds_cublaslt.cu`).
 pub const MAX_RUNNER_TOKENS: usize = 64;
 
-/// Maximum tokens per large-chunk prefill step (`PrefillScratch` sized for M=4096).
-pub const PREFILL_MAX_M: usize = 4096;
+/// Maximum tokens per large-chunk prefill step (`PrefillScratch` sized up to M=8192 with graceful
+/// HBM-checked fallback to 4096/2048/512, keeping >= 384 MiB reserve & >= 2x4 cold-staging banks!).
+pub const PREFILL_MAX_M: usize = 8192;
 
 /// Sub-strip token width for attention, Engram, shared expert, and cuBLASLt GEMMs inside
-/// `forward_real_prefill_large` so strip buffers (`q_or_shared`, `act_fp8`, `HC_PARTIALS_CAP`)
-/// stay compact at 512 tokens while routed MXFP4 MoE executes across the full `M <= 4096` chunk!
+/// `forward_real_prefill_large` so strip buffers (`q_or_shared`, `act_fp8`, `HC_PARTIALS_CAP`,
+/// `sub_out`, `gate_logits`) stay compact at 512 tokens while routed MXFP4 MoE executes across
+/// the full `M <= 8192` chunk!
 pub const PREFILL_ATTN_STRIP_M: usize = 512;
 
-/// Per-layer prefill sliding-window ring capacity (`4608 > SLIDING_WINDOW (128) + PREFILL_MAX_M (4096)`).
-/// Exact multiple of both `128` (`PREFIX_WIN_BLOCK`) and `256` (`WINDOW_RING_CAP`), guaranteeing
-/// zero wraparound overwrite during causal M<=4096 prefill chunks and exact 128-token block alignment.
-const PREFILL_WIN_RING: usize = 4608;
+/// Compact rolling per-layer prefill sliding-window ring capacity (`1024 >= SLIDING_WINDOW (128)
+/// + PREFILL_ATTN_STRIP_M (512) = 640`, exact multiple of both `128` (`PREFIX_WIN_BLOCK`) and
+/// `256` (`WINDOW_RING_CAP`)). Inline per-strip WindowBlock D2H capture saves 128-token blocks
+/// before subsequent strips overwrite older ring slots, keeping `prefill_win_kv` at only 1.0 MiB!
+const PREFILL_WIN_RING: usize = 1024;
 
 /// Maximum cold Grace-UVA experts staged per HBM ping-pong bank (`up to 12 ring banks x 4 experts`).
 const PREFILL_STAGE_MAX_PER_BANK: usize = 4;
@@ -626,16 +629,16 @@ pub struct PrefillScratch {
     pub idx_k_raw_f32: DeviceBuf<f32>,    // [512, 128]
     pub idx_q_bf16: DeviceBuf<u16>,       // [512, 4096]     (4.0 MiB)
     pub idx_w_f32: DeviceBuf<f32>,        // [512, 32]
-    // Full-chunk M=4096 MoE & cross-layer attention index buffers:
-    pub sub_out: DeviceBuf<u16>,          // [4096, 5120]    (40.0 MiB)
-    pub sub_out_f32: DeviceBuf<f32>,      // [4096, 5120]    (80.0 MiB)
-    pub gate_logits: DeviceBuf<f32>,      // [4096, 384]     (6.0 MiB)
-    pub moe_weights: DeviceBuf<f32>,      // [4096, 6]
-    pub moe_indices: DeviceBuf<i32>,      // [4096, 6]
-    pub moe_group_ws: DeviceBuf<i32>,     // [32768]
-    pub prefill_win_kv: DeviceBuf<u16>,   // [4608, 512]     (4.5 MiB)
-    pub d_active_topk_idxs: DeviceBuf<i32>, // [4096, 640]   (10.0 MiB)
-    /// `[4096, 2048]` i32 (32.0 MiB, live L20..L36). Also aliases `dspark_main_hidden`
+    // Full-chunk M<=8192 MoE & cross-layer attention index buffers (sub_out & gate_logits stay strip-sized!):
+    pub sub_out: DeviceBuf<u16>,          // [512, 5120]     (5.0 MiB; shared expert streams into sub_out_f32!)
+    pub sub_out_f32: DeviceBuf<f32>,      // [8192, 5120]    (160.0 MiB)
+    pub gate_logits: DeviceBuf<f32>,      // [512, 384]      (0.75 MiB; router runs in <=512 strips!)
+    pub moe_weights: DeviceBuf<f32>,      // [8192, 6]
+    pub moe_indices: DeviceBuf<i32>,      // [8192, 6]
+    pub moe_group_ws: DeviceBuf<i32>,     // [65536]
+    pub prefill_win_kv: DeviceBuf<u16>,   // [1024, 512]     (1.0 MiB rolling ring!)
+    pub d_active_topk_idxs: DeviceBuf<i32>, // [8192, 640]   (20.0 MiB)
+    /// `[8192, 2048]` i32 (64.0 MiB, live L20..L36). Also aliases `dspark_main_hidden`
     /// (`[512, 3, 5120]` BF16 = 15.0 MiB) at layers 37..39 after L36 finishes!
     pub cand_blocks: DeviceBuf<i32>,
     // Adaptive multi-bank HBM cold-expert Copy-Engine staging ring (`cold_stage_banks * cold_stage_per_bank * EXP_STRIDE`)
@@ -677,6 +680,43 @@ impl PrefillScratch {
         let cand_bytes = max_m * ds41::CANDIDATE_TOPK_BLOCKS * std::mem::size_of::<i32>();
         let dspark_hidden_bytes = strip_m * 3 * d * std::mem::size_of::<u16>();
         let cand_elems = cand_bytes.max(dspark_hidden_bytes).div_ceil(std::mem::size_of::<i32>());
+        let group_ws_elems = 65_536usize;
+
+        let est_act_bytes =
+            (hc_elems * 2) * 2
+            + max_m * d * 2       // h_norm
+            + strip_m * d * 2     // sub_out (strip-sized!)
+            + max_m * d * 4       // sub_out_f32
+            + max_m * (4 + 4 + 16 + 4 + 4) * 4
+            + strip_m * (ds41::Q_LORA_RANK + ds41::HEAD_DIM + ds41::Q_LORA_RANK) * 2
+            + shared_elems * 2
+            + strip_m * o_dim * 2
+            + strip_m * inter * 2 * 2
+            + strip_m * ds41::N_ROUTED_EXPERTS * 4 // gate_logits (strip-sized!)
+            + max_m * ds41::NUM_EXPERTS_PER_TOK * 8
+            + group_ws_elems * 4
+            + PREFILL_WIN_RING * ds41::HEAD_DIM * 2
+            + strip_m * (ds41::HEAD_DIM * 10 + ds41::INDEX_HEAD_DIM * 4 + ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM * 2 + ds41::INDEX_N_HEADS * 4)
+            + max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) * 4
+            + cand_elems * 4;
+
+        // Pre-check free HBM before allocating large M (> 4096) so we strictly preserve
+        // >= PREFILL_HBM_RESERVE_BYTES (384 MiB) + at least 2 full 4-expert Copy-Engine staging banks!
+        if max_m > 4096 {
+            let mut free_pre = 0usize;
+            let mut total_pre = 0usize;
+            let _ = unsafe { ffi::ds_cuda_mem_info(&mut free_pre, &mut total_pre) };
+            let min_stage = 2 * PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
+            let need = est_act_bytes + min_stage + PREFILL_HBM_RESERVE_BYTES;
+            ensure!(
+                free_pre >= need,
+                "PrefillScratch max_m={max_m} requires {:.1} MiB (act={:.1} + 2x4 stage={:.1} + reserve=384) > free {:.1} MiB",
+                need as f64 / (1024.0 * 1024.0),
+                est_act_bytes as f64 / (1024.0 * 1024.0),
+                min_stage as f64 / (1024.0 * 1024.0),
+                free_pre as f64 / (1024.0 * 1024.0),
+            );
+        }
 
         let mut d_init_pre = DeviceBuf::<f32>::alloc(max_m * hc)?;
         let mut init_pre = Vec::with_capacity(max_m * hc);
@@ -708,12 +748,12 @@ impl PrefillScratch {
         let idx_k_raw_f32 = DeviceBuf::alloc(strip_m * ds41::INDEX_HEAD_DIM)?;
         let idx_q_bf16 = DeviceBuf::alloc(strip_m * ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM)?;
         let idx_w_f32 = DeviceBuf::alloc(strip_m * ds41::INDEX_N_HEADS)?;
-        let sub_out = DeviceBuf::alloc(max_m * d)?;
+        let sub_out = DeviceBuf::alloc(strip_m * d)?;
         let sub_out_f32 = DeviceBuf::alloc(max_m * d)?;
-        let gate_logits = DeviceBuf::alloc(max_m * ds41::N_ROUTED_EXPERTS)?;
+        let gate_logits = DeviceBuf::alloc(strip_m * ds41::N_ROUTED_EXPERTS)?;
         let moe_weights = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
         let moe_indices = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
-        let moe_group_ws = DeviceBuf::alloc(32_768)?;
+        let moe_group_ws = DeviceBuf::alloc(group_ws_elems)?;
         let prefill_win_kv = DeviceBuf::alloc(PREFILL_WIN_RING * ds41::HEAD_DIM)?;
         let d_active_topk_idxs = DeviceBuf::alloc(max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?;
         let cand_blocks = DeviceBuf::alloc(cand_elems)?;
@@ -762,23 +802,7 @@ impl PrefillScratch {
             ev_stage_comp_done.push(CudaEvent::new()?);
         }
 
-        let approx_hbm_bytes =
-            (hc_elems * 2) * 2
-            + max_m * d * 2 * 2 // h_norm, sub_out
-            + max_m * d * 4     // sub_out_f32
-            + max_m * (4 + 4 + 16 + 4 + 4) * 4
-            + strip_m * (ds41::Q_LORA_RANK + ds41::HEAD_DIM + ds41::Q_LORA_RANK) * 2
-            + shared_elems * 2
-            + strip_m * o_dim * 2
-            + strip_m * inter * 2 * 2
-            + max_m * ds41::N_ROUTED_EXPERTS * 4
-            + max_m * ds41::NUM_EXPERTS_PER_TOK * 8
-            + 32_768 * 4
-            + PREFILL_WIN_RING * ds41::HEAD_DIM * 2
-            + strip_m * (ds41::HEAD_DIM * 10 + ds41::INDEX_HEAD_DIM * 4 + ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM * 2 + ds41::INDEX_N_HEADS * 4)
-            + max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) * 4
-            + cand_elems * 4
-            + cold_stage_banks * cold_stage_per_bank * EXP_STRIDE;
+        let approx_hbm_bytes = est_act_bytes + cold_stage_banks * cold_stage_per_bank * EXP_STRIDE;
 
         Ok(Self {
             max_m,
@@ -2235,10 +2259,10 @@ impl Gb300ModelRunner {
         store.drop_non_engram_page_cache();
         stream.sync()?;
 
-        on_phase("Allocating reusable M=4096 large-chunk prefill scratch");
+        on_phase("Allocating reusable M=8192 large-chunk prefill scratch");
         let prefill_scratch = {
             let mut chosen = None;
-            for &try_m in &[PREFILL_MAX_M, 2048usize, 512usize] {
+            for &try_m in &[PREFILL_MAX_M, 4096usize, 2048usize, 512usize] {
                 match PrefillScratch::alloc(try_m, &stream) {
                     Ok(ps) => {
                         info!(
@@ -5626,6 +5650,29 @@ impl Gb300ModelRunner {
                         },
                         "prefill_last_kv_scatter",
                     )?;
+                    if !win_bounce_win_ptr.is_null() {
+                        let strip_start = start_pos + so;
+                        let strip_end = strip_start + sub_m;
+                        for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                            let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
+                            if b_end > strip_start && b_end <= strip_end {
+                                let ring_blk_off =
+                                    ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
+                                let dst_off = bounce_slot * win_blk_elems + lid * blk_elems;
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_cuda_memcpy_d2h(
+                                            win_bounce_win_ptr.add(dst_off).cast(),
+                                            prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
+                                            blk_elems * 2,
+                                            s,
+                                        )
+                                    },
+                                    "prefill_last_blk_save_win_kv",
+                                )?;
+                            }
+                        }
+                    }
                     so += sub_m;
                 }
                 check_cuda(
@@ -5643,24 +5690,6 @@ impl Gb300ModelRunner {
                     },
                     "prefill_last_win_kv_commit",
                 )?;
-                if !win_bounce_win_ptr.is_null() {
-                    for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
-                        let ring_blk_off =
-                            ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
-                        let dst_off = bounce_slot * win_blk_elems + lid * blk_elems;
-                        check_cuda(
-                            unsafe {
-                                ffi::ds_cuda_memcpy_d2h(
-                                    win_bounce_win_ptr.add(dst_off).cast(),
-                                    prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
-                                    blk_elems * 2,
-                                    s,
-                                )
-                            },
-                            "prefill_last_blk_save_win_kv",
-                        )?;
-                    }
-                }
                 break;
             }
 
@@ -5687,7 +5716,7 @@ impl Gb300ModelRunner {
                 let h_a_s = unsafe { h_a.add(so * hc_u * d_u) };
                 let h_b_s = unsafe { h_b.add(so * hc_u * d_u) };
                 let h_norm_s = unsafe { (prefill.h_norm.as_ptr() as *mut u16).add(so * d_u) };
-                let sub_out_s = unsafe { (prefill.sub_out.as_ptr() as *mut u16).add(so * d_u) };
+                let sub_out_s = prefill.sub_out.as_ptr() as *mut u16;
                 let pm_a_s = unsafe { pm_a.add(so * hc_u) };
                 let pm_b_s = unsafe { pm_b.add(so * hc_u) };
                 let post_s = unsafe { (prefill.post_mix.as_ptr() as *mut f32).add(so * hc_u) };
@@ -6183,6 +6212,44 @@ impl Gb300ModelRunner {
                     },
                     "prefill_shared_w2_aux",
                 )?;
+                // Convert shared-expert strip BF16 -> full-chunk sub_out_f32 on aux_stream (overlapped
+                // with hc_ffn_mixes on s!) -> saves 75 MiB sub_out HBM + eliminates 160 MiB memset/layer!
+                check_cuda(
+                    unsafe {
+                        ffi::ds_bf16_to_f32(
+                            sub_out_s,
+                            (prefill.sub_out_f32.as_ptr() as *mut f32).add(so * d_u),
+                            sm * d,
+                            aux,
+                        )
+                    },
+                    "prefill_shared_to_f32_aux",
+                )?;
+                // Capture any 128-token WindowBlocks completed during this strip from rolling 1024-slot ring
+                // BEFORE the next strip overwrites older ring slots!
+                if !win_bounce_win_ptr.is_null() {
+                    let strip_start = start_pos + so;
+                    let strip_end = strip_start + sub_m;
+                    for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                        let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
+                        if b_end > strip_start && b_end <= strip_end {
+                            let ring_blk_off =
+                                ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
+                            let dst_off = bounce_slot * win_blk_elems + lid * blk_elems;
+                            check_cuda(
+                                unsafe {
+                                    ffi::ds_cuda_memcpy_d2h(
+                                        win_bounce_win_ptr.add(dst_off).cast(),
+                                        prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
+                                        blk_elems * 2,
+                                        aux,
+                                    )
+                                },
+                                "prefill_blk_save_win_kv_strip_aux",
+                            )?;
+                        }
+                    }
+                }
                 self.ev_join_ffn.record(&self.aux_stream)?;
                 check_cuda(
                     unsafe {
@@ -6210,7 +6277,7 @@ impl Gb300ModelRunner {
                 so += sub_m;
             }
 
-            // Overlap window_kv commit + WindowBlock D2H copies on aux_stream behind full-chunk MoE!
+            // Overlap trailing 256-token window_kv commit on aux_stream behind full-chunk MoE!
             self.ev_fork_attn.record(&self.stream)?;
             self.ev_fork_attn.wait_on(&self.aux_stream)?;
             check_cuda(
@@ -6228,28 +6295,10 @@ impl Gb300ModelRunner {
                 },
                 "prefill_win_kv_commit_aux",
             )?;
-            if !win_bounce_win_ptr.is_null() {
-                for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
-                    let ring_blk_off =
-                        ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
-                    let dst_off = bounce_slot * win_blk_elems + lid * blk_elems;
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_cuda_memcpy_d2h(
-                                win_bounce_win_ptr.add(dst_off).cast(),
-                                prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
-                                blk_elems * 2,
-                                aux,
-                            )
-                        },
-                        "prefill_blk_save_win_kv_aux",
-                    )?;
-                }
-            }
             self.ev_join_kv.record(&self.aux_stream)?;
 
-            // STEP C: FULL k-TOKEN ROUTED MXFP4 MoE (up to k=2048!)
-            // Router gate GEMM runs in <=512-token power-of-2 strips so cuBLASLt uses pre-warmed algos!
+            // STEP C: FULL k-TOKEN ROUTED MXFP4 MoE (up to k=8192!)
+            // Router gate GEMM + TopK run in <=512-token strips reusing strip-sized gate_logits!
             let mut g_so = 0usize;
             while g_so < k {
                 let sub_m = prefill_strip_pow2(k - g_so, strip_m);
@@ -6258,8 +6307,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             prefill.h_norm.as_ptr().add(g_so * d_u),
                             layer.gate_weight.as_ptr(),
-                            (prefill.gate_logits.as_ptr() as *mut f32)
-                                .add(g_so * ds41::N_ROUTED_EXPERTS),
+                            prefill.gate_logits.as_ptr() as *mut f32,
                             sub_m as i32,
                             ds41::N_ROUTED_EXPERTS as i32,
                             d,
@@ -6268,27 +6316,29 @@ impl Gb300ModelRunner {
                     },
                     "prefill_moe_gate_proj",
                 )?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_moe_gate_topk(
+                            prefill.gate_logits.as_ptr(),
+                            layer.gate_bias.as_ptr(),
+                            (prefill.moe_weights.as_ptr() as *mut f32)
+                                .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
+                            (prefill.moe_indices.as_ptr() as *mut i32)
+                                .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
+                            sub_m as i32,
+                            ds41::N_ROUTED_EXPERTS as i32,
+                            ds41::NUM_EXPERTS_PER_TOK as i32,
+                            ds41::ROUTED_SCALING_FACTOR,
+                            s,
+                        )
+                    },
+                    "prefill_moe_gate_topk",
+                )?;
                 g_so += sub_m;
             }
-            check_cuda(
-                unsafe {
-                    ffi::ds_moe_gate_topk(
-                        prefill.gate_logits.as_ptr(),
-                        layer.gate_bias.as_ptr(),
-                        prefill.moe_weights.as_ptr() as *mut _,
-                        prefill.moe_indices.as_ptr() as *mut _,
-                        m,
-                        ds41::N_ROUTED_EXPERTS as i32,
-                        ds41::NUM_EXPERTS_PER_TOK as i32,
-                        ds41::ROUTED_SCALING_FACTOR,
-                        s,
-                    )
-                },
-                "prefill_moe_gate_topk",
-            )?;
 
             // Stage 1: Prepare a_f16 (aliased into dead h_hc), split HBM/Cold tiles, record ev_routes_ready,
-            // zero sub_out_f32, and launch ALL HBM-resident experts asynchronously on self.stream!
+            // and launch ALL HBM-resident experts accumulating directly onto shared-expert sub_out_f32!
             check_cuda(
                 unsafe {
                     ffi::ds_moe_prefill_mxfp4_prepare_and_hbm(
@@ -6303,6 +6353,7 @@ impl Gb300ModelRunner {
                         prefill.moe_group_ws.as_ptr() as *mut _,
                         prefill.d_cold_meta_uva.as_ptr() as *mut _,
                         prefill.ev_routes_ready.raw(),
+                        0, // sub_out_f32 already holds shared_w2 output in FP32!
                         m,
                         ds41::NUM_EXPERTS_PER_TOK as i32,
                         layer.n_routed_experts as i32,
@@ -6473,7 +6524,7 @@ impl Gb300ModelRunner {
             // Ensure aux_stream win_kv_commit + WindowBlock D2H finished before next layer reuses prefill_win_kv!
             self.ev_join_kv.wait_on(&self.stream)?;
 
-            // STEP D: Post-MoE HC (writes fresh h_a from h_b + sub_out + sub_out_f32;
+            // STEP D: Post-MoE HC (sub_out_f32 already holds shared_w2 + routed MoE in FP32, so sub_out=NULL;
             // on last layer when is_final, computes fused final_norm for ONLY the final token k-1!).
             if is_last {
                 if is_final {
@@ -6481,7 +6532,7 @@ impl Gb300ModelRunner {
                     check_cuda(
                         unsafe {
                             ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
-                                prefill.sub_out.as_ptr().add(last * d_u),
+                                std::ptr::null(),
                                 (prefill.sub_out_f32.as_ptr() as *mut f32).add(last * d_u),
                                 h_b.add(last * hc_u * d_u),
                                 prefill.post_mix.as_ptr().add(last * hc_u),
@@ -6505,7 +6556,7 @@ impl Gb300ModelRunner {
                 check_cuda(
                     unsafe {
                         ffi::ds_hc_post_add_f32_bf16(
-                            prefill.sub_out.as_ptr(),
+                            std::ptr::null(),
                             prefill.sub_out_f32.as_ptr() as *mut f32,
                             h_b,
                             prefill.post_mix.as_ptr(),
@@ -8265,16 +8316,16 @@ mod tests {
     }
 
     #[test]
-    fn prefill_m4096_ring_aliases_and_strip_decomposition_invariants() {
-        assert_eq!(PREFILL_MAX_M, 4096);
+    fn prefill_m8192_ring_aliases_and_strip_decomposition_invariants() {
+        assert_eq!(PREFILL_MAX_M, 8192);
         assert_eq!(PREFILL_ATTN_STRIP_M, 512);
         assert_eq!(EXP_STRIDE, 18_800_640);
-        // Ring must hold prior SLIDING_WINDOW (128) + PREFILL_MAX_M (4096) with zero wraparound
-        // and be an exact multiple of both 128 (WindowBlock) and 256 (WINDOW_RING_CAP).
-        assert!(PREFILL_WIN_RING >= ds41::SLIDING_WINDOW + PREFILL_MAX_M);
+        // Rolling ring must hold prior SLIDING_WINDOW (128) + PREFILL_ATTN_STRIP_M (512) with zero
+        // wraparound within any strip, and be an exact multiple of 128 (WindowBlock) and 256 (WINDOW_RING_CAP).
+        assert!(PREFILL_WIN_RING >= ds41::SLIDING_WINDOW + PREFILL_ATTN_STRIP_M);
         assert_eq!(PREFILL_WIN_RING % PREFIX_WIN_BLOCK, 0);
         assert_eq!(PREFILL_WIN_RING % WINDOW_RING_CAP, 0);
-        assert_eq!(MAX_WIN_BOUNCE_SLOTS, 32);
+        assert_eq!(MAX_WIN_BOUNCE_SLOTS, 64);
         assert_eq!(MAX_MTP_BOUNCE_SLOTS, 4);
 
         // Non-overlapping alias checks:
@@ -8288,14 +8339,28 @@ mod tests {
         let dspark_bytes = PREFILL_ATTN_STRIP_M * 3 * ds41::HIDDEN_SIZE * std::mem::size_of::<u16>();
         assert!(dspark_bytes <= cand_bytes);
 
-        // 4096-token chunk captures 32 consecutive 128-token WindowBlocks cleanly.
-        assert_eq!(
-            prefill_completed_window_blocks(0, 0, 4096, 8000, MAX_PREFIX_WIN_BLOCKS_PER_SNAP),
-            (0..32).collect::<Vec<_>>()
-        );
+        // 8192-token chunk captures 64 consecutive 128-token WindowBlocks cleanly, and per-strip
+        // rolling capture partitions all 64 blocks with every block captured exactly once!
+        let blocks = prefill_completed_window_blocks(0, 0, 8192, 16000, MAX_PREFIX_WIN_BLOCKS_PER_SNAP);
+        assert_eq!(blocks, (0..64).collect::<Vec<_>>());
+        let mut captured = Vec::new();
+        let mut so = 0usize;
+        while so < 8192 {
+            let sub = prefill_strip_pow2(8192 - so, PREFILL_ATTN_STRIP_M);
+            let strip_start = so;
+            let strip_end = so + sub;
+            for &b_idx in &blocks {
+                let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
+                if b_end > strip_start && b_end <= strip_end {
+                    captured.push(b_idx);
+                }
+            }
+            so += sub;
+        }
+        assert_eq!(captured, blocks);
 
         // Strip decomposition of arbitrary multiple-of-64 chunks only yields pre-warmed {64,128,256,512}!
-        for &k in &[64usize, 128, 192, 512, 1408, 1728, 2048, 3456, 3776, 4096] {
+        for &k in &[64usize, 128, 192, 512, 1408, 1728, 2048, 3456, 3776, 4096, 8192] {
             let mut so = 0usize;
             while so < k {
                 let sub = prefill_strip_pow2(k - so, PREFILL_ATTN_STRIP_M);
