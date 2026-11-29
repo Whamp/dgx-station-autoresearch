@@ -469,12 +469,7 @@ impl EngineHandle {
                                         stop_at = next_128;
                                     }
                                 }
-                                let chunk_cap = if stop_at.saturating_sub(cur) >= 64 {
-                                    max_prefill_chunk
-                                } else {
-                                    max_prefill_chunk.min(16)
-                                };
-                                let k = highest_pow2_chunk(stop_at - cur, chunk_cap);
+                                let k = choose_prefill_chunk(stop_at - cur, max_prefill_chunk);
                                 let is_final = cur + k >= plen;
                                 let temp = if is_final { seq.req.temperature } else { 0.0 };
                                 let top_p = if is_final { seq.req.top_p } else { 1.0 };
@@ -1390,6 +1385,20 @@ fn highest_pow2_chunk(rem: usize, max_chunk: usize) -> usize {
     1usize << (usize::BITS - 1 - cap.leading_zeros())
 }
 
+/// Select the next prefill chunk length:
+/// - For `rem >= 64` when large-chunk prefill (`max_prefill_chunk >= 64`) is enabled, take the
+///   largest multiple of 64 up to `max_prefill_chunk` (up to `2048`), minimizing cold Grace-C2C
+///   expert sweeps while `forward_real_prefill_large` runs dense/attention ops in pre-warmed
+///   power-of-2 strips `<= 512`.
+/// - For `rem < 64` (short prompts / final tails), stay on the warm `B <= 16` CUDA-Graph path!
+fn choose_prefill_chunk(rem: usize, max_prefill_chunk: usize) -> usize {
+    if rem >= 64 && max_prefill_chunk >= 64 {
+        rem.min(max_prefill_chunk) & !63
+    } else {
+        highest_pow2_chunk(rem, max_prefill_chunk.min(16))
+    }
+}
+
 fn compute_shared_prefix_target(
     seq_idx: usize,
     active: &[ActiveSeq],
@@ -2257,5 +2266,13 @@ mod tests {
         assert_eq!(highest_pow2_chunk(512, 512), 512);
         assert_eq!(highest_pow2_chunk(15667, 512), 512);
         assert_eq!(highest_pow2_chunk(15667, 16), 16);
+
+        assert_eq!(choose_prefill_chunk(58, 2048), 16);
+        assert_eq!(choose_prefill_chunk(63, 2048), 16);
+        assert_eq!(choose_prefill_chunk(64, 2048), 64);
+        assert_eq!(choose_prefill_chunk(1751, 2048), 1728);
+        assert_eq!(choose_prefill_chunk(3799, 2048), 2048);
+        assert_eq!(choose_prefill_chunk(63200, 2048), 2048);
+        assert_eq!(choose_prefill_chunk(3799, 16), 16);
     }
 }

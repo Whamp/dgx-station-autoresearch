@@ -45,6 +45,7 @@ int ds_cuda_event_create(ds_event_t* out_ev);
 int ds_cuda_event_destroy(ds_event_t ev);
 int ds_cuda_event_record(ds_event_t ev, ds_stream_t stream);
 int ds_cuda_event_query(ds_event_t ev);
+int ds_cuda_event_sync(ds_event_t ev);
 int ds_cuda_stream_wait_event(ds_stream_t stream, ds_event_t ev);
 
 typedef void* ds_graph_exec_t;
@@ -755,8 +756,8 @@ int ds_moe_grouped_mxfp4_forward(
     float swiglu_limit,
     ds_stream_t stream);
 
-// General-M (up to M=512, all 384 experts, up to 512 tokens/expert via 32-token Tensor Core tiles)
-// routed MXFP4 MoE forward for large-chunk prefill with 1:1 UVA/HBM wave interleaving.
+// General-M (up to M=2048, all 384 experts, fused W13+SwiGLU Tensor Core MXFP4)
+// routed MoE forward for large-chunk prefill.
 int ds_moe_prefill_mxfp4_forward(
     const uint16_t* a_bf16,              // [M, hidden_dim] BF16
     const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table
@@ -764,13 +765,63 @@ int ds_moe_prefill_mxfp4_forward(
     const int32_t* moe_indices,          // [M, topk]
     const float* moe_weights,            // [M, topk]
     uint16_t* a_f16_ws,                  // [M, hidden_dim] FP16 scratch (caller-owned)
-    uint16_t* w13_bf16_ws,               // [M, topk, 2 * inter_dim] BF16 scratch (caller-owned)
+    uint16_t* w13_bf16_ws,               // unused when fused W13+SwiGLU is used (may be NULL)
     uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch (caller-owned)
     float* sub_out_f32,                  // [M, hidden_dim] FP32 output (zeroed internally)
-    int32_t* group_ws,                   // [8192] i32 workspace on GPU
+    int32_t* group_ws,                   // [16384] i32 workspace on GPU
     int m,
     int topk,
     int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
+
+// Split HBM / Cold-UVA prefill MoE Stage 1 (M <= 2048):
+// Converts a_bf16->a_f16, partitions active tiles into [0..n_hbm) and [n_hbm..n_total),
+// writes active cold-expert metadata into ATS-pinned cold_meta_uva ([1 + 3*384]),
+// records routes_ready_ev (so CPU wakes up while HBM MoE runs!), zeroes sub_out_f32,
+// and launches HBM-only fused W13+SwiGLU + W2 on stream.
+int ds_moe_prefill_mxfp4_prepare_and_hbm(
+    const uint16_t* a_bf16,              // [M, hidden_dim] BF16
+    const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table
+    const uint64_t* hbm_mask,            // [6] 384-bit HBM residency mask (or NULL)
+    const int32_t* moe_indices,          // [M, topk]
+    const float* moe_weights,            // [M, topk]
+    uint16_t* a_f16_ws,                  // [M, hidden_dim] FP16 scratch (caller-owned)
+    uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch (caller-owned)
+    float* sub_out_f32,                  // [M, hidden_dim] FP32 output (zeroed internally)
+    int32_t* group_ws,                   // [16384] i32 workspace on GPU
+    int32_t* cold_meta_uva,              // [1 + 3*384] ATS-pinned cold metadata
+    ds_event_t routes_ready_ev,          // recorded after routing, before HBM MoE
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
+
+// Split HBM / Cold-UVA prefill MoE Stage 2 (M <= 2048):
+// Executes fused W13+SwiGLU + W2 for contiguous cold tile range [tile_start .. tile_end)
+// and accumulates directly into sub_out_f32. When stage_bank_base != NULL, reads MXFP4 weights
+// from the HBM staging bank (4 contiguous EXP_STRIDE slots matched against se0..se3) at 8 TB/s;
+// when stage_bank_base == NULL, reads directly from experts[e].
+int ds_moe_prefill_mxfp4_cold_range(
+    const uint16_t* a_f16_ws,            // [M, hidden_dim] FP16 (from Stage 1)
+    const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table (fallback if stage_bank_base==NULL)
+    const uint8_t* stage_bank_base,      // HBM staging bank base (or NULL for direct UVA)
+    int se0,
+    int se1,
+    int se2,
+    int se3,
+    const float* moe_weights,            // [M, topk]
+    uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch
+    float* sub_out_f32,                  // [M, hidden_dim] FP32 output (accumulated!)
+    const int32_t* group_ws,             // [16384] i32 workspace from Stage 1
+    int tile_start,
+    int tile_end,
+    int topk,
     int hidden_dim,
     int inter_dim,
     float swiglu_limit,

@@ -135,6 +135,7 @@ pub mod ffi {
         pub fn ds_cuda_event_destroy(ev: DsEvent) -> i32;
         pub fn ds_cuda_event_record(ev: DsEvent, stream: DsStream) -> i32;
         pub fn ds_cuda_event_query(ev: DsEvent) -> i32;
+        pub fn ds_cuda_event_sync(ev: DsEvent) -> i32;
         pub fn ds_cuda_stream_wait_event(stream: DsStream, ev: DsEvent) -> i32;
         pub fn ds_cuda_graph_begin_capture(stream: DsStream) -> i32;
         pub fn ds_cuda_graph_end_capture(stream: DsStream, out_exec: *mut DsGraphExec) -> i32;
@@ -824,6 +825,46 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_moe_prefill_mxfp4_prepare_and_hbm(
+            a_bf16: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            hbm_mask: *const u64,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            a_f16_ws: *mut u16,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            group_ws: *mut i32,
+            cold_meta_uva: *mut i32,
+            routes_ready_ev: DsEvent,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_moe_prefill_mxfp4_cold_range(
+            a_f16_ws: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            stage_bank_base: *const u8,
+            se0: i32,
+            se1: i32,
+            se2: i32,
+            se3: i32,
+            moe_weights: *const f32,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            group_ws: *const i32,
+            tile_start: i32,
+            tile_end: i32,
+            topk: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_prefill_window_kv_prepare_bf16(
             src_ring_slot: *const u16,
             dst_prefill_ring: *mut u16,
@@ -1156,6 +1197,16 @@ impl CudaEvent {
             check_cuda(-rc, "event_query")?;
             Ok(false)
         }
+    }
+
+    #[inline]
+    pub fn raw(&self) -> ffi::DsEvent {
+        self.raw
+    }
+
+    #[inline]
+    pub fn sync(&self) -> Result<()> {
+        check_cuda(unsafe { ffi::ds_cuda_event_sync(self.raw) }, "event_sync")
     }
 
     #[inline]

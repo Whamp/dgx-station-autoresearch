@@ -204,6 +204,10 @@ int ds_cuda_event_query(ds_event_t ev) {
     return -static_cast<int>(err);
 }
 
+int ds_cuda_event_sync(ds_event_t ev) {
+    return static_cast<int>(cudaEventSynchronize(static_cast<cudaEvent_t>(ev)));
+}
+
 int ds_cuda_stream_wait_event(ds_stream_t stream, ds_event_t ev) {
     return static_cast<int>(
         cudaStreamWaitEvent(static_cast<cudaStream_t>(stream), static_cast<cudaEvent_t>(ev), 0));
