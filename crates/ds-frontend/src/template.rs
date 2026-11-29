@@ -17,79 +17,104 @@ pub const THINK_START: &str = "<think>";
 pub const THINK_END: &str = "</think>";
 pub const DSML_TOKEN: &str = "｜DSML｜";
 
-const REASONING_EFFORT_HIGH: &str = concat!(
-    "Reasoning Effort: Absolute maximum with no shortcuts permitted.\n",
-    "You MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\n",
-    "Explicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\n",
-);
-
-const REASONING_EFFORT_MAX: &str = concat!(
-    "Reasoning Effort: Beyond maximum — exhaustive, relentless, and uncompromising.\n",
-    "You MUST reason with the utmost depth and rigor, leaving absolutely nothing to chance: exhaustively decompose the problem into its most fundamental components, trace every causal chain to its root, and resolve the underlying cause rather than any surface symptom.\n",
-    "Do not stop reasoning until you have independently verified the solution from multiple angles and are certain that no assumption remains unchecked and no error remains undiscovered.\n\n",
-);
+/// Resolve DeepSeek-V4.1 reasoning effort into `(thinking_enabled, numeric_budget_1_to_100)`,
+/// matching `models/deepseek-4.1-flash-1017/encoding/encoding.py`:
+/// - `"none" | "off" | "disabled" | "0"` -> `(false, 0)` (chat mode: `<｜Assistant｜></think>`)
+/// - `"minimal"` -> `(true, 25)`
+/// - `"low"` -> `(true, 50)`
+/// - `"medium"` -> `(true, 65)`
+/// - `"high"` / default -> `(true, 75)`
+/// - `"xhigh"` -> `(true, 90)`
+/// - `"max"` -> `(true, 100)`
+/// - integer `"1".."100"` -> `(true, n.clamp(1, 100))`
+pub fn resolve_v41_reasoning_effort(effort: Option<&str>) -> (bool, u8) {
+    let raw = effort.map(str::trim).filter(|s| !s.is_empty());
+    let Some(val) = raw else {
+        return (true, 75);
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "none" | "off" | "disabled" => (false, 0),
+        "minimal" => (true, 25),
+        "low" => (true, 50),
+        "medium" => (true, 65),
+        "high" => (true, 75),
+        "xhigh" => (true, 90),
+        "max" => (true, 100),
+        other => match other.parse::<i64>() {
+            Ok(n) if n <= 0 => (false, 0),
+            Ok(n) => (true, n.clamp(1, 100) as u8),
+            Err(_) => (true, 75),
+        },
+    }
+}
 
 /// Format an OpenAI Responses API request directly into DeepSeek-V4.1 prompt text
-/// inside the caller's reusable [`BumpArena`].
+/// inside the caller's reusable [`BumpArena`], matching `encoding/encoding.py`.
 ///
 /// Returns `(prompt, thinking_enabled)`.
 pub fn format_deepseek_v41_prompt<'a>(
     req: &ResponsesRequest,
     arena: &'a BumpArena,
 ) -> (ArenaString<'a>, bool) {
-    let effort = req
-        .reasoning
-        .as_ref()
-        .and_then(|r| r.effort.as_deref())
-        .unwrap_or("medium");
-    let thinking_enabled = !matches!(effort, "none" | "off" | "disabled");
+    let (thinking_enabled, effort_budget) = resolve_v41_reasoning_effort(
+        req.reasoning.as_ref().and_then(|r| r.effort.as_deref()),
+    );
 
     let mut out = arena.new_string(8192);
     out.push_str(BOS_TOKEN);
 
-    // 1. System / instructions + reasoning effort preamble + tools block
-    let mut wrote_system = false;
-    if let Some(instr) = req.instructions.as_deref().filter(|s| !s.is_empty()) {
-        out.push_str(instr);
-        wrote_system = true;
-    }
-
-    // Also include leading system/developer messages from `input` items if present
+    // 1. Determine whether index-0 system header `<｜System｜>` is needed
+    //    (matching encoding.py:625: emitted when reasoning_effort_prompt or leading system/tools exist).
+    let has_instr = req.instructions.as_deref().is_some_and(|s| !s.is_empty());
     let mut start_idx = 0usize;
     if let ResponsesInput::Items(items) = &req.input {
         while start_idx < items.len() {
             match &items[start_idx] {
-                ResponseInputItem::Message { role, content }
+                ResponseInputItem::Message { role, .. }
                     if role == "system" || role == "developer" =>
                 {
-                    if wrote_system {
-                        out.push_str("\n\n");
-                    }
-                    let _ = content.write_text(&mut out);
-                    wrote_system = true;
                     start_idx += 1;
                 }
                 _ => break,
             }
         }
     }
+    let has_leading_system = start_idx > 0;
+    let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
+    let has_tools = tools_allowed && !req.tools.is_empty();
 
+    if thinking_enabled || has_instr || has_leading_system || has_tools {
+        out.push_str(SYSTEM_TOKEN);
+    }
+
+    // V4.1 numeric reasoning effort prefix (thinking mode, index 0)
     if thinking_enabled {
-        let effort_preamble = match effort {
-            "high" => Some(REASONING_EFFORT_HIGH),
-            "max" | "xhigh" => Some(REASONING_EFFORT_MAX),
-            _ => None,
-        };
-        if let Some(preamble) = effort_preamble {
-            if wrote_system {
-                out.push_str("\n\n");
+        let _ = write!(
+            out,
+            "Reasoning Effort: {effort_budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+        );
+    }
+
+    // Initial instructions + leading system/developer messages
+    let mut wrote_system = false;
+    if let Some(instr) = req.instructions.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(instr);
+        wrote_system = true;
+    }
+
+    if let ResponsesInput::Items(items) = &req.input {
+        for item in &items[..start_idx] {
+            if let ResponseInputItem::Message { content, .. } = item {
+                if wrote_system {
+                    out.push_str("\n\n");
+                }
+                let _ = content.write_text(&mut out);
+                wrote_system = true;
             }
-            out.push_str(preamble);
-            wrote_system = true;
         }
     }
 
-    if !req.tools.is_empty() {
+    if has_tools {
         if wrote_system {
             out.push_str("\n\n");
         }
@@ -353,12 +378,60 @@ mod tests {
         let (prompt, thinking) = format_deepseek_v41_prompt(&req, &arena);
         assert!(thinking);
         let s = prompt.as_str();
-        assert!(s.starts_with(BOS_TOKEN));
+        assert!(s.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"));
         assert!(s.contains("You are a Rust coding agent."));
         assert!(s.contains("<｜DSML｜ calls>"));
         assert!(s.contains("<｜DSML｜ invoke name=\"read_file\">"));
         assert!(s.contains("<｜DSML｜ parameter name=\"path\" string=\"true\">src/main.rs</｜DSML｜ parameter>"));
         assert!(s.contains("<tool_result>fn main() {}</tool_result>"));
         assert!(s.ends_with("<｜Assistant｜><think>"));
+    }
+
+    #[test]
+    fn v41_numeric_effort_aliases_and_mid_conversation_system_match_encoding_py() {
+        let arena = BumpArena::new(1024 * 1024);
+
+        // 1. Numeric & string effort mapping matches encoding.py (low=50, high=75, max=100, raw 1..100, none=off)
+        assert_eq!(resolve_v41_reasoning_effort(None), (true, 75));
+        assert_eq!(resolve_v41_reasoning_effort(Some("low")), (true, 50));
+        assert_eq!(resolve_v41_reasoning_effort(Some("medium")), (true, 65));
+        assert_eq!(resolve_v41_reasoning_effort(Some("high")), (true, 75));
+        assert_eq!(resolve_v41_reasoning_effort(Some("max")), (true, 100));
+        assert_eq!(resolve_v41_reasoning_effort(Some("42")), (true, 42));
+        assert_eq!(resolve_v41_reasoning_effort(Some("none")), (false, 0));
+        assert_eq!(resolve_v41_reasoning_effort(Some("0")), (false, 0));
+
+        // 2. Integer effort in JSON + mid-conversation <｜System｜> message
+        let req_mid: ResponsesRequest = serde_json::from_value(json!({
+            "model": "current",
+            "reasoning": {"effort": 50},
+            "input": [
+                {"role": "system", "content": "Initial policy."},
+                {"role": "user", "content": "Turn 1"},
+                {"role": "assistant", "content": "Reply 1"},
+                {"role": "system", "content": "Updated mid-conversation instruction."}
+            ]
+        }))
+        .unwrap();
+        let (p_mid, thinking) = format_deepseek_v41_prompt(&req_mid, &arena);
+        assert!(thinking);
+        assert_eq!(
+            p_mid.as_str(),
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\nInitial policy.<｜User｜>Turn 1<｜Assistant｜></think>Reply 1<｜end▁of▁sentence｜><｜System｜>Updated mid-conversation instruction.<｜Assistant｜><think>"
+        );
+
+        // 3. Chat mode (effort="none") with no system prompt omits leading <｜System｜> & opens </think>
+        let req_chat: ResponsesRequest = serde_json::from_value(json!({
+            "model": "current",
+            "reasoning": {"effort": "none"},
+            "input": "Quick answer"
+        }))
+        .unwrap();
+        let (p_chat, thinking_chat) = format_deepseek_v41_prompt(&req_chat, &arena);
+        assert!(!thinking_chat);
+        assert_eq!(
+            p_chat.as_str(),
+            "<｜begin▁of▁sentence｜><｜User｜>Quick answer<｜Assistant｜></think>"
+        );
     }
 }
