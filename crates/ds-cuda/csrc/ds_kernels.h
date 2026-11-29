@@ -821,6 +821,7 @@ int ds_moe_prefill_mxfp4_cold_range(
     const int32_t* group_ws,             // [32768] i32 workspace from Stage 1
     int tile_start,
     int tile_end,
+    int m,
     int topk,
     int hidden_dim,
     int inter_dim,

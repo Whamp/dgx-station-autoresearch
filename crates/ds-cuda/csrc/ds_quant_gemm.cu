@@ -1949,7 +1949,8 @@ __global__ void moe_group_routes_general_kernel(
     int32_t* __restrict__ cold_meta_uva,
     int m,
     int topk,
-    int n_loaded_experts) {
+    int n_loaded_experts,
+    int tile_max) {
     int tid = threadIdx.x;
     __shared__ int32_t s_cnt[MAX_PREFILL_EXPERTS];
     __shared__ int32_t s_off[MAX_PREFILL_EXPERTS];
@@ -2006,7 +2007,7 @@ __global__ void moe_group_routes_general_kernel(
             int off = s_off[e];
             int rem = s_cnt[e];
             while (rem > 0 && n_tiles < MAX_PREFILL_TILES) {
-                int take = (rem > 32) ? 32 : rem;
+                int take = (rem > tile_max) ? tile_max : rem;
                 tile_exp[n_tiles] = e;
                 tile_off[n_tiles] = off;
                 tile_cnt[n_tiles] = take;
@@ -2573,6 +2574,586 @@ __global__ void __launch_bounds__(128, 4) moe_prefill_w2_tc32_kernel(
     }
 }
 
+// =============================================================================
+// 4c. Native Blackwell SM103 tcgen05 (5th-Gen Tensor Core + TMEM) Block-Scaled
+//     MXFP4 (E2M1 weight) x MXFP8 (E4M3 activation) with UE8M0 block-32 scales!
+//     - 128 x {32, 64} x 32 UTCQMMA (5 PFLOPs), hardware E2M1 + UE8M0 scaling
+//     - ZERO weight requantization (exact native checkpoint w1/w3/w2 + scales!)
+//     - Fused W1+W3+SwiGLU+MXFP8 quant directly from TMEM (0 w13/FP16 round-trips!)
+//     - 64 tokens/tile halves HBM weight reads at M=4096 (avg 64 tok/expert -> 1x!)
+// =============================================================================
+__device__ __forceinline__ uint32_t tcgen05_smem_u32(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ uint64_t tcgen05_make_smem_desc(
+    uint32_t smem_addr, uint32_t lbo_bytes, uint32_t sbo_bytes) {
+    uint64_t start_enc = static_cast<uint64_t>((smem_addr & 0x3FFFFu) >> 4);
+    uint64_t lbo_enc   = static_cast<uint64_t>((lbo_bytes & 0x3FFFFu) >> 4);
+    uint64_t sbo_enc   = static_cast<uint64_t>((sbo_bytes & 0x3FFFFu) >> 4);
+    return start_enc | (lbo_enc << 16) | (sbo_enc << 32) | (1ULL << 46);
+}
+
+// PTX ISA Table 52 (.kind::mxf8f6f4): M=128 (bit27=1), N=n_dim (bits17-22=N>>3),
+// K=32 (bit31=0), atype=E2M1 (5), btype=E4M3 (0), ScaleType=UE8M0 (bit23=1),
+// SFA_ID=kb (bits29-30), SFB_ID=kb (bits4-5).
+__device__ __forceinline__ uint32_t tcgen05_make_mxf8f4_idesc(int n_dim, int kb) {
+    return (static_cast<uint32_t>(kb & 3) << 4)
+         | (5u << 7)
+         | (0u << 10)
+         | (static_cast<uint32_t>((n_dim >> 3) & 63) << 17)
+         | (1u << 23)
+         | (1u << 27)
+         | (static_cast<uint32_t>(kb & 3) << 29);
+}
+
+__device__ __forceinline__ void tcgen05_mbar_init(uint32_t mbar_addr, uint32_t count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(mbar_addr), "r"(count));
+}
+
+__device__ __forceinline__ void tcgen05_mbar_wait(uint32_t mbar_addr, uint32_t phase) {
+    asm volatile(
+        "{\n"
+        ".reg .pred p;\n"
+        "TC5_WAIT_%=:\n"
+        "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+        "@!p bra TC5_WAIT_%=;\n"
+        "}\n"
+        :: "r"(mbar_addr), "r"(phase) : "memory");
+}
+
+__device__ __forceinline__ void tcgen05_cp_sf_32x128b_warpx4(uint32_t taddr, uint64_t sdesc) {
+    asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;\n" :: "r"(taddr), "l"(sdesc));
+}
+
+__device__ __forceinline__ void tcgen05_mma_mxf8f4_1x(
+    uint32_t d_tmem, uint64_t a_desc, uint64_t b_desc, uint32_t idesc,
+    uint32_t sfa_tmem, uint32_t sfb_tmem, int enable_d) {
+    asm volatile(
+        "{\n"
+        ".reg .pred p;\n"
+        "setp.ne.b32 p, %6, 0;\n"
+        "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X "
+        "[%0], %1, %2, %3, [%4], [%5], p;\n"
+        "}\n"
+        :: "r"(d_tmem), "l"(a_desc), "l"(b_desc), "r"(idesc),
+           "r"(sfa_tmem), "r"(sfb_tmem), "r"(enable_d));
+}
+
+__device__ __forceinline__ void tcgen05_commit_mbar(uint32_t mbar_addr) {
+    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];\n" :: "r"(mbar_addr));
+}
+
+__device__ __forceinline__ void tcgen05_ld_32x32b_x16(float out[16], uint32_t taddr) {
+    asm volatile(
+        "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];\n"
+        : "=f"(out[0]), "=f"(out[1]), "=f"(out[2]), "=f"(out[3]),
+          "=f"(out[4]), "=f"(out[5]), "=f"(out[6]), "=f"(out[7]),
+          "=f"(out[8]), "=f"(out[9]), "=f"(out[10]), "=f"(out[11]),
+          "=f"(out[12]), "=f"(out[13]), "=f"(out[14]), "=f"(out[15])
+        : "r"(taddr));
+    asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
+}
+
+// Fast 4-lane sub-warp BF16 -> row-major MXFP8 (E4M3FN + UE8M0 block-32) activation quantizer
+// for prefill MoE input h_norm [M, K] -> a_fp8 [M, K] + a_sf [M, K/32].
+__global__ void moe_bf16_to_mxfp8_kernel(
+    const uint16_t* __restrict__ a_bf16,
+    uint8_t* __restrict__ a_fp8,
+    uint8_t* __restrict__ a_sf,
+    int m,
+    int k) {
+    int blk = blockIdx.x * (blockDim.x >> 2) + (threadIdx.x >> 2);
+    int slane = threadIdx.x & 3;
+    int row = blockIdx.y;
+    int k_blks = k >> 5;
+    if (row >= m || blk >= k_blks) return;
+
+    int col8 = (blk << 5) + (slane << 3);
+    uint4 av = __ldg(reinterpret_cast<const uint4*>(
+        a_bf16 + static_cast<size_t>(row) * k + col8));
+    const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+    float2 f0 = __bfloat1622float2(a2[0]);
+    float2 f1 = __bfloat1622float2(a2[1]);
+    float2 f2 = __bfloat1622float2(a2[2]);
+    float2 f3 = __bfloat1622float2(a2[3]);
+
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+        fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, 1e-4f);
+
+    float scaled = amax * (1.0f / 448.0f);
+    uint32_t bits = __float_as_uint(scaled);
+    int exp_u = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    if ((bits & 0x7FFFFFu) != 0) exp_u += 1;
+    uint8_t ue8m0 = static_cast<uint8_t>(max(1, min(254, exp_u + 127)));
+    float inv_s = __uint_as_float(static_cast<uint32_t>(254 - ue8m0) << 23);
+
+    uint16_t q16[4];
+    q16[0] = __nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv_s, f0.y * inv_s), __NV_SATFINITE, __NV_E4M3);
+    q16[1] = __nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv_s, f1.y * inv_s), __NV_SATFINITE, __NV_E4M3);
+    q16[2] = __nv_cvt_float2_to_fp8x2(make_float2(f2.x * inv_s, f2.y * inv_s), __NV_SATFINITE, __NV_E4M3);
+    q16[3] = __nv_cvt_float2_to_fp8x2(make_float2(f3.x * inv_s, f3.y * inv_s), __NV_SATFINITE, __NV_E4M3);
+    *reinterpret_cast<uint2*>(a_fp8 + static_cast<size_t>(row) * k + col8) =
+        *reinterpret_cast<const uint2*>(q16);
+    if (slane == 0) {
+        a_sf[static_cast<size_t>(row) * k_blks + blk] = ue8m0;
+    }
+}
+
+struct alignas(128) Tcgen05W13Smem {
+    uint8_t s_a1[2][4][2][128][16]; // 32 KiB
+    uint8_t s_a3[2][4][2][128][16]; // 32 KiB
+    uint8_t s_b [2][4][2][64][16];  // 16 KiB
+    uint8_t s_sfa1[2][32][16];      //  1 KiB
+    uint8_t s_sfa3[2][32][16];      //  1 KiB
+    uint8_t s_sfb [2][32][16];      //  1 KiB
+    int32_t s_tok[64];
+    int32_t s_slot[64];
+    float   s_wt[64];
+    uint64_t mbar[2];
+    uint32_t tmem_base;
+};
+
+struct alignas(128) Tcgen05W2Smem {
+    uint8_t s_a[2][4][2][128][16];  // 32 KiB
+    uint8_t s_b[2][4][2][64][16];   // 16 KiB
+    uint8_t s_sfa[2][32][16];       //  1 KiB
+    uint8_t s_sfb[2][32][16];       //  1 KiB
+    int32_t s_tok[64];
+    int32_t s_slot[64];
+    uint64_t mbar[2];
+    uint32_t tmem_base;
+};
+
+// Native SM103 tcgen05 (UTCQMMA 5 PFLOPs) Fused W1 + W3 + SwiGLU + MXFP8 Quant!
+// Computes 128 output channels x {32, 64} tokens per CTA using 256 TMEM columns (2 CTAs/SM).
+__global__ void __launch_bounds__(128, 2) moe_prefill_w13_swiglu_tcgen05_kernel(
+    const uint8_t* __restrict__ a_fp8,
+    const uint8_t* __restrict__ a_sf,
+    const DsMxfp4ExpertPtrs* __restrict__ experts,
+    const uint8_t* __restrict__ stage_bank_base,
+    int se0, int se1, int se2, int se3,
+    const float* __restrict__ moe_weights,
+    const int32_t* __restrict__ group_ws,
+    uint8_t* __restrict__ out_act_fp8,
+    uint8_t* __restrict__ out_act_sf,
+    int tile_start,
+    int tile_end_override,
+    int topk,
+    int inter_dim,
+    int k,
+    float swiglu_limit) {
+    int g_idx = tile_start + static_cast<int>(blockIdx.y);
+    int num_tiles = (tile_end_override > 0) ? tile_end_override : group_ws[0];
+    if (g_idx >= num_tiles) return;
+    int count = group_ws[1 + 2 * MAX_PREFILL_TILES + g_idx];
+    if (count <= 0) return;
+
+    int block_m = static_cast<int>(blockIdx.x) * 128;
+    if (block_m >= inter_dim) return;
+
+    extern __shared__ __align__(128) uint8_t dyn_smem[];
+    auto& sm = *reinterpret_cast<Tcgen05W13Smem*>(dyn_smem);
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    if (warp == 0) {
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 256;\n"
+                     :: "r"(tcgen05_smem_u32(&sm.tmem_base)));
+    }
+    if (tid == 0) {
+        tcgen05_mbar_init(tcgen05_smem_u32(&sm.mbar[0]), 1);
+        tcgen05_mbar_init(tcgen05_smem_u32(&sm.mbar[1]), 1);
+    }
+
+    int e = group_ws[1 + g_idx];
+    int offset = group_ws[1 + MAX_PREFILL_TILES + g_idx];
+    const int32_t* pairs = group_ws + 1 + 3 * MAX_PREFILL_TILES + offset;
+    if (tid < count) {
+        int packed = pairs[tid];
+        int tok = packed >> 8;
+        int sl = packed & 0xFF;
+        sm.s_tok[tid] = tok;
+        sm.s_slot[tid] = sl;
+        sm.s_wt[tid] = moe_weights[static_cast<size_t>(tok) * topk + sl];
+    }
+    __syncthreads();
+
+    uint32_t tmem = sm.tmem_base;
+    const uint8_t *w1_base, *w1_sc_base, *w3_base, *w3_sc_base;
+    if (stage_bank_base != nullptr) {
+        int slot = (e == se0) ? 0 : (e == se1) ? 1 : (e == se2) ? 2 : 3;
+        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
+        w1_base = eb + PREFILL_EXP_W1_OFF;
+        w1_sc_base = eb + PREFILL_EXP_W1_SC_OFF;
+        w3_base = eb + PREFILL_EXP_W3_OFF;
+        w3_sc_base = eb + PREFILL_EXP_W3_SC_OFF;
+    } else {
+        DsMxfp4ExpertPtrs ep = experts[e];
+        w1_base = ep.w1;
+        w1_sc_base = ep.w1_scale;
+        w3_base = ep.w3;
+        w3_sc_base = ep.w3_scale;
+    }
+
+    int k_blocks = k >> 5;
+    int k_half = k >> 1;
+    int num_tiles_k = k_blocks >> 2; // 4 K-blocks (K=128) per iteration
+    int n_dim = (count <= 32) ? 32 : 64;
+
+    int gn = block_m + tid;
+    const uint8_t* w1_row = (gn < inter_dim) ? (w1_base + static_cast<size_t>(gn) * k_half) : nullptr;
+    const uint8_t* s1_row = (gn < inter_dim) ? (w1_sc_base + static_cast<size_t>(gn) * k_blocks) : nullptr;
+    const uint8_t* w3_row = (gn < inter_dim) ? (w3_base + static_cast<size_t>(gn) * k_half) : nullptr;
+    const uint8_t* s3_row = (gn < inter_dim) ? (w3_sc_base + static_cast<size_t>(gn) * k_blocks) : nullptr;
+
+    int b_n = tid & 63;
+    int b_kh = tid >> 6;
+    int b_tok = (b_n < count) ? sm.s_tok[b_n] : 0;
+    const uint8_t* b_row = (b_n < count) ? (a_fp8 + static_cast<size_t>(b_tok) * k + b_kh * 16) : nullptr;
+    const uint8_t* b_sf_row = (tid < count) ? (a_sf + static_cast<size_t>(sm.s_tok[tid]) * k_blocks) : nullptr;
+    uint32_t phase[2] = {0u, 0u};
+
+    for (int t = 0; t < num_tiles_k; ++t) {
+        int stg = t & 1;
+        if (t >= 2) {
+            if (tid == 0) tcgen05_mbar_wait(tcgen05_smem_u32(&sm.mbar[stg]), phase[stg]);
+            phase[stg] ^= 1u;
+            __syncthreads();
+        }
+        int kb_base = t << 2;
+        if (w1_row != nullptr) {
+            const uint4* p1 = reinterpret_cast<const uint4*>(w1_row + (kb_base << 4));
+            const uint4* p3 = reinterpret_cast<const uint4*>(w3_row + (kb_base << 4));
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                uint4 u1 = __ldg(p1 + kb);
+                *reinterpret_cast<uint4*>(sm.s_a1[stg][kb][0][tid]) = make_uint4(u1.x, u1.y, 0u, 0u);
+                *reinterpret_cast<uint4*>(sm.s_a1[stg][kb][1][tid]) = make_uint4(u1.z, u1.w, 0u, 0u);
+                uint4 u3 = __ldg(p3 + kb);
+                *reinterpret_cast<uint4*>(sm.s_a3[stg][kb][0][tid]) = make_uint4(u3.x, u3.y, 0u, 0u);
+                *reinterpret_cast<uint4*>(sm.s_a3[stg][kb][1][tid]) = make_uint4(u3.z, u3.w, 0u, 0u);
+            }
+            *reinterpret_cast<uint32_t*>(&sm.s_sfa1[stg][tid & 31][(tid >> 5) * 4]) =
+                __ldg(reinterpret_cast<const uint32_t*>(s1_row + kb_base));
+            *reinterpret_cast<uint32_t*>(&sm.s_sfa3[stg][tid & 31][(tid >> 5) * 4]) =
+                __ldg(reinterpret_cast<const uint32_t*>(s3_row + kb_base));
+        } else {
+            uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                *reinterpret_cast<uint4*>(sm.s_a1[stg][kb][0][tid]) = z4;
+                *reinterpret_cast<uint4*>(sm.s_a1[stg][kb][1][tid]) = z4;
+                *reinterpret_cast<uint4*>(sm.s_a3[stg][kb][0][tid]) = z4;
+                *reinterpret_cast<uint4*>(sm.s_a3[stg][kb][1][tid]) = z4;
+            }
+            *reinterpret_cast<uint32_t*>(&sm.s_sfa1[stg][tid & 31][(tid >> 5) * 4]) = 0x7F7F7F7Fu;
+            *reinterpret_cast<uint32_t*>(&sm.s_sfa3[stg][tid & 31][(tid >> 5) * 4]) = 0x7F7F7F7Fu;
+        }
+        if (b_n < n_dim) {
+            if (b_row != nullptr) {
+                const uint8_t* br = b_row + (kb_base << 5);
+#pragma unroll
+                for (int kb = 0; kb < 4; ++kb) {
+                    *reinterpret_cast<uint4*>(sm.s_b[stg][kb][b_kh][b_n]) =
+                        __ldg(reinterpret_cast<const uint4*>(br + (kb << 5)));
+                }
+            } else {
+                uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                for (int kb = 0; kb < 4; ++kb) {
+                    *reinterpret_cast<uint4*>(sm.s_b[stg][kb][b_kh][b_n]) = z4;
+                }
+            }
+        }
+        uint32_t sfb4 = (b_sf_row != nullptr)
+            ? __ldg(reinterpret_cast<const uint32_t*>(b_sf_row + kb_base))
+            : 0x7F7F7F7Fu;
+        *reinterpret_cast<uint32_t*>(&sm.s_sfb[stg][tid & 31][(tid >> 5) * 4]) = sfb4;
+
+        __syncthreads();
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+
+        if (tid == 0) {
+            uint32_t t_sfa1 = tmem + 128u + static_cast<uint32_t>(stg) * 4u;
+            uint32_t t_sfa3 = tmem + 136u + static_cast<uint32_t>(stg) * 4u;
+            uint32_t t_sfb  = tmem + 144u + static_cast<uint32_t>(stg) * 4u;
+            tcgen05_cp_sf_32x128b_warpx4(t_sfa1, tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_sfa1[stg]), 256, 128));
+            tcgen05_cp_sf_32x128b_warpx4(t_sfa3, tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_sfa3[stg]), 256, 128));
+            tcgen05_cp_sf_32x128b_warpx4(t_sfb,  tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_sfb[stg]),  256, 128));
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                uint32_t idesc = tcgen05_make_mxf8f4_idesc(n_dim, kb);
+                uint64_t da1 = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_a1[stg][kb]), 2048, 128);
+                uint64_t da3 = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_a3[stg][kb]), 2048, 128);
+                uint64_t db  = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_b[stg][kb]),  1024, 128);
+                int en_d = (t > 0 || kb > 0) ? 1 : 0;
+                tcgen05_mma_mxf8f4_1x(tmem,       da1, db, idesc, t_sfa1, t_sfb, en_d);
+                tcgen05_mma_mxf8f4_1x(tmem + 64u, da3, db, idesc, t_sfa3, t_sfb, en_d);
+            }
+            tcgen05_commit_mbar(tcgen05_smem_u32(&sm.mbar[stg]));
+        }
+    }
+
+    if (tid == 0) {
+        if (num_tiles_k >= 1) {
+            int l0 = (num_tiles_k - 1) & 1;
+            tcgen05_mbar_wait(tcgen05_smem_u32(&sm.mbar[l0]), phase[l0]);
+        }
+        if (num_tiles_k >= 2) {
+            int l1 = (num_tiles_k - 2) & 1;
+            tcgen05_mbar_wait(tcgen05_smem_u32(&sm.mbar[l1]), phase[l1]);
+        }
+    }
+    __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+
+    // 4-warp TMEM epilogue: fused SwiGLU + moe_weights + 32-lane warp MXFP8 quant!
+    // Each warp holds 32 contiguous output channels = 1 exact MXFP8 block along inter_dim!
+    uint32_t warp_tmem_d1 = tmem + (static_cast<uint32_t>(warp * 32) << 16);
+    uint32_t warp_tmem_d3 = warp_tmem_d1 + 64u;
+    int col_out = block_m + warp * 32 + lane;
+    int k_blk_out = (block_m >> 5) + warp;
+    int inter_blks = inter_dim >> 5;
+
+    for (int c0 = 0; c0 < count; c0 += 16) {
+        float g_vals[16], u_vals[16];
+        tcgen05_ld_32x32b_x16(g_vals, warp_tmem_d1 + static_cast<uint32_t>(c0));
+        tcgen05_ld_32x32b_x16(u_vals, warp_tmem_d3 + static_cast<uint32_t>(c0));
+        int n_lim = min(16, count - c0);
+        for (int j = 0; j < n_lim; ++j) {
+            int n = c0 + j;
+            float g = g_vals[j];
+            float u = u_vals[j];
+            if (swiglu_limit > 0.0f) {
+                g = fminf(g, swiglu_limit);
+                u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
+            }
+            float val = (g / (1.0f + expf(-g))) * u * sm.s_wt[n];
+            float amax = fabsf(val);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            }
+            amax = fmaxf(amax, 1e-4f);
+            float scaled = amax * (1.0f / 448.0f);
+            uint32_t bits = __float_as_uint(scaled);
+            int exp_u = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+            if ((bits & 0x7FFFFFu) != 0) exp_u += 1;
+            uint8_t ue8m0 = static_cast<uint8_t>(max(1, min(254, exp_u + 127)));
+            float inv_s = __uint_as_float(static_cast<uint32_t>(254 - ue8m0) << 23);
+            uint8_t q8 = static_cast<uint8_t>(
+                __nv_cvt_float_to_fp8(fminf(fmaxf(val * inv_s, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+
+            size_t row_idx = static_cast<size_t>(sm.s_tok[n]) * topk + sm.s_slot[n];
+            if (col_out < inter_dim) {
+                out_act_fp8[row_idx * inter_dim + col_out] = q8;
+                if (lane == 0) {
+                    out_act_sf[row_idx * inter_blks + k_blk_out] = ue8m0;
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (warp == 0) {
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;\n" :: "r"(tmem));
+    }
+}
+
+// Native SM103 tcgen05 (UTCQMMA 5 PFLOPs) W2 down-projection with coalesced atomicAdd epilogue!
+// Computes 128 hidden channels x {32, 64} tokens per CTA using 128 TMEM columns (4 CTAs/SM!).
+__global__ void __launch_bounds__(128, 4) moe_prefill_w2_tcgen05_kernel(
+    const uint8_t* __restrict__ act_fp8,
+    const uint8_t* __restrict__ act_sf,
+    const DsMxfp4ExpertPtrs* __restrict__ experts,
+    const uint8_t* __restrict__ stage_bank_base,
+    int se0, int se1, int se2, int se3,
+    const int32_t* __restrict__ group_ws,
+    float* __restrict__ sub_out_f32,
+    int tile_start,
+    int tile_end_override,
+    int topk,
+    int hidden_dim,
+    int inter_dim) {
+    int g_idx = tile_start + static_cast<int>(blockIdx.y);
+    int num_tiles = (tile_end_override > 0) ? tile_end_override : group_ws[0];
+    if (g_idx >= num_tiles) return;
+    int count = group_ws[1 + 2 * MAX_PREFILL_TILES + g_idx];
+    if (count <= 0) return;
+
+    int block_m = static_cast<int>(blockIdx.x) * 128;
+    if (block_m >= hidden_dim) return;
+
+    extern __shared__ __align__(128) uint8_t dyn_smem[];
+    auto& sm = *reinterpret_cast<Tcgen05W2Smem*>(dyn_smem);
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    if (warp == 0) {
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 128;\n"
+                     :: "r"(tcgen05_smem_u32(&sm.tmem_base)));
+    }
+    if (tid == 0) {
+        tcgen05_mbar_init(tcgen05_smem_u32(&sm.mbar[0]), 1);
+        tcgen05_mbar_init(tcgen05_smem_u32(&sm.mbar[1]), 1);
+    }
+
+    int e = group_ws[1 + g_idx];
+    int offset = group_ws[1 + MAX_PREFILL_TILES + g_idx];
+    const int32_t* pairs = group_ws + 1 + 3 * MAX_PREFILL_TILES + offset;
+    if (tid < count) {
+        int packed = pairs[tid];
+        sm.s_tok[tid] = packed >> 8;
+        sm.s_slot[tid] = packed & 0xFF;
+    }
+    __syncthreads();
+
+    uint32_t tmem = sm.tmem_base;
+    const uint8_t *w2_base, *w2_sc_base;
+    if (stage_bank_base != nullptr) {
+        int slot = (e == se0) ? 0 : (e == se1) ? 1 : (e == se2) ? 2 : 3;
+        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
+        w2_base = eb + PREFILL_EXP_W2_OFF;
+        w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
+    } else {
+        DsMxfp4ExpertPtrs ep = experts[e];
+        w2_base = ep.w2;
+        w2_sc_base = ep.w2_scale;
+    }
+
+    int k_blocks = inter_dim >> 5;
+    int k_half = inter_dim >> 1;
+    int num_tiles_k = k_blocks >> 2;
+    int n_dim = (count <= 32) ? 32 : 64;
+
+    int gn = block_m + tid;
+    const uint8_t* w2_row = (gn < hidden_dim) ? (w2_base + static_cast<size_t>(gn) * k_half) : nullptr;
+    const uint8_t* s2_row = (gn < hidden_dim) ? (w2_sc_base + static_cast<size_t>(gn) * k_blocks) : nullptr;
+
+    int b_n = tid & 63;
+    int b_kh = tid >> 6;
+    const uint8_t* b_row = nullptr;
+    if (b_n < count) {
+        size_t ridx = static_cast<size_t>(sm.s_tok[b_n]) * topk + sm.s_slot[b_n];
+        b_row = act_fp8 + ridx * inter_dim + b_kh * 16;
+    }
+    const uint8_t* b_sf_row = nullptr;
+    if (tid < count) {
+        size_t ridx = static_cast<size_t>(sm.s_tok[tid]) * topk + sm.s_slot[tid];
+        b_sf_row = act_sf + ridx * k_blocks;
+    }
+    uint32_t phase[2] = {0u, 0u};
+
+    for (int t = 0; t < num_tiles_k; ++t) {
+        int stg = t & 1;
+        if (t >= 2) {
+            if (tid == 0) tcgen05_mbar_wait(tcgen05_smem_u32(&sm.mbar[stg]), phase[stg]);
+            phase[stg] ^= 1u;
+            __syncthreads();
+        }
+        int kb_base = t << 2;
+        if (w2_row != nullptr) {
+            const uint4* p2 = reinterpret_cast<const uint4*>(w2_row + (kb_base << 4));
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                uint4 u2 = __ldg(p2 + kb);
+                *reinterpret_cast<uint4*>(sm.s_a[stg][kb][0][tid]) = make_uint4(u2.x, u2.y, 0u, 0u);
+                *reinterpret_cast<uint4*>(sm.s_a[stg][kb][1][tid]) = make_uint4(u2.z, u2.w, 0u, 0u);
+            }
+            *reinterpret_cast<uint32_t*>(&sm.s_sfa[stg][tid & 31][(tid >> 5) * 4]) =
+                __ldg(reinterpret_cast<const uint32_t*>(s2_row + kb_base));
+        } else {
+            uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                *reinterpret_cast<uint4*>(sm.s_a[stg][kb][0][tid]) = z4;
+                *reinterpret_cast<uint4*>(sm.s_a[stg][kb][1][tid]) = z4;
+            }
+            *reinterpret_cast<uint32_t*>(&sm.s_sfa[stg][tid & 31][(tid >> 5) * 4]) = 0x7F7F7F7Fu;
+        }
+        if (b_n < n_dim) {
+            if (b_row != nullptr) {
+                const uint8_t* br = b_row + (kb_base << 5);
+#pragma unroll
+                for (int kb = 0; kb < 4; ++kb) {
+                    *reinterpret_cast<uint4*>(sm.s_b[stg][kb][b_kh][b_n]) =
+                        __ldg(reinterpret_cast<const uint4*>(br + (kb << 5)));
+                }
+            } else {
+                uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                for (int kb = 0; kb < 4; ++kb) {
+                    *reinterpret_cast<uint4*>(sm.s_b[stg][kb][b_kh][b_n]) = z4;
+                }
+            }
+        }
+        uint32_t sfb4 = (b_sf_row != nullptr)
+            ? __ldg(reinterpret_cast<const uint32_t*>(b_sf_row + kb_base))
+            : 0x7F7F7F7Fu;
+        *reinterpret_cast<uint32_t*>(&sm.s_sfb[stg][tid & 31][(tid >> 5) * 4]) = sfb4;
+
+        __syncthreads();
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+
+        if (tid == 0) {
+            uint32_t t_sfa = tmem + 64u + static_cast<uint32_t>(stg) * 4u;
+            uint32_t t_sfb = tmem + 72u + static_cast<uint32_t>(stg) * 4u;
+            tcgen05_cp_sf_32x128b_warpx4(t_sfa, tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_sfa[stg]), 256, 128));
+            tcgen05_cp_sf_32x128b_warpx4(t_sfb, tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_sfb[stg]), 256, 128));
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                uint32_t idesc = tcgen05_make_mxf8f4_idesc(n_dim, kb);
+                uint64_t da = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_a[stg][kb]), 2048, 128);
+                uint64_t db = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_b[stg][kb]), 1024, 128);
+                tcgen05_mma_mxf8f4_1x(tmem, da, db, idesc, t_sfa, t_sfb, (t > 0 || kb > 0) ? 1 : 0);
+            }
+            tcgen05_commit_mbar(tcgen05_smem_u32(&sm.mbar[stg]));
+        }
+    }
+
+    if (tid == 0) {
+        if (num_tiles_k >= 1) {
+            int l0 = (num_tiles_k - 1) & 1;
+            tcgen05_mbar_wait(tcgen05_smem_u32(&sm.mbar[l0]), phase[l0]);
+        }
+        if (num_tiles_k >= 2) {
+            int l1 = (num_tiles_k - 2) & 1;
+            tcgen05_mbar_wait(tcgen05_smem_u32(&sm.mbar[l1]), phase[l1]);
+        }
+    }
+    __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+
+    uint32_t warp_tmem_d = tmem + (static_cast<uint32_t>(warp * 32) << 16);
+    int col_out = block_m + warp * 32 + lane;
+    for (int c0 = 0; c0 < count; c0 += 16) {
+        float vals[16];
+        tcgen05_ld_32x32b_x16(vals, warp_tmem_d + static_cast<uint32_t>(c0));
+        int n_lim = min(16, count - c0);
+        if (col_out < hidden_dim) {
+            for (int j = 0; j < n_lim; ++j) {
+                size_t base = static_cast<size_t>(sm.s_tok[c0 + j]) * hidden_dim;
+                atomicAdd(sub_out_f32 + base + col_out, vals[j]);
+            }
+        }
+    }
+
+    __syncthreads();
+    if (warp == 0) {
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 128;\n" :: "r"(tmem));
+    }
+}
+
 static bool g_tc_smem_inited = false;
 static inline void ensure_tc_smem_attr() {
     if (!g_tc_smem_inited) {
@@ -2592,6 +3173,14 @@ static inline void ensure_tc_smem_attr() {
             moe_prefill_w2_tc32_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(TC32_SMEM_BYTES));
+        cudaFuncSetAttribute(
+            moe_prefill_w13_swiglu_tcgen05_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(sizeof(Tcgen05W13Smem)));
+        cudaFuncSetAttribute(
+            moe_prefill_w2_tcgen05_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(sizeof(Tcgen05W2Smem)));
         g_tc_smem_inited = true;
     }
 }
@@ -4110,25 +4699,28 @@ int ds_moe_prefill_mxfp4_forward(
     ensure_tc_smem_attr();
     auto st = static_cast<cudaStream_t>(stream);
 
-    __half* a_f16 = reinterpret_cast<__half*>(a_f16_ws);
-    int a_elems = m * hidden_dim;
-    int n8 = a_elems >> 3;
-    moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
+    uint8_t* a_fp8 = reinterpret_cast<uint8_t*>(a_f16_ws);
+    uint8_t* a_sf  = a_fp8 + static_cast<size_t>(m) * hidden_dim;
+    int k_blks = hidden_dim >> 5;
+    int blks_per_cta = (m >= 32) ? 32 : 8;
+    moe_bf16_to_mxfp8_kernel<<<dim3((k_blks + blks_per_cta - 1) / blks_per_cta, m), blks_per_cta * 4, 0, st>>>(
+        a_bf16, a_fp8, a_sf, m, hidden_dim);
 
     moe_group_routes_general_kernel<<<1, 256, 0, st>>>(
-        moe_indices, experts, hbm_mask, group_ws, nullptr, m, topk, n_loaded_experts);
+        moe_indices, experts, hbm_mask, group_ws, nullptr, m, topk, n_loaded_experts, 64);
 
-    int max_tiles = min(m * topk, min(n_loaded_experts + (m * topk) / 32, MAX_PREFILL_TILES));
-    __half* moe_act_f16 = reinterpret_cast<__half*>(moe_act_f16_ws);
-    dim3 g1((inter_dim + 63) / 64, max_tiles);
-    moe_prefill_w13_swiglu_tc32_kernel<<<g1, 128, TC32_SMEM_BYTES, st>>>(
-        a_f16, experts, nullptr, -1, -1, -1, -1, moe_weights, group_ws, moe_act_f16,
-        0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
+    int max_tiles = min(m * topk, min(n_loaded_experts + (m * topk) / 64, MAX_PREFILL_TILES));
+    uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
+    uint8_t* act_sf  = act_fp8 + static_cast<size_t>(m) * topk * inter_dim;
+    dim3 g1((inter_dim + 127) / 128, max_tiles);
+    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 128, sizeof(Tcgen05W13Smem), st>>>(
+        a_fp8, a_sf, experts, nullptr, -1, -1, -1, -1, moe_weights, group_ws,
+        act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
     cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
-    dim3 g2((hidden_dim + 63) / 64, max_tiles);
-    moe_prefill_w2_tc32_kernel<<<g2, 128, TC32_SMEM_BYTES, st>>>(
-        moe_act_f16, experts, nullptr, -1, -1, -1, -1, group_ws, sub_out_f32,
+    dim3 g2((hidden_dim + 127) / 128, max_tiles);
+    moe_prefill_w2_tcgen05_kernel<<<g2, 128, sizeof(Tcgen05W2Smem), st>>>(
+        act_fp8, act_sf, experts, nullptr, -1, -1, -1, -1, group_ws, sub_out_f32,
         0, 0, topk, hidden_dim, inter_dim);
 
     return static_cast<int>(cudaGetLastError());
@@ -4161,30 +4753,33 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     ensure_tc_smem_attr();
     auto st = static_cast<cudaStream_t>(stream);
 
-    __half* a_f16 = reinterpret_cast<__half*>(a_f16_ws);
-    int a_elems = m * hidden_dim;
-    int n8 = a_elems >> 3;
-    moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
+    uint8_t* a_fp8 = reinterpret_cast<uint8_t*>(a_f16_ws);
+    uint8_t* a_sf  = a_fp8 + static_cast<size_t>(m) * hidden_dim;
+    int k_blks = hidden_dim >> 5;
+    int blks_per_cta = (m >= 32) ? 32 : 8;
+    moe_bf16_to_mxfp8_kernel<<<dim3((k_blks + blks_per_cta - 1) / blks_per_cta, m), blks_per_cta * 4, 0, st>>>(
+        a_bf16, a_fp8, a_sf, m, hidden_dim);
 
     moe_group_routes_general_kernel<<<1, 256, 0, st>>>(
-        moe_indices, experts, hbm_mask, group_ws, cold_meta_uva, m, topk, n_loaded_experts);
+        moe_indices, experts, hbm_mask, group_ws, cold_meta_uva, m, topk, n_loaded_experts, 64);
 
     if (routes_ready_ev != nullptr) {
         cudaError_t ev_err = cudaEventRecord(static_cast<cudaEvent_t>(routes_ready_ev), st);
         if (ev_err != cudaSuccess) return static_cast<int>(ev_err);
     }
 
-    int max_tiles = min(m * topk, min(n_loaded_experts + (m * topk) / 32, MAX_PREFILL_TILES));
-    __half* moe_act_f16 = reinterpret_cast<__half*>(moe_act_f16_ws);
-    dim3 g1((inter_dim + 63) / 64, max_tiles);
-    moe_prefill_w13_swiglu_tc32_kernel<<<g1, 128, TC32_SMEM_BYTES, st>>>(
-        a_f16, experts, nullptr, -1, -1, -1, -1, moe_weights, group_ws, moe_act_f16,
-        0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
+    int max_tiles = min(m * topk, min(n_loaded_experts + (m * topk) / 64, MAX_PREFILL_TILES));
+    uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
+    uint8_t* act_sf  = act_fp8 + static_cast<size_t>(m) * topk * inter_dim;
+    dim3 g1((inter_dim + 127) / 128, max_tiles);
+    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 128, sizeof(Tcgen05W13Smem), st>>>(
+        a_fp8, a_sf, experts, nullptr, -1, -1, -1, -1, moe_weights, group_ws,
+        act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
     cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
-    dim3 g2((hidden_dim + 63) / 64, max_tiles);
-    moe_prefill_w2_tc32_kernel<<<g2, 128, TC32_SMEM_BYTES, st>>>(
-        moe_act_f16, experts, nullptr, -1, -1, -1, -1, group_ws, sub_out_f32,
+    dim3 g2((hidden_dim + 127) / 128, max_tiles);
+    moe_prefill_w2_tcgen05_kernel<<<g2, 128, sizeof(Tcgen05W2Smem), st>>>(
+        act_fp8, act_sf, experts, nullptr, -1, -1, -1, -1, group_ws, sub_out_f32,
         0, 0, topk, hidden_dim, inter_dim);
 
     return static_cast<int>(cudaGetLastError());
@@ -4204,6 +4799,7 @@ int ds_moe_prefill_mxfp4_cold_range(
     const int32_t* group_ws,
     int tile_start,
     int tile_end,
+    int m,
     int topk,
     int hidden_dim,
     int inter_dim,
@@ -4221,16 +4817,18 @@ int ds_moe_prefill_mxfp4_cold_range(
     ensure_tc_smem_attr();
     auto st = static_cast<cudaStream_t>(stream);
 
-    const __half* a_f16 = reinterpret_cast<const __half*>(a_f16_ws);
-    __half* moe_act_f16 = reinterpret_cast<__half*>(moe_act_f16_ws);
-    dim3 g1((inter_dim + 63) / 64, n_tiles);
-    moe_prefill_w13_swiglu_tc32_kernel<<<g1, 128, TC32_SMEM_BYTES, st>>>(
-        a_f16, experts, stage_bank_base, se0, se1, se2, se3, moe_weights, group_ws, moe_act_f16,
-        tile_start, tile_end, topk, inter_dim, hidden_dim, swiglu_limit);
+    const uint8_t* a_fp8 = reinterpret_cast<const uint8_t*>(a_f16_ws);
+    const uint8_t* a_sf  = a_fp8 + static_cast<size_t>(m) * hidden_dim;
+    uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
+    uint8_t* act_sf  = act_fp8 + static_cast<size_t>(m) * topk * inter_dim;
+    dim3 g1((inter_dim + 127) / 128, n_tiles);
+    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 128, sizeof(Tcgen05W13Smem), st>>>(
+        a_fp8, a_sf, experts, stage_bank_base, se0, se1, se2, se3, moe_weights, group_ws,
+        act_fp8, act_sf, tile_start, tile_end, topk, inter_dim, hidden_dim, swiglu_limit);
 
-    dim3 g2((hidden_dim + 63) / 64, n_tiles);
-    moe_prefill_w2_tc32_kernel<<<g2, 128, TC32_SMEM_BYTES, st>>>(
-        moe_act_f16, experts, stage_bank_base, se0, se1, se2, se3, group_ws, sub_out_f32,
+    dim3 g2((hidden_dim + 127) / 128, n_tiles);
+    moe_prefill_w2_tcgen05_kernel<<<g2, 128, sizeof(Tcgen05W2Smem), st>>>(
+        act_fp8, act_sf, experts, stage_bank_base, se0, se1, se2, se3, group_ws, sub_out_f32,
         tile_start, tile_end, topk, hidden_dim, inter_dim);
 
     return static_cast<int>(cudaGetLastError());
