@@ -3628,16 +3628,12 @@ int ds_indexer_score_topk_ring_bf16(
     if (n_tokens <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (index_n_heads == 32 && index_head_dim == 128) {
-        if (n_tokens == 1) {
-            dim3 grid_s(160, 1);
+        if (n_tokens <= 12) {
+            int k_splits = (160 + n_tokens - 1) / n_tokens;
+            dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                 index_topk, compress_ratio, max_comp_len);
-        } else if (n_tokens <= 8) {
-            dim3 grid_s(1, 160);
-            indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
-                q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
-                n_tokens, index_topk, compress_ratio, max_comp_len, 0);
         } else {
             int q_tiles = (n_tokens + 15) / 16;
             int k_splits = (160 + q_tiles - 1) / q_tiles;
@@ -3691,16 +3687,12 @@ int ds_indexer_score_topk_candidates_ring_bf16(
     }
     auto st = static_cast<cudaStream_t>(stream);
     if (cand_mode == 1) {
-        if (n_tokens == 1) {
-            dim3 grid_s(160, 1);
+        if (n_tokens <= 12) {
+            int k_splits = (160 + n_tokens - 1) / n_tokens;
+            dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                 index_topk, compress_ratio, max_comp_len);
-        } else if (n_tokens <= 8) {
-            dim3 grid_s(1, 160);
-            indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
-                q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
-                n_tokens, index_topk, compress_ratio, max_comp_len, 0);
         } else {
             int q_tiles = (n_tokens + 15) / 16;
             int k_splits = (160 + q_tiles - 1) / q_tiles;
@@ -3717,16 +3709,12 @@ int ds_indexer_score_topk_candidates_ring_bf16(
         indexer_topk_radix8_kernel<<<n_tokens, 256, 0, st>>>(
             pos_ids, score_scratch, topk_idxs, window_size, ring_cap, index_topk, compress_ratio, max_comp_len);
     } else {
-        if (n_tokens == 1) {
-            dim3 grid_s(160, 1);
+        if (n_tokens <= 12) {
+            int k_splits = (160 + n_tokens - 1) / n_tokens;
+            dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_candidates_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
                 index_topk, compress_ratio, max_comp_len, cand_topk_blocks);
-        } else if (n_tokens <= 8) {
-            dim3 grid_s(1, 160);
-            indexer_score_tc_qtiled_32x128_kernel<true, 8><<<grid_s, 256, 0, st>>>(
-                q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
-                n_tokens, index_topk, compress_ratio, max_comp_len, cand_topk_blocks);
         } else {
             int q_tiles = (n_tokens + 15) / 16;
             int k_splits = (160 + q_tiles - 1) / q_tiles;
