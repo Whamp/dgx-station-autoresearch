@@ -77,13 +77,13 @@ __device__ __forceinline__ void mega_st_u32_cg(uint32_t* ptr, uint32_t val) {
 
 __device__ __forceinline__ uint4 mega_ld128_na(const uint4* ptr) {
     uint4 v;
-    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+    asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
     return v;
 }
 
 __device__ __forceinline__ void mega_ld256_na_f32(const float4* ptr, float4& lo, float4& hi) {
-    asm("ld.global.nc.L1::no_allocate.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+    asm("ld.global.nc.L1::no_allocate.L2::256B.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
         : "=f"(lo.x), "=f"(lo.y), "=f"(lo.z), "=f"(lo.w),
           "=f"(hi.x), "=f"(hi.y), "=f"(hi.z), "=f"(hi.w)
         : "l"(ptr));
@@ -167,6 +167,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
     const DsMxfp4ExpertPtrs* __restrict__ experts,
     const uint64_t* __restrict__ hbm_mask,
     int32_t* __restrict__ uva_miss_out,
+    uint64_t* __restrict__ used_mask_out,
     float* __restrict__ gate_logits_f32,
     float* __restrict__ moe_weights_f32,
     int32_t* __restrict__ moe_indices_i32,
@@ -352,20 +353,51 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
             if (tid == 0) {
                 group_ws[0] = num_u;
                 if (uva_miss_out != nullptr) {
-                    uva_miss_out[0] = (n_uva > 0) ? s_uva_e[0] : -1;
-                    uva_miss_out[1] = (n_uva > 1) ? s_uva_e[1] : -1;
-                    uva_miss_out[2] = (n_uva > 2) ? s_uva_e[2] : -1;
-                    uva_miss_out[3] = (n_uva > 3) ? s_uva_e[3] : -1;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        uva_miss_out[k] = (n_uva > k) ? s_uva_e[k] : -1;
+                    }
+                }
+            }
+            if (used_mask_out != nullptr) {
+                int w_id = tid >> 5;
+                int l_id = tid & 31;
+                if (w_id < 6) {
+                    uint32_t lo = __ballot_sync(0xFFFFFFFFu, s_mask[w_id * 64 + l_id] != 0u);
+                    uint32_t hi = __ballot_sync(0xFFFFFFFFu, s_mask[w_id * 64 + 32 + l_id] != 0u);
+                    if (l_id == 0) {
+                        used_mask_out[w_id] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+                    }
                 }
             }
 
             int32_t* u_exp = group_ws + 1;
             int32_t* u_cnt = group_ws + 1 + MEGA_MAX_GROUPS;
             int32_t* u_pairs = group_ws + 1 + 2 * MEGA_MAX_GROUPS;
+            int n_hbm = n_heavy + n_one;
+            int n_triples = min(n_uva, n_hbm >> 1);
+            int triple_len = n_triples * 3;
             for (int g = tid; g < num_u; g += 256) {
-                int e = (g < n_uva)
-                    ? s_uva_e[g]
-                    : ((g < n_uva + n_heavy) ? s_hbm_heavy[g - n_uva] : s_hbm_one[g - n_uva - n_heavy]);
+                int e;
+                if (g < triple_len) {
+                    int t_idx = g / 3;
+                    int rem = g - t_idx * 3;
+                    if (rem == 0) {
+                        e = s_uva_e[t_idx];
+                    } else {
+                        int h = t_idx * 2 + (rem - 1);
+                        e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+                    }
+                } else {
+                    int tail = g - triple_len;
+                    int rem_uva = n_uva - n_triples;
+                    if (tail < rem_uva) {
+                        e = s_uva_e[n_triples + tail];
+                    } else {
+                        int h = n_triples * 2 + (tail - rem_uva);
+                        e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+                    }
+                }
                 uint32_t mask = s_mask[e];
                 u_exp[g] = e;
                 u_cnt[g] = __popc(mask);
@@ -475,6 +507,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
     const DsMxfp4ExpertPtrs* __restrict__ experts,
     const uint64_t* __restrict__ hbm_mask,
     int32_t* __restrict__ uva_miss_out,
+    uint64_t* __restrict__ used_mask_out,
     float* __restrict__ gate_logits_f32,
     float* __restrict__ moe_weights_f32,
     int32_t* __restrict__ moe_indices_i32,
@@ -503,11 +536,13 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
         const uint4* br = reinterpret_cast<const uint4*>(
             gate_w_bf16 + static_cast<size_t>(row) * 5120);
         __shared__ float s_w[8][8];
+#pragma unroll 1
         for (int base_m = 0; base_m < m_tot; base_m += 8) {
             int m_cnt = min(8, m_tot - base_m);
             float2 acc[8];
 #pragma unroll
             for (int m = 0; m < 8; ++m) acc[m] = make_float2(0.0f, 0.0f);
+#pragma unroll 1
             for (int i = tid; i < 640; i += 256) {
                 uint4 bv = mega_ld128_na(br + i);
                 const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
@@ -667,20 +702,51 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
             if (tid == 0) {
                 group_ws[0] = num_u;
                 if (uva_miss_out != nullptr) {
-                    uva_miss_out[0] = (n_uva > 0) ? s_uva_e[0] : -1;
-                    uva_miss_out[1] = (n_uva > 1) ? s_uva_e[1] : -1;
-                    uva_miss_out[2] = (n_uva > 2) ? s_uva_e[2] : -1;
-                    uva_miss_out[3] = (n_uva > 3) ? s_uva_e[3] : -1;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        uva_miss_out[k] = (n_uva > k) ? s_uva_e[k] : -1;
+                    }
+                }
+            }
+            if (used_mask_out != nullptr) {
+                int w_id = tid >> 5;
+                int l_id = tid & 31;
+                if (w_id < 6) {
+                    uint32_t lo = __ballot_sync(0xFFFFFFFFu, s_mask[w_id * 64 + l_id] != 0u);
+                    uint32_t hi = __ballot_sync(0xFFFFFFFFu, s_mask[w_id * 64 + 32 + l_id] != 0u);
+                    if (l_id == 0) {
+                        used_mask_out[w_id] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+                    }
                 }
             }
 
             int32_t* u_exp = group_ws + 1;
             int32_t* u_cnt = group_ws + 1 + MEGA_MAX_GROUPS;
             int32_t* u_pairs = group_ws + 1 + 2 * MEGA_MAX_GROUPS;
+            int n_hbm = n_heavy + n_one;
+            int n_triples = min(n_uva, n_hbm >> 1);
+            int triple_len = n_triples * 3;
             for (int g = tid; g < num_u; g += 256) {
-                int e = (g < n_uva)
-                    ? s_uva_e[g]
-                    : ((g < n_uva + n_heavy) ? s_hbm_heavy[g - n_uva] : s_hbm_one[g - n_uva - n_heavy]);
+                int e;
+                if (g < triple_len) {
+                    int t_idx = g / 3;
+                    int rem = g - t_idx * 3;
+                    if (rem == 0) {
+                        e = s_uva_e[t_idx];
+                    } else {
+                        int h = t_idx * 2 + (rem - 1);
+                        e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+                    }
+                } else {
+                    int tail = g - triple_len;
+                    int rem_uva = n_uva - n_triples;
+                    if (tail < rem_uva) {
+                        e = s_uva_e[n_triples + tail];
+                    } else {
+                        int h = n_triples * 2 + (tail - rem_uva);
+                        e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+                    }
+                }
                 uint32_t mask = s_mask[e];
                 u_exp[g] = e;
                 u_cnt[g] = __popc(mask);
@@ -1008,7 +1074,234 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_16_kernel(
     }
 }
 
+// Zero-fence 128-CTA fused DSpark-5 MoE router megakernel (N=128, topk=3, M=5):
+// Exact scalar fmaf matching bf16_gate_coop_kernel (0-ULP bit-identical!) while replacing 3 launches
+// (bf16_gate_coop + moe_gate_topk + serial <<<1,32>>> moe_group_routes) with 1 megakernel (9 -> 3 launches!).
+template <int M_CONST>
+__global__ void __launch_bounds__(256, 4) dspark_router_128_3_megakernel(
+    const uint16_t* __restrict__ h_norm_bf16,
+    const uint16_t* __restrict__ gate_w_bf16,
+    const float* __restrict__ gate_bias_f32,
+    const DsMxfp4ExpertPtrs* __restrict__ experts,
+    float* __restrict__ gate_logits_f32,
+    float* __restrict__ moe_weights_f32,
+    int32_t* __restrict__ moe_indices_i32,
+    int32_t* __restrict__ group_ws,
+    DsRouterHcSync* __restrict__ sync,
+    float route_scale) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int row = blockIdx.x; // 0..127
+
+    const uint4* br = reinterpret_cast<const uint4*>(
+        gate_w_bf16 + static_cast<size_t>(row) * 5120);
+    float acc[M_CONST];
+#pragma unroll
+    for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
+
+    for (int i = tid; i < 640; i += 256) {
+        uint4 bv = mega_ld128_na(br + i);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        float2 bf[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) bf[j] = __bfloat1622float2(b2[j]);
+#pragma unroll
+        for (int m = 0; m < M_CONST; ++m) {
+            uint4 av = __ldg(reinterpret_cast<const uint4*>(
+                h_norm_bf16 + static_cast<size_t>(m) * 5120) + i);
+            const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 af = __bfloat1622float2(a2[j]);
+                acc[m] = fmaf(af.x, bf[j].x, fmaf(af.y, bf[j].y, acc[m]));
+            }
+        }
+    }
+    __shared__ float s_w[M_CONST][8];
+    __shared__ int s_is_last;
+#pragma unroll
+    for (int m = 0; m < M_CONST; ++m) {
+        float v = warp_reduce_sum(acc[m]);
+        if (lane == 0) s_w[m][warp] = v;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < M_CONST) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
+        mega_st_f32_cg(gate_logits_f32 + static_cast<size_t>(lane) * 128 + row, tot);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t old = mega_atom_acq_rel_add(&sync->gate_done, 1u);
+        if (old == 127u) {
+            mega_st_u32_cg(&sync->gate_done, 0u);
+            s_is_last = 1;
+        } else {
+            s_is_last = 0;
+        }
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        __shared__ int32_t s_tok_idx[8][3];
+        __shared__ float s_tok_w[8][3];
+        __shared__ uint32_t s_mask[128];
+        __shared__ uint8_t s_sk[128][8];
+        __shared__ int32_t s_uva_e[32];
+        __shared__ int32_t s_hbm_heavy[32];
+        __shared__ int32_t s_hbm_one[32];
+        __shared__ int32_t s_n_uva;
+        __shared__ int32_t s_n_heavy;
+        __shared__ int32_t s_n_one;
+
+        if (tid < 128) s_mask[tid] = 0u;
+        if (tid == 0) {
+            s_n_uva = 0;
+            s_n_heavy = 0;
+            s_n_one = 0;
+        }
+        __syncthreads();
+
+        int tok = (warp < M_CONST) ? warp : (M_CONST - 1);
+        {
+            const float* lrow = gate_logits_f32 + static_cast<size_t>(tok) * 128;
+            float reg_sc[4], reg_bi[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int e = lane + i * 32;
+                reg_sc[i] = mega_ld_f32_cg(lrow + e);
+                reg_bi[i] = __ldg(gate_bias_f32 + e);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float sc = r_sqrt_softplus(reg_sc[i]);
+                reg_sc[i] = sc;
+                reg_bi[i] = sc + reg_bi[i];
+            }
+            float sum_w = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                float best_v = -1e30f;
+                int best_e = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (reg_bi[i] > best_v) {
+                        best_v = reg_bi[i];
+                        best_e = lane + i * 32;
+                    }
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+                    int oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+                    if (ov > best_v || (ov == best_v && oe < best_e)) {
+                        best_v = ov;
+                        best_e = oe;
+                    }
+                }
+                float w_val = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if ((lane + i * 32) == best_e) {
+                        w_val = reg_sc[i];
+                        reg_bi[i] = -1e30f;
+                    }
+                }
+                w_val = __shfl_sync(0xFFFFFFFFu, w_val, best_e & 31);
+                if (warp < M_CONST && lane == 0) {
+                    s_tok_idx[tok][k] = best_e;
+                    s_tok_w[tok][k] = w_val;
+                }
+                sum_w += w_val;
+            }
+            __syncwarp();
+            if (warp < M_CONST && lane < 3) {
+                float inv = route_scale / (sum_w + 1e-20f);
+                int e = s_tok_idx[tok][lane];
+                moe_indices_i32[static_cast<size_t>(tok) * 3 + lane] = e;
+                moe_weights_f32[static_cast<size_t>(tok) * 3 + lane] = s_tok_w[tok][lane] * inv;
+                atomicOr(&s_mask[e], 1u << tok);
+                s_sk[e][tok] = static_cast<uint8_t>(lane);
+            }
+        }
+        __syncthreads();
+
+        if (tid < 128) {
+            uint32_t msk = s_mask[tid];
+            if (msk != 0u) {
+                bool is_hbm = (__ldg(&experts[tid].is_hbm) != 0);
+                if (!is_hbm) {
+                    int pos = atomicAdd(&s_n_uva, 1);
+                    if (pos < 32) s_uva_e[pos] = tid;
+                } else if (__popc(msk) >= 2) {
+                    int pos = atomicAdd(&s_n_heavy, 1);
+                    if (pos < 32) s_hbm_heavy[pos] = tid;
+                } else {
+                    int pos = atomicAdd(&s_n_one, 1);
+                    if (pos < 32) s_hbm_one[pos] = tid;
+                }
+            }
+        }
+        __syncthreads();
+
+        int n_uva = min(s_n_uva, 32);
+        int n_heavy = min(s_n_heavy, 32 - n_uva);
+        int n_one = min(s_n_one, 32 - n_uva - n_heavy);
+        int num_u = n_uva + n_heavy + n_one;
+        if (tid == 0) {
+            group_ws[0] = num_u;
+        }
+        int32_t* u_exp = group_ws + 1;
+        int32_t* u_cnt = group_ws + 1 + MEGA_MAX_GROUPS;
+        int32_t* u_pairs = group_ws + 1 + 2 * MEGA_MAX_GROUPS;
+        if (tid < num_u) {
+            int e;
+            if (tid < n_uva) {
+                e = s_uva_e[tid];
+            } else if (tid < n_uva + n_heavy) {
+                e = s_hbm_heavy[tid - n_uva];
+            } else {
+                e = s_hbm_one[tid - n_uva - n_heavy];
+            }
+            uint32_t mask = s_mask[e];
+            u_exp[tid] = e;
+            u_cnt[tid] = __popc(mask);
+            int p = 0;
+            while (mask) {
+                int t = __ffs(mask) - 1;
+                mask &= (mask - 1u);
+                u_pairs[tid * MEGA_MAX_TOKS_PER_GROUP + p] = (t << 8) | static_cast<int>(s_sk[e][t]);
+                ++p;
+            }
+        }
+    }
+}
+
 extern "C" {
+
+int ds_dspark_router_megakernel(
+    const uint16_t* h_norm_bf16,
+    const uint16_t* gate_w_bf16,
+    const float* gate_bias_f32,
+    const DsMxfp4ExpertPtrs* experts,
+    float* gate_logits_f32,
+    float* moe_weights_f32,
+    int32_t* moe_indices_i32,
+    int32_t* group_ws,
+    int layer_id,
+    int m,
+    float route_scale,
+    ds_stream_t stream) {
+    if (m != 5) return -1;
+    auto st = static_cast<cudaStream_t>(stream);
+    DsRouterHcSync* sync = get_router_hc_sync(layer_id);
+    dspark_router_128_3_megakernel<5><<<128, 256, 0, st>>>(
+        h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, gate_logits_f32,
+        moe_weights_f32, moe_indices_i32, group_ws, sync, route_scale);
+    return static_cast<int>(cudaGetLastError());
+}
 
 int ds_ffn_router_hc_megakernel(
     const uint16_t* h_norm_bf16,
@@ -1017,6 +1310,7 @@ int ds_ffn_router_hc_megakernel(
     const DsMxfp4ExpertPtrs* experts,
     const uint64_t* hbm_mask,
     int32_t* uva_miss_out,
+    uint64_t* used_mask_out,
     float* gate_logits_f32,
     float* moe_weights_f32,
     int32_t* moe_indices_i32,
@@ -1038,17 +1332,17 @@ int ds_ffn_router_hc_megakernel(
     auto st = static_cast<cudaStream_t>(stream);
     DsRouterHcSync* sync = get_router_hc_sync(layer_id);
     float* partials = get_mega_hc_partials();
-    constexpr int N_CTAS = 384 + 200; // 584 CTAs = 3.84 CTAs/SM on GB300 (152 SMs) -> 100% Wave 0!
+    const int n_ctas = (h_b_hc != nullptr) ? (384 + 200) : 384;
     switch (m) {
-        case 1: ffn_router_hc_megakernel<1><<<N_CTAS, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 2: ffn_router_hc_megakernel<2><<<N_CTAS, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 3: ffn_router_hc_megakernel<3><<<N_CTAS, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 4: ffn_router_hc_megakernel<4><<<N_CTAS, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 5: ffn_router_hc_megakernel<5><<<N_CTAS, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 6: ffn_router_hc_megakernel<6><<<N_CTAS, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 7: ffn_router_hc_megakernel<7><<<N_CTAS, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 8: ffn_router_hc_megakernel<8><<<N_CTAS, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        default: ffn_router_hc_megakernel_16<<<N_CTAS, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, route_scale, norm_eps, hc_eps); break;
+        case 1: ffn_router_hc_megakernel<1><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 2: ffn_router_hc_megakernel<2><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 3: ffn_router_hc_megakernel<3><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 4: ffn_router_hc_megakernel<4><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 5: ffn_router_hc_megakernel<5><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 6: ffn_router_hc_megakernel<6><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 7: ffn_router_hc_megakernel<7><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 8: ffn_router_hc_megakernel<8><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        default: ffn_router_hc_megakernel_16<<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, route_scale, norm_eps, hc_eps); break;
     }
     return static_cast<int>(cudaGetLastError());
 }

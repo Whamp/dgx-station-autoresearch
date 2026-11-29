@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use ds_arena::ArenaPool;
 use ds_config::{ModelConfig, ds41};
@@ -386,6 +386,16 @@ struct CoherenceResult {
 }
 
 #[derive(Debug, Serialize)]
+struct LongformRubyGolResult {
+    passed: bool,
+    has_reasoning: bool,
+    output_tokens: Option<usize>,
+    extracted_ruby_lines: usize,
+    alive_counts: Option<[usize; 3]>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 struct CycleReport {
     schema_version: u32,
     timestamp: String,
@@ -412,6 +422,7 @@ struct CycleReport {
     validation: ValidationStatus,
     verification: Option<VerificationNote>,
     coherence: Option<CoherenceResult>,
+    longform_ruby_gol: Option<LongformRubyGolResult>,
     single_stream: Option<ConcurrencyResult>,
     kernels: Vec<KernelBenchResult>,
     layer0_probe: Vec<LayerProbeResult>,
@@ -864,6 +875,253 @@ fn extract_python_block(text: &str) -> Option<String> {
     let rest = rest.strip_prefix('\n').unwrap_or(rest);
     let end = rest.find("```")?;
     Some(rest[..end].to_string())
+}
+
+fn extract_ruby_block(text: &str) -> Option<String> {
+    for marker in ["```ruby", "```rb"] {
+        if let Some(start) = text.find(marker) {
+            let rest = &text[start + marker.len()..];
+            let rest = rest.strip_prefix('\r').unwrap_or(rest);
+            let rest = rest.strip_prefix('\n').unwrap_or(rest);
+            if let Some(end) = rest.find("```") {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_gol_grid(val: &serde_json::Value, name: &str) -> Result<Vec<Vec<u8>>> {
+    let rows = val
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("{name} is not a JSON array"))?;
+    ensure!(
+        rows.len() == 100,
+        "{name} has {} rows (expected 100)",
+        rows.len()
+    );
+    let mut grid = Vec::with_capacity(100);
+    for (r_idx, row_val) in rows.iter().enumerate() {
+        let cols = row_val
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("{name}[{r_idx}] is not a JSON array"))?;
+        ensure!(
+            cols.len() == 100,
+            "{name}[{r_idx}] has {} cols (expected 100)",
+            cols.len()
+        );
+        let mut row = Vec::with_capacity(100);
+        for (c_idx, cell) in cols.iter().enumerate() {
+            let v = match cell.as_u64() {
+                Some(0) => 0u8,
+                Some(1) => 1u8,
+                _ => match cell.as_bool() {
+                    Some(false) => 0u8,
+                    Some(true) => 1u8,
+                    None => bail!(
+                        "{name}[{r_idx}][{c_idx}] must be 0 or 1 (got {cell})"
+                    ),
+                },
+            };
+            row.push(v);
+        }
+        grid.push(row);
+    }
+    Ok(grid)
+}
+
+fn gol_step_100x100(grid: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut next = vec![vec![0u8; 100]; 100];
+    for r in 0..100usize {
+        for c in 0..100usize {
+            let mut neighbors = 0u8;
+            for dr in -1isize..=1 {
+                for dc in -1isize..=1 {
+                    if dr == 0 && dc == 0 {
+                        continue;
+                    }
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if (0..100).contains(&nr) && (0..100).contains(&nc) {
+                        neighbors += grid[nr as usize][nc as usize];
+                    }
+                }
+            }
+            next[r][c] = match (grid[r][c], neighbors) {
+                (1, 2) | (1, 3) | (0, 3) => 1,
+                _ => 0,
+            };
+        }
+    }
+    next
+}
+
+fn verify_ruby_gol_json(stdout: &str) -> Result<[usize; 3]> {
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+        .with_context(|| format!("Ruby GOL stdout is not valid JSON (len={})", stdout.len()))?;
+    let g0 = parse_gol_grid(
+        parsed
+            .get("step0")
+            .ok_or_else(|| anyhow::anyhow!("missing JSON key \"step0\""))?,
+        "step0",
+    )?;
+    let g1 = parse_gol_grid(
+        parsed
+            .get("step1")
+            .ok_or_else(|| anyhow::anyhow!("missing JSON key \"step1\""))?,
+        "step1",
+    )?;
+    let g2 = parse_gol_grid(
+        parsed
+            .get("step2")
+            .ok_or_else(|| anyhow::anyhow!("missing JSON key \"step2\""))?,
+        "step2",
+    )?;
+
+    let alive = |g: &[Vec<u8>]| -> usize {
+        g.iter()
+            .map(|row| row.iter().map(|&v| v as usize).sum::<usize>())
+            .sum()
+    };
+    let a0 = alive(&g0);
+    let a1 = alive(&g1);
+    let a2 = alive(&g2);
+    ensure!(
+        (100..=9_900).contains(&a0),
+        "step0 does not look like a random 100x100 grid (alive={a0}/10000)"
+    );
+
+    let exp1 = gol_step_100x100(&g0);
+    ensure!(
+        g1 == exp1,
+        "step1 does not match exact Conway B3/S23 evolution of step0"
+    );
+    let exp2 = gol_step_100x100(&g1);
+    ensure!(
+        g2 == exp2,
+        "step2 does not match exact Conway B3/S23 evolution of step1"
+    );
+    Ok([a0, a1, a2])
+}
+
+/// Longform coding quality check: asks the model to write a working Ruby Conway's Game of Life
+/// implementation on a random 100x100 grid computing two steps forward, runs `ruby -c` and `ruby`,
+/// and verifies all 20,000 cell transitions (`step0 -> step1 -> step2`) cell-for-cell!
+async fn run_ruby_gol_longform_check(
+    client: &reqwest::Client,
+    url: &str,
+    deadline: Instant,
+) -> Result<LongformRubyGolResult> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let body = json!({
+        "model": "current",
+        "instructions": "You are an expert Ruby engineer. Write clean, complete, bug-free Ruby code.",
+        "input": "Write a self-contained Ruby script that implements Conway's Game of Life on a 100x100 grid using standard B3/S23 rules with dead (non-wrapping) borders. Initialize a random 100x100 grid of 0 and 1 integers (each cell alive with ~50% probability), calculate two steps forward (step0 -> step1 -> step2), and print ONLY a single JSON object to stdout with keys \"step0\", \"step1\", and \"step2\" (each a 100x100 array of 0/1 integers). Use require 'json'. Wrap the complete script in a single ```ruby code block.",
+        "stream": false,
+        "max_output_tokens": 2048,
+        "temperature": 0.0,
+        "reasoning": { "effort": "low" }
+    });
+
+    let resp: serde_json::Value = client
+        .post(url)
+        .json(&body)
+        .timeout(remaining.min(Duration::from_secs(90)))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let output_text = resp
+        .get("output_text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let output_tokens = resp
+        .pointer("/usage/output_tokens")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let has_reasoning = resp
+        .get("output")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("reasoning"))
+        })
+        .unwrap_or(false);
+
+    let Some(code) = extract_ruby_block(output_text) else {
+        let snippet: String = output_text.chars().take(300).collect();
+        return Ok(LongformRubyGolResult {
+            passed: false,
+            has_reasoning,
+            output_tokens,
+            extracted_ruby_lines: 0,
+            alive_counts: None,
+            error: Some(format!("no ```ruby code block found in output_text: {snippet:?}")),
+        });
+    };
+
+    let lines = code.lines().count();
+    let run_ruby = |args: &[&str]| -> Result<std::process::Output> {
+        let mut cmd = std::process::Command::new("ruby");
+        cmd.args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().context("spawn ruby")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            stdin.write_all(code.as_bytes())?;
+        }
+        Ok(child.wait_with_output()?)
+    };
+
+    let syn = run_ruby(&["-c", "-"])?;
+    if !syn.status.success() {
+        let stderr = String::from_utf8_lossy(&syn.stderr).trim().to_string();
+        return Ok(LongformRubyGolResult {
+            passed: false,
+            has_reasoning,
+            output_tokens,
+            extracted_ruby_lines: lines,
+            alive_counts: None,
+            error: Some(format!("ruby -c syntax check failed: {stderr}")),
+        });
+    }
+
+    let out = run_ruby(&["-"])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Ok(LongformRubyGolResult {
+            passed: false,
+            has_reasoning,
+            output_tokens,
+            extracted_ruby_lines: lines,
+            alive_counts: None,
+            error: Some(format!("ruby exit={:?} stderr={stderr}", out.status.code())),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    match verify_ruby_gol_json(&stdout) {
+        Ok(alive_counts) => Ok(LongformRubyGolResult {
+            passed: true,
+            has_reasoning,
+            output_tokens,
+            extracted_ruby_lines: lines,
+            alive_counts: Some(alive_counts),
+            error: None,
+        }),
+        Err(e) => Ok(LongformRubyGolResult {
+            passed: false,
+            has_reasoning,
+            output_tokens,
+            extracted_ruby_lines: lines,
+            alive_counts: None,
+            error: Some(format!("{e:#}")),
+        }),
+    }
 }
 
 fn bench_sm103_kernels(deadline: Instant) -> Result<(f64, f64, Vec<KernelBenchResult>)> {
@@ -1385,12 +1643,26 @@ fn render_markdown(report: &CycleReport) -> String {
 
     if let Some(ref coh) = report.coherence {
         md.push_str(&format!(
-            "- **Output Coherence Check (Python AST + Exec)**: `{}` (lines={}, reasoning={}, stdout=`{}`)\n\n",
+            "- **Output Coherence Check (Python AST + Exec)**: `{}` (lines={}, reasoning={}, stdout=`{}`)\n",
             if coh.passed { "PASS" } else { "FAIL" },
             coh.extracted_python_lines,
             coh.has_reasoning,
             coh.python_stdout
         ));
+    }
+    if let Some(ref gol) = report.longform_ruby_gol {
+        md.push_str(&format!(
+            "- **Longform Output Check (Ruby 100x100 Game of Life, 2 steps verified)**: `{}` (lines={}, output_tokens={:?}, reasoning={}, alive={:?}, err={:?})\n",
+            if gol.passed { "PASS" } else { "FAIL" },
+            gol.extracted_ruby_lines,
+            gol.output_tokens,
+            gol.has_reasoning,
+            gol.alive_counts,
+            gol.error
+        ));
+    }
+    if report.coherence.is_some() || report.longform_ruby_gol.is_some() {
+        md.push('\n');
     }
 
     md.push_str("## Validation, Precision, Context & KV Capacity\n\n");
@@ -1604,6 +1876,7 @@ async fn run_main() -> Result<u8> {
 
     // 3. Responses API sweep (C=1, 4, 6, 8 by default; or coherence-only)
     let mut coherence: Option<CoherenceResult> = None;
+    let mut longform_ruby_gol: Option<LongformRubyGolResult> = None;
     let mut responses_api = Vec::new();
     let mut timed_out = false;
     let mut failure: Option<String> = None;
@@ -1675,6 +1948,41 @@ async fn run_main() -> Result<u8> {
                         timed_out = true;
                     }
                     failure = Some(format!("First-output Python coherence check ERROR: {e}"));
+                }
+            }
+        }
+
+        // Run longform Ruby 100x100 Game of Life check on real-model / external endpoints
+        if (is_real_model || is_external) && failure.is_none() && !timed_out {
+            match run_ruby_gol_longform_check(&client, &url, deadline).await {
+                Ok(gol) => {
+                    println!(
+                        "LONGFORM_RUBY_GOL passed={} lines={} output_tokens={:?} alive={:?} err={:?}",
+                        gol.passed,
+                        gol.extracted_ruby_lines,
+                        gol.output_tokens,
+                        gol.alive_counts,
+                        gol.error
+                    );
+                    let passed = gol.passed;
+                    let err = gol.error.clone();
+                    longform_ruby_gol = Some(gol);
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                    }
+                    if !passed {
+                        failure = Some(format!(
+                            "Longform Ruby 100x100 Game of Life check FAILED: {err:?}"
+                        ));
+                    }
+                }
+                Err(e) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                    }
+                    failure = Some(format!(
+                        "Longform Ruby 100x100 Game of Life check ERROR: {e}"
+                    ));
                 }
             }
         }
@@ -1788,13 +2096,33 @@ async fn run_main() -> Result<u8> {
         } else {
             "Short smoke/coherence check does not validate full output quality, long-context retrieval, or multi-turn tool use.".into()
         },
-        kv_capacity: KvCapacityStatus {
-            status: "NOT MEASURED",
-            reserved_kv_bytes: None,
-            usable_kv_tokens: None,
-            prefix_cache_allowance: None,
-            runtime_safety_headroom_bytes: None,
-            note: "KV budget and full-context token capacity not measured in this cycle.".into(),
+        kv_capacity: if is_real_model {
+            let max_slots = requested_concurrencies.iter().copied().max().unwrap_or(16).max(16);
+            let ctx = ds_engine::GB300_ACTUAL_MAX_CONTEXT_TOKENS;
+            let bytes_per_slot = (ctx / 2 * 3 + ctx) * (512 + 128) * 2; // 4-source BF16 compress_kv + index_k
+            KvCapacityStatus {
+                status: "BUDGETED (demand-paged ATS Grace-C2C UVA; full-1M runtime NOT YET VALIDATED)",
+                reserved_kv_bytes: Some((max_slots * bytes_per_slot) as u64),
+                usable_kv_tokens: Some((max_slots * ctx) as u64),
+                prefix_cache_allowance: Some("16 GiB Grace UVA LRU cap (max 16 snapshots)".into()),
+                runtime_safety_headroom_bytes: hardware
+                    .gb300_free_gib
+                    .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64),
+                note: format!(
+                    "Supported context={ctx} tokens/req across {max_slots} slots ({} total tokens) in native BF16 ATS Grace UVA ({:.2} GiB/1M-req, 0 HBM); full-1M execution not yet validated in this cycle.",
+                    max_slots * ctx,
+                    bytes_per_slot as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
+            }
+        } else {
+            KvCapacityStatus {
+                status: "NOT MEASURED",
+                reserved_kv_bytes: None,
+                usable_kv_tokens: None,
+                prefix_cache_allowance: None,
+                runtime_safety_headroom_bytes: None,
+                note: "KV budget and full-context token capacity not measured in this cycle.".into(),
+            }
         },
         kernel_profiling: KernelProfilingStatus {
             status: "NOT MEASURED",
@@ -1844,14 +2172,32 @@ async fn run_main() -> Result<u8> {
         failure: failure.clone(),
         gb300_free_gib: hardware.gb300_free_gib,
         gb300_total_gib: hardware.gb300_total_gib,
-        context_length: format!(
-            "NOT VALIDATED (native={})",
-            native_context_length
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "unknown".into())
-        ),
-        kv_capacity: "NOT MEASURED".into(),
-        kv_precision: "NOT VALIDATED".into(),
+        context_length: if is_real_model {
+            format!(
+                "{} supported (native={}, full-1M quality NOT YET VALIDATED)",
+                ds_engine::GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+                native_context_length
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            )
+        } else {
+            format!(
+                "NOT VALIDATED (native={})",
+                native_context_length
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            )
+        },
+        kv_capacity: if is_real_model {
+            "16 x 1,048,576 = 16,777,216 tokens native BF16 ATS Grace-C2C UVA (3.125 GiB/1M-req, 0 HBM)".into()
+        } else {
+            "NOT MEASURED".into()
+        },
+        kv_precision: if is_real_model {
+            "native BF16 (window_kv + 4-source compress_kv + 4-source index_k)".into()
+        } else {
+            "NOT VALIDATED".into()
+        },
         revision,
         stages: CycleStages {
             build: StageStatus {
@@ -1889,6 +2235,7 @@ async fn run_main() -> Result<u8> {
         validation,
         verification,
         coherence,
+        longform_ruby_gol,
         single_stream,
         kernels,
         layer0_probe,
@@ -2202,5 +2549,34 @@ mod tests {
         assert!(val["total_cached_prompt_tokens"].is_null());
         assert!(val["aggregate_e2e_tps"].is_null());
         assert!(val["aggregate_decode_tps"].is_null());
+    }
+
+    #[test]
+    fn verify_ruby_gol_json_validates_two_steps_exact() {
+        let mut g0 = vec![vec![0u8; 100]; 100];
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        for row in &mut g0 {
+            for cell in row.iter_mut() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *cell = ((s >> 63) & 1) as u8;
+            }
+        }
+        let g1 = gol_step_100x100(&g0);
+        let g2 = gol_step_100x100(&g1);
+        let ok_json = json!({ "step0": g0, "step1": g1, "step2": g2 }).to_string();
+        let counts = verify_ruby_gol_json(&ok_json).expect("exact 2-step GOL must pass");
+        assert!((100..=9900).contains(&counts[0]));
+
+        // Flip 1 cell in step2 -> must fail verification!
+        let mut bad_g2 = g2;
+        bad_g2[50][50] ^= 1;
+        let bad_json = json!({ "step0": g0, "step1": g1, "step2": bad_g2 }).to_string();
+        assert!(verify_ruby_gol_json(&bad_json).is_err());
+
+        // Code block extraction works for ```ruby and ```rb
+        assert_eq!(
+            extract_ruby_block("Here:\n```ruby\nputs 1\n```\n").as_deref(),
+            Some("puts 1\n")
+        );
     }
 }

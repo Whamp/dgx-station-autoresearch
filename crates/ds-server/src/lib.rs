@@ -850,8 +850,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_response_enforces_8192_http_400_for_real_engine_and_preserves_mock() {
-        use ds_engine::EngineMode;
+    async fn create_response_enforces_1m_http_400_for_real_engine_and_preserves_mock() {
+        use ds_engine::{EngineMode, GB300_ACTUAL_MAX_CONTEXT_TOKENS};
         use ds_frontend::ResponsesInput;
         use std::path::PathBuf;
 
@@ -882,10 +882,11 @@ mod tests {
         let arena = ds_arena::BumpArena::new(64 * 1024);
         let (formatted, _) = format_deepseek_v41_prompt(&make_req("hello", Some(1)), &arena);
         let prompt_len = tokenizer.encode(formatted.as_str()).unwrap().len();
-        assert!(prompt_len > 0 && prompt_len < 8_192);
+        assert!(prompt_len > 0 && prompt_len < GB300_ACTUAL_MAX_CONTEXT_TOKENS);
 
         // 1. Real-engine mode (Gb300Full, tested without GPU allocation via immutable test fixture):
-        //    8191 and 8192 pass admission; 8193 and usize::MAX overflow fail fast with HTTP 400.
+        //    142,344 (agentic coding), 1,048,575, and 1,048,576 pass admission;
+        //    1,048,577 and usize::MAX overflow fail fast with HTTP 400.
         let real_engine = EngineHandle::spawn_mock_for_admission_test(EngineMode::Gb300Full, 2)
             .expect("spawn admission test engine");
         let real_state = Arc::new(AppState {
@@ -895,36 +896,36 @@ mod tests {
             served_models: vec!["current".to_string()],
         });
 
-        let resp_8191 = create_response(
+        let resp_coding = create_response(
             State(real_state.clone()),
-            Json(make_req("hello", Some(8_191 - prompt_len))),
+            Json(make_req("hello", Some(131_072))),
         )
         .await;
-        assert_eq!(resp_8191.status(), StatusCode::OK, "total=8191 must pass admission");
+        assert_eq!(resp_coding.status(), StatusCode::OK, "131k max_output_tokens must pass admission");
 
-        let resp_8192 = create_response(
+        let resp_1m = create_response(
             State(real_state.clone()),
-            Json(make_req("hello", Some(8_192 - prompt_len))),
+            Json(make_req("hello", Some(GB300_ACTUAL_MAX_CONTEXT_TOKENS - prompt_len))),
         )
         .await;
-        assert_eq!(resp_8192.status(), StatusCode::OK, "total=8192 must pass admission");
+        assert_eq!(resp_1m.status(), StatusCode::OK, "total=1048576 must pass admission");
 
-        let resp_8193 = create_response(
+        let resp_over = create_response(
             State(real_state.clone()),
-            Json(make_req("hello", Some(8_193 - prompt_len))),
+            Json(make_req("hello", Some(GB300_ACTUAL_MAX_CONTEXT_TOKENS + 1 - prompt_len))),
         )
         .await;
-        assert_eq!(resp_8193.status(), StatusCode::BAD_REQUEST, "total=8193 must return HTTP 400");
-        let body_8193 = axum::body::to_bytes(resp_8193.into_body(), usize::MAX)
+        assert_eq!(resp_over.status(), StatusCode::BAD_REQUEST, "total=1048577 must return HTTP 400");
+        let body_over = axum::body::to_bytes(resp_over.into_body(), usize::MAX)
             .await
             .unwrap();
-        let json_8193: Value = serde_json::from_slice(&body_8193).unwrap();
-        assert_eq!(json_8193["error"]["code"], "context_length_exceeded");
+        let json_over: Value = serde_json::from_slice(&body_over).unwrap();
+        assert_eq!(json_over["error"]["code"], "context_length_exceeded");
         assert!(
-            json_8193["error"]["message"]
+            json_over["error"]["message"]
                 .as_str()
                 .unwrap_or("")
-                .contains("8192")
+                .contains("1048576")
         );
 
         let resp_ovf = create_response(
@@ -949,7 +950,7 @@ mod tests {
                 .contains("overflow")
         );
 
-        // 2. Mock mode preserves unconstrained admission (> 8192 and usize::MAX still complete HTTP 200).
+        // 2. Mock mode preserves unconstrained admission (> 1M and usize::MAX still complete HTTP 200).
         let mock_state = Arc::new(AppState {
             engine: mock_engine,
             tokenizer,
@@ -958,13 +959,13 @@ mod tests {
         });
         let resp_mock = create_response(
             State(mock_state.clone()),
-            Json(make_req("hello", Some(16_384))),
+            Json(make_req("hello", Some(2_000_000))),
         )
         .await;
         assert_eq!(
             resp_mock.status(),
             StatusCode::OK,
-            "Mock mode must preserve >8192 behavior"
+            "Mock mode must preserve >1M behavior"
         );
         let resp_mock_max = create_response(
             State(mock_state),

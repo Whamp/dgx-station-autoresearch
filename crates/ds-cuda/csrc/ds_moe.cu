@@ -196,8 +196,8 @@ __global__ void argmax_f32_stage1_kernel(
     int row = blockIdx.y;
     const float* r = logits + static_cast<size_t>(row) * vocab;
 
-    float best_v = -1e30f;
-    uint32_t best_i = 0;
+    float best_v = -INFINITY;
+    uint32_t best_i = DS_INVALID_TOKEN_ID;
 
     int vec4 = vocab >> 2;
     const float4* r4 = reinterpret_cast<const float4*>(r);
@@ -206,16 +206,16 @@ __global__ void argmax_f32_stage1_kernel(
     for (int i = start; i < vec4; i += stride) {
         float4 v4 = r4[i];
         uint32_t base = static_cast<uint32_t>(i << 2);
-        if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
-        if (v4.y > best_v || (v4.y == best_v && base + 1 < best_i)) { best_v = v4.y; best_i = base + 1; }
-        if (v4.z > best_v || (v4.z == best_v && base + 2 < best_i)) { best_v = v4.z; best_i = base + 2; }
-        if (v4.w > best_v || (v4.w == best_v && base + 3 < best_i)) { best_v = v4.w; best_i = base + 3; }
+        if (ds_argmax_better(v4.x, base, best_v, best_i)) { best_v = v4.x; best_i = base; }
+        if (ds_argmax_better(v4.y, base + 1, best_v, best_i)) { best_v = v4.y; best_i = base + 1; }
+        if (ds_argmax_better(v4.z, base + 2, best_v, best_i)) { best_v = v4.z; best_i = base + 2; }
+        if (ds_argmax_better(v4.w, base + 3, best_v, best_i)) { best_v = v4.w; best_i = base + 3; }
     }
     if (blk == 0) {
         for (int i = (vec4 << 2) + threadIdx.x; i < vocab; i += blockDim.x) {
             float v = r[i];
             uint32_t ui = static_cast<uint32_t>(i);
-            if (v > best_v || (v == best_v && ui < best_i)) { best_v = v; best_i = ui; }
+            if (ds_argmax_better(v, ui, best_v, best_i)) { best_v = v; best_i = ui; }
         }
     }
 
@@ -225,7 +225,7 @@ __global__ void argmax_f32_stage1_kernel(
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
         uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
+        if (ds_argmax_better(ov, oi, best_v, best_i)) {
             best_v = ov;
             best_i = oi;
         }
@@ -239,13 +239,13 @@ __global__ void argmax_f32_stage1_kernel(
     __syncthreads();
 
     if (warp == 0) {
-        float v = (lane < 8) ? s_val[lane] : -1e30f;
-        uint32_t idx = (lane < 8) ? s_idx[lane] : 0xFFFFFFFFu;
+        float v = (lane < 8) ? s_val[lane] : -INFINITY;
+        uint32_t idx = (lane < 8) ? s_idx[lane] : DS_INVALID_TOKEN_ID;
 #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {
             float ov = __shfl_xor_sync(0xFFFFFFFFu, v, off);
             uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, off);
-            if (ov > v || (ov == v && oi < idx)) {
+            if (ds_argmax_better(ov, oi, v, idx)) {
                 v = ov;
                 idx = oi;
             }
@@ -265,13 +265,13 @@ __global__ void argmax_f32_stage2_kernel(
     int n_blocks) {
     int row = blockIdx.x;
     int lane = threadIdx.x;
-    float v = (lane < n_blocks) ? part_val[row * n_blocks + lane] : -1e30f;
-    uint32_t idx = (lane < n_blocks) ? part_idx[row * n_blocks + lane] : 0xFFFFFFFFu;
+    float v = (lane < n_blocks) ? part_val[row * n_blocks + lane] : -INFINITY;
+    uint32_t idx = (lane < n_blocks) ? part_idx[row * n_blocks + lane] : DS_INVALID_TOKEN_ID;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_xor_sync(0xFFFFFFFFu, v, off);
         uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, off);
-        if (ov > v || (ov == v && oi < idx)) {
+        if (ds_argmax_better(ov, oi, v, idx)) {
             v = ov;
             idx = oi;
         }
@@ -428,17 +428,37 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
         if (threadIdx.x == 0) {
             group_ws[0] = num_u;
             if (uva_miss_out != nullptr) {
-                uva_miss_out[0] = (n_uva > 0) ? s_uva_e[0] : -1;
-                uva_miss_out[1] = (n_uva > 1) ? s_uva_e[1] : -1;
-                uva_miss_out[2] = (n_uva > 2) ? s_uva_e[2] : -1;
-                uva_miss_out[3] = (n_uva > 3) ? s_uva_e[3] : -1;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    uva_miss_out[k] = (n_uva > k) ? s_uva_e[k] : -1;
+                }
             }
         }
 
+        int n_hbm = n_heavy + n_one;
+        int n_triples = min(n_uva, n_hbm >> 1);
+        int triple_len = n_triples * 3;
         for (int g = threadIdx.x; g < num_u; g += blockDim.x) {
-            int e = (g < n_uva)
-                ? s_uva_e[g]
-                : ((g < n_uva + n_heavy) ? s_hbm_heavy[g - n_uva] : s_hbm_one[g - n_uva - n_heavy]);
+            int e;
+            if (g < triple_len) {
+                int t_idx = g / 3;
+                int rem = g - t_idx * 3;
+                if (rem == 0) {
+                    e = s_uva_e[t_idx];
+                } else {
+                    int h = t_idx * 2 + (rem - 1);
+                    e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+                }
+            } else {
+                int tail = g - triple_len;
+                int rem_uva = n_uva - n_triples;
+                if (tail < rem_uva) {
+                    e = s_uva_e[n_triples + tail];
+                } else {
+                    int h = n_triples * 2 + (tail - rem_uva);
+                    e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+                }
+            }
             uint32_t mask = s_mask[e];
             u_exp[g] = e;
             u_cnt[g] = __popc(mask);
@@ -662,13 +682,14 @@ __global__ void argmax_f32_kernel(
     int row = blockIdx.x;
     const float* r = logits + static_cast<size_t>(row) * vocab;
 
-    float best_v = -1e30f;
-    uint32_t best_i = 0;
+    float best_v = -INFINITY;
+    uint32_t best_i = DS_INVALID_TOKEN_ID;
     for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
         float v = r[i];
-        if (v > best_v) {
+        uint32_t ui = static_cast<uint32_t>(i);
+        if (ds_argmax_better(v, ui, best_v, best_i)) {
             best_v = v;
-            best_i = static_cast<uint32_t>(i);
+            best_i = ui;
         }
     }
 
@@ -680,7 +701,11 @@ __global__ void argmax_f32_kernel(
 
     for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) {
-            if (s_val[threadIdx.x + stride] > s_val[threadIdx.x]) {
+            if (ds_argmax_better(
+                    s_val[threadIdx.x + stride],
+                    s_idx[threadIdx.x + stride],
+                    s_val[threadIdx.x],
+                    s_idx[threadIdx.x])) {
                 s_val[threadIdx.x] = s_val[threadIdx.x + stride];
                 s_idx[threadIdx.x] = s_idx[threadIdx.x + stride];
             }

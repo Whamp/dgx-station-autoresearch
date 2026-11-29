@@ -25,6 +25,7 @@ fn main() {
     }
 
     let mut objs = Vec::new();
+    let mut ptxas_report = String::new();
     for f in &cu_files {
         let stem = PathBuf::from(f)
             .file_stem()
@@ -32,7 +33,7 @@ fn main() {
             .to_string_lossy()
             .to_string();
         let obj = out_dir.join(format!("{stem}.o"));
-        let status = Command::new(&nvcc)
+        let output = Command::new(&nvcc)
             .args([
                 "-c",
                 f,
@@ -41,6 +42,7 @@ fn main() {
                 "-gencode=arch=compute_103a,code=sm_103a",
                 "-O3",
                 "--use_fast_math",
+                "-Xptxas=-v",
                 "-std=c++20",
                 "-Xcompiler",
                 "-fPIC,-O3,-mcpu=neoverse-v2",
@@ -49,11 +51,18 @@ fn main() {
                 "-I",
                 cuda_inc.to_str().unwrap(),
             ])
-            .status()
+            .output()
             .expect("failed to invoke nvcc");
-        assert!(status.success(), "nvcc failed compiling {f}");
+        if !output.status.success() {
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            panic!("nvcc failed compiling {f}");
+        }
+        ptxas_report.push_str(&format!("=== {f} ===\n"));
+        ptxas_report.push_str(&String::from_utf8_lossy(&output.stderr));
         objs.push(obj);
     }
+    let _ = std::fs::write(out_dir.join("ptxas_sm103.log"), &ptxas_report);
+    let _ = std::fs::write("/tmp/ds_ptxas_sm103.log", &ptxas_report);
 
     let lib_path = out_dir.join("libds_kernels.a");
     let mut ar = Command::new("ar");

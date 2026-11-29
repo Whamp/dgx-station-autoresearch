@@ -19,12 +19,24 @@ int ds_cuda_free_uva_pinned(void* ptr);
 int ds_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
+int ds_cuda_memcpy_default(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memset_async(void* dst, int val, size_t bytes, ds_stream_t stream);
+int ds_zero_u16_strided(
+    uint16_t* base,
+    size_t slot_stride,
+    size_t touch_elems,
+    int n_slots,
+    ds_stream_t stream);
 int ds_cuda_stream_create(ds_stream_t* out_stream);
 int ds_cuda_stream_create_priority(ds_stream_t* out_stream, int high_priority);
 int ds_cuda_stream_destroy(ds_stream_t stream);
 int ds_cuda_stream_sync(ds_stream_t stream);
+int ds_cuda_stream_query(ds_stream_t stream);
 int ds_cuda_device_sync(void);
+int ds_wait_uva_flag_u32(
+    const uint32_t* flag_ptr,
+    const uint32_t* expected_ptr,
+    ds_stream_t stream);
 const char* ds_cuda_last_error_str(void);
 
 // CUDA Graph capture & replay (eliminates host launch overhead per layer!)
@@ -32,6 +44,7 @@ typedef void* ds_event_t;
 int ds_cuda_event_create(ds_event_t* out_ev);
 int ds_cuda_event_destroy(ds_event_t ev);
 int ds_cuda_event_record(ds_event_t ev, ds_stream_t stream);
+int ds_cuda_event_query(ds_event_t ev);
 int ds_cuda_stream_wait_event(ds_stream_t stream, ds_event_t ev);
 
 typedef void* ds_graph_exec_t;
@@ -151,6 +164,48 @@ int ds_hc_post_bf16(
     int hc_mult,
     ds_stream_t stream);
 
+int ds_hc_post_add_moe_partials_bf16(
+    const uint16_t* sub_out,
+    const float* moe_w2_partial_f32,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    int topk,
+    int dim,
+    int hc_mult,
+    ds_stream_t stream);
+
+int ds_hc_post_add_moe_partials_batch_bf16(
+    const uint16_t* sub_out,
+    const float* moe_w2_partial_f32,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    int n_tokens,
+    int topk,
+    int dim,
+    int hc_mult,
+    ds_stream_t stream);
+
+int ds_hc_post_pre_rmsnorm_5120_bf16(
+    const uint16_t* sub_out,
+    float* sub_out_f32,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int add_mode,
+    int topk_partials,
+    int out_extra,
+    float eps,
+    ds_stream_t stream);
+
 int ds_engram_gate_bf16(
     uint16_t* x_hc,           // [N, hc_mult, D] in/out
     const uint16_t* kv_proj,  // [N, (hc_mult + 1) * D] BF16
@@ -242,6 +297,102 @@ int ds_build_window_topk_idxs(
     int window_size,
     ds_stream_t stream);
 
+int ds_build_window_topk_idxs_ring(
+    const int32_t* pos_ids,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    ds_stream_t stream);
+
+int ds_indexer_score_topk_ring_bf16(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint16_t* index_k_cache,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    float* score_scratch,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
+// Exact DeepSeek-V4.1 two-level Lightning Indexer with Layer-20 candidate block pre-filtering:
+//   cand_mode == 0: standard full-range scoring (layers 2, 8, 14)
+//   cand_mode == 1: candidate source (layer 20) — scores all positions, selects top `cand_topk_blocks`
+//                   8-position blocks (pinning the newest partial block to +inf) into `cand_blocks`
+//   cand_mode == 2: candidate consumer (layers 24, 28, 32, 36) — when compress_len > cand_topk_blocks * 8,
+//                   scores ONLY the `cand_topk_blocks` selected blocks and maps top-k back to original slots
+int ds_indexer_score_topk_candidates_ring_bf16(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint16_t* index_k_cache,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    float* score_scratch,
+    float* cand_block_scores,
+    int32_t* cand_blocks,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int max_cand_blocks,
+    int cand_topk_blocks,
+    int cand_block_size,
+    int cand_mode,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
+int ds_extract_hc_mean_bf16(
+    const uint16_t* x_hc,
+    uint16_t* out_main_hidden,
+    int target_slot,
+    int n_targets,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    ds_stream_t stream);
+
+int ds_build_dspark_topk_idxs(
+    const int32_t* start_pos_ptr,
+    int32_t* topk_idxs,
+    int window_size,
+    int ring_cap,
+    int block_size,
+    ds_stream_t stream);
+
+int ds_dspark_markov_add_argmax_f32(
+    float* logits_row,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const uint32_t* prev_tok_ptr,
+    uint32_t* out_tok_ptr,
+    int vocab,
+    int rank,
+    ds_stream_t stream);
+
+int ds_dspark_markov_pruned_argmax_f32(
+    const float* logits_row,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const float* m_head_norm,
+    const uint32_t* prev_tok_ptr,
+    const uint32_t* base_v0_ptr,
+    uint32_t* out_tok_ptr,
+    int vocab,
+    int rank,
+    ds_stream_t stream);
+
 int ds_indexer_score_topk_bf16(
     const uint16_t* q_idx_bf16,    // [N, 32, 128] BF16 (already RoPE'd)
     const float* w_idx_f32,        // [N, 32] F32
@@ -260,6 +411,19 @@ int ds_indexer_score_topk_bf16(
     ds_stream_t stream);
 
 // Quantized GEMV / GEMM (SM103 FP8 32x32 UE8M0 & MXFP4 1x32 UE8M0 & BF16)
+int ds_rmsnorm_fp8_block32_gemm_bf16_strided(
+    const uint16_t* a_bf16,
+    int in_stride,
+    const uint16_t* norm_w,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    float eps,
+    ds_stream_t stream);
+
 int ds_fp8_block32_gemm_bf16(
     const uint16_t* a_bf16,    // [M, K] BF16
     const uint8_t* b_fp8,      // [N, K] F8_E4M3
@@ -332,6 +496,26 @@ int ds_sparse_mla_attn_rope_mxfp8(
     int head_dim,
     int rope_dim,
     int o_groups,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_bf16(
+    const uint16_t* q_bf16,
+    const uint16_t* win_kv_base,
+    const uint16_t* comp_kv_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    uint16_t* o_bf16,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int window_size,
+    int max_comp_len,
     int topk,
     float softmax_scale,
     ds_stream_t stream);
@@ -443,6 +627,23 @@ typedef struct {
     int is_hbm;
 } DsMxfp4ExpertPtrs;
 
+typedef struct {
+    DsMxfp4ExpertPtrs* dst;
+    DsMxfp4ExpertPtrs val;
+} DsExpertPtrPatch;
+
+typedef struct {
+    uint64_t* dst;
+    uint64_t bits[6];
+} DsMaskPatch;
+
+int ds_patch_expert_tables(
+    const DsExpertPtrPatch* ptr_patches,
+    int n_ptr,
+    const DsMaskPatch* mask_patches,
+    int n_mask,
+    ds_stream_t stream);
+
 int ds_ffn_router_hc_megakernel(
     const uint16_t* h_norm_bf16,
     const uint16_t* gate_w_bf16,
@@ -450,6 +651,7 @@ int ds_ffn_router_hc_megakernel(
     const DsMxfp4ExpertPtrs* experts,
     const uint64_t* hbm_mask,
     int32_t* uva_miss_out,
+    uint64_t* used_mask_out,
     float* gate_logits_f32,
     float* moe_weights_f32,
     int32_t* moe_indices_i32,
@@ -466,6 +668,20 @@ int ds_ffn_router_hc_megakernel(
     float route_scale,
     float norm_eps,
     float hc_eps,
+    ds_stream_t stream);
+
+int ds_dspark_router_megakernel(
+    const uint16_t* h_norm_bf16,
+    const uint16_t* gate_w_bf16,
+    const float* gate_bias_f32,
+    const DsMxfp4ExpertPtrs* experts,
+    float* gate_logits_f32,
+    float* moe_weights_f32,
+    int32_t* moe_indices_i32,
+    int32_t* group_ws,
+    int layer_id,
+    int m,
+    float route_scale,
     ds_stream_t stream);
 
 int ds_hc_mixes_sinkhorn_fused_bf16(
@@ -567,6 +783,12 @@ int ds_swiglu_stacked_bf16(
     int inter_dim,
     float swiglu_limit,
     ds_stream_t stream);
+int ds_swiglu_stacked_mxfp8_aux(
+    const uint16_t* w13_out,
+    int m,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
 int ds_cublaslt_init(void);
 size_t ds_fp8_swizzled_scale_bytes(int n, int k);
 size_t ds_fp4_ue4m3_swizzled_scale_bytes(int n, int k);
@@ -621,6 +843,15 @@ int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
 
 int ds_cublaslt_mxfp8_gemm_bf16_aux(
     const uint16_t* a_bf16,
+    const uint8_t* b_fp8,
+    const uint8_t* b_scale_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream);
+
+int ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
     const uint8_t* b_fp8,
     const uint8_t* b_scale_swizzled,
     uint16_t* c_bf16,

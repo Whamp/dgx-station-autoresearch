@@ -55,8 +55,8 @@ pub fn actual_max_context_tokens(mode: EngineMode) -> Option<usize> {
 }
 
 /// Overflow-safe admission check for `prompt_tokens + max_output_tokens` against the
-/// actual temporary real-engine GPU capacity (`8_192` tokens). Preserves `Mock` mode
-/// where no GPU KV buffers are allocated.
+/// GB300 real-engine context capacity (`1_048_576` tokens, full native checkpoint context).
+/// Preserves `Mock` mode where no GPU KV buffers are allocated.
 pub fn validate_admission_bounds(
     mode: EngineMode,
     prompt_tokens: usize,
@@ -67,10 +67,10 @@ pub fn validate_admission_bounds(
     };
     match prompt_tokens.checked_add(max_output_tokens) {
         None => Err(format!(
-            "context length overflow: prompt_tokens ({prompt_tokens}) + max_output_tokens ({max_output_tokens}) overflows usize; temporary real-engine limit is {max_ctx} tokens (native checkpoint context is {NATIVE_CHECKPOINT_CONTEXT_TOKENS}, not yet supported by current GB300 KV layout)"
+            "context length overflow: prompt_tokens ({prompt_tokens}) + max_output_tokens ({max_output_tokens}) overflows usize; real-engine limit is {max_ctx} tokens (native checkpoint context is {NATIVE_CHECKPOINT_CONTEXT_TOKENS})"
         )),
         Some(total) if total > max_ctx => Err(format!(
-            "context length exceeded: prompt_tokens ({prompt_tokens}) + max_output_tokens ({max_output_tokens}) = {total} exceeds temporary real-engine limit of {max_ctx} tokens (native checkpoint context is {NATIVE_CHECKPOINT_CONTEXT_TOKENS}, not yet supported by current GB300 KV layout)"
+            "context length exceeded: prompt_tokens ({prompt_tokens}) + max_output_tokens ({max_output_tokens}) = {total} exceeds real-engine limit of {max_ctx} tokens (native checkpoint context is {NATIVE_CHECKPOINT_CONTEXT_TOKENS})"
         )),
         Some(_) => Ok(()),
     }
@@ -230,13 +230,20 @@ impl EngineHandle {
         let join = thread::Builder::new()
             .name("ds-engine-core".to_string())
             .spawn(move || {
-                let mut kv = PagedKvAllocator::new(65_536);
+                let kv_blocks = max_batch.max(1)
+                    * (GB300_ACTUAL_MAX_CONTEXT_TOKENS / KV_BLOCK_TOKENS);
+                let mut kv = PagedKvAllocator::new(kv_blocks);
                 let mut waiting: VecDeque<PendingJob> = VecDeque::new();
                 let mut active: Vec<ActiveSeq> = Vec::with_capacity(max_batch);
                 let mut free_slots: VecDeque<usize> = (0..max_batch).collect();
                 let mut reserved_decode_blocks: usize = 0;
                 let mut step_arena = BumpArena::new(4 * 1024 * 1024);
                 let mut rng_state: u64 = 0xD1B5_4A32_D192_ED03u64;
+                let mut slot_dspark_synced = [false; MAX_RUNNER_TOKENS];
+                let mut slot_dspark_steps = [0usize; MAX_RUNNER_TOKENS];
+                let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
+                let mut slot_dspark_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
+                let mut prefill_turn = true;
                 let pad_cid = engram_hasher_for_thread
                     .as_ref()
                     .map(|h| h.pad_compressed_id())
@@ -282,6 +289,292 @@ impl EngineHandle {
 
                     if active.is_empty() {
                         continue;
+                    }
+
+                    // Full GB300 fast path: Grace-UVA prefix snapshot reuse + power-of-2 causal
+                    // chunked prefill (<=16 tokens/step) + lossless greedy DSpark-5 speculative
+                    // decode at B=1 + interleaved batched decode for continuous batching!
+                    if mode == EngineMode::Gb300Full {
+                        if let Some(ref mut r) = runner {
+                            // 1. Try restoring any newly admitted sequence (prefill_idx == 0) from Grace-UVA prefix cache
+                            for seq in &mut active {
+                                if seq.prefill_idx == 0 && seq.pos == 0 {
+                                    slot_dspark_synced[seq.seq_slot] = false;
+                                    slot_dspark_steps[seq.seq_slot] = 0;
+                                    slot_dspark_accepted[seq.seq_slot] = 0;
+                                    slot_dspark_us[seq.seq_slot] = [0; 3];
+                                    if let Ok(Some((restored_len, hist))) =
+                                        r.restore_prefix_snapshot(seq.seq_slot, &seq.req.prompt_tokens)
+                                    {
+                                        seq.prefill_idx = restored_len;
+                                        seq.pos = restored_len;
+                                        seq.engram_hist = hist;
+                                        seq.cached_tokens = restored_len;
+                                        slot_dspark_synced[seq.seq_slot] = true;
+                                    }
+                                }
+                            }
+
+                            let has_prefill = active
+                                .iter()
+                                .any(|s| s.prefill_idx < s.req.prompt_tokens.len());
+                            let has_decode = active
+                                .iter()
+                                .any(|s| s.prefill_idx >= s.req.prompt_tokens.len());
+
+                            if has_prefill && (!has_decode || prefill_turn) {
+                                prefill_turn = false;
+                                // Prefer advancing a sequence already mid-prefill so shared prefix
+                                // snapshots become available to waiting peers as quickly as possible.
+                                let p_idx = active
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, s)| s.prefill_idx < s.req.prompt_tokens.len())
+                                    .max_by_key(|(_, s)| s.prefill_idx)
+                                    .map(|(i, _)| i)
+                                    .unwrap();
+                                let target = compute_shared_prefix_target(p_idx, &active, &waiting);
+                                let seq = &active[p_idx];
+                                let plen = seq.req.prompt_tokens.len();
+                                let cur = seq.prefill_idx;
+                                let stop_at = target.unwrap_or(plen);
+                                let k = highest_pow2_chunk(stop_at - cur, max_batch.min(16));
+                                let is_final = cur + k >= plen;
+                                let temp = if is_final { seq.req.temperature } else { 0.0 };
+                                let top_p = if is_final { seq.req.top_p } else { 1.0 };
+                                let slot = seq.seq_slot as i32;
+                                let hist = seq.engram_hist;
+                                let res = r.forward_real_prefill_chunk(
+                                    slot,
+                                    cur,
+                                    &seq.req.prompt_tokens[cur..cur + k],
+                                    hist,
+                                    temp,
+                                    top_p,
+                                    &mut rng_state,
+                                );
+                                match res {
+                                    Ok((pred_tok, new_hist)) => {
+                                        let slot_u = active[p_idx].seq_slot;
+                                        active[p_idx].prefill_idx = cur + k;
+                                        active[p_idx].pos = cur + k;
+                                        active[p_idx].engram_hist = new_hist;
+                                        if target == Some(cur + k) && cur + k >= 64 {
+                                            let snap_len = cur + k;
+                                            let _ = r.save_prefix_snapshot(
+                                                slot_u,
+                                                &active[p_idx].req.prompt_tokens[..snap_len],
+                                                new_hist,
+                                            );
+                                            for j in 0..active.len() {
+                                                if j == p_idx {
+                                                    continue;
+                                                }
+                                                let can_upgrade = active[j].prefill_idx < snap_len
+                                                    && active[j].req.prompt_tokens.len() > snap_len
+                                                    && active[j].req.prompt_tokens[..snap_len]
+                                                        == active[p_idx].req.prompt_tokens[..snap_len];
+                                                if can_upgrade {
+                                                    let o_slot = active[j].seq_slot;
+                                                    if let Ok(Some((rlen, rhist))) =
+                                                        r.restore_prefix_snapshot(
+                                                            o_slot,
+                                                            &active[j].req.prompt_tokens,
+                                                        )
+                                                    {
+                                                        active[j].prefill_idx = rlen;
+                                                        active[j].pos = rlen;
+                                                        active[j].engram_hist = rhist;
+                                                        active[j].cached_tokens = rlen;
+                                                        slot_dspark_synced[o_slot] = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if is_final {
+                                            slot_dspark_synced[slot_u] = true;
+                                            emit_gb300_tokens_and_retire(
+                                                &mut active,
+                                                p_idx,
+                                                &[pred_tok],
+                                                &mut kv,
+                                                &mut free_slots,
+                                                &mut reserved_decode_blocks,
+                                                &slot_dspark_steps,
+                                                &slot_dspark_accepted,
+                                                &slot_dspark_us,
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("{e:#}");
+                                        error!(error = %msg, "GPU chunked prefill failed");
+                                        for seq in active.drain(..) {
+                                            kv.release_blocks(&seq.kv_blocks);
+                                            reserved_decode_blocks = reserved_decode_blocks
+                                                .saturating_sub(seq.reserved_decode_blocks);
+                                            free_slots.push_back(seq.seq_slot);
+                                            let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+
+                            if has_decode {
+                                prefill_turn = true;
+                                let decode_indices: Vec<usize> = active
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, s)| s.prefill_idx >= s.req.prompt_tokens.len())
+                                    .map(|(i, _)| i)
+                                    .collect();
+
+                                // Lossless greedy DSpark-5 fast path for single decoding stream!
+                                if decode_indices.len() == 1 && r.has_dspark() && max_batch >= 6 {
+                                    let d_idx = decode_indices[0];
+                                    let seq = &active[d_idx];
+                                    let max_emit =
+                                        seq.req.max_output_tokens.saturating_sub(seq.generated);
+                                    if seq.req.temperature <= 1e-4
+                                        && slot_dspark_synced[seq.seq_slot]
+                                        && max_emit >= 2
+                                        && seq.pos > 0
+                                        && seq.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
+                                    {
+                                        let slot_u = seq.seq_slot;
+                                        let res = r.forward_real_dspark_decode_b1(
+                                            slot_u as i32,
+                                            seq.pos,
+                                            seq.last_token,
+                                            seq.engram_hist,
+                                            max_emit,
+                                            seq.req.ignore_eos,
+                                            &mut rng_state,
+                                        );
+                                        match res {
+                                            Ok((emitted, new_hist, n_acc, step_us)) => {
+                                                active[d_idx].pos += emitted.len();
+                                                active[d_idx].engram_hist = new_hist;
+                                                slot_dspark_steps[slot_u] += 1;
+                                                slot_dspark_accepted[slot_u] += n_acc;
+                                                slot_dspark_us[slot_u][0] += step_us[0];
+                                                slot_dspark_us[slot_u][1] += step_us[1];
+                                                slot_dspark_us[slot_u][2] += step_us[2];
+                                                emit_gb300_tokens_and_retire(
+                                                    &mut active,
+                                                    d_idx,
+                                                    &emitted,
+                                                    &mut kv,
+                                                    &mut free_slots,
+                                                    &mut reserved_decode_blocks,
+                                                    &slot_dspark_steps,
+                                                    &slot_dspark_accepted,
+                                                    &slot_dspark_us,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                let msg = format!("{e:#}");
+                                                error!(error = %msg, "GPU DSpark-5 decode step failed");
+                                                for seq in active.drain(..) {
+                                                    kv.release_blocks(&seq.kv_blocks);
+                                                    reserved_decode_blocks = reserved_decode_blocks
+                                                        .saturating_sub(seq.reserved_decode_blocks);
+                                                    free_slots.push_back(seq.seq_slot);
+                                                    let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+
+                                // Batched decode step for all ready decoding sequences
+                                let nb = decode_indices.len();
+                                let mut batch_tids = step_arena.new_vec_with_capacity::<u32>(nb);
+                                let mut batch_pos = step_arena.new_vec_with_capacity::<i32>(nb);
+                                let mut batch_slots = step_arena.new_vec_with_capacity::<i32>(nb);
+                                let mut batch_hist =
+                                    step_arena.new_vec_with_capacity::<[i64; 3]>(nb);
+                                let mut batch_temps = step_arena.new_vec_with_capacity::<f32>(nb);
+                                let mut batch_top_ps = step_arena.new_vec_with_capacity::<f32>(nb);
+                                for &idx in &decode_indices {
+                                    let seq = &active[idx];
+                                    batch_tids.push(seq.last_token);
+                                    batch_pos.push(seq.pos as i32);
+                                    batch_slots.push(seq.seq_slot as i32);
+                                    batch_hist.push(seq.engram_hist);
+                                    batch_temps.push(seq.req.temperature);
+                                    batch_top_ps.push(seq.req.top_p);
+                                    slot_dspark_synced[seq.seq_slot] = false;
+                                }
+                                let res = r.forward_real_step(
+                                    &batch_tids,
+                                    &batch_pos,
+                                    &batch_slots,
+                                    &batch_hist,
+                                    &batch_temps,
+                                    &batch_top_ps,
+                                    &mut rng_state,
+                                );
+                                match res {
+                                    Ok(toks) => {
+                                        for (bi, &idx) in decode_indices.iter().enumerate() {
+                                            let consumed_tok = batch_tids[bi];
+                                            let cid = engram_hasher_for_thread
+                                                .as_deref()
+                                                .map(|h| h.compress_id(consumed_tok))
+                                                .unwrap_or(pad_cid);
+                                            let seq = &mut active[idx];
+                                            seq.engram_hist[0] = seq.engram_hist[1];
+                                            seq.engram_hist[1] = seq.engram_hist[2];
+                                            seq.engram_hist[2] = cid;
+                                            seq.pos += 1;
+                                        }
+                                        drop(batch_tids);
+                                        drop(batch_pos);
+                                        drop(batch_slots);
+                                        drop(batch_hist);
+                                        drop(batch_temps);
+                                        drop(batch_top_ps);
+                                        step_arena.reset();
+                                        // Emit & retire in reverse active index order so swap_remove is safe!
+                                        for (bi, &idx) in decode_indices.iter().enumerate().rev() {
+                                            emit_gb300_tokens_and_retire(
+                                                &mut active,
+                                                idx,
+                                                &[toks[bi]],
+                                                &mut kv,
+                                                &mut free_slots,
+                                                &mut reserved_decode_blocks,
+                                                &slot_dspark_steps,
+                                                &slot_dspark_accepted,
+                                                &slot_dspark_us,
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("{e:#}");
+                                        error!(error = %msg, "GPU batched decode step failed");
+                                        for seq in active.drain(..) {
+                                            kv.release_blocks(&seq.kv_blocks);
+                                            reserved_decode_blocks = reserved_decode_blocks
+                                                .saturating_sub(seq.reserved_decode_blocks);
+                                            free_slots.push_back(seq.seq_slot);
+                                            let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                        }
+                                        drop(batch_tids);
+                                        drop(batch_pos);
+                                        drop(batch_slots);
+                                        drop(batch_hist);
+                                        drop(batch_temps);
+                                        drop(batch_top_ps);
+                                        step_arena.reset();
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                     }
 
                     // Build batch arrays inside O(1)-reset StepArena (std::alloc::Allocator)
@@ -330,13 +623,14 @@ impl EngineHandle {
                         match res {
                             Ok(toks) => Some(toks),
                             Err(e) => {
-                                error!(error = %e, "GPU forward step failed");
+                                let msg = format!("{e:#}");
+                                error!(error = %msg, "GPU forward step failed");
                                 for seq in active.drain(..) {
                                     kv.release_blocks(&seq.kv_blocks);
                                     reserved_decode_blocks =
                                         reserved_decode_blocks.saturating_sub(seq.reserved_decode_blocks);
                                     free_slots.push_back(seq.seq_slot);
-                                    let _ = seq.tx.send(StreamEvent::Error(e.to_string()));
+                                    let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
                                 }
                                 drop(batch_tids);
                                 drop(batch_pos);
@@ -814,6 +1108,168 @@ fn deliver_step_and_retire(
 
 pub fn _keep_duration_import(_: Duration) {}
 
+fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn highest_pow2_chunk(rem: usize, max_chunk: usize) -> usize {
+    let cap = rem.min(max_chunk);
+    if cap >= 16 {
+        16
+    } else if cap >= 8 {
+        8
+    } else if cap >= 4 {
+        4
+    } else if cap >= 2 {
+        2
+    } else {
+        1
+    }
+}
+
+fn compute_shared_prefix_target(
+    seq_idx: usize,
+    active: &[ActiveSeq],
+    waiting: &VecDeque<PendingJob>,
+) -> Option<usize> {
+    let seq = &active[seq_idx];
+    let cur = seq.prefill_idx;
+    let plen = seq.req.prompt_tokens.len();
+    if plen < 65 || cur >= plen - 1 {
+        return None;
+    }
+    let mut best_shared: Option<usize> = None;
+    for (j, other) in active.iter().enumerate() {
+        if j == seq_idx {
+            continue;
+        }
+        let lcp = longest_common_prefix(&seq.req.prompt_tokens, &other.req.prompt_tokens)
+            .min(plen - 1)
+            .min(other.req.prompt_tokens.len().saturating_sub(1));
+        if lcp >= 64 && lcp > cur && other.prefill_idx < lcp {
+            best_shared = Some(best_shared.map_or(lcp, |prev| prev.min(lcp)));
+        }
+    }
+    for job in waiting {
+        let lcp = longest_common_prefix(&seq.req.prompt_tokens, &job.req.prompt_tokens)
+            .min(plen - 1)
+            .min(job.req.prompt_tokens.len().saturating_sub(1));
+        if lcp >= 64 && lcp > cur {
+            best_shared = Some(best_shared.map_or(lcp, |prev| prev.min(lcp)));
+        }
+    }
+    best_shared.or(Some(plen - 1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_gb300_tokens_and_retire(
+    active: &mut Vec<ActiveSeq>,
+    idx: usize,
+    emitted_tokens: &[u32],
+    kv: &mut PagedKvAllocator,
+    free_slots: &mut VecDeque<usize>,
+    reserved_decode_blocks: &mut usize,
+    slot_dspark_steps: &[usize; MAX_RUNNER_TOKENS],
+    slot_dspark_accepted: &[usize; MAX_RUNNER_TOKENS],
+    slot_dspark_us: &[[u64; 3]; MAX_RUNNER_TOKENS],
+) {
+    let seq = &mut active[idx];
+    let mut finished_reason: Option<&'static str> = None;
+    let mut generated_any = false;
+    for &next_tok in emitted_tokens {
+        seq.last_token = next_tok;
+        seq.generated += 1;
+        generated_any = true;
+        let is_eos = !seq.req.ignore_eos && next_tok == ds41::EOS_TOKEN_ID;
+        if is_eos {
+            finished_reason = Some("stop");
+            break;
+        }
+        if seq
+            .tx
+            .send(StreamEvent::Token {
+                token_id: next_tok,
+                text_override: None,
+            })
+            .is_err()
+        {
+            finished_reason = Some("cancelled");
+            break;
+        }
+        if seq.generated >= seq.req.max_output_tokens {
+            finished_reason = Some("length");
+            break;
+        }
+    }
+
+    let mut decode_oom = false;
+    if generated_any && finished_reason.is_none() {
+        let logical_tokens = seq.req.prompt_tokens.len().saturating_add(seq.generated);
+        let needed_blocks = logical_tokens.div_ceil(KV_BLOCK_TOKENS);
+        while seq.kv_blocks.len() < needed_blocks {
+            if seq.reserved_decode_blocks > 0 {
+                seq.reserved_decode_blocks -= 1;
+                *reserved_decode_blocks = reserved_decode_blocks.saturating_sub(1);
+            }
+            if let Some(bid) = kv.alloc_block(None) {
+                seq.kv_blocks.push(bid);
+            } else {
+                decode_oom = true;
+                break;
+            }
+        }
+    }
+
+    if decode_oom {
+        let failed = active.swap_remove(idx);
+        kv.release_blocks(&failed.kv_blocks);
+        *reserved_decode_blocks =
+            reserved_decode_blocks.saturating_sub(failed.reserved_decode_blocks);
+        free_slots.push_back(failed.seq_slot);
+        let _ = failed
+            .tx
+            .send(StreamEvent::Error("KV cache pool exhausted during decode".to_string()));
+    } else if let Some(reason) = finished_reason {
+        let done = active.swap_remove(idx);
+        let ds_steps = slot_dspark_steps[done.seq_slot];
+        if ds_steps > 0 {
+            let ds_acc = slot_dspark_accepted[done.seq_slot];
+            let avg_tok_per_step = (ds_steps + ds_acc) as f64 / ds_steps as f64;
+            let us = slot_dspark_us[done.seq_slot];
+            let denom = (ds_steps as f64) * 1000.0;
+            eprintln!(
+                "DSPARK_STATS req={} steps={} accepted={} avg_tok={:.2} draft_ms={:.2} verify_ms={:.2} seed_ms={:.2} cached={}",
+                done.req.request_id,
+                ds_steps,
+                ds_acc,
+                avg_tok_per_step,
+                us[0] as f64 / denom,
+                us[1] as f64 / denom,
+                us[2] as f64 / denom,
+                done.cached_tokens,
+            );
+            info!(
+                request_id = %done.req.request_id,
+                dspark_steps = ds_steps,
+                dspark_accepted = ds_acc,
+                avg_tok_per_step = format!("{avg_tok_per_step:.2}"),
+                cached_tokens = done.cached_tokens,
+                "DSpark-5 speculative decode stats"
+            );
+        }
+        kv.release_blocks(&done.kv_blocks);
+        *reserved_decode_blocks =
+            reserved_decode_blocks.saturating_sub(done.reserved_decode_blocks);
+        free_slots.push_back(done.seq_slot);
+        let _ = done.tx.send(StreamEvent::Finished {
+            finish_reason: reason,
+            prompt_tokens: done.req.prompt_tokens.len(),
+            cached_tokens: done.cached_tokens,
+            output_tokens: done.generated,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,21 +1498,21 @@ mod tests {
     }
 
     #[test]
-    fn admission_bounds_enforce_8192_and_overflow_for_real_engines_and_preserve_mock() {
+    fn admission_bounds_enforce_1m_and_overflow_for_real_engines_and_preserve_mock() {
         for mode in [EngineMode::Gb300Full, EngineMode::Gb300Probe] {
-            assert_eq!(actual_max_context_tokens(mode), Some(8_192));
-            // Boundaries: 8191, 8192 allowed; 8193 rejected
-            assert!(validate_admission_bounds(mode, 8_191, 0).is_ok());
-            assert!(validate_admission_bounds(mode, 4_095, 4_096).is_ok());
-            assert!(validate_admission_bounds(mode, 8_192, 0).is_ok());
-            assert!(validate_admission_bounds(mode, 4_096, 4_096).is_ok());
+            assert_eq!(actual_max_context_tokens(mode), Some(1_048_576));
+            // Real coding-agent workload (11,272 prompt + 131,072 output = 142,344) and 500k+/1M boundaries allowed
+            assert!(validate_admission_bounds(mode, 11_272, 131_072).is_ok());
+            assert!(validate_admission_bounds(mode, 500_000, 131_072).is_ok());
+            assert!(validate_admission_bounds(mode, 1_048_575, 0).is_ok());
+            assert!(validate_admission_bounds(mode, 1_048_576, 0).is_ok());
+            assert!(validate_admission_bounds(mode, 524_288, 524_288).is_ok());
 
-            let err_8193 = validate_admission_bounds(mode, 8_193, 0).unwrap_err();
-            assert!(err_8193.contains("8192"));
-            assert!(err_8193.contains("1048576"));
+            let err_over = validate_admission_bounds(mode, 1_048_577, 0).unwrap_err();
+            assert!(err_over.contains("1048576"));
 
-            let err_gen = validate_admission_bounds(mode, 4_097, 4_096).unwrap_err();
-            assert!(err_gen.contains("8193"));
+            let err_gen = validate_admission_bounds(mode, 524_289, 524_288).unwrap_err();
+            assert!(err_gen.contains("1048577"));
 
             let err_ovf = validate_admission_bounds(mode, 16, usize::MAX).unwrap_err();
             assert!(err_ovf.contains("overflow"));
@@ -1064,7 +1520,7 @@ mod tests {
 
         // Mock mode preserves unconstrained admission bounds (no GPU KV buffers).
         assert_eq!(actual_max_context_tokens(EngineMode::Mock), None);
-        assert!(validate_admission_bounds(EngineMode::Mock, 10_000, 4_096).is_ok());
+        assert!(validate_admission_bounds(EngineMode::Mock, 2_000_000, 4_096).is_ok());
         assert!(validate_admission_bounds(EngineMode::Mock, 16, usize::MAX).is_ok());
     }
 

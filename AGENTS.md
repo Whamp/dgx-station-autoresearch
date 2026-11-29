@@ -92,6 +92,7 @@ Select kernels and memory policies in code using measured results on this box.
 | Display GPU | RTX PRO 2000 Blackwell, 16 GiB, NVML index 0; **not for inference** |
 | Display UUID | `GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00` |
 | Toolchain | Rust 1.100.0 / edition 2024; CUDA 13.2; cuBLASLt 13.3 |
+| Profiling | Full GPU hardware performance counter access is enabled for the user (`ncu` at `/usr/local/cuda/bin/ncu` and `nsys` at `/usr/local/cuda/bin/nsys`) for stall, warp, roofline, memory, and Tensor Core profiling |
 
 - Providers/launchers must enforce the fixed GB300 UUID and ATS modality before
   CUDA initialization. Internal launch guards may set `CUDA_VISIBLE_DEVICES` to

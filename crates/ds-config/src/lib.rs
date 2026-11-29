@@ -36,7 +36,7 @@ pub mod hw {
     /// DeepSeek-V4.1 only caches compressed MLA KV at 4 layers (2 KB/tok FP8 -> 1M cached tokens = 2 GiB!),
     /// so contiguous HBM slabs pack 330/384 (85.9%) routed experts into HBM3e (~231.1 GiB) + ~8.3 GiB dense
     /// + ~4.0 GiB scratch/cuBLASLt ≈ 243.5 GiB HBM3e, leaving ~6.0 GiB for 3M+ cached FP8 MLA KV tokens!
-    pub const DEFAULT_HOT_EXPERTS_PER_LAYER: usize = 336;
+    pub const DEFAULT_HOT_EXPERTS_PER_LAYER: usize = 330;
 }
 
 /// Compile-time exact architecture constants for DeepSeek-V4.1-Flash-1017.

@@ -332,29 +332,39 @@ impl EngramHasher {
         }
         let lut = &self.fp8_lut;
 
-        out_bf16
-            .par_chunks_exact_mut(head_dim)
-            .zip(hash_ids.par_iter())
-            .for_each(|(dst, &row_u64)| {
-                let row = row_u64 as usize;
-                let w_off = row * head_dim;
-                let s_off = row * blocks_per_row;
-                if w_off + head_dim > weight_bytes.len() || s_off + blocks_per_row > scale_bytes.len()
-                {
-                    dst.fill(bf16::ZERO);
-                    return;
+        let dequant_row = |dst: &mut [bf16], row_u64: u64| {
+            let row = row_u64 as usize;
+            let w_off = row * head_dim;
+            let s_off = row * blocks_per_row;
+            if w_off + head_dim > weight_bytes.len() || s_off + blocks_per_row > scale_bytes.len() {
+                dst.fill(bf16::ZERO);
+                return;
+            }
+            let w_row = &weight_bytes[w_off..w_off + head_dim];
+            let s_row = &scale_bytes[s_off..s_off + blocks_per_row];
+            for blk in 0..blocks_per_row {
+                let scale = ue8m0_to_f32(s_row[blk]);
+                let base = blk * ds41::FP8_BLOCK_SIZE;
+                for i in 0..ds41::FP8_BLOCK_SIZE {
+                    let val = lut[w_row[base + i] as usize] * scale;
+                    dst[base + i] = bf16::from_f32(val);
                 }
-                let w_row = &weight_bytes[w_off..w_off + head_dim];
-                let s_row = &scale_bytes[s_off..s_off + blocks_per_row];
-                for blk in 0..blocks_per_row {
-                    let scale = ue8m0_to_f32(s_row[blk]);
-                    let base = blk * ds41::FP8_BLOCK_SIZE;
-                    for i in 0..ds41::FP8_BLOCK_SIZE {
-                        let val = lut[w_row[base + i] as usize] * scale;
-                        dst[base + i] = bf16::from_f32(val);
-                    }
-                }
-            });
+            }
+        };
+
+        // Avoid 72-core rayon wakeup/barrier overhead (~200us) for B<=2 (<=48 rows = 12KB),
+        // while parallelizing B>=4 (>=96 rows) across Grace cores (cuts C=4/C=16 CPU gap by 250-600us!).
+        if hash_ids.len() <= 48 {
+            for (dst, &row_u64) in out_bf16.chunks_exact_mut(head_dim).zip(hash_ids.iter()) {
+                dequant_row(dst, row_u64);
+            }
+        } else {
+            out_bf16
+                .par_chunks_exact_mut(head_dim)
+                .with_min_len(24)
+                .zip(hash_ids.par_iter().with_min_len(24))
+                .for_each(|(dst, &row_u64)| dequant_row(dst, row_u64));
+        }
 
         Ok(())
     }

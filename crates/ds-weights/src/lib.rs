@@ -8,7 +8,15 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+
+unsafe extern "C" {
+    fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+}
+const MADV_DONTNEED: i32 = 4;
+const POSIX_FADV_DONTNEED: i32 = 4;
 
 use anyhow::{Context, Result, bail};
 use ds_config::hw;
@@ -90,6 +98,8 @@ struct RawTensorInfo {
 pub struct SafetensorsStore {
     model_dir: PathBuf,
     shards: Vec<Mmap>,
+    shard_files: Vec<File>,
+    is_engram_shard: Vec<bool>,
     tensors: HashMap<String, TensorMeta>,
 }
 
@@ -109,7 +119,7 @@ impl SafetensorsStore {
         let index = ds_config::SafetensorsIndex::load_from_dir(&model_dir)?;
         let shard_files = index.shard_files();
 
-        let parsed: Result<Vec<(Mmap, Vec<TensorMeta>)>> = shard_files
+        let parsed: Result<Vec<(Mmap, File, bool, Vec<TensorMeta>)>> = shard_files
             .par_iter()
             .enumerate()
             .map(|(shard_idx, fname)| {
@@ -132,9 +142,13 @@ impl SafetensorsStore {
                         .with_context(|| format!("parse header JSON in {}", path.display()))?;
 
                 let mut metas = Vec::with_capacity(raw_map.len());
+                let mut has_engram_embed = false;
                 for (name, val) in raw_map {
                     if name == "__metadata__" {
                         continue;
+                    }
+                    if name.contains("engram.embed.") {
+                        has_engram_embed = true;
                     }
                     let info: RawTensorInfo = serde_json::from_value(val)
                         .with_context(|| format!("parse tensor meta for {name}"))?;
@@ -151,16 +165,20 @@ impl SafetensorsStore {
                         tier,
                     });
                 }
-                Ok((mmap, metas))
+                Ok((mmap, file, has_engram_embed, metas))
             })
             .collect();
 
         let parsed = parsed?;
-        let total_tensors: usize = parsed.iter().map(|(_, m)| m.len()).sum();
+        let total_tensors: usize = parsed.iter().map(|(_, _, _, m)| m.len()).sum();
         let mut shards = Vec::with_capacity(parsed.len());
+        let mut shard_files_out = Vec::with_capacity(parsed.len());
+        let mut is_engram_shard = Vec::with_capacity(parsed.len());
         let mut tensors = HashMap::with_capacity(total_tensors);
-        for (mmap, metas) in parsed {
+        for (mmap, file, is_eng, metas) in parsed {
             shards.push(mmap);
+            shard_files_out.push(file);
+            is_engram_shard.push(is_eng);
             for meta in metas {
                 tensors.insert(meta.name.clone(), meta);
             }
@@ -169,6 +187,8 @@ impl SafetensorsStore {
         Ok(Self {
             model_dir,
             shards,
+            shard_files: shard_files_out,
+            is_engram_shard,
             tensors,
         })
     }
@@ -178,6 +198,29 @@ impl SafetensorsStore {
             ds_config::require_model_dir()?,
             hw::DEFAULT_HOT_EXPERTS_PER_LAYER,
         )
+    }
+
+    /// Hint Linux VM to disable sequential readahead on random-access Engram shards.
+    pub fn advise_engram_random(&self) {
+        for (idx, mmap) in self.shards.iter().enumerate() {
+            if self.is_engram_shard[idx] {
+                let _ = mmap.advise(memmap2::Advice::Random);
+            }
+        }
+    }
+
+    /// Two-stage eviction (MADV_DONTNEED unmaps PTEs, then posix_fadvise drops file page cache)
+    /// on non-Engram shards so loading 286 GiB of weights never evicts the 189 GiB Engram tables.
+    pub fn drop_non_engram_page_cache(&self) {
+        for idx in 0..self.shards.len() {
+            if !self.is_engram_shard[idx] {
+                let mmap = &self.shards[idx];
+                unsafe {
+                    madvise(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), MADV_DONTNEED);
+                    posix_fadvise(self.shard_files[idx].as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+                }
+            }
+        }
     }
 
     pub fn model_dir(&self) -> &Path {

@@ -55,7 +55,7 @@ impl PagedKvAllocator {
         Self {
             blocks,
             free_list,
-            prefix_index: HashMap::with_capacity(num_blocks),
+            prefix_index: HashMap::with_capacity(num_blocks.min(65_536)),
             cache_hits: 0,
             cache_misses: 0,
         }

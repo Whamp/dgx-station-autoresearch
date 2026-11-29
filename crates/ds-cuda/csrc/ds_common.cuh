@@ -52,3 +52,12 @@ __device__ __forceinline__ float warp_reduce_max(float val) {
     }
     return val;
 }
+
+static constexpr uint32_t DS_INVALID_TOKEN_ID = 0xFFFFFFFFu;
+
+__device__ __forceinline__ bool ds_argmax_better(
+    float cand_v, uint32_t cand_i, float cur_v, uint32_t cur_i) {
+    if (cand_i == DS_INVALID_TOKEN_ID || !isfinite(cand_v)) return false;
+    if (cur_i == DS_INVALID_TOKEN_ID) return true;
+    return (cand_v > cur_v) || (cand_v == cur_v && cand_i < cur_i);
+}
