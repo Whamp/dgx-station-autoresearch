@@ -129,7 +129,7 @@ just build
 For real inference, once the GB300 has enough free memory:
 
 ```bash
-./target/release/ds serve --engine gb300           # default port 8001 (-p to override)
+./target/release/ds serve --engine gb300           # default port 8002 (-p to override)
 ./target/release/ds serve --reload                 # SIGHUP in-place reload of running ds serve
 ./target/release/ds query "Explain this project"
 ./target/release/ds chat
@@ -146,7 +146,7 @@ The local `Gb300Full` engine supports arbitrary even-aligned partial-prefix reus
 real `cached_tokens` in both `/v1/responses` and `/v1/chat/completions` (and via
 `vllm:prefix_cache_*` on `/metrics`).
 
-`query`, `chat`, `exec`, and `pi` reuse a healthy server on `localhost:8001` by
+`query`, `chat`, `exec`, and `pi` reuse a healthy server on `localhost:8002` by
 default. If none is available, they load the model **in-process**; the default local
 engine is `gb300`. Use `--local` (alias `--self`) to force a private session-only
 engine or `--port` to change discovery. `query` and `chat` also accept `--url`: an

@@ -1,11 +1,11 @@
 //! `ds` — DeepSeek-V4.1-Flash-1017 CLI for NVIDIA DGX Station GB300.
 //!
 //! Subcommands:
-//! - `ds serve`               Start the OpenAI Responses API HTTP/SSE server (default port 8001, `-p/--port`)
-//! - `ds exec -- <cmd...>`    Run a command with `PORT` and `OPENAI_*` pointing at :8001 or a private `--local`/`--self` server
-//! - `ds pi [-- <pi-args>]`   Launch Pi via the same session bridge (reuses :8001 or `--local`/`--self`)
-//! - `ds query "text"`        Stream a query; reuse localhost:8001 or load in-process (`--local`/`--self` to force)
-//! - `ds chat ["first"]`      Interactive chat; reuse localhost:8001 or load once in-process (`--local`/`--self` to force)
+//! - `ds serve`               Start the OpenAI Responses API HTTP/SSE server (default port 8002, `-p/--port`)
+//! - `ds exec -- <cmd...>`    Run a command with `PORT` and `OPENAI_*` pointing at :8002 or a private `--local`/`--self` server
+//! - `ds pi [-- <pi-args>]`   Launch Pi via the same session bridge (reuses :8002 or `--local`/`--self`)
+//! - `ds query "text"`        Stream a query; reuse localhost:8002 or load in-process (`--local`/`--self` to force)
+//! - `ds chat ["first"]`      Interactive chat; reuse localhost:8002 or load once in-process (`--local`/`--self` to force)
 
 mod cache;
 mod ui;
@@ -38,7 +38,7 @@ use ui::{
     ServeStatsPanel, StartupSequence, StreamPrinter, print_chat_prompt, print_inline_banner,
 };
 
-const DEFAULT_PORT: u16 = 8001;
+const DEFAULT_PORT: u16 = 8002;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum EngineArg {
@@ -85,7 +85,7 @@ enum Command {
         reload: bool,
     },
 
-    /// Run any command with `PORT` and `OPENAI_*` envs pointing at :8001 (or a private `--local`/`--self` server).
+    /// Run any command with `PORT` and `OPENAI_*` envs pointing at :8002 (or a private `--local`/`--self` server).
     Exec {
         /// Host of an existing server to reuse.
         #[arg(long, default_value = "127.0.0.1")]
@@ -108,7 +108,7 @@ enum Command {
         command: Vec<String>,
     },
 
-    /// Launch Pi using localhost:8001 if available, or an in-process engine (--local/--self to force).
+    /// Launch Pi using localhost:8002 if available, or an in-process engine (--local/--self to force).
     Pi {
         /// Host of an existing server to reuse.
         #[arg(long, default_value = "127.0.0.1")]
@@ -134,7 +134,7 @@ enum Command {
         pi_args: Vec<String>,
     },
 
-    /// Stream a query using localhost:8001 if available, or load in-process (--local/--self to force).
+    /// Stream a query using localhost:8002 if available, or load in-process (--local/--self to force).
     Query {
         /// Prompt text (multiple words allowed without extra quoting).
         #[arg(required = true)]
@@ -164,7 +164,7 @@ enum Command {
         system: Option<String>,
     },
 
-    /// Chat using localhost:8001 if available, or load once in-process (--local/--self to force).
+    /// Chat using localhost:8002 if available, or load once in-process (--local/--self to force).
     Chat {
         /// Optional initial message to send immediately.
         first_query: Vec<String>,

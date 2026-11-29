@@ -375,7 +375,7 @@ server requires work in seven concrete areas:
      (`crates/ds-cli/src/ui.rs`) to match.
    - Add zero-overhead grammar/JSON-schema constrained decoding (`text.format` /
      `response_format`), full `tool_choice` (`"required"` and named-function
-     forcing), and wire `127.0.0.1:8001/metrics` into host `otel-collector`
+     forcing), and wire `127.0.0.1:8002/metrics` into host `otel-collector`
      scraping for continuous observability visibility.
 7. **Validated long-context (500k–1M) and agentic benchmark gates:**
    - Gate releases on full `200/200` `ds_mmlu_pro_200` parity vs reference,
