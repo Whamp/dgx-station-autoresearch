@@ -885,6 +885,7 @@ pub mod ffi {
             group_ws: *const i32,
             tile_start: i32,
             tile_end: i32,
+            m: i32,
             topk: i32,
             hidden_dim: i32,
             inter_dim: i32,
