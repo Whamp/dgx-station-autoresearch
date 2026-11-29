@@ -332,7 +332,7 @@ __global__ void rmsnorm_bf16_kernel(
 // Stage 1: Grid (24 * 8 = 192, n_tokens) saturates all 160 SM103 SMs even at B=1!
 static constexpr int HC_K_SPLITS = 8;
 static float* g_hc_partials = nullptr;
-static constexpr size_t HC_PARTIALS_CAP = 512ULL * 24ULL * HC_K_SPLITS;
+static constexpr size_t HC_PARTIALS_CAP = 1024ULL * 24ULL * HC_K_SPLITS;
 
 static inline float* get_hc_partials() {
     if (!g_hc_partials) {
