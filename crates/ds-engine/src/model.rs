@@ -604,12 +604,25 @@ pub struct DsparkState {
     pub seed_graphs: HashMap<usize, CudaGraphExec>,
 }
 
+/// One 128-token block of sliding-window KV (40 backbone + 3 MTP layers) stored in Grace pinned RAM.
+/// `Arc`-shared across derived `PrefixSnapshot`s so multi-turn conversations never duplicate history.
+const PREFIX_WIN_BLOCK: usize = 128; // matches SLIDING_WINDOW (half of WINDOW_RING_CAP = 256)
+const MAX_PREFIX_WIN_BLOCKS_PER_SNAP: usize = 256; // up to 32,768 tokens (~1.4 GiB/snap cap)
+
+struct WindowBlock {
+    window_kv: UvaPinnedBuf<u16>,             // [40, 128, 512] = 5.24 MiB
+    mtp_window_kv: Option<UvaPinnedBuf<u16>>, // [3, 128, 512] = 0.39 MiB
+    approx_bytes: usize,
+}
+
 /// Complete, bit-exact KV + DSpark + Engram snapshot for a shared prompt prefix stored in Grace UVA (0 HBM!).
 struct PrefixSnapshot {
     prefix_tokens: Vec<u32>,
     engram_hist: [i64; 3],
-    window_kv: UvaPinnedBuf<u16>,         // [40, 256, 512]
+    window_kv: UvaPinnedBuf<u16>,             // [40, 256, 512] (exact tail ring at prefix_tokens.len())
     mtp_window_kv: Option<UvaPinnedBuf<u16>>, // [3, 256, 512]
+    /// 128-token block history covering `[0 .. window_blocks.len() * 128)` for arbitrary partial-prefix reuse!
+    window_blocks: Vec<Arc<WindowBlock>>,
     compress_kv: Vec<UvaPinnedBuf<u16>>,  // 4 x [comp_len, 512]
     index_k: Vec<UvaPinnedBuf<u16>>,      // 4 x [comp_len, 128]
     comp_kv_state: Vec<UvaPinnedBuf<f32>>,// 3 x [32, 512]
@@ -618,7 +631,7 @@ struct PrefixSnapshot {
     last_used: u64,
 }
 
-const MAX_PREFIX_SNAPSHOTS: usize = 16;
+const MAX_PREFIX_SNAPSHOTS: usize = 64;
 const MAX_PREFIX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB Grace UVA LRU cap
 
 /// Real DeepSeek-V4.1-Flash-1017 runner on NVIDIA GB300 SM103.
@@ -670,6 +683,8 @@ pub struct Gb300ModelRunner {
     /// Bounded LRU Grace-UVA shared-prefix KV cache (0 HBM, ~35us NVLink-C2C restore!).
     prefix_cache: Vec<PrefixSnapshot>,
     prefix_cache_clock: u64,
+    /// Per-slot incremental 128-token window blocks captured during prefill for arbitrary-prefix reuse.
+    slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
     pub is_probe_mode: bool,
     pub in_warmup: bool,
     pub swap_step_clock: u32,
@@ -1140,12 +1155,12 @@ impl DsparkState {
         let avail_for_exp = free_b.saturating_sub(reserve_b);
         let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * EXP_STRIDE)).min(n_exp);
         let uva_exp = n_exp - hbm_exp;
-        eprintln!(
-            "DSPARK_EXPERT_PLAN free_gib={:.2} hbm_exp={}/{} uva_exp={}",
-            free_b as f64 / (1024.0 * 1024.0 * 1024.0),
+        info!(
+            free_gib = free_b as f64 / (1024.0 * 1024.0 * 1024.0),
             hbm_exp,
             n_exp,
-            uva_exp
+            uva_exp,
+            "DSPARK_EXPERT_PLAN"
         );
         let mut hbm_staging = UvaPinnedBuf::<u8>::alloc(hbm_exp.max(1) * EXP_STRIDE)?;
         let mut layers = Vec::with_capacity(ds41::NUM_MTP_LAYERS);
@@ -1346,8 +1361,9 @@ impl DsparkState {
 
 impl Gb300ModelRunner {
     /// Load a single real DeepSeek-V4.1-Flash-1017 layer (Layer 0, full attention + shared expert +
-    /// 16 real MXFP4 experts: 12 in HBM3e + 4 in Grace LPDDR5x C2C UVA = 75%/25% matching the
-    /// production 295/384 HBM/UVA split) using <1.5 GiB HBM!
+    /// 16 real MXFP4 experts: 12 in HBM3e + 4 in Grace LPDDR5x C2C UVA = 75%/25%) using <1.5 GiB HBM!
+    /// That 12/4 split is a fixed probe fixture, not a mirror of production residency: production is
+    /// `hw::DEFAULT_HOT_EXPERTS_PER_LAYER` = 330/384 (85.9%) and is dynamic at runtime.
     /// Safe to run alongside live `vllm-current.service` (~5.8 GiB free HBM).
     pub fn load_single_layer_probe(store: &SafetensorsStore, max_batch: usize) -> Result<Self> {
         let t0 = Instant::now();
@@ -1448,6 +1464,7 @@ impl Gb300ModelRunner {
             dspark: None,
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
+            slot_win_blocks: vec![Vec::new(); max_batch],
             is_probe_mode: true,
             in_warmup: false,
             swap_step_clock: 0,
@@ -1613,15 +1630,14 @@ impl Gb300ModelRunner {
         for buf in &mut scratch.comp_kv_state { buf.zero_async(&stream)?; }
         for buf in &mut scratch.comp_sc_state { buf.zero_async(&stream)?; }
 
-        on_phase("Loading DSpark-5 MTP draft head (0.7 GiB HBM dense + 7.2 GiB Grace UVA experts)");
+        on_phase("Loading DSpark-5 MTP draft head (3 layers + 128 HBM experts)");
         let dspark = match DsparkState::load(store, max_batch, &stream) {
             Ok(ds) => {
                 info!("Loaded native DSpark-5 (3-layer MTP) draft engine");
                 Some(ds)
             }
             Err(e) => {
-                eprintln!("DSPARK_LOAD_FAILED error={e}");
-                info!(error = %e, "DSpark-5 MTP weights unavailable; continuing with AR=1");
+                tracing::warn!(error = %e, "DSPARK_LOAD_FAILED; continuing with AR=1");
                 None
             }
         };
@@ -1629,13 +1645,13 @@ impl Gb300ModelRunner {
         stream.sync()?;
 
         if let Ok((free_b, total_b)) = device.mem_info() {
-            eprintln!(
-                "HBM_AFTER_LOAD free_gib={:.2} total_gib={:.2} hbm_experts={} uva_experts={} dspark={}",
-                free_b as f64 / (1024.0 * 1024.0 * 1024.0),
-                total_b as f64 / (1024.0 * 1024.0 * 1024.0),
-                hbm_total,
-                uva_total,
-                dspark.is_some(),
+            info!(
+                free_gib = free_b as f64 / (1024.0 * 1024.0 * 1024.0),
+                total_gib = total_b as f64 / (1024.0 * 1024.0 * 1024.0),
+                hbm_experts = hbm_total,
+                uva_experts = uva_total,
+                dspark = dspark.is_some(),
+                "HBM_AFTER_LOAD"
             );
         }
         info!(
@@ -1704,6 +1720,7 @@ impl Gb300ModelRunner {
             dspark,
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
+            slot_win_blocks: vec![Vec::new(); max_batch],
             is_probe_mode: false,
             in_warmup: false,
             swap_step_clock: 0,
@@ -4269,6 +4286,93 @@ impl Gb300ModelRunner {
     }
 
     /// Save a complete, bit-exact KV + DSpark + Engram snapshot for `prefix_tokens` into Grace UVA LRU cache.
+    #[inline]
+    pub fn prefix_cache_len(&self) -> usize {
+        self.prefix_cache.len()
+    }
+
+    /// Clear per-slot incremental 128-token sliding-window history at the start of a new sequence.
+    #[inline]
+    pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
+        if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
+            v.clear();
+        }
+    }
+
+    /// Capture one contiguous 128-token half of the 256-slot sliding-window ring buffer in Grace RAM
+    /// right when prefill crosses `end_pos = 128 * m`. Enables arbitrary-length even-aligned partial
+    /// prefix restore (0 HBM, ~15us async D2H over NVLink-C2C).
+    pub fn capture_prefill_window_block(&mut self, seq_slot: usize, end_pos: usize) -> Result<()> {
+        if self.is_probe_mode || end_pos == 0 || end_pos % PREFIX_WIN_BLOCK != 0 {
+            return Ok(());
+        }
+        let Some(slot_blocks) = self.slot_win_blocks.get(seq_slot) else {
+            return Ok(());
+        };
+        let block_idx = end_pos / PREFIX_WIN_BLOCK - 1;
+        if block_idx != slot_blocks.len() || block_idx >= MAX_PREFIX_WIN_BLOCKS_PER_SNAP {
+            return Ok(());
+        }
+
+        let n_layers = self.layers.len();
+        let max_b = self.scratch.max_batch;
+        let ring_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
+        // Block 0, 2, 4... live in ring slots [0..128); block 1, 3, 5... live in [128..256).
+        let ring_half_off = (block_idx & 1) * blk_elems;
+        let mut window_kv = UvaPinnedBuf::<u16>::alloc(n_layers * blk_elems)?;
+        let s = self.stream.raw();
+        for lid in 0..n_layers {
+            let src_off = (lid * max_b + seq_slot) * ring_elems + ring_half_off;
+            let dst_off = lid * blk_elems;
+            check_cuda(
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        window_kv.as_mut_ptr().add(dst_off).cast(),
+                        self.scratch.window_kv.as_ptr().add(src_off).cast(),
+                        blk_elems * 2,
+                        s,
+                    )
+                },
+                "prefix_blk_save_win_kv",
+            )?;
+        }
+        let mtp_window_kv = if let Some(ref dsp) = self.dspark {
+            let mut buf = UvaPinnedBuf::<u16>::alloc(ds41::NUM_MTP_LAYERS * blk_elems)?;
+            for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                let src_off = (m_lid * max_b + seq_slot) * ring_elems + ring_half_off;
+                let dst_off = m_lid * blk_elems;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2h(
+                            buf.as_mut_ptr().add(dst_off).cast(),
+                            dsp.window_kv.as_ptr().add(src_off).cast(),
+                            blk_elems * 2,
+                            s,
+                        )
+                    },
+                    "prefix_blk_save_mtp_win_kv",
+                )?;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        self.stream.sync()?;
+        let approx_bytes = n_layers * blk_elems * 2
+            + if mtp_window_kv.is_some() {
+                ds41::NUM_MTP_LAYERS * blk_elems * 2
+            } else {
+                0
+            };
+        self.slot_win_blocks[seq_slot].push(Arc::new(WindowBlock {
+            window_kv,
+            mtp_window_kv,
+            approx_bytes,
+        }));
+        Ok(())
+    }
+
     pub fn save_prefix_snapshot(
         &mut self,
         seq_slot: usize,
@@ -4401,6 +4505,22 @@ impl Gb300ModelRunner {
         }
         self.stream.sync()?;
 
+        let want_blocks = len / PREFIX_WIN_BLOCK;
+        let window_blocks: Vec<Arc<WindowBlock>> = self
+            .slot_win_blocks
+            .get(seq_slot)
+            .map(|v| {
+                if v.len() >= want_blocks {
+                    v[..want_blocks].iter().cloned().collect()
+                } else {
+                    v.iter().cloned().collect()
+                }
+            })
+            .unwrap_or_default();
+        for blk in &window_blocks {
+            approx_bytes = approx_bytes.saturating_add(blk.approx_bytes);
+        }
+
         self.prefix_cache_clock += 1;
         while !self.prefix_cache.is_empty()
             && (self.prefix_cache.len() >= MAX_PREFIX_SNAPSHOTS
@@ -4427,6 +4547,7 @@ impl Gb300ModelRunner {
                 engram_hist,
                 window_kv,
                 mtp_window_kv,
+                window_blocks,
                 compress_kv,
                 index_k,
                 comp_kv_state,
@@ -4438,72 +4559,196 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Restore the longest exact strict-prefix snapshot (`snap.len < prompt_tokens.len()`) into `seq_slot`.
+    /// Restore the longest exact or even-aligned partial strict-prefix snapshot
+    /// (`cand_len < prompt_tokens.len()`) into `seq_slot`.
+    ///
+    /// - Exact full-snapshot matches (`cand_len == snap.len`) restore the exact saved ring + compressor state.
+    /// - Arbitrary partial-prefix matches (`64 <= cand_len < snap.len`, `cand_len % 2 == 0`) reconstruct
+    ///   the exact 128-token sliding window `[cand_len - 128 .. cand_len)` from `snap.window_kv` (when
+    ///   within the trailing 256-token ring) or `snap.window_blocks` (128-token `Arc` blocks), copy
+    ///   `compress_kv[0..cand_len/ratio]` and `index_k[0..cand_len/ratio]`, and recompute `engram_hist`
+    ///   from `prefix_tokens[cand_len-3..cand_len]`. At even `cand_len`, ratio-2 `comp_{kv,sc}_state`
+    ///   has zero live state (the next token at even `pos = cand_len` writes fresh before any odd read).
     pub fn restore_prefix_snapshot(
         &mut self,
         seq_slot: usize,
         prompt_tokens: &[u32],
     ) -> Result<Option<(usize, [i64; 3])>> {
+        if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
+            v.clear();
+        }
         if self.is_probe_mode || self.prefix_cache.is_empty() || prompt_tokens.len() <= 1 {
             return Ok(None);
         }
+        let max_strict = prompt_tokens.len() - 1;
         let mut best_idx: Option<usize> = None;
         let mut best_len = 0usize;
+        let mut best_exact = false;
+
         for (i, snap) in self.prefix_cache.iter().enumerate() {
             let slen = snap.prefix_tokens.len();
-            if slen > best_len
-                && slen < prompt_tokens.len()
-                && prompt_tokens[..slen] == snap.prefix_tokens[..]
-            {
-                best_len = slen;
+            let lcp = snap
+                .prefix_tokens
+                .iter()
+                .zip(prompt_tokens.iter())
+                .take(max_strict)
+                .take_while(|(a, b)| a == b)
+                .count();
+            if lcp < 64 {
+                continue;
+            }
+            let (cand_len, is_exact) = if lcp == slen {
+                (slen, true)
+            } else {
+                // Arbitrary partial prefix must stop on an EVEN position so ratio-2 compressor
+                // pairs `[0 .. cand_len)` are complete and `comp_{kv,sc}_state` has zero live state.
+                let mut even_lcp = lcp & !1;
+                if even_lcp < 64 {
+                    continue;
+                }
+                let in_tail_ring = even_lcp.saturating_sub(PREFIX_WIN_BLOCK)
+                    >= slen.saturating_sub(WINDOW_RING_CAP);
+                let blk_cov = snap.window_blocks.len() * PREFIX_WIN_BLOCK;
+                if !in_tail_ring && even_lcp > blk_cov {
+                    even_lcp = blk_cov;
+                }
+                if even_lcp < 64 {
+                    continue;
+                }
+                (even_lcp, false)
+            };
+            if cand_len > best_len || (cand_len == best_len && is_exact && !best_exact) {
+                best_len = cand_len;
                 best_idx = Some(i);
+                best_exact = is_exact;
             }
         }
         let Some(idx) = best_idx else {
             return Ok(None);
         };
+
         self.prefix_cache_clock += 1;
         let clock = self.prefix_cache_clock;
         let n_layers = self.layers.len();
         let max_b = self.scratch.max_batch;
         let win_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
         let s = self.stream.raw();
+        let pad_cid = self
+            .engram_hasher
+            .as_ref()
+            .map(|h| h.pad_compressed_id())
+            .unwrap_or(2);
+        let engram_hasher = self.engram_hasher.clone();
+
         let snap = &mut self.prefix_cache[idx];
         snap.last_used = clock;
-        let hist = snap.engram_hist;
+        let slen = snap.prefix_tokens.len();
 
-        for lid in 0..n_layers {
-            let dst_off = (lid * max_b + seq_slot) * win_elems;
-            let src_off = lid * win_elems;
-            check_cuda(
-                unsafe {
-                    ffi::ds_cuda_memcpy_h2d(
-                        self.scratch.window_kv.as_mut_ptr().add(dst_off).cast(),
-                        snap.window_kv.as_ptr().add(src_off).cast(),
-                        win_elems * 2,
-                        s,
-                    )
-                },
-                "prefix_restore_win_kv",
-            )?;
-        }
-        if let (Some(dsp), Some(mtp_buf)) = (&mut self.dspark, &snap.mtp_window_kv) {
-            for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                let dst_off = (m_lid * max_b + seq_slot) * win_elems;
-                let src_off = m_lid * win_elems;
+        let hist = if best_exact {
+            snap.engram_hist
+        } else {
+            let mut h = [pad_cid; 3];
+            let h_start = best_len.saturating_sub(3);
+            for &tid in &snap.prefix_tokens[h_start..best_len] {
+                let cid = engram_hasher
+                    .as_deref()
+                    .map(|eh| eh.compress_id(tid))
+                    .unwrap_or(pad_cid);
+                h = [h[1], h[2], cid];
+            }
+            h
+        };
+
+        let use_tail_ring = best_exact
+            || best_len.saturating_sub(PREFIX_WIN_BLOCK)
+                >= slen.saturating_sub(WINDOW_RING_CAP);
+
+        if use_tail_ring {
+            for lid in 0..n_layers {
+                let dst_off = (lid * max_b + seq_slot) * win_elems;
+                let src_off = lid * win_elems;
                 check_cuda(
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
-                            dsp.window_kv.as_mut_ptr().add(dst_off).cast(),
-                            mtp_buf.as_ptr().add(src_off).cast(),
+                            self.scratch.window_kv.as_mut_ptr().add(dst_off).cast(),
+                            snap.window_kv.as_ptr().add(src_off).cast(),
                             win_elems * 2,
                             s,
                         )
                     },
-                    "prefix_restore_mtp_win_kv",
+                    "prefix_restore_win_kv",
                 )?;
             }
+            if let (Some(dsp), Some(mtp_buf)) = (&mut self.dspark, &snap.mtp_window_kv) {
+                for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                    let dst_off = (m_lid * max_b + seq_slot) * win_elems;
+                    let src_off = m_lid * win_elems;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cuda_memcpy_h2d(
+                                dsp.window_kv.as_mut_ptr().add(dst_off).cast(),
+                                mtp_buf.as_ptr().add(src_off).cast(),
+                                win_elems * 2,
+                                s,
+                            )
+                        },
+                        "prefix_restore_mtp_win_kv",
+                    )?;
+                }
+            }
+        } else {
+            // Reconstruct the exact 128-token sliding window `[win_start .. best_len)` across
+            // at most two contiguous 128-token `WindowBlock`s into exact `pos % 256` ring slots.
+            let win_start = best_len.saturating_sub(PREFIX_WIN_BLOCK);
+            let mut cur_p = win_start;
+            while cur_p < best_len {
+                let b_idx = cur_p / PREFIX_WIN_BLOCK;
+                let b_end = ((b_idx + 1) * PREFIX_WIN_BLOCK).min(best_len);
+                let n_tok = b_end - cur_p;
+                let src_tok_off = cur_p % PREFIX_WIN_BLOCK;
+                let dst_ring_off = cur_p % WINDOW_RING_CAP;
+                let copy_bytes = n_tok * ds41::HEAD_DIM * 2;
+                let blk = &snap.window_blocks[b_idx];
+
+                for lid in 0..n_layers {
+                    let dst_off = (lid * max_b + seq_slot) * win_elems
+                        + dst_ring_off * ds41::HEAD_DIM;
+                    let src_off = lid * blk_elems + src_tok_off * ds41::HEAD_DIM;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cuda_memcpy_h2d(
+                                self.scratch.window_kv.as_mut_ptr().add(dst_off).cast(),
+                                blk.window_kv.as_ptr().add(src_off).cast(),
+                                copy_bytes,
+                                s,
+                            )
+                        },
+                        "prefix_restore_blk_win_kv",
+                    )?;
+                }
+                if let (Some(dsp), Some(mtp_buf)) = (&mut self.dspark, &blk.mtp_window_kv) {
+                    for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                        let dst_off = (m_lid * max_b + seq_slot) * win_elems
+                            + dst_ring_off * ds41::HEAD_DIM;
+                        let src_off = m_lid * blk_elems + src_tok_off * ds41::HEAD_DIM;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cuda_memcpy_h2d(
+                                    dsp.window_kv.as_mut_ptr().add(dst_off).cast(),
+                                    mtp_buf.as_ptr().add(src_off).cast(),
+                                    copy_bytes,
+                                    s,
+                                )
+                            },
+                            "prefix_restore_blk_mtp_win_kv",
+                        )?;
+                    }
+                }
+                cur_p = b_end;
+            }
         }
+
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let comp_len = (best_len / ratio).min(self.scratch.compress_max_lens[src]);
@@ -4533,7 +4778,7 @@ impl Gb300ModelRunner {
                     "prefix_restore_idx_k",
                 )?;
             }
-            if src < 3 {
+            if best_exact && src < 3 {
                 let st_elems = COMP_STATE_RING * ds41::HEAD_DIM;
                 let st_off = seq_slot * st_elems;
                 check_cuda(
@@ -4560,6 +4805,16 @@ impl Gb300ModelRunner {
                 )?;
             }
         }
+
+        // Inherit the restored snapshot's `Arc<WindowBlock>` prefix (zero copy!) so any further
+        // prefill on this slot seamlessly extends the 128-token block chain.
+        let keep_blocks = (best_len / PREFIX_WIN_BLOCK).min(snap.window_blocks.len());
+        let inherited: Vec<Arc<WindowBlock>> =
+            snap.window_blocks[..keep_blocks].iter().cloned().collect();
+        if let Some(slot_v) = self.slot_win_blocks.get_mut(seq_slot) {
+            *slot_v = inherited;
+        }
+
         self.stream.sync()?;
         Ok(Some((best_len, hist)))
     }

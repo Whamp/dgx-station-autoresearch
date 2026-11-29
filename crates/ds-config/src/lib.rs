@@ -33,9 +33,12 @@ pub mod hw {
     pub const GRACE_CPU_CORES: usize = 72;
     pub const GRACE_RAM_GIB: usize = 488;
     /// Default hot routed experts pinned in HBM3e per backbone layer (out of 384).
-    /// DeepSeek-V4.1 only caches compressed MLA KV at 4 layers (2 KB/tok FP8 -> 1M cached tokens = 2 GiB!),
-    /// so contiguous HBM slabs pack 330/384 (85.9%) routed experts into HBM3e (~231.1 GiB) + ~8.3 GiB dense
-    /// + ~4.0 GiB scratch/cuBLASLt ≈ 243.5 GiB HBM3e, leaving ~6.0 GiB for 3M+ cached FP8 MLA KV tokens!
+    /// At `18,800,640 B` per expert this packs 330/384 (85.9%) routed experts into HBM3e
+    /// (~231.1 GiB) beside ~8.2 GiB dense, up to ~7.2 GiB DSpark-5 MTP experts, and ~4 GiB
+    /// scratch/cuBLASLt. MLA KV is **not** part of this budget: it lives in ATS-coherent Grace
+    /// UVA (`ds-engine` `ScratchBuffers::alloc`) at 3.12 GiB per 1,048,576-token request, with
+    /// only the first 8,192 tokens/slot GPU-first-touched into HBM3e. The split here is the
+    /// load-time plan only; runtime residency is dynamic via `expert_ptr_table` patching.
     pub const DEFAULT_HOT_EXPERTS_PER_LAYER: usize = 330;
 }
 

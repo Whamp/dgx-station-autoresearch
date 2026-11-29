@@ -2,9 +2,16 @@
 //!
 //! DeepSeek-V4.1-Flash-1017 ships as 48 safetensors shards (475.24 GiB, 96,085 tensors):
 //! - Dense / attention / shared experts / norms / HC / embed / head (~8.2 GiB) -> HBM3e pinned
-//! - Hot routed MXFP4 experts (default 295/384 per layer + 3 DSpark MTP layers, ~206 GiB) -> HBM3e pinned
-//! - Cold routed MXFP4 experts (~89/384 per layer, ~71 GiB) -> Grace LPDDR5x UVA (NVLink-C2C coherent)
+//! - Hot routed MXFP4 experts (`hw::DEFAULT_HOT_EXPERTS_PER_LAYER` = 330/384 per layer,
+//!   231.1 GiB at `18,800,640 B`/expert) -> HBM3e pinned
+//! - Cold routed MXFP4 experts (54/384 per layer, ~37.8 GiB) -> Grace LPDDR5x UVA (NVLink-C2C coherent)
+//! - DSpark-5 MTP experts (up to 128/128, ~7.2 GiB) -> HBM3e as far as free HBM allows at load
 //! - Engram tables (layers 1 & 14, 189.1 GiB) -> Grace LPDDR5x mmap/host (0 HBM!)
+//!
+//! MLA KV is *not* tiered here: it is one ATS-coherent Grace UVA allocation per slot
+//! (`ds-engine` `ScratchBuffers::alloc`), 3.12 GiB per 1,048,576-token request, with only the
+//! first 8,192 tokens/slot GPU-first-touched into HBM3e. See
+//! `docs/knowledge/memory-and-expert-residency.md`.
 
 use std::collections::HashMap;
 use std::fs::File;

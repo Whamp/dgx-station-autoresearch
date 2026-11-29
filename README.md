@@ -163,6 +163,23 @@ servers alone. Use `--pi-bin PATH` to select Pi.
 The serving contract prioritizes reasoning and tool-call workflows through the
 Responses API. Chat Completions compatibility is not required.
 
+### Output length: the KV window is the only limit
+
+There is no output-length cap, magic default, or per-endpoint budget. An omitted
+`max_output_tokens` (or `max_completion_tokens`) means "all remaining context":
+`ds_engine::available_output_tokens(mode, prompt_tokens)` =
+`1_048_576 - prompt_tokens`. A larger explicit budget is clamped to that same
+remaining window rather than rejected; reaching it still reports
+`incomplete_details.reason == "max_output_tokens"`, so truncation is never silent.
+`GET /v1/models` and `/pi.sh` therefore advertize `maxTokens` = the whole window.
+`ds query -m`/`ds chat -m` are optional overrides of that same default. Mock has no
+KV buffers, so its budget is unbounded and its scripted completion is bounted by
+the script.
+
+`scripts/run_terminal_bench.sh` and `evals/run.py` still pass their own explicit
+output budgets (Terminus model info, eval harness); those are external harness
+workload settings, not server restrictions.
+
 ### Zero-to-Pi bootstrap
 
 The Rust server also serves `/`: a small model-status page with a copyable install

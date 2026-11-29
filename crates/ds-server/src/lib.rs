@@ -9,8 +9,9 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -43,12 +44,52 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/pi.sh", get(bootstrap::installer))
         .route("/pi-status", get(bootstrap::status))
         .route("/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
         .route("/v1/models", get(list_models))
         .route("/v1/models/{*id}", get(get_model))
         .route("/v1/responses", post(create_response))
         .route("/v1/chat/completions", post(chat::create_chat_completion))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            record_http_metrics,
+        ))
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+async fn record_http_metrics(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let resp = next.run(req).await;
+    let handler = if path.starts_with("/v1/models") {
+        "/v1/models"
+    } else {
+        path.as_str()
+    };
+    state
+        .engine
+        .metrics()
+        .record_http(handler, resp.status().as_u16());
+    resp
+}
+
+async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
+    let body = state
+        .engine
+        .metrics()
+        .render_prometheus(&state.engine.model_name);
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
 }
 
 pub(crate) fn error_response(
@@ -119,17 +160,35 @@ pub(crate) fn prepare_generation(
     };
 
     let prompt_len = prompt_tokens.len();
-    let max_output_tokens = match req.max_output_tokens {
-        Some(n) => n,
-        None => match ds_engine::actual_max_context_tokens(state.engine.mode()) {
-            Some(max_ctx) if prompt_len < max_ctx => 4096.min(max_ctx - prompt_len),
-            _ => 4096,
-        },
-    };
+    // The request's KV window is the only output-length limit. An omitted `max_output_tokens`
+    // means "all remaining context"; an explicit larger budget is clamped to that same window
+    // instead of being rejected with a fixed magic cap. If generation does reach the window,
+    // the response still reports `incomplete_details.reason == "max_output_tokens"`.
+    let available_output = ds_engine::available_output_tokens(state.engine.mode(), prompt_len);
+    if available_output == 0 {
+        state
+            .engine
+            .metrics()
+            .record_admission_rejection("context_length_exceeded");
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "context length exceeded: prompt_tokens ({prompt_len}) already fills the KV window; no room remains to generate"
+            ),
+            "invalid_request_error",
+            Some("input"),
+            "context_length_exceeded",
+        ));
+    }
+    let max_output_tokens = req
+        .max_output_tokens
+        .unwrap_or(available_output)
+        .min(available_output);
     if let Err(msg) = state
         .engine
         .validate_admission_bounds(prompt_len, max_output_tokens)
     {
+        state.engine.metrics().record_admission_rejection(&msg);
         return Err(error_response(
             StatusCode::BAD_REQUEST,
             msg,
@@ -302,6 +361,8 @@ async fn collect_non_streaming_response(
     let mut incomplete_details = None;
     let mut output_tokens_seen = 0usize;
     let mut reasoning_tokens = 0usize;
+    let mut known_prompt_tokens = fallback_prompt_tokens;
+    let mut known_cached_tokens = 0usize;
 
     let handle_events = |events: &mut Vec<ParsedEvent>,
                              reasoning_text: &mut String,
@@ -344,6 +405,13 @@ async fn collect_non_streaming_response(
 
     while let Some(ev) = rx.recv().await {
         match ev {
+            StreamEvent::PromptStats {
+                prompt_tokens,
+                cached_tokens,
+            } => {
+                known_prompt_tokens = prompt_tokens;
+                known_cached_tokens = cached_tokens;
+            }
             StreamEvent::Token {
                 token_id,
                 text_override,
@@ -361,11 +429,13 @@ async fn collect_non_streaming_response(
                     &mut stopper,
                 ) {
                     usage = Some(ResponseUsage {
-                        input_tokens: fallback_prompt_tokens,
-                        input_tokens_details: InputTokensDetails { cached_tokens: 0 },
+                        input_tokens: known_prompt_tokens,
+                        input_tokens_details: InputTokensDetails {
+                            cached_tokens: known_cached_tokens,
+                        },
                         output_tokens: output_tokens_seen,
                         output_tokens_details: OutputTokensDetails { reasoning_tokens },
-                        total_tokens: fallback_prompt_tokens + output_tokens_seen,
+                        total_tokens: known_prompt_tokens + output_tokens_seen,
                     });
                     drop(rx);
                     break;
@@ -565,6 +635,8 @@ fn stream_responses_sse(
         let mut open_message: Option<(u32, String, String)> = None;
         let mut output_tokens_seen = 0usize;
         let mut reasoning_tokens = 0usize;
+        let mut known_prompt_tokens = fallback_prompt_tokens;
+        let mut known_cached_tokens = 0usize;
 
         let close_reasoning = |open_reasoning: &mut Option<(u32, String, String)>,
                                output_items: &mut Vec<ResponseOutputItem>,
@@ -866,6 +938,13 @@ fn stream_responses_sse(
                 }
             };
             match ev {
+                StreamEvent::PromptStats {
+                    prompt_tokens,
+                    cached_tokens,
+                } => {
+                    known_prompt_tokens = prompt_tokens;
+                    known_cached_tokens = cached_tokens;
+                }
                 StreamEvent::Token {
                     token_id,
                     text_override,
@@ -893,11 +972,13 @@ fn stream_responses_sse(
                         close_reasoning(&mut open_reasoning, &mut output_items, &sse_tx, &mut seq);
                         close_message(&mut open_message, &mut output_items, &sse_tx, &mut seq);
                         final_usage = Some(ResponseUsage {
-                            input_tokens: fallback_prompt_tokens,
-                            input_tokens_details: InputTokensDetails { cached_tokens: 0 },
+                            input_tokens: known_prompt_tokens,
+                            input_tokens_details: InputTokensDetails {
+                                cached_tokens: known_cached_tokens,
+                            },
                             output_tokens: output_tokens_seen,
                             output_tokens_details: OutputTokensDetails { reasoning_tokens },
-                            total_tokens: fallback_prompt_tokens + output_tokens_seen,
+                            total_tokens: known_prompt_tokens + output_tokens_seen,
                         });
                         drop(rx);
                         break;
@@ -1071,7 +1152,7 @@ mod tests {
         assert_eq!(models[0]["id"], "current");
         assert_eq!(models[1]["id"], "deepseek-ai/DeepSeek-V4.1-Flash-1017");
         assert_eq!(models[0]["contextWindow"], 1_048_576);
-        assert_eq!(models[0]["maxTokens"], 4096);
+        assert_eq!(models[0]["maxTokens"], 1_048_576);
         let status: Value = client.get(format!("http://{address}/pi-status"))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(status["supported_context"], 1_048_576);
@@ -1141,7 +1222,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_response_enforces_1m_http_400_for_real_engine_and_preserves_mock() {
+    async fn create_response_clamps_output_budget_to_the_kv_window() {
         use ds_engine::{EngineMode, GB300_ACTUAL_MAX_CONTEXT_TOKENS};
         use ds_frontend::ResponsesInput;
         use std::path::PathBuf;
@@ -1176,8 +1257,9 @@ mod tests {
         assert!(prompt_len > 0 && prompt_len < GB300_ACTUAL_MAX_CONTEXT_TOKENS);
 
         // 1. Real-engine mode (Gb300Full, tested without GPU allocation via immutable test fixture):
-        //    142,344 (agentic coding), 1,048,575, and 1,048,576 pass admission;
-        //    1,048,577 and usize::MAX overflow fail fast with HTTP 400.
+        //    the request's KV window is the only output limit. 142,344 (agentic coding) and the
+        //    exact window pass unchanged; an over-window or usize::MAX budget is clamped to the
+        //    window instead of being rejected, and an omitted budget means "all remaining context".
         let real_engine = EngineHandle::spawn_mock_for_admission_test(EngineMode::Gb300Full, 2)
             .expect("spawn admission test engine");
         let real_state = Arc::new(AppState {
@@ -1206,39 +1288,29 @@ mod tests {
             Json(make_req("hello", Some(GB300_ACTUAL_MAX_CONTEXT_TOKENS + 1 - prompt_len))),
         )
         .await;
-        assert_eq!(resp_over.status(), StatusCode::BAD_REQUEST, "total=1048577 must return HTTP 400");
-        let body_over = axum::body::to_bytes(resp_over.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json_over: Value = serde_json::from_slice(&body_over).unwrap();
-        assert_eq!(json_over["error"]["code"], "context_length_exceeded");
-        assert!(
-            json_over["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("1048576")
+        assert_eq!(
+            resp_over.status(),
+            StatusCode::OK,
+            "total=1048577 must clamp to the window, not fail"
         );
 
         let resp_ovf = create_response(
-            State(real_state),
+            State(real_state.clone()),
             Json(make_req("hello", Some(usize::MAX))),
         )
         .await;
         assert_eq!(
             resp_ovf.status(),
-            StatusCode::BAD_REQUEST,
-            "prompt_tokens + usize::MAX overflow must return HTTP 400"
+            StatusCode::OK,
+            "usize::MAX must clamp to the window, not overflow"
         );
-        let body_ovf = axum::body::to_bytes(resp_ovf.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json_ovf: Value = serde_json::from_slice(&body_ovf).unwrap();
-        assert_eq!(json_ovf["error"]["code"], "context_length_exceeded");
-        assert!(
-            json_ovf["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("overflow")
+
+        let resp_default = create_response(State(real_state), Json(make_req("hello", None)))
+            .await;
+        assert_eq!(
+            resp_default.status(),
+            StatusCode::OK,
+            "an omitted output budget must default to the remaining window"
         );
 
         // 2. Mock mode preserves unconstrained admission (> 1M and usize::MAX still complete HTTP 200).
@@ -1588,7 +1660,8 @@ mod tests {
             assert_eq!(body["error"]["type"], "invalid_request_error");
         }
 
-        // 7. Real-engine 1M admission guard applies identically to /v1/chat/completions
+        // 7. The KV window is the only output limit on /v1/chat/completions too: an over-window
+        //    `max_completion_tokens` is clamped to the remaining window instead of failing.
         let real_engine = EngineHandle::spawn_mock_for_admission_test(EngineMode::Gb300Full, 2)
             .expect("spawn admission test engine");
         let real_state = Arc::new(AppState {
@@ -1604,14 +1677,200 @@ mod tests {
         }))
         .unwrap();
         let over = chat::create_chat_completion(State(real_state), Json(real_req)).await;
-        assert_eq!(over.status(), StatusCode::BAD_REQUEST);
-        let over_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(over.into_body(), usize::MAX)
-                .await
-                .unwrap(),
+        assert_eq!(
+            over.status(),
+            StatusCode::OK,
+            "over-window max_completion_tokens must clamp to the KV window"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_exposes_vllm_prometheus_stats_and_cache_hit_rate() {
+        use ds_engine::EngineMode;
+        use std::path::PathBuf;
+
+        let tokenizer = DeepSeekTokenizer::from_json_str(
+            r#"{
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [],
+                "normalizer": null,
+                "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null,
+                "decoder": null,
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": {"<unk>": 0, "sys": 1, "kernel": 2, "tma": 3, "fib": 4, "hello": 5},
+                    "unk_token": "<unk>"
+                }
+            }"#,
         )
-        .unwrap();
-        assert_eq!(over_json["error"]["code"], "context_length_exceeded");
+        .expect("build whitespace test tokenizer");
+        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 4, None)
+            .expect("spawn mock engine");
+        let state = Arc::new(AppState {
+            engine,
+            tokenizer,
+            arenas: ArenaPool::new(256 * 1024, 4, 8),
+            served_models: vec![
+                "current".to_string(),
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+            ],
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let shared_sys = "sys kernel tma ".repeat(32);
+
+        // 1. Cold request on /v1/responses
+        let r1: Value = client
+            .post(format!("http://{addr}/v1/responses"))
+            .json(&json!({
+                "model": "current",
+                "instructions": shared_sys,
+                "input": "Explain TMA async loads.",
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let r1_in = r1["usage"]["input_tokens"].as_u64().unwrap();
+        let r1_out = r1["usage"]["output_tokens"].as_u64().unwrap();
+        assert!(r1_in >= 64, "expected >=64 prompt tokens, got {r1_in}");
+        assert!(r1_out > 0);
+        assert_eq!(r1["usage"]["total_tokens"].as_u64().unwrap(), r1_in + r1_out);
+        assert_eq!(r1["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap(), 0);
+
+        // 2. Warm request on /v1/responses WITH stop sequence — must preserve cached_tokens > 0!
+        let r2: Value = client
+            .post(format!("http://{addr}/v1/responses"))
+            .json(&json!({
+                "model": "current",
+                "instructions": shared_sys,
+                "input": "Explain TMA async loads and write fib.",
+                "stop": ["for _"],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let r2_cached = r2["usage"]["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            r2_cached >= 64,
+            "warm /v1/responses (even with stop truncation) must report cached_tokens >= 64, got {r2_cached}"
+        );
+
+        // 3. Warm request on /v1/chat/completions (streaming with include_usage)
+        let chat_sse = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "current",
+                "messages": [
+                    {"role": "system", "content": shared_sys},
+                    {"role": "user", "content": "Explain TMA async loads."}
+                ],
+                "stream": true,
+                "stream_options": {"include_usage": true}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let usage_chunk = chat_sse
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v.get("usage").is_some() && !v["usage"].is_null())
+            .expect("expected final usage chunk in streaming /v1/chat/completions");
+        assert!(
+            usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap()
+                >= 64,
+            "expected cached_tokens >= 64 in streaming chat usage, got {usage_chunk}"
+        );
+        assert!(usage_chunk["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+
+        // 4. Scrape GET /metrics and verify vLLM Prometheus exposition + positive prefix cache hit rate
+        let metrics_resp = client
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let ct = metrics_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            ct.contains("text/plain") && ct.contains("version=0.0.4"),
+            "unexpected /metrics content-type: {ct}"
+        );
+        let body = metrics_resp.text().await.unwrap();
+
+        let parse_metric = |prefix: &str| -> f64 {
+            body.lines()
+                .find(|l| l.starts_with(prefix))
+                .and_then(|l| l.split_whitespace().last())
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("missing metric line starting with {prefix}\n{body}"))
+        };
+
+        let queries = parse_metric("vllm:prefix_cache_queries_total{");
+        let hits = parse_metric("vllm:prefix_cache_hits_total{");
+        let hit_rate = parse_metric("vllm:prefix_cache_hit_rate{");
+        let prompt_total = parse_metric("vllm:prompt_tokens_total{");
+        let gen_total = parse_metric("vllm:generation_tokens_total{");
+        let e2e_count = parse_metric("vllm:e2e_request_latency_seconds_count{");
+        let ttft_count = parse_metric("vllm:time_to_first_token_seconds_count{");
+
+        assert!(queries >= 192.0, "expected >=192 prefix_cache_queries_total, got {queries}");
+        assert!(hits >= 128.0, "expected >=128 prefix_cache_hits_total, got {hits}");
+        assert!(hit_rate > 0.3 && hit_rate <= 1.0, "expected hit_rate in (0.3, 1.0], got {hit_rate}");
+        assert!(prompt_total >= 192.0);
+        assert!(gen_total > 0.0);
+        assert!(e2e_count >= 2.0);
+        assert!(ttft_count >= 2.0);
+        assert!(body.contains("vllm:kv_cache_usage_perc{"));
+        assert!(body.contains("vllm:num_requests_running{"));
+        assert!(body.contains("vllm:num_requests_waiting{"));
+        assert!(body.contains("vllm:spec_decode_num_drafts_total{"));
+        assert!(body.contains("vllm:spec_decode_mean_acceptance_length{"));
+        assert!(body.contains("http_requests_total{handler=\"/v1/responses\",method=\"POST\",status=\"2xx\"} 2"));
+        assert!(body.contains("http_requests_total{handler=\"/v1/chat/completions\",method=\"POST\",status=\"2xx\"} 1"));
 
         srv.abort();
     }

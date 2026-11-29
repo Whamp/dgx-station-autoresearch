@@ -245,6 +245,13 @@ async fn collect_non_streaming_chat_completion(
 
     while let Some(ev) = rx.recv().await {
         match ev {
+            StreamEvent::PromptStats {
+                prompt_tokens: pt,
+                cached_tokens: ct,
+            } => {
+                prompt_tokens = pt;
+                cached_tokens = ct;
+            }
             StreamEvent::Token {
                 token_id,
                 text_override,
@@ -548,6 +555,13 @@ fn stream_chat_completion_sse(
                 }
             };
             match ev {
+                StreamEvent::PromptStats {
+                    prompt_tokens: pt,
+                    cached_tokens: ct,
+                } => {
+                    prompt_tokens = pt;
+                    cached_tokens = ct;
+                }
                 StreamEvent::Token {
                     token_id,
                     text_override,

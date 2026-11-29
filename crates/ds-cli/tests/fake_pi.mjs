@@ -25,6 +25,7 @@ if (process.env.DS_TEST_PI_EXPECT_BASE) {
   assert.equal(config.baseUrl, process.env.DS_TEST_PI_EXPECT_BASE);
 } else {
   assert.notEqual(url.port, '8000');
+  assert.notEqual(url.port, '8001');
 }
 const modelsResponse = await fetch(`${config.baseUrl}/models`);
 assert.ok(modelsResponse.ok);

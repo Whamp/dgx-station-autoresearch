@@ -56,6 +56,8 @@ fn origin(headers: &HeaderMap) -> Result<String, (StatusCode, &'static str)> {
 
 fn configuration(state: &AppState, origin: &str) -> Value {
     // Expose the actual admission guard, not the native context as a false promise.
+    // The server clamps an over-window `max_output_tokens` to the remaining context, so the
+    // advertized output budget is the whole window: no separate magic `maxTokens` cap.
     let context = ds_engine::actual_max_context_tokens(state.engine.mode()).unwrap_or(1_048_576);
     let models: Vec<Value> = state.served_models.iter().map(|id| json!({
         "id": id,
@@ -64,7 +66,7 @@ fn configuration(state: &AppState, origin: &str) -> Value {
         "reasoning": true,
         "input": ["text"],
         "contextWindow": context,
-        "maxTokens": context.min(4096),
+        "maxTokens": context,
         "thinkingLevelMap": {"off": "none", "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
         "samplingParams": {"temperature": 1.0, "top_p": 0.95},
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},

@@ -284,15 +284,23 @@ Required provider path: `./models/deepseek-4.1-flash-1017` (symlink).
 See [README.md](README.md#models-symlinks-only) for the link setup. The symlink
 target is storage location, not a configurable inference parameter.
 
-This is the intended tiering budget, not a guarantee of current free capacity:
+This is the load-time tiering plan, not a guarantee of current free capacity.
+The single source of truth for these numbers is the code named in the last
+column; see [docs/knowledge/memory-and-expert-residency.md](docs/knowledge/memory-and-expert-residency.md).
 
-| Component | Native format | Approximate placement/budget |
-| --- | --- | --- |
-| Embeddings, head, attention, shared experts, HC, norms, DSpark dense | BF16 / FP8 block-32 UE8M0 / F32 | 8.2 GiB HBM |
-| Hot routed experts, including DSpark MTP | MXFP4 E2M1 + E8M0 scales | 206 GiB HBM; roughly 295/384 experts per layer |
-| Cold routed experts | MXFP4 + E8M0 scales | 71 GiB Grace UVA; roughly 89/384 per layer |
-| Engram tables, layers 1 and 14 | FP8 + E8M0 | 189.1 GiB Grace; CPU gather/dequantization |
-| KV and scratch | FP8 / BF16 | 30–36 GiB HBM |
+| Component | Native format | Approximate placement/budget | Code |
+| --- | --- | --- | --- |
+| Embeddings, head, attention, shared experts, HC, norms, DSpark dense | BF16 / FP8 block-32 UE8M0 / F32 | 8.2 GiB HBM3e | `ds-config` `ds41`, `ds-engine` `load_*_hbm` |
+| Hot routed experts | MXFP4 E2M1 + E8M0 scales | 231.1 GiB HBM3e; 330/384 per layer (`18,800,640 B`/expert) | `hw::DEFAULT_HOT_EXPERTS_PER_LAYER` |
+| Cold routed experts | MXFP4 + E8M0 scales | 37.8 GiB Grace UVA; 54/384 per layer, plus the LFU shadow slab | `ds-engine` `load_layer_slabs` |
+| DSpark-5 MTP experts | MXFP4 + E8M0 scales | up to 7.2 GiB HBM3e for 128/128; count planned from free HBM at load (1.5 GiB reserved) | `DsparkState::load` |
+| KV (4 compressed MLA source layers + 4 index owners) | BF16 / `u16` in ATS-coherent Grace UVA | 3.12 GiB per 1,048,576-token request (2.50 GiB `compress_kv` + 0.62 GiB `index_k`); 16 slots ≈ 50 GiB virtual; only the first 8,192 tokens/slot (~400 MiB) are GPU-first-touched into HBM3e | `ScratchBuffers::alloc` |
+| Scratch, activations, logits, window ring | BF16 / F32 | a few GiB `DeviceBuf` HBM, inside the 215 GiB preflight floor | `ScratchBuffers::alloc` |
+
+Expert residency is **dynamic**: the 330/384 split is only the load-time plan. A
+runtime `expert_ptr_table` indirection is patched by the compute engine
+(`ds_patch_expert_tables`) so HBM and Grace slots can trade places between steps
+without copying weights. Do not read the counts above as a fixed residency.
 
 Preserve these model-specific requirements:
 
@@ -306,6 +314,76 @@ Preserve these model-specific requirements:
   as optimization targets. Speculation must preserve target-model correctness.
 - `/v1/models` identifiers `current` and
   `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+
+## Roadmap: making this a world-competitive agentic inference server
+
+The current GB300 SM103 engine achieves strong single-stream greedy decode
+(`~425 tok/s` with DSpark-5 at 1M context) and concurrent decode (`~572 tok/s`
+at C=16), full OpenAI `/v1/responses` + `/v1/chat/completions` + vLLM-compatible
+`/metrics`, and `ds exec`/`ds pi` ergonomics. Closing the remaining gap to a
+world-competitive coding-agent server requires work in seven concrete areas:
+
+1. **Large-chunk Tensor Core prefill (`~1k → 15k–25k+ tok/s`, top TTFT blocker):**
+   - Prefill currently reuses the decode path in `k <= 16` chunks
+     (`crates/ds-engine/src/scheduler.rs`, `model.rs:forward_real_prefill_chunk`),
+     yielding `~990 tok/s` at 5.7k tokens and `~574 tok/s` at 68.5k tokens.
+     Because reading the 54 cold Grace-UVA experts across 40 layers costs a
+     nearly fixed `~148 ms` (`40.6 GB / 275 GB/s`), amortizing that transfer
+     over `M = 2,048–4,096` tokens instead of `16` is a 15–25× TTFT win.
+   - Build a dedicated reusable prefill scratch buffer (`~250–350 MiB`, fitting
+     inside existing ~1 GiB free HBM headroom), skip the 129,280-vocab LM head
+     and non-tail `dspark_seed_kv` (`pos < plen - 128`) on intermediate chunks,
+     replace the decode `M_PASS=4` GEMV with a native SM103 Tensor Core
+     (`tcgen05` / `cuBLASLt`) MXFP4 grouped MoE GEMM, batch/tile Lightning
+     Indexer (`Q_idx @ K_idx^T`) and MLA attention across Q tokens, and overlap
+     Grace-C2C cold-expert reads with HBM compute.
+2. **Non-greedy and batched DSpark-5 speculative decoding:**
+   - DSpark-5 currently activates only at `B = 1` with `temperature == 0.0`.
+     Interactive coding agents commonly sample at `temperature = 0.6–1.0`
+     (leaving `vllm:spec_decode_num_drafts_total == 0` in live traffic) and run
+     concurrently (`B = 2..16`).
+   - Implement exact distribution-preserving rejection sampling for
+     `temperature > 0` / `top_p < 1` and batched multi-stream DSpark
+     draft/verify (`B = 2..4+`) without regressing C=8–16 throughput.
+3. **Zero-copy radix/paged prefix sharing, post-decode caching, and higher concurrency:**
+   - Arbitrary even-aligned partial-prefix reuse (`128`-token `Arc<WindowBlock>`s,
+     64 snapshots / 16 GiB Grace UVA cap) is implemented in `model.rs` and must
+     be validated live on GB300 via `evals/cache_eval.py --strict-gaps`
+     (`shared_prefix_reuse` + `no_stale_kv`).
+   - Add post-decode turn snapshotting for tool-call continuations (avoiding
+     re-prefill of the prior turn's assistant + tool-call tokens), radix-tree /
+     zero-copy page-table sharing of `compress_kv`/`index_k` across active
+     slots (eliminating D2H+H2D snapshot copies at 50k–1M contexts), and scale
+     `max_num_seqs` beyond 16 concurrent agents with preemption/fairness so
+     long prefills never stall interactive decodes.
+4. **True persistent SM103 megakernel and hardware profiling:**
+   - Move beyond whole-step CUDA Graphs (`B=1..16`) toward warp-specialized,
+     spill-free fused SM103 stages (`tcgen05`/TMEM, TMA async pipelines, fused
+     norm/router/MoE epilogues), gated by real `ncu` stall, register, spill,
+     and HBM/C2C bandwidth counters, while pushing Grace CPU Engram gathers
+     completely off the GPU critical path.
+5. **Fast restarts without sacrificing Engram RAM residency:**
+   - Gate `drop_non_engram_page_cache()` on Grace `MemAvailable` pressure so
+     warm restarts reuse the Linux page cache when RAM is plentiful without
+     inducing Engram NVMe faults, and cache selected `cuBLASLt` algorithms on
+     disk so `B=1..16` startup skips 32-iteration micro-autotuning (`~39s → ~8s`).
+6. **Explicit state machines, structured outputs, and production observability:**
+   - Refactor implicit multi-flag state machines (`stream_response_sse` in
+     `crates/ds-server/src/lib.rs`, `StreamPrinter` in `crates/ds-cli/src/ui.rs`,
+     and scheduler prefill/decode/DSpark sync flags in
+     `crates/ds-engine/src/scheduler.rs`) into pure `State`/`Event`/`Effect`/
+     `step`/`perform` machines covered by deterministic event-sequence tests.
+   - Add zero-overhead grammar/JSON-schema constrained decoding (`text.format` /
+     `response_format`), full `tool_choice` (`"required"` and named-function
+     forcing), and wire `127.0.0.1:8000/metrics` into host `otel-collector`
+     scraping for continuous observability visibility.
+7. **Validated long-context (500k–1M) and agentic benchmark gates:**
+   - Gate releases on full `200/200` `ds_mmlu_pro_200` parity vs reference,
+     `evals/cache_eval.py --strict-gaps`, multi-turn tool-use / Terminal-Bench
+     runs, and real-weight needle/reasoning retrieval validated across
+     500k–1,048,576 tokens (1M KV allocation and Layer-20 two-level filtering
+     at 24k are tested, while end-to-end 500k–1M output quality remains
+     unvalidated).
 
 ## Workspace and commands
 

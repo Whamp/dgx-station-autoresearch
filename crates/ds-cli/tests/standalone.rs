@@ -548,3 +548,167 @@ fn pi_falls_back_to_its_own_engine_when_no_server_is_available() {
     );
     assert_pi_report(&model, true);
 }
+
+#[test]
+fn exec_reuses_remote_and_injects_openai_envs_and_port() {
+    let model = ModelFixture::new();
+    let server = MockServer::start(&model);
+    // Remove local tokenizer so any accidental local model load would fail immediately.
+    std::fs::remove_file(model.0.join("tokenizer.json")).unwrap();
+    let output = model
+        .command("exec")
+        .args([
+            "--port",
+            &server.port.to_string(),
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s|%s|%s|%s\n' \"$PORT\" \"$OPENAI_BASE_URL\" \"$OPENAI_API_BASE\" \"$OPENAI_API_KEY\" \"$OPENAI_MODEL\" \"$DS_BASE_URL\"",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let expected_v1 = format!("http://127.0.0.1:{}/v1", server.port);
+    let expected_base = format!("http://127.0.0.1:{}", server.port);
+    assert_eq!(
+        stdout.trim(),
+        format!(
+            "{}|{expected_v1}|{expected_v1}|ds-local|current|{expected_base}",
+            server.port
+        )
+    );
+    assert!(!stderr.contains("Loading DeepSeek"), "{stderr}");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok());
+}
+
+#[test]
+fn exec_self_alias_boots_private_server_passes_port_and_cleans_up() {
+    for exit_code in [0, 17] {
+        let model = ModelFixture::new();
+        let server = MockServer::start(&model);
+        let output = model
+            .command("exec")
+            .args([
+                "--self",
+                "--port",
+                &server.port.to_string(),
+                "--",
+                "sh",
+                "-c",
+                &format!(
+                    "curl -sf \"http://127.0.0.1:$PORT/health\" >/dev/null && printf '%s|%s\n' \"$PORT\" \"$OPENAI_BASE_URL\" && exit {exit_code}"
+                ),
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(exit_code), "{stderr}");
+        let mut parts = stdout.trim().split('|');
+        let child_port: u16 = parts
+            .next()
+            .expect("PORT printed")
+            .parse()
+            .expect("numeric PORT");
+        let base_v1 = parts.next().expect("OPENAI_BASE_URL printed");
+        assert_ne!(child_port, server.port, "private --self port must not reuse remote server");
+        assert_eq!(base_v1, format!("http://127.0.0.1:{child_port}/v1"));
+        // Private bridge must shut down cleanly after the child exits, while remote server stays up.
+        assert!(
+            std::net::TcpStream::connect_timeout(
+                &format!("127.0.0.1:{child_port}").parse().unwrap(),
+                std::time::Duration::from_secs(1),
+            )
+            .is_err(),
+            "private ds exec bridge survived child exit"
+        );
+        assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok());
+    }
+}
+
+#[test]
+fn exec_falls_back_to_local_when_no_server_is_available() {
+    let model = ModelFixture::new();
+    let output = model
+        .command("exec")
+        .args([
+            "--port",
+            "0",
+            "--model",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "--",
+            "sh",
+            "-c",
+            "curl -sf \"$OPENAI_BASE_URL/models\" >/dev/null && printf '%s|%s\n' \"$PORT\" \"$OPENAI_MODEL\"",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let mut parts = stdout.trim().split('|');
+    let child_port: u16 = parts.next().unwrap().parse().unwrap();
+    assert_ne!(child_port, 0);
+    assert_eq!(
+        parts.next().unwrap(),
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    );
+}
+
+#[test]
+fn serve_detects_already_running_and_suggests_reload() {
+    let model = ModelFixture::new();
+    let server = MockServer::start(&model);
+    let output = model
+        .command("serve")
+        .args(["--port", &server.port.to_string()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "duplicate ds serve must fail fast");
+    assert!(
+        stderr.contains("already running"),
+        "expected already-running message, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("ds serve --reload"),
+        "expected reload hint, got: {stderr}"
+    );
+    // Original server must still be healthy.
+    assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok());
+}
+
+#[test]
+fn serve_reload_reexecs_running_server_via_sighup() {
+    let model = ModelFixture::new();
+    let server = MockServer::start(&model);
+    let pid_file = std::env::temp_dir().join(format!("ds-serve-{}.pid", server.port));
+    let before: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pid_file).expect("pid file written"))
+            .unwrap();
+    let before_pid = before["pid"].as_u64().unwrap();
+    let before_ts: u128 = before["started_ns"].as_str().unwrap().parse().unwrap();
+
+    let output = model
+        .command("serve")
+        .args(["--reload", "--port", &server.port.to_string()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "ds serve --reload failed: {stderr}");
+    assert!(
+        stderr.contains("Reloaded ds serve"),
+        "expected Reloaded message, got: {stderr}"
+    );
+
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pid_file).expect("pid file refreshed"))
+            .unwrap();
+    let after_pid = after["pid"].as_u64().unwrap();
+    let after_ts: u128 = after["started_ns"].as_str().unwrap().parse().unwrap();
+    assert_eq!(after_pid, before_pid, "SIGHUP reload must preserve PID in-place");
+    assert!(after_ts > before_ts, "reloaded server must record newer started_ns");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok());
+}

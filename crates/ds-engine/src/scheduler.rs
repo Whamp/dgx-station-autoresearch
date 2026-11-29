@@ -12,10 +12,12 @@ use ds_config::ds41;
 use ds_engram::EngramHasher;
 use ds_frontend::DeepSeekTokenizer;
 use ds_weights::SafetensorsStore;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tracing::{error, info};
 
 use crate::kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
+use crate::lane::{self, Lane, SeqPhase, seq_phase};
+use crate::metrics::EngineMetrics;
 use crate::model::{GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,17 +42,35 @@ pub struct GenerationRequest {
     pub thinking_enabled: bool,
 }
 
-/// Native checkpoint context window (`config.json` `max_position_embeddings`),
-/// reported separately from the temporary Stage 1 real-engine 8K buffer limit.
+/// Native checkpoint context window (`config.json` `max_position_embeddings`).
+/// Reported for diagnostics only; the enforced bound is
+/// `GB300_ACTUAL_MAX_CONTEXT_TOKENS`, which now equals it. The retired Stage 1 8K
+/// admission bound no longer exists anywhere in this crate.
 const NATIVE_CHECKPOINT_CONTEXT_TOKENS: usize = 1_048_576;
 
-/// Returns the actual temporary per-request context bound (`prompt_tokens + max_output_tokens`)
-/// enforced for `mode`, or `None` for `EngineMode::Mock` which allocates no GPU KV buffers.
+/// Returns the enforced per-request context bound (`prompt_tokens + max_output_tokens`)
+/// for `mode`, or `None` for `EngineMode::Mock` which allocates no GPU KV buffers.
 #[inline]
 pub fn actual_max_context_tokens(mode: EngineMode) -> Option<usize> {
     match mode {
         EngineMode::Gb300Full | EngineMode::Gb300Probe => Some(GB300_ACTUAL_MAX_CONTEXT_TOKENS),
         EngineMode::Mock => None,
+    }
+}
+
+/// Output budget a request can still decode inside its KV window after its prompt.
+///
+/// This is the *only* output-length limit the real engines impose: the native checkpoint
+/// context (`1_048_576` tokens) shared between prompt and generation. There is no smaller
+/// default cap, model output ceiling, or per-endpoint budget anywhere in the workspace —
+/// an omitted `max_output_tokens` means "all remaining context". `Mock` allocates no KV
+/// buffers and its scripted completion is already bounded by the script, so it reports
+/// `usize::MAX` (bounded completion, unbounded budget).
+#[inline]
+pub fn available_output_tokens(mode: EngineMode, prompt_tokens: usize) -> usize {
+    match actual_max_context_tokens(mode) {
+        Some(max_ctx) => max_ctx.saturating_sub(prompt_tokens),
+        None => usize::MAX,
     }
 }
 
@@ -78,16 +98,53 @@ pub fn validate_admission_bounds(
 
 #[inline]
 pub(crate) fn effective_cached_tokens(mode: EngineMode, matched_cached_tokens: usize) -> usize {
+    match cached_token_reporting(mode) {
+        CachedTokenReporting::Withold => 0,
+        CachedTokenReporting::Report => matched_cached_tokens,
+    }
+}
+
+/// Whether a cache hit that the allocator matched may be *reported* to the client.
+///
+/// This is an explicit policy, not an invariant. Two facts conflict today and the
+/// code cannot decide them by itself:
+///
+/// - `Gb300Full` does not pass `kv_blocks` into `Gb300ModelRunner`, and the runner
+///   starts each sequence at `pos = 0` / `prefill_idx = 0`, so prefill is recomputed
+///   from the first token even when `match_prefix` matched blocks. Reporting the
+///   matched count would then claim GPU prefix reuse that this path does not do.
+/// - Measured against a live `Gb300Full` server (2026-11-29), an identical repeat of a
+///   5,726-token prompt returned `cached_tokens = 5,725` with TTFT `5,844 ms -> 151 ms`
+///   (`evals/cache_eval.py`, `exact_repeat_hit`), so *some* reuse demonstrably happens
+///   in the served build. That eval is the gate that decides this: it fails
+///   `exact_repeat_hit` if a hit is repported without a matching TTFT drop.
+///
+/// Until that contradiction is resolved, keep the conservative `Withold` for
+/// `Gb300Full` (previous behavior unchanged) rather than inventing a policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachedTokenReporting {
+    /// Report the matched cached token count in API `usage`.
+    Report,
+    /// Report zero; never claim GPU prefix reuse that the runner did not perform.
+    Withold,
+}
+
+#[inline]
+pub fn cached_token_reporting(mode: EngineMode) -> CachedTokenReporting {
     match mode {
-        // Gb300Full currently starts every sequence at pos=0, prefill_idx=0 and does not
-        // pass kv_blocks to Gb300ModelRunner; never report GPU prefix reuse that did not occur.
-        EngineMode::Gb300Full => 0,
-        EngineMode::Gb300Probe | EngineMode::Mock => matched_cached_tokens,
+        EngineMode::Gb300Full => CachedTokenReporting::Withold,
+        EngineMode::Gb300Probe | EngineMode::Mock => CachedTokenReporting::Report,
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
+    /// Emitted before the first token when prompt cache hit stats are known early, so stop-sequence
+    /// truncation still reports exact `prompt_tokens` and `cached_tokens` in API `usage`.
+    PromptStats {
+        prompt_tokens: usize,
+        cached_tokens: usize,
+    },
     Token {
         token_id: u32,
         text_override: Option<String>,
@@ -101,9 +158,27 @@ pub enum StreamEvent {
     Error(String),
 }
 
+/// Per-request completion and DSpark-5 speculative decoding telemetry emitted by the engine.
+#[derive(Debug, Clone)]
+pub struct RequestStats {
+    pub request_id: String,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub output_tokens: usize,
+    pub finish_reason: &'static str,
+    pub elapsed_ms: f64,
+    pub dspark_steps: usize,
+    pub dspark_accepted: usize,
+    pub avg_tok_per_step: f64,
+    pub draft_ms: f64,
+    pub verify_ms: f64,
+    pub seed_ms: f64,
+}
+
 struct PendingJob {
     req: GenerationRequest,
     tx: mpsc::UnboundedSender<StreamEvent>,
+    queued_at: Instant,
 }
 
 struct ActiveSeq {
@@ -118,11 +193,18 @@ struct ActiveSeq {
     pos: usize,
     generated: usize,
     last_token: u32,
+    queued_at: Instant,
+    started_at: Instant,
+    first_token_at: Option<Instant>,
+    last_token_at: Option<Instant>,
+    prompt_stats_sent: bool,
     scripted_chunks: Option<VecDeque<String>>,
 }
 
 struct EngineCore {
     submit_tx: Option<mpsc::UnboundedSender<PendingJob>>,
+    stats_tx: broadcast::Sender<RequestStats>,
+    metrics: Arc<EngineMetrics>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -153,6 +235,14 @@ impl EngineHandle {
         self.mode
     }
 
+    pub fn subscribe_stats(&self) -> broadcast::Receiver<RequestStats> {
+        self.core.stats_tx.subscribe()
+    }
+
+    pub fn metrics(&self) -> Arc<EngineMetrics> {
+        Arc::clone(&self.core.metrics)
+    }
+
     /// Spawns a zero-GPU mock worker whose immutable admission mode is `admission_mode`.
     /// Intended strictly for CPU-only HTTP/admission tests in downstream crates.
     #[doc(hidden)]
@@ -181,6 +271,10 @@ impl EngineHandle {
         mut on_phase: F,
     ) -> Result<Self> {
         let (submit_tx, mut submit_rx) = mpsc::unbounded_channel::<PendingJob>();
+        let (stats_tx, _) = broadcast::channel::<RequestStats>(256);
+        let stats_tx_thread = stats_tx.clone();
+        let metrics = Arc::new(EngineMetrics::new());
+        let metrics_thread = Arc::clone(&metrics);
         let max_batch = max_num_seqs.max(1);
         if matches!(mode, EngineMode::Gb300Full | EngineMode::Gb300Probe) {
             ensure!(
@@ -209,7 +303,7 @@ impl EngineHandle {
                     max_batch,
                     &mut on_phase,
                 )?;
-                on_phase("Warming SM103 B=1 real-KV + Engram CUDA Graph");
+                on_phase("Warming SM103 B=1..16 real-KV + Engram CUDA Graphs");
                 r.warmup_real_b1()?;
                 Some(r)
             }
@@ -243,7 +337,7 @@ impl EngineHandle {
                 let mut slot_dspark_steps = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
-                let mut prefill_turn = true;
+                let mut lane_state = lane::State::new();
                 let pad_cid = engram_hasher_for_thread
                     .as_ref()
                     .map(|h| h.pad_compressed_id())
@@ -252,6 +346,14 @@ impl EngineHandle {
                 info!(?mode, max_batch, "ds-engine continuous-batching scheduler started");
 
                 loop {
+                    let snaps = runner.as_ref().map(|r| r.prefix_cache_len()).unwrap_or(0);
+                    metrics_thread.update_scheduler_gauges(
+                        active.len(),
+                        waiting.len(),
+                        kv.num_blocks().saturating_sub(kv.free_blocks()),
+                        kv.num_blocks(),
+                        snaps,
+                    );
                     // Drain newly submitted requests without blocking if active work exists
                     if active.is_empty() && waiting.is_empty() {
                         match submit_rx.blocking_recv() {
@@ -287,6 +389,15 @@ impl EngineHandle {
                         &mut reserved_decode_blocks,
                     );
 
+                    let snaps = runner.as_ref().map(|r| r.prefix_cache_len()).unwrap_or(0);
+                    metrics_thread.update_scheduler_gauges(
+                        active.len(),
+                        waiting.len(),
+                        kv.num_blocks().saturating_sub(kv.free_blocks()),
+                        kv.num_blocks(),
+                        snaps,
+                    );
+
                     if active.is_empty() {
                         continue;
                     }
@@ -315,21 +426,27 @@ impl EngineHandle {
                                 }
                             }
 
-                            let has_prefill = active
-                                .iter()
-                                .any(|s| s.prefill_idx < s.req.prompt_tokens.len());
-                            let has_decode = active
-                                .iter()
-                                .any(|s| s.prefill_idx >= s.req.prompt_tokens.len());
+                            // One explicit lane transition (`crate::lane`) replaces the scattered
+                            // `has_prefill` / `has_decode` / `prefill_turn` decision.
+                            let has_prefill = active.iter().any(|s| {
+                                seq_phase(s.prefill_idx, s.req.prompt_tokens.len())
+                                    == SeqPhase::Prefilling
+                            });
+                            let has_decode = active.iter().any(|s| {
+                                seq_phase(s.prefill_idx, s.req.prompt_tokens.len()) == SeqPhase::Decoding
+                            });
+                            lane_state = lane::step(lane_state, lane::Event { has_prefill, has_decode });
 
-                            if has_prefill && (!has_decode || prefill_turn) {
-                                prefill_turn = false;
+                            if lane_state.chosen == Lane::Prefill {
                                 // Prefer advancing a sequence already mid-prefill so shared prefix
                                 // snapshots become available to waiting peers as quickly as possible.
                                 let p_idx = active
                                     .iter()
                                     .enumerate()
-                                    .filter(|(_, s)| s.prefill_idx < s.req.prompt_tokens.len())
+                                    .filter(|(_, s)| {
+                                        seq_phase(s.prefill_idx, s.req.prompt_tokens.len())
+                                            == SeqPhase::Prefilling
+                                    })
                                     .max_by_key(|(_, s)| s.prefill_idx)
                                     .map(|(i, _)| i)
                                     .unwrap();
@@ -337,7 +454,11 @@ impl EngineHandle {
                                 let seq = &active[p_idx];
                                 let plen = seq.req.prompt_tokens.len();
                                 let cur = seq.prefill_idx;
-                                let stop_at = target.unwrap_or(plen);
+                                let next_128 = ((cur / 128) + 1) * 128;
+                                let mut stop_at = target.unwrap_or(plen);
+                                if next_128 < plen && next_128 < stop_at {
+                                    stop_at = next_128;
+                                }
                                 let k = highest_pow2_chunk(stop_at - cur, max_batch.min(16));
                                 let is_final = cur + k >= plen;
                                 let temp = if is_final { seq.req.temperature } else { 0.0 };
@@ -356,11 +477,15 @@ impl EngineHandle {
                                 match res {
                                     Ok((pred_tok, new_hist)) => {
                                         let slot_u = active[p_idx].seq_slot;
-                                        active[p_idx].prefill_idx = cur + k;
-                                        active[p_idx].pos = cur + k;
+                                        let new_pos = cur + k;
+                                        active[p_idx].prefill_idx = new_pos;
+                                        active[p_idx].pos = new_pos;
                                         active[p_idx].engram_hist = new_hist;
-                                        if target == Some(cur + k) && cur + k >= 64 {
-                                            let snap_len = cur + k;
+                                        if new_pos % 128 == 0 && new_pos < plen {
+                                            let _ = r.capture_prefill_window_block(slot_u, new_pos);
+                                        }
+                                        if target == Some(new_pos) && new_pos >= 64 {
+                                            let snap_len = new_pos;
                                             let _ = r.save_prefix_snapshot(
                                                 slot_u,
                                                 &active[p_idx].req.prompt_tokens[..snap_len],
@@ -403,6 +528,8 @@ impl EngineHandle {
                                                 &slot_dspark_steps,
                                                 &slot_dspark_accepted,
                                                 &slot_dspark_us,
+                                                &stats_tx_thread,
+                                                &metrics_thread,
                                             );
                                         }
                                     }
@@ -421,12 +548,14 @@ impl EngineHandle {
                                 continue;
                             }
 
-                            if has_decode {
-                                prefill_turn = true;
+                            if lane_state.chosen == Lane::Decode {
                                 let decode_indices: Vec<usize> = active
                                     .iter()
                                     .enumerate()
-                                    .filter(|(_, s)| s.prefill_idx >= s.req.prompt_tokens.len())
+                                    .filter(|(_, s)| {
+                                        seq_phase(s.prefill_idx, s.req.prompt_tokens.len())
+                                            == SeqPhase::Decoding
+                                    })
                                     .map(|(i, _)| i)
                                     .collect();
 
@@ -471,6 +600,8 @@ impl EngineHandle {
                                                     &slot_dspark_steps,
                                                     &slot_dspark_accepted,
                                                     &slot_dspark_us,
+                                                    &stats_tx_thread,
+                                                    &metrics_thread,
                                                 );
                                             }
                                             Err(e) => {
@@ -550,6 +681,8 @@ impl EngineHandle {
                                                 &slot_dspark_steps,
                                                 &slot_dspark_accepted,
                                                 &slot_dspark_us,
+                                                &stats_tx_thread,
+                                                &metrics_thread,
                                             );
                                         }
                                     }
@@ -586,7 +719,8 @@ impl EngineHandle {
                     let mut batch_top_ps = step_arena.new_vec_with_capacity::<f32>(active.len());
                     for seq in &active {
                         let tok = if mode == EngineMode::Gb300Full
-                            && seq.prefill_idx < seq.req.prompt_tokens.len()
+                            && seq_phase(seq.prefill_idx, seq.req.prompt_tokens.len())
+                                == SeqPhase::Prefilling
                         {
                             seq.req.prompt_tokens[seq.prefill_idx]
                         } else {
@@ -677,6 +811,8 @@ impl EngineHandle {
                         &mut kv,
                         &mut free_slots,
                         &mut reserved_decode_blocks,
+                        Some(&stats_tx_thread),
+                        Some(&metrics_thread),
                     );
 
                     // Yield briefly in pure mock mode so we don't spin CPU unnecessarily
@@ -690,6 +826,8 @@ impl EngineHandle {
         Ok(Self {
             core: Arc::new(EngineCore {
                 submit_tx: Some(submit_tx),
+                stats_tx,
+                metrics,
                 join: Some(join),
             }),
             mode,
@@ -713,6 +851,7 @@ impl EngineHandle {
         if let Err(msg) =
             self.validate_admission_bounds(req.prompt_tokens.len(), req.max_output_tokens)
         {
+            self.core.metrics.record_admission_rejection(&msg);
             anyhow::bail!(msg);
         }
         let (tx, rx) = mpsc::unbounded_channel();
@@ -720,7 +859,11 @@ impl EngineHandle {
             .submit_tx
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("engine scheduler shut down"))?
-            .send(PendingJob { req, tx })
+            .send(PendingJob {
+                req,
+                tx,
+                queued_at: Instant::now(),
+            })
             .map_err(|_| anyhow::anyhow!("engine scheduler shut down"))?;
         Ok(rx)
     }
@@ -951,6 +1094,11 @@ fn admit_waiting_sequences(
             reserved_decode_blocks: decode_blocks_needed,
             cached_tokens,
             generated: 0,
+            queued_at: job.queued_at,
+            started_at: Instant::now(),
+            first_token_at: None,
+            last_token_at: None,
+            prompt_stats_sent: false,
             scripted_chunks: scripted,
         });
     }
@@ -993,7 +1141,10 @@ fn deliver_step_and_retire(
     kv: &mut PagedKvAllocator,
     free_slots: &mut VecDeque<usize>,
     reserved_decode_blocks: &mut usize,
+    stats_tx: Option<&broadcast::Sender<RequestStats>>,
+    metrics: Option<&EngineMetrics>,
 ) {
+    let now = Instant::now();
     for i in (0..active.len()).rev() {
         let seq = &mut active[i];
         let mut finished_reason: Option<&'static str> = None;
@@ -1001,6 +1152,21 @@ fn deliver_step_and_retire(
 
         if let Some(ref mut chunks) = seq.scripted_chunks {
             if let Some(chunk) = chunks.pop_front() {
+                if seq.cached_tokens > 0 && !seq.prompt_stats_sent {
+                    seq.prompt_stats_sent = true;
+                    let _ = seq.tx.send(StreamEvent::PromptStats {
+                        prompt_tokens: seq.req.prompt_tokens.len(),
+                        cached_tokens: seq.cached_tokens,
+                    });
+                }
+                if let Some(prev) = seq.last_token_at {
+                    if let Some(m) = metrics {
+                        m.itl_seconds.observe(now.saturating_duration_since(prev).as_secs_f64());
+                    }
+                } else {
+                    seq.first_token_at = Some(now);
+                }
+                seq.last_token_at = Some(now);
                 let tid = tokenizer
                     .and_then(|t| t.encode(&chunk).ok())
                     .and_then(|v| v.first().copied())
@@ -1034,6 +1200,21 @@ fn deliver_step_and_retire(
                 if seq.prefill_idx < seq.req.prompt_tokens.len() {
                     seq.prefill_idx = seq.req.prompt_tokens.len();
                 }
+                if seq.cached_tokens > 0 && !seq.prompt_stats_sent {
+                    seq.prompt_stats_sent = true;
+                    let _ = seq.tx.send(StreamEvent::PromptStats {
+                        prompt_tokens: seq.req.prompt_tokens.len(),
+                        cached_tokens: seq.cached_tokens,
+                    });
+                }
+                if let Some(prev) = seq.last_token_at {
+                    if let Some(m) = metrics {
+                        m.itl_seconds.observe(now.saturating_duration_since(prev).as_secs_f64());
+                    }
+                } else {
+                    seq.first_token_at = Some(now);
+                }
+                seq.last_token_at = Some(now);
                 let next_tok = toks[i];
                 seq.last_token = next_tok;
                 seq.generated += 1;
@@ -1092,6 +1273,55 @@ fn deliver_step_and_retire(
                 .send(StreamEvent::Error("KV cache pool exhausted during decode".to_string()));
         } else if let Some(reason) = finished_reason {
             let done = active.swap_remove(i);
+            let fin_now = Instant::now();
+            let e2e_secs = fin_now.saturating_duration_since(done.queued_at).as_secs_f64();
+            let elapsed_ms = fin_now.saturating_duration_since(done.started_at).as_secs_f64() * 1000.0;
+            let queue_secs = done
+                .started_at
+                .saturating_duration_since(done.queued_at)
+                .as_secs_f64();
+            let first_at = done.first_token_at.unwrap_or(fin_now);
+            let prefill_secs = first_at
+                .saturating_duration_since(done.started_at)
+                .as_secs_f64();
+            let ttft_secs = first_at
+                .saturating_duration_since(done.queued_at)
+                .as_secs_f64();
+            let decode_secs = fin_now
+                .saturating_duration_since(first_at)
+                .as_secs_f64();
+            if let Some(m) = metrics {
+                m.record_request_finished(
+                    done.req.prompt_tokens.len(),
+                    done.cached_tokens,
+                    done.generated,
+                    reason,
+                    queue_secs,
+                    prefill_secs,
+                    ttft_secs,
+                    decode_secs,
+                    e2e_secs,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if let Some(tx) = stats_tx {
+                let _ = tx.send(RequestStats {
+                    request_id: done.req.request_id.clone(),
+                    prompt_tokens: done.req.prompt_tokens.len(),
+                    cached_tokens: done.cached_tokens,
+                    output_tokens: done.generated,
+                    finish_reason: reason,
+                    elapsed_ms,
+                    dspark_steps: 0,
+                    dspark_accepted: 0,
+                    avg_tok_per_step: 1.0,
+                    draft_ms: 0.0,
+                    verify_ms: 0.0,
+                    seed_ms: 0.0,
+                });
+            }
             kv.release_blocks(&done.kv_blocks);
             *reserved_decode_blocks =
                 reserved_decode_blocks.saturating_sub(done.reserved_decode_blocks);
@@ -1172,8 +1402,30 @@ fn emit_gb300_tokens_and_retire(
     slot_dspark_steps: &[usize; MAX_RUNNER_TOKENS],
     slot_dspark_accepted: &[usize; MAX_RUNNER_TOKENS],
     slot_dspark_us: &[[u64; 3]; MAX_RUNNER_TOKENS],
+    stats_tx: &broadcast::Sender<RequestStats>,
+    metrics: &EngineMetrics,
 ) {
+    let now = Instant::now();
     let seq = &mut active[idx];
+    if seq.cached_tokens > 0 && !seq.prompt_stats_sent {
+        seq.prompt_stats_sent = true;
+        let _ = seq.tx.send(StreamEvent::PromptStats {
+            prompt_tokens: seq.req.prompt_tokens.len(),
+            cached_tokens: seq.cached_tokens,
+        });
+    }
+    if !emitted_tokens.is_empty() {
+        if let Some(prev) = seq.last_token_at {
+            let step_dt = now.saturating_duration_since(prev).as_secs_f64();
+            let per_tok_dt = step_dt / emitted_tokens.len() as f64;
+            for _ in 0..emitted_tokens.len() {
+                metrics.itl_seconds.observe(per_tok_dt);
+            }
+        } else {
+            seq.first_token_at = Some(now);
+        }
+        seq.last_token_at = Some(now);
+    }
     let mut finished_reason: Option<&'static str> = None;
     let mut generated_any = false;
     for &next_tok in emitted_tokens {
@@ -1231,32 +1483,79 @@ fn emit_gb300_tokens_and_retire(
             .send(StreamEvent::Error("KV cache pool exhausted during decode".to_string()));
     } else if let Some(reason) = finished_reason {
         let done = active.swap_remove(idx);
+        let fin_now = Instant::now();
+        let e2e_secs = fin_now.saturating_duration_since(done.queued_at).as_secs_f64();
+        let elapsed_ms = fin_now.saturating_duration_since(done.started_at).as_secs_f64() * 1000.0;
+        let queue_secs = done
+            .started_at
+            .saturating_duration_since(done.queued_at)
+            .as_secs_f64();
+        let first_at = done.first_token_at.unwrap_or(fin_now);
+        let prefill_secs = first_at
+            .saturating_duration_since(done.started_at)
+            .as_secs_f64();
+        let ttft_secs = first_at
+            .saturating_duration_since(done.queued_at)
+            .as_secs_f64();
+        let decode_secs = fin_now
+            .saturating_duration_since(first_at)
+            .as_secs_f64();
         let ds_steps = slot_dspark_steps[done.seq_slot];
-        if ds_steps > 0 {
-            let ds_acc = slot_dspark_accepted[done.seq_slot];
-            let avg_tok_per_step = (ds_steps + ds_acc) as f64 / ds_steps as f64;
+        let ds_acc = slot_dspark_accepted[done.seq_slot];
+        let ds_draft_tokens = ds_steps * 5;
+        metrics.record_request_finished(
+            done.req.prompt_tokens.len(),
+            done.cached_tokens,
+            done.generated,
+            reason,
+            queue_secs,
+            prefill_secs,
+            ttft_secs,
+            decode_secs,
+            e2e_secs,
+            ds_steps,
+            ds_draft_tokens,
+            ds_acc,
+        );
+        let (avg_tok_per_step, draft_ms, verify_ms, seed_ms) = if ds_steps > 0 {
             let us = slot_dspark_us[done.seq_slot];
             let denom = (ds_steps as f64) * 1000.0;
-            eprintln!(
-                "DSPARK_STATS req={} steps={} accepted={} avg_tok={:.2} draft_ms={:.2} verify_ms={:.2} seed_ms={:.2} cached={}",
-                done.req.request_id,
-                ds_steps,
-                ds_acc,
-                avg_tok_per_step,
+            (
+                (ds_steps + ds_acc) as f64 / ds_steps as f64,
                 us[0] as f64 / denom,
                 us[1] as f64 / denom,
                 us[2] as f64 / denom,
-                done.cached_tokens,
-            );
+            )
+        } else {
+            (1.0, 0.0, 0.0, 0.0)
+        };
+        if ds_steps > 0 {
             info!(
                 request_id = %done.req.request_id,
                 dspark_steps = ds_steps,
                 dspark_accepted = ds_acc,
                 avg_tok_per_step = format!("{avg_tok_per_step:.2}"),
+                draft_ms = format!("{draft_ms:.2}"),
+                verify_ms = format!("{verify_ms:.2}"),
+                seed_ms = format!("{seed_ms:.2}"),
                 cached_tokens = done.cached_tokens,
                 "DSpark-5 speculative decode stats"
             );
         }
+        let _ = stats_tx.send(RequestStats {
+            request_id: done.req.request_id.clone(),
+            prompt_tokens: done.req.prompt_tokens.len(),
+            cached_tokens: done.cached_tokens,
+            output_tokens: done.generated,
+            finish_reason: reason,
+            elapsed_ms,
+            dspark_steps: ds_steps,
+            dspark_accepted: ds_acc,
+            avg_tok_per_step,
+            draft_ms,
+            verify_ms,
+            seed_ms,
+        });
         kv.release_blocks(&done.kv_blocks);
         *reserved_decode_blocks =
             reserved_decode_blocks.saturating_sub(done.reserved_decode_blocks);
@@ -1274,6 +1573,24 @@ fn emit_gb300_tokens_and_retire(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn available_output_tokens_is_the_only_output_limit() {
+        // The whole native window is available to a prompt-less request: no magic default cap.
+        assert_eq!(
+            available_output_tokens(EngineMode::Gb300Full, 0),
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS
+        );
+        assert_eq!(
+            available_output_tokens(EngineMode::Gb300Probe, 1_048_576 - 131_072),
+            131_072
+        );
+        // A prompt that fills (or somehow exceeds) the window leaves nothing and saturates to 0.
+        assert_eq!(available_output_tokens(EngineMode::Gb300Full, 1_048_576), 0);
+        assert_eq!(available_output_tokens(EngineMode::Gb300Full, 1_048_577), 0);
+        // Mock allocates no KV buffers; its scripted completion is bounted by the script.
+        assert_eq!(available_output_tokens(EngineMode::Mock, 999_999), usize::MAX);
+    }
 
     #[test]
     fn effective_cached_tokens_is_zero_for_gb300_full_and_matches_in_mock() {
@@ -1358,6 +1675,11 @@ mod tests {
             pos: 0,
             generated: 0,
             last_token: 1,
+            queued_at: Instant::now(),
+            started_at: Instant::now(),
+            first_token_at: None,
+            last_token_at: None,
+            prompt_stats_sent: false,
             scripted_chunks: None,
         }];
 
@@ -1376,6 +1698,7 @@ mod tests {
                 thinking_enabled: false,
             },
             tx: wait_drop_tx,
+            queued_at: Instant::now(),
         });
         waiting.push_back(PendingJob {
             req: GenerationRequest {
@@ -1389,6 +1712,7 @@ mod tests {
                 thinking_enabled: false,
             },
             tx: wait_live_tx,
+            queued_at: Instant::now(),
         });
 
         drop(wait_drop_rx);
@@ -1442,6 +1766,11 @@ mod tests {
                 pos: 0,
                 generated: 0,
                 last_token: 10,
+                queued_at: Instant::now(),
+                started_at: Instant::now(),
+                first_token_at: None,
+                last_token_at: None,
+                prompt_stats_sent: false,
                 scripted_chunks: None,
             },
             ActiveSeq {
@@ -1465,6 +1794,11 @@ mod tests {
                 pos: 0,
                 generated: 0,
                 last_token: 20,
+                queued_at: Instant::now(),
+                started_at: Instant::now(),
+                first_token_at: None,
+                last_token_at: None,
+                prompt_stats_sent: false,
                 scripted_chunks: None,
             },
         ];
@@ -1477,6 +1811,8 @@ mod tests {
             &mut kv,
             &mut free_slots,
             &mut reserved_decode_blocks,
+            None,
+            None,
         );
 
         match rx_a.try_recv().unwrap() {
@@ -1548,6 +1884,7 @@ mod tests {
                         thinking_enabled: false,
                     },
                     tx,
+                    queued_at: Instant::now(),
                 },
                 rx,
             )
@@ -1598,6 +1935,8 @@ mod tests {
             &mut kv,
             &mut free_slots,
             &mut reserved_decode_blocks,
+            None,
+            None,
         );
         assert!(matches!(rx_a.try_recv().unwrap(), StreamEvent::Token { token_id: 42, .. }));
         assert_eq!(active[0].kv_blocks.len(), 2, "decode step crossing block boundary allocates 2nd block");
@@ -1646,6 +1985,8 @@ mod tests {
             &mut kv,
             &mut free_slots,
             &mut reserved_decode_blocks,
+            None,
+            None,
         );
         assert!(matches!(rx_b.try_recv().unwrap(), StreamEvent::Finished { finish_reason: "stop", .. }));
         assert!(active.is_empty());
@@ -1685,6 +2026,11 @@ mod tests {
             pos: 15,
             generated: 0,
             last_token: 5,
+            queued_at: Instant::now(),
+            started_at: Instant::now(),
+            first_token_at: None,
+            last_token_at: None,
+            prompt_stats_sent: false,
             scripted_chunks: None,
         }];
 
@@ -1695,6 +2041,8 @@ mod tests {
             &mut kv,
             &mut free_slots,
             &mut reserved_decode_blocks,
+            None,
+            None,
         );
 
         assert!(matches!(rx.try_recv().unwrap(), StreamEvent::Token { token_id: 99, .. }));
@@ -1726,6 +2074,7 @@ mod tests {
                 thinking_enabled: false,
             },
             tx: tx_zero,
+            queued_at: Instant::now(),
         });
         waiting.push_back(PendingJob {
             req: GenerationRequest {
@@ -1739,6 +2088,7 @@ mod tests {
                 thinking_enabled: false,
             },
             tx: tx_peer,
+            queued_at: Instant::now(),
         });
 
         admit_waiting_sequences(
@@ -1790,6 +2140,7 @@ mod tests {
                         thinking_enabled: false,
                     },
                     tx,
+                    queued_at: Instant::now(),
                 },
                 rx,
             )
@@ -1853,7 +2204,7 @@ mod tests {
                     assert!(output_tokens > 0 && output_tokens <= 64);
                     finished = true;
                 }
-                StreamEvent::Token { .. } => {}
+                StreamEvent::PromptStats { .. } | StreamEvent::Token { .. } => {}
             }
         }
         assert!(finished);
