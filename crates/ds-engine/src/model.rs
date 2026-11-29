@@ -4839,8 +4839,10 @@ impl Gb300ModelRunner {
         let k = tokens.len();
         let max_k = self.max_prefill_chunk();
         ensure!(k > 0 && k <= max_k, "prefill chunk {k} must be in 1..={max_k}");
-        if k > 16 && self.prefill_scratch.is_some() {
-            return self.forward_real_prefill_large(
+        // Keep short prompts (k < 64) on the warm B<=16 CUDA-Graph path for lowest short-TTFT
+        // and hot-swap warmup; dispatch large chunks (k >= 64 up to 512) to PrefillScratch.
+        if k >= 64 && self.prefill_scratch.is_some() {
+            let (tok, final_hist) = self.forward_real_prefill_large(
                 seq_slot,
                 start_pos,
                 tokens,
@@ -4851,7 +4853,8 @@ impl Gb300ModelRunner {
                 prompt_len,
                 shared_target,
                 rng_state,
-            );
+            )?;
+            return Ok((if is_final { Some(tok) } else { None }, final_hist));
         }
         let seed_dspark =
             is_final || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target);

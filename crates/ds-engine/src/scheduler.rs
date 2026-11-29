@@ -20,7 +20,7 @@ use crate::lane::{self, Lane, SeqPhase, seq_phase};
 use crate::metrics::EngineMetrics;
 use crate::model::{
     GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS, WINDOW_RING_CAP,
-    prefill_block_has_dspark_seed, prefill_chunk_needs_dspark_seed,
+    prefill_block_has_dspark_seed,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,13 +463,18 @@ impl EngineHandle {
                                 // boundaries so `capture_prefill_window_block` snapshots cleanly.
                                 // Large-chunk prefill (k>=32) captures all crossed 128-token
                                 // WindowBlocks internally from its 1024-slot per-layer ring.
-                                if max_prefill_chunk <= 16 || stop_at.saturating_sub(cur) < 32 {
+                                if max_prefill_chunk <= 16 || stop_at.saturating_sub(cur) < 64 {
                                     let next_128 = ((cur / 128) + 1) * 128;
                                     if next_128 < plen && next_128 < stop_at {
                                         stop_at = next_128;
                                     }
                                 }
-                                let k = highest_pow2_chunk(stop_at - cur, max_prefill_chunk);
+                                let chunk_cap = if stop_at.saturating_sub(cur) >= 64 {
+                                    max_prefill_chunk
+                                } else {
+                                    max_prefill_chunk.min(16)
+                                };
+                                let k = highest_pow2_chunk(stop_at - cur, chunk_cap);
                                 let is_final = cur + k >= plen;
                                 let temp = if is_final { seq.req.temperature } else { 0.0 };
                                 let top_p = if is_final { seq.req.top_p } else { 1.0 };
