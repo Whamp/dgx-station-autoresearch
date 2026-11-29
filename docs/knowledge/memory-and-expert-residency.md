@@ -1,4 +1,4 @@
-# Memory and exbert residency
+# Memory and expert residency
 
 Where the 475.24 GiB actually lives, and the four things that are easy to get wrong.
 
@@ -14,6 +14,8 @@ why the plan is credible.
 | Hot routed experts, 330/384 per layer x 40 | **231.1 GiB HBM3e** | `hw::DEFAULT_HOT_EXPERTS_PER_LAYER` |
 | Cold routed experts, 54/384 per layer x 40 | **37.8 GiB Grace UVA** | `load_layer_slabs` |
 | DSpark-5 MTP experts, up to 128/128 x 3 | up to 6.7 GiB HBM3e | `DsparkState::load` |
+| Reusable large-chunk prefill scratch (`PREFILL_MAX_M=8192`, `PREFILL_ATTN_STRIP_M=1024`, `PREFILL_WIN_RING=1536`, adaptive multi-bank cold-expert CE staging keeping `>=384 MiB` free HBM reserve) | ~0.5–0.9 GiB HBM3e (allocated after DSpark) | `PrefillScratch::alloc` |
+| Arbitrary partial-prefix KV cache (`128`-token `Arc<WindowBlock>`s in Grace RAM via `WinBlockBouncePool`, `MAX_PREFIX_SNAPSHOTS=64`) | up to 16 GiB Grace UVA LRU cap (0 HBM) | `PrefixSnapshot`, `WinBlockBouncePool` |
 | Engram tables, layers 1 and 14 | 189.1 GiB Grace mmap | `ds-engram`, `store.advise_engram_random()` |
 
 Per-expert stride is `EXP_STRIDE = 18,800,640 B` (`crates/ds-engine/src/model.rs`):
@@ -96,9 +98,10 @@ Two different totals also circulate: `nvidia-smi` reports ~249.5 GiB, while
 `cudaMemGetInfo` (the in-process path, `hardware.gb300_total_gib`) reports
 250.6865234375 GiB = `256_703 MiB / 1024`. Do not mix them in one comparison.
 
-There is currently **no receipt anywhere that shows the loaded tiering**. If you
-need it, `DSPARK_EXPERT_PLAN` and `HBM_AFTER_LOAD` are already `eprintln!`ed at load
-time in `model.rs` — capture those, do not infer from the HBM line.
+There is currently **no cycle receipt that records the loaded tiering**. If you
+need it, `DSPARK_EXPERT_PLAN` and `HBM_AFTER_LOAD` are logged via `tracing::info!`
+at load time in `model.rs` (run with `RUST_LOG=info`) — capture those, do not infer
+from the pre-load `nvidia-smi` HBM line.
 
 ## Guards
 

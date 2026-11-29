@@ -129,9 +129,11 @@ just build
 For real inference, once the GB300 has enough free memory:
 
 ```bash
-./target/release/ds serve --engine gb300 --port 8000
+./target/release/ds serve --engine gb300           # default port 8001 (-p to override)
+./target/release/ds serve --reload                 # SIGHUP in-place reload of running ds serve
 ./target/release/ds query "Explain this project"
 ./target/release/ds chat
+./target/release/ds exec -- python my_agent.py     # injects PORT + OPENAI_* envs
 ./target/release/ds pi -- -p "Review this repository"
 ```
 
@@ -139,15 +141,17 @@ For real inference, once the GB300 has enough free memory:
 and token reuse percentage. `/cache` displays session hit-turn and token-weighted
 reuse totals (also printed on exit). `/clear` resets history, not backend caches or
 session counters. Missing/invalid cache usage is shown as **unreported**, not a miss.
-Local mock/probe counts are protocol-test data, not proof of real GPU reuse; the
-current local full-model engine reports zero until its prefix reuse is implemented.
+The local `Gb300Full` engine supports arbitrary even-aligned partial-prefix reuse
+(`128`-token `Arc<WindowBlock>`s in Grace RAM, 64 snapshots / 16 GiB cap) and reports
+real `cached_tokens` in both `/v1/responses` and `/v1/chat/completions` (and via
+`vllm:prefix_cache_*` on `/metrics`).
 
-`query`, `chat`, and `pi` reuse a healthy server on localhost:8000 by default.
-If none is available, they load the model **in-process**; the default local engine
-is `gb300`. Use `--local` to force this behavior or `--port` to change discovery.
-`query` and `chat` also accept `--url`: an unavailable explicit endpoint fails
-instead of loading locally. Model locations must follow the symlink-only contract
-above, not a configurable path.
+`query`, `chat`, `exec`, and `pi` reuse a healthy server on `localhost:8001` by
+default. If none is available, they load the model **in-process**; the default local
+engine is `gb300`. Use `--local` (alias `--self`) to force a private session-only
+engine or `--port` to change discovery. `query` and `chat` also accept `--url`: an
+unavailable explicit endpoint fails instead of loading locally. Model locations must
+follow the symlink-only contract above, not a configurable path.
 `--url` and `--local` are mutually exclusive.
 
 In local mode, `ds pi` owns the engine and a private loopback Responses API bridge
@@ -156,12 +160,11 @@ servers alone. Use `--pi-bin PATH` to select Pi.
 
 ### HTTP interface
 
-- `POST /v1/responses` — streaming SSE or non-streaming JSON.
-- `GET /v1/models` — current model identifiers.
+- `POST /v1/responses` — streaming SSE or non-streaming JSON (primary agent API).
+- `POST /v1/chat/completions` — streaming SSE (`stream_options.include_usage`) and non-streaming JSON.
+- `GET /v1/models` — current model identifiers (`current`, `deepseek-ai/DeepSeek-V4.1-Flash-1017`).
+- `GET /metrics` — vLLM-compatible Prometheus / OpenMetrics exposition (`vllm:prefix_cache_*`, `vllm:kv_cache_usage_perc`, `vllm:spec_decode_*`, TTFT/ITL/TPOT/E2E histograms, HTTP/process counters).
 - `GET /health` — health check.
-
-The serving contract prioritizes reasoning and tool-call workflows through the
-Responses API. Chat Completions compatibility is not required.
 
 ### Output length: the KV window is the only limit
 
@@ -171,9 +174,9 @@ There is no output-length cap, magic default, or per-endpoint budget. An omitted
 `1_048_576 - prompt_tokens`. A larger explicit budget is clamped to that same
 remaining window rather than rejected; reaching it still reports
 `incomplete_details.reason == "max_output_tokens"`, so truncation is never silent.
-`GET /v1/models` and `/pi.sh` therefore advertize `maxTokens` = the whole window.
+`GET /v1/models` and `/pi.sh` therefore advertise `maxTokens` = the whole window.
 `ds query -m`/`ds chat -m` are optional overrides of that same default. Mock has no
-KV buffers, so its budget is unbounded and its scripted completion is bounted by
+KV buffers, so its budget is unbounded and its scripted completion is bounded by
 the script.
 
 `scripts/run_terminal_bench.sh` and `evals/run.py` still pass their own explicit
@@ -276,7 +279,7 @@ full-model inference results. Missing measurements are not passes or zeroes.
 | `crates/ds-bench` | Benchmark and verification runner |
 | `models/{name}` | Required symlinks to local model checkpoints |
 | `scripts/` | Bounded test and benchmark entry points |
-| `docs/knowledge/` | Notes on non-obvious engine facts (KV layout, exbert residency, audit blind spots, receipt provenance) |
+| `docs/knowledge/` | Notes on non-obvious engine facts (KV layout, expert residency, audit blind spots, receipt provenance) |
 | `results/` | Experiment receipts and summaries |
 
 See [AGENTS.md](AGENTS.md) before changing providers, kernels, or benchmarks.

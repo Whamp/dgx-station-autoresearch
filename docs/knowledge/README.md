@@ -22,9 +22,9 @@ rediscover and easy to get wrong in prose. **These are notes, not contracts.**
 | --- | --- |
 | [deepseek-v41-architecture.md](deepseek-v41-architecture.md) | The model shape that drives every engine decision: 4-layer compressed MLA KV, Engram, DSpark-5, HC, indexer |
 | [memory-and-expert-residency.md](memory-and-expert-residency.md) | Where the 475 GiB actually lives, the 330/384 hot-expert plan, dynamic residency, the real KV budget |
-| [sm103-kernels-and-audit.md](sm103-kernels-and-audit.md) | The last-ariver megakernel pattern, Blackwell cache-hint PTX, and the blind spots in our own static audit |
-| [benchmarking-and-receipts.md](benchmarking-and-receipts.md) | How to read a cycle receipt, what each mode proves, the `8192` constant, the `latest.md` provenance problem |
-| [autoresearch-history.md](autoresearch-history.md) | The 78-run record: what won, what lost, and the negative results that should not be re-tried blind |
+| [sm103-kernels-and-audit.md](sm103-kernels-and-audit.md) | The last-arriver megakernel pattern, native Blackwell `tcgen05` prefill MoE, cache-hint PTX, `nsys` profile findings, and the blind spots in our own static audit |
+| [benchmarking-and-receipts.md](benchmarking-and-receipts.md) | How to read a cycle/prefill/cache receipt, what each mode proves, the `8192` constant, the `latest.md` provenance problem |
+| [autoresearch-history.md](autoresearch-history.md) | The 78-run decode sweep + Board campaign `#469` (prefill `939 → 7,228 tok/s`): what won, what lost, and the negative results that should not be re-tried blind |
 
 ## Doc drift is a recurring failure mode
 

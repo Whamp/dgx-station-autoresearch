@@ -12,12 +12,14 @@ Six compiled TUs under `crates/ds-cuda/csrc/` (plus `ds_common.cuh` and
 | `ds_cublaslt.cu` | 1,311 | cuBLASLt wrappers + prequant |
 | `ds_moe.cu` | 828 | gate, topk, group |
 
-Rust side: 60 distinct `ffi::ds_*` entrypoints, ~102 `check_cuda` sites in
-`crates/ds-engine/src/model.rs`. The dense GEMMs are **cuBLASLt**
-(`ds_cublaslt_mxfp8_gemm_bf16` is the most-called entrypoint); the native kernels
-own MoE, attention, norms, RoPE, HC, routing, Engram and the graph plumbing.
+Rust side: 60+ distinct `ffi::ds_*` entrypoints in `crates/ds-engine/src/model.rs`.
+The dense GEMMs are **cuBLASLt** (`ds_cublaslt_mxfp8_gemm_bf16` is the most-called
+entrypoint); the native SM103 kernels own MoE (including native Blackwell 5th-Gen
+`tcgen05` `UTCQMMA` + TMEM + hardware `block_scale` MXFP4×MXFP8 for large-M prefill
+in `ds_quant_gemm.cu`), FlashMLA attention, Lightning Indexer, norms, RoPE, HC,
+routing, Engram, and CUDA-graph plumbing.
 
-## The last-ariver pattern (the one real fusion trick)
+## The last-arriver pattern (the one real decode fusion trick)
 
 `ds_megakernel.cu` fuses FFN-router + HC into one launch of **584 CTAs** (384 gate
 + 200 HC) and Attn-HC into **200 CTAs**:
@@ -55,7 +57,7 @@ reused working set out of L1.
 `scripts/sm103_static_audit.ts` is a CPU-only `nvcc` + `cuobjdump` audit. It is
 careful about provenance (128-bit per-kernel SASS SHA-256 over opcode and
 scheduling/control words; `-Xptxas=-v` and `-lineinfo` produce **0/113 SASS
-diffes**, so the profiling flags do not perturb codegen) — but three columns lie:
+diffs**, so the profiling flags do not perturb codegen) — but three columns lie:
 
 1. **`MMA` does not count the MMA we use.** The regex is
    `^(HMMA|IMMA|QMMA|OMMA|DMMA|BMMA|UTCMMA|UTCQMMA|UTCHMMA|UTCOMMA|TCGEN)` — 5th-gen
@@ -75,23 +77,24 @@ diffes**, so the profiling flags do not perturb codegen) — but three columns l
 ZERO polling loops, ZERO epoch barriers, ZERO stack spills!"*
 
 - Fences: **true**. `__threadfence` appears once in the file, in that comment.
-- Spills: **false**. The audit finds exactly one kernel with static register spilles —
+- Spills: **false**. The audit finds exactly one kernel with static register spills —
   `ffn_router_hc_megakernel_16`, `Stack 8 B, Spill S/L 8/8`. Zero-spill holds at
   B <= 8 and breaks at B = 16.
 
 Do not repeat the banner as a fact; quote the audit row.
 
-## What we have never measured
+## Profiling state (`nsys` vs `ncu`)
 
-There is **no hardware counter receipt anywhere in this repository**. `ncu` and
-`nsys` appear in no script and no crate, so every "dominant stall" sentence in the
-docs is inferred from timings. `results/latest.md` says so itself: *"Kernel
-Profiling: NOT MEASURED"*. Full counter access is enabled on this host — that
-evidence is available and simply not collected yet.
-
-Also note that static spill counts are not dynamic local-memory traffic, and zero
-static spilles do not prove stall-free execution. The audit states both caveats and
-they are both true.
+- **`nsys` kernel timing (collected on `main@0365ce4`, 2×14.6k cold prefill = `4,189.9 ms` GPU):**
+  48.9% `tcgen05` HBM MoE (`2,050 ms`), 14.8% L2..39 `sparse_mla_tc_fused_kernel` (`620 ms`),
+  13.6% cold 4-expert `tcgen05` MoE (`569 ms` across 3,968 small launches), 11.8%
+  `hc_mixes_dot_splitk_kernel` (`495 ms` — immediately fixed in `ba0e021` for `+9.65%`
+  → `7,227.89 tok/s`), 4.5% dense FP8 cuBLASLt GEMMs, and `426.8 ms` Grace-C2C H2D DMA
+  (`344.4 GB/s`, overlapped behind HBM MoE).
+- **`ncu` hardware stall/roofline counters are still not automated in scripts or receipts.**
+  Full counter access is enabled on this host (`/usr/local/cuda/bin/ncu`), and static
+  zero-spill reports still do not prove stall-free execution or zero dynamic local-memory
+  traffic.
 
 ## Plumbing that is easy to miss
 

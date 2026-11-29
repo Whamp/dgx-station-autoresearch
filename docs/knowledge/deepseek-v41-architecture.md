@@ -59,12 +59,14 @@ reverse-engineered from the reference `engram.py`
 (`np.random.default_rng(10007 * layer_id)`). There is no way to re-derive them
 cheaply — treat them as checkpoint data.
 
-Grace path: rayon over 72 Neoverse-V2 cores hashes n-grams in an arena buffer,
-gathers 24 x 256 FP8+UE8M0 rows straight out of the mmap/RAM tables, dequantizes to
-BF16 into a coherent NVLink-C2C staging buffer, and releases a UVA epoch flag the
-GB300 `wkv` GEMM spin-waits on (`ds_wait_uva_flag_u32`). The gather is issued
-*after* the CUDA graph doorbell is pushed, so it hides behind layers 0..13 — that
-overla is autoresearch #37 and it was worth ~96 tok/s.
+Grace path: `hash_and_gather_dequant_bf16` (rayon over 72 Neoverse-V2 cores with
+AArch64 `prfm` 4-row prefetch and bit-exact NEON FP8/UE8M0→BF16 dequant verified
+across all 65,536 pairs; `75.2 µs` at `M=512`) hashes n-grams, gathers 24 x 256
+FP8+UE8M0 rows straight out of the mmap/RAM tables into a coherent NVLink-C2C staging
+buffer, and releases a UVA epoch flag the GB300 `wkv` GEMM spin-waits on
+(`ds_wait_uva_flag_u32`). The gather is issued *after* the CUDA graph doorbell is
+pushed, so it hides behind layers 0..13 — that overlap is autoresearch #37 and it was
+worth ~96 tok/s.
 
 ## DSpark-5: lossless greedy speculation
 
@@ -99,6 +101,8 @@ be one — the model-specific tokens are `BOS 0`, `EOS 1`, `PAD 2`,
 `SYSTEM 128,799`, `USER 128,803`, `ASSISTANT 128,804`, `THINK_START 128,821`,
 `THINK_END 128,822`, `DSML 128,825`, `IMAGE 129,264`.
 
-Note that the reasoning-effort preambles (`REASONING_EFFORT_HIGH`,
-`REASONING_EFFORT_MAX`) are part of the served prompt. Text you see in a client's
-system prompt may be this file.
+Note that `resolve_v41_reasoning_effort` emits DeepSeek-V4.1's official numeric
+`Reasoning Effort: {1..100}` system directive (matching `encoding/encoding.py`:
+`minimal=25`, `low=50`, `medium=65`, `high/default=75`, `xhigh=90`, `max=100`,
+`none/off/0=chat`) with `<｜System｜>` at index 0. Text you see in a client's
+system prompt may come from this file.

@@ -42,24 +42,31 @@ design — but "161 experiment receipts" must never be read as 161 model runs.
 - If any stream's usage is unknown, the aggregates are `None`, not a partial sum.
 
 So at C=4 a row can honestly read `mean 158.4` and `aggregate 92.1`. That gap *is*
-the finding: the streams were staggereed, so the shared clock was mostly idle. Do not
+the finding: the streams were staggered, so the shared clock was mostly idle. Do not
 "fix" it by changing the formula.
 
-## Two quality gates, only one of them real
+## Quality & serving-invariant gates
 
-- **Python coherenc check** (`run_python_coherence_check`): ask for `fib(n)` asserting
-  `fib(10) == 55`, then `ast.parse` + `exec` it and check `stdout.contains("55")`.
-  That is a substring test on one trivival prompt. `PASS` here means "the model can
-  emit parsible, runnable Python once", nothing more. Note the substring match would
-  also accept `155`.
-- **Ruby longform check** (`run_ruby_gol_longform_check`): ask for Conway's Game of
-  Life on a 100x100 grid, run it, and verify **all 20,000 cell transitions across two
-  steps cell-for-cell** against the Rust reference `gol_step_100x100`, after a
-  `ruby -c` syntax gate and a "does step0 look random" guard (`100..=9900` alive).
-  This is a real gate. Copy this shape for future quality probes.
+- **Python coherence check** (`run_python_coherence_check` / `evals/custom_tasks.py:ds_python_fib`):
+  ask for `fib(n)` asserting `fib(10) == 55`, then `ast.parse` + `exec` it and check
+  `stdout.contains("55")`. That is a minimal sanity test (`PASS` means runnable Python
+  once), not an intelligence benchmark.
+- **Ruby longform check** (`run_ruby_gol_longform_check` / `ds_ruby_gol`): ask for
+  Conway's Game of Life, run it, and verify cell-for-cell transitions across two steps
+  against the reference implementation.
+- **Prefill + deep-needle + partial-prefix benchmark** (`scripts/bench_prefill.sh`,
+  writes `results/prefill-<stamp>.json`, capped at 285s): measures cold ~3.8k / ~15.7k /
+  ~63.2k prefill throughput (`7,227.89 tok/s` at `main@ba0e021`, `results/prefill-20261129-145744.json`),
+  verifies exact 6-digit deep-needle retrieval at ~15.7k and ~63.2k, verifies `>=90%`
+  different-tail partial-prefix cache reuse (`99.85%` measured), and guards C=1 DSpark-5
+  decode TPS (`>=420 tok/s`) + executable `fib(10)`.
+- **KV prefix-cache serving eval** (`evals/cache_eval.py [--strict-gaps]`): tests cold
+  miss, exact repeat speedup, no false hit, shared-prefix different-tail reuse,
+  eviction survival, cold/warm correctness, and no stale KV contamination.
 
-Neither validates long-context retrieval, multi-turn tool use, or numerical parity
-against the reference model. Those remain **not validated**.
+Full 500k–1,048,576 token retrieval quality and full 200/200 `ds_mmlu_pro_200` parity
+(58/200 head-to-head completed so far: 86.2% vs 89.7% ref, 91.4% exact agreement)
+remain **partially / not fully validated**.
 
 ## The `8192` constant is load-bearing in four unrelated places
 
@@ -119,14 +126,14 @@ The one experiment in this tree with a fully trustworthy receipt:
   noise; only +2.46% at C=8)`.
 
 Also note `reasoning_len` differed between A1 (690) and A2 (398) because the token
-budgets differed (256 vs 200). Match budgts across arms or the determinism gate lies.
+budgets differed (256 vs 200). Match budgets across arms or the determinism gate lies.
 
 ## There is no agentic benchmark score yet
 
 `scripts/run_terminal_bench.sh` drives a real **Terminus-2** agent in docker against
-`/v1/responses` on a `polyglot-c-py` task. The one recorded attempt:
-`agent_timed_out`, 226 s, 1 trial, 1 exception, **reward 0.0**.
+`/v1/responses` on a `polyglot-c-py` task. The one recorded attempt (prior to the
+`7.7×` prefill speedup): `agent_timed_out`, 226 s, 1 trial, 1 exception, **reward 0.0**.
 
-So the "agetic coding workload" table in `latest.md` is a *synthetic* prompt sweep
+So the "agentic coding workload" table in `latest.md` is a *synthetic* prompt sweep
 (shared prefix + DSML tool calls + think), not an agent run. Until a Terminus trial
 finishes inside the 300 s cap, no agentic capability claim is supported.
