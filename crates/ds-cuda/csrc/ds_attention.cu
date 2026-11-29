@@ -930,11 +930,13 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
     uint8_t* __restrict__ o_fp8_grouped,
     uint8_t* __restrict__ o_sf_grouped,
     int m,
+    int m_off,
     int n_heads,
     int rope_dim,
     int o_groups,
     int num_splits) {
     int m_idx = blockIdx.x;
+    int global_m = m_off + m_idx;
     int h_idx = blockIdx.y;
     int half_z = blockIdx.z;                  // 0 -> dims 0..255, 1 -> dims 256..511
     int warp_global = half_z * 2 + (threadIdx.x >> 5); // 0..3 -> 128 dims per warp
@@ -1094,21 +1096,21 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
         int pad_m = ((m + 127) / 128) * 128;
         size_t per_g_a_bytes = static_cast<size_t>(m) * group_in_dim;
         size_t per_g_sa_bytes = static_cast<size_t>(pad_m) * pad_k;
-        uint8_t* dst_fp8 = o_fp8_grouped + g * per_g_a_bytes + static_cast<size_t>(m_idx) * group_in_dim;
+        uint8_t* dst_fp8 = o_fp8_grouped + g * per_g_a_bytes + static_cast<size_t>(global_m) * group_in_dim;
         uint8_t* dst_sf = o_sf_grouped + g * per_g_sa_bytes;
 
         int col = h_in_g * 512 + d_off;
         *reinterpret_cast<uint32_t*>(dst_fp8 + col) = *reinterpret_cast<const uint32_t*>(qbytes);
         if ((lane & 7) == 0) {
             int blk = col >> 5;
-            dst_sf[mla_swizzle_sf_idx(m_idx, blk, pad_k)] = ue8m0;
+            dst_sf[mla_swizzle_sf_idx(global_m, blk, pad_k)] = ue8m0;
         }
     } else {
         uint2 ov;
         __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
         o2[0] = __floats2bfloat162_rn(v0, v1);
         o2[1] = __floats2bfloat162_rn(v2, v3);
-        uint16_t* dst = o_bf16 + (static_cast<size_t>(m_idx) * n_heads + h_idx) * 512 + d_off;
+        uint16_t* dst = o_bf16 + (static_cast<size_t>(global_m) * n_heads + h_idx) * 512 + d_off;
         *reinterpret_cast<uint2*>(dst) = ov;
     }
 }
@@ -1150,7 +1152,7 @@ int ds_sparse_mla_attn_bf16(
         dim3 g2(m, n_heads, 2);
         sparse_mla_tc_splitkv_merge_kernel<false, false><<<g2, 64, 0, st>>>(
             g_mla_split_o, g_mla_split_ml, attn_sink, nullptr, nullptr, o_bf16,
-            nullptr, nullptr, m, n_heads, 0, 1, sp);
+            nullptr, nullptr, m, 0, n_heads, 0, 1, sp);
         return static_cast<int>(cudaGetLastError());
     }
     dim3 grid(m, n_heads);
@@ -1241,17 +1243,23 @@ int ds_sparse_mla_attn_rope_dual_bf16(
     ds_stream_t stream) {
     if (m <= 0 || n_heads <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
-    if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32 && m <= MLA_MAX_TOTAL_SPLITS) {
+    if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
         ensure_mla_split_ws();
-        int sp = choose_mla_splits(m, n_heads, topk);
-        dim3 g1(sp, n_heads >> 4, m);
-        sparse_mla_tc_splitkv_stage1_kernel<true, true><<<g1, 128, 0, st>>>(
-            q_bf16, win_kv_base, comp_kv_base, seq_slots, topk_idxs, cos_sin, pos_ids,
-            g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
-        dim3 g2(m, n_heads, 2);
-        sparse_mla_tc_splitkv_merge_kernel<true, false><<<g2, 64, 0, st>>>(
-            g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids, o_bf16,
-            nullptr, nullptr, m, n_heads, rope_dim, 1, sp);
+        for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
+            int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
+            int sp = choose_mla_splits(sub_m, n_heads, topk);
+            dim3 g1(sp, n_heads >> 4, sub_m);
+            sparse_mla_tc_splitkv_stage1_kernel<true, true><<<g1, 128, 0, st>>>(
+                q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                win_kv_base, comp_kv_base, seq_slots + m0,
+                topk_idxs + static_cast<size_t>(m0) * topk,
+                cos_sin, pos_ids + m0,
+                g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+            dim3 g2(sub_m, n_heads, 2);
+            sparse_mla_tc_splitkv_merge_kernel<true, false><<<g2, 64, 0, st>>>(
+                g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, o_bf16,
+                nullptr, nullptr, m, m0, n_heads, rope_dim, 1, sp);
+        }
         return static_cast<int>(cudaGetLastError());
     }
     dim3 grid(m, n_heads);
@@ -1284,17 +1292,23 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
     auto st = static_cast<cudaStream_t>(stream);
     uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
     ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
-    if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32 && m <= MLA_MAX_TOTAL_SPLITS) {
+    if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
         ensure_mla_split_ws();
-        int sp = choose_mla_splits(m, n_heads, topk);
-        dim3 g1(sp, n_heads >> 4, m);
-        sparse_mla_tc_splitkv_stage1_kernel<true, true><<<g1, 128, 0, st>>>(
-            q_bf16, win_kv_base, comp_kv_base, seq_slots, topk_idxs, cos_sin, pos_ids,
-            g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
-        dim3 g2(m, n_heads, 2);
-        sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
-            g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, sp);
+        for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
+            int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
+            int sp = choose_mla_splits(sub_m, n_heads, topk);
+            dim3 g1(sp, n_heads >> 4, sub_m);
+            sparse_mla_tc_splitkv_stage1_kernel<true, true><<<g1, 128, 0, st>>>(
+                q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                win_kv_base, comp_kv_base, seq_slots + m0,
+                topk_idxs + static_cast<size_t>(m0) * topk,
+                cos_sin, pos_ids + m0,
+                g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+            dim3 g2(sub_m, n_heads, 2);
+            sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
+                g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
+                dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
+        }
         return static_cast<int>(cudaGetLastError());
     }
     if (topk <= 16 && head_dim == 512 && m > 8) {

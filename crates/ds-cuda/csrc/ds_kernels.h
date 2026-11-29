@@ -755,6 +755,51 @@ int ds_moe_grouped_mxfp4_forward(
     float swiglu_limit,
     ds_stream_t stream);
 
+// General-M (up to M=512, all 384 experts, up to 512 tokens/expert via 32-token Tensor Core tiles)
+// routed MXFP4 MoE forward for large-chunk prefill with 1:1 UVA/HBM wave interleaving.
+int ds_moe_prefill_mxfp4_forward(
+    const uint16_t* a_bf16,              // [M, hidden_dim] BF16
+    const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table
+    const uint64_t* hbm_mask,            // [6] 384-bit HBM residency mask (or NULL)
+    const int32_t* moe_indices,          // [M, topk]
+    const float* moe_weights,            // [M, topk]
+    uint16_t* a_f16_ws,                  // [M, hidden_dim] FP16 scratch (caller-owned)
+    uint16_t* w13_bf16_ws,               // [M, topk, 2 * inter_dim] BF16 scratch (caller-owned)
+    uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch (caller-owned)
+    float* sub_out_f32,                  // [M, hidden_dim] FP32 output (zeroed internally)
+    int32_t* group_ws,                   // [8192] i32 workspace on GPU
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
+
+// Prefill sliding-window ring staging helpers:
+// 1) Prepare: copy [max(0, start_pos - copy_prev) .. start_pos) from persistent ring (cap=256)
+//    into larger per-layer prefill ring (cap=1024) so M<=512 causal attention has zero wraparound overwrite.
+// 2) Commit: copy tail min(n_tokens, dst_ring_cap) new KVs back into persistent ring (cap=256).
+int ds_prefill_window_kv_prepare_bf16(
+    const uint16_t* src_ring_slot,       // [src_ring_cap, head_dim]
+    uint16_t* dst_prefill_ring,          // [dst_ring_cap, head_dim]
+    int start_pos,
+    int copy_prev,
+    int src_ring_cap,
+    int dst_ring_cap,
+    int head_dim,
+    ds_stream_t stream);
+
+int ds_prefill_window_kv_commit_bf16(
+    const uint16_t* src_prefill_ring,    // [src_ring_cap, head_dim]
+    uint16_t* dst_ring_slot,             // [dst_ring_cap, head_dim]
+    int start_pos,
+    int n_tokens,
+    int src_ring_cap,
+    int dst_ring_cap,
+    int head_dim,
+    ds_stream_t stream);
+
 int ds_add_f32_to_bf16_inplace(
     uint16_t* dst_bf16,
     const float* src_f32,

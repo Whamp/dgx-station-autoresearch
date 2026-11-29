@@ -805,6 +805,45 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_moe_prefill_mxfp4_forward(
+            a_bf16: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            hbm_mask: *const u64,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            a_f16_ws: *mut u16,
+            w13_bf16_ws: *mut u16,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            group_ws: *mut i32,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_prefill_window_kv_prepare_bf16(
+            src_ring_slot: *const u16,
+            dst_prefill_ring: *mut u16,
+            start_pos: i32,
+            copy_prev: i32,
+            src_ring_cap: i32,
+            dst_ring_cap: i32,
+            head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_prefill_window_kv_commit_bf16(
+            src_prefill_ring: *const u16,
+            dst_ring_slot: *mut u16,
+            start_pos: i32,
+            n_tokens: i32,
+            src_ring_cap: i32,
+            dst_ring_cap: i32,
+            head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_add_f32_to_bf16_inplace(
             dst_bf16: *mut u16,
             src_f32: *const f32,

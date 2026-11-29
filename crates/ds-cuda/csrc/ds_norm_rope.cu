@@ -328,7 +328,7 @@ __global__ void rmsnorm_bf16_kernel(
 // Stage 1: Grid (24 * 8 = 192, n_tokens) saturates all 160 SM103 SMs even at B=1!
 static constexpr int HC_K_SPLITS = 8;
 static float* g_hc_partials = nullptr;
-static constexpr size_t HC_PARTIALS_CAP = 64ULL * 24ULL * HC_K_SPLITS;
+static constexpr size_t HC_PARTIALS_CAP = 512ULL * 24ULL * HC_K_SPLITS;
 
 static inline float* get_hc_partials() {
     if (!g_hc_partials) {
@@ -1273,6 +1273,7 @@ __global__ void compressor_pool_norm_bf16_kernel(
     const int32_t* __restrict__ pos_ids,
     const int32_t* __restrict__ seq_slots,
     uint16_t* __restrict__ out_latent_bf16,
+    int n_tokens,
     int head_dim,
     int compress_ratio,
     float eps) {
@@ -1294,9 +1295,15 @@ __global__ void compressor_pool_norm_bf16_kernel(
         int pair_ring = (pos >> 1) & (COMP_STATE_RING - 1);
         size_t state_off = (static_cast<size_t>(seq_slot) * COMP_STATE_RING + pair_ring) * head_dim;
         if (slot == 0) {
-            if (tid < dim2) {
-                reinterpret_cast<float2*>(kv_state_f32 + state_off)[tid] = kv_val;
-                reinterpret_cast<float2*>(sc_state_f32 + state_off)[tid] = sc_val;
+            // For small batches (<=64, decode/DSpark verify), always write every even pair to the
+            // 32-slot rollback ring. For large prefill chunks (>64), only persist dangling even
+            // tokens whose odd partner is NOT at tok+1 so parallel blocks never race on pair_ring.
+            bool partner_in_batch = (tok + 1 < n_tokens && seq_slots[tok + 1] == seq_slot && pos_ids[tok + 1] == pos + 1);
+            if (n_tokens <= COMP_STATE_RING * 2 || !partner_in_batch) {
+                if (tid < dim2) {
+                    reinterpret_cast<float2*>(kv_state_f32 + state_off)[tid] = kv_val;
+                    reinterpret_cast<float2*>(sc_state_f32 + state_off)[tid] = sc_val;
+                }
             }
             return; // Wait for 2nd token of pair!
         }
@@ -3062,7 +3069,7 @@ int ds_hc_post_pre_rmsnorm_5120_bf16(
     __half* dst_f16 = (out_extra == 1 || out_extra == 3) ? ds_moe_get_a_f16_ptr() : nullptr;
     uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
     if (out_extra == 2) ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
-    if (out_extra == 3) ds_cublaslt_get_aux_act_ptrs(&dst_fp8, &dst_sf);
+    if (out_extra == 3 || out_extra == 4) ds_cublaslt_get_aux_act_ptrs(&dst_fp8, &dst_sf);
 
     if (add_mode == 0 && out_extra == 0) {
         hc_post_pre_rmsnorm_5120_kernel<false, false, false, false><<<n_tokens, 640, 0, st>>>(
@@ -3076,6 +3083,10 @@ int ds_hc_post_pre_rmsnorm_5120_bf16(
         hc_post_pre_rmsnorm_5120_kernel<false, false, true, true><<<n_tokens, 640, 0, st>>>(
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
             next_pre_mix, norm_weight, out_norm, dst_f16, dst_fp8, dst_sf, 0, eps);
+    } else if (add_mode == 0 && out_extra == 4) {
+        hc_post_pre_rmsnorm_5120_kernel<false, false, false, true><<<n_tokens, 640, 0, st>>>(
+            sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
+            next_pre_mix, norm_weight, out_norm, nullptr, dst_fp8, dst_sf, 0, eps);
     } else if (add_mode == 1 && out_extra == 0) {
         hc_post_pre_rmsnorm_5120_kernel<true, false, false, false><<<n_tokens, 640, 0, st>>>(
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
@@ -3172,6 +3183,61 @@ int ds_kv_norm_rope_scatter_strided_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+__global__ void prefill_window_kv_copy_ring_kernel(
+    const uint16_t* __restrict__ src_ring,
+    uint16_t* __restrict__ dst_ring,
+    int first_pos,
+    int count,
+    int src_ring_cap,
+    int dst_ring_cap,
+    int head_dim) {
+    int i = blockIdx.x;
+    if (i >= count) return;
+    int pos = first_pos + i;
+    int src_slot = pos % src_ring_cap;
+    int dst_slot = pos % dst_ring_cap;
+    int dim8 = head_dim >> 3;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src_ring + static_cast<size_t>(src_slot) * head_dim);
+    uint4* d4 = reinterpret_cast<uint4*>(dst_ring + static_cast<size_t>(dst_slot) * head_dim);
+    for (int j = threadIdx.x; j < dim8; j += blockDim.x) {
+        d4[j] = s4[j];
+    }
+}
+
+int ds_prefill_window_kv_prepare_bf16(
+    const uint16_t* src_ring_slot,
+    uint16_t* dst_prefill_ring,
+    int start_pos,
+    int copy_prev,
+    int src_ring_cap,
+    int dst_ring_cap,
+    int head_dim,
+    ds_stream_t stream) {
+    int count = min(start_pos, copy_prev);
+    if (count <= 0) return 0;
+    int first_pos = start_pos - count;
+    prefill_window_kv_copy_ring_kernel<<<count, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_ring_slot, dst_prefill_ring, first_pos, count, src_ring_cap, dst_ring_cap, head_dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_prefill_window_kv_commit_bf16(
+    const uint16_t* src_prefill_ring,
+    uint16_t* dst_ring_slot,
+    int start_pos,
+    int n_tokens,
+    int src_ring_cap,
+    int dst_ring_cap,
+    int head_dim,
+    ds_stream_t stream) {
+    if (n_tokens <= 0) return 0;
+    int count = min(n_tokens, dst_ring_cap);
+    int first_pos = start_pos + n_tokens - count;
+    prefill_window_kv_copy_ring_kernel<<<count, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_prefill_ring, dst_ring_slot, first_pos, count, src_ring_cap, dst_ring_cap, head_dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
 int ds_compressor_pool_norm_bf16(
     const float* comp_kv_f32,
     const float* comp_sc_f32,
@@ -3189,7 +3255,7 @@ int ds_compressor_pool_norm_bf16(
     if (n_tokens <= 0) return 0;
     compressor_pool_norm_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         comp_kv_f32, comp_sc_f32, norm_w, kv_state_f32, sc_state_f32,
-        pos_ids, seq_slots, out_latent_bf16, head_dim, compress_ratio, eps);
+        pos_ids, seq_slots, out_latent_bf16, n_tokens, head_dim, compress_ratio, eps);
     return static_cast<int>(cudaGetLastError());
 }
 
