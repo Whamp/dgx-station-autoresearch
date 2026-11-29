@@ -330,6 +330,32 @@ int ds_indexer_score_topk_ring_bf16(
 //                   8-position blocks (pinning the newest partial block to +inf) into `cand_blocks`
 //   cand_mode == 2: candidate consumer (layers 24, 28, 32, 36) — when compress_len > cand_topk_blocks * 8,
 //                   scores ONLY the `cand_topk_blocks` selected blocks and maps top-k back to original slots
+int ds_indexer_score_topk_candidates_ring_strided_bf16(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint16_t* index_k_cache,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    float* score_scratch,
+    float* cand_block_scores,
+    int32_t* cand_blocks,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int score_stride,
+    int max_cand_blocks,
+    int cand_block_stride,
+    int cand_topk_blocks,
+    int cand_block_size,
+    int cand_mode,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
 int ds_indexer_score_topk_candidates_ring_bf16(
     const uint16_t* q_idx_bf16,
     const float* w_idx_f32,

@@ -841,6 +841,51 @@ impl PrefillScratch {
     }
 }
 
+/// Compute compact `(score_stride, cand_block_stride, batch_tokens)` so large-chunk prefill strips
+/// pack up to full `sub_m` (512) tokens into the existing `idx_score_scratch` (64 MiB) and
+/// `cand_block_scores` (8 MiB) with zero extra HBM3e, while scaling down cleanly to 16 at 1M context.
+pub(crate) fn prefill_indexer_compact_plan(
+    max_pos_in_strip: usize,
+    sub_m: usize,
+    compress_ratio: usize,
+    max_comp_len: usize,
+    cand_mode: i32,
+    score_scratch_elems: usize,
+    cand_block_scores_elems: usize,
+) -> (usize, usize, usize) {
+    let comp_needed = ((max_pos_in_strip + 1) / compress_ratio.max(1))
+        .min(max_comp_len)
+        .max(1);
+    let cand_span = ds41::CANDIDATE_TOPK_BLOCKS * ds41::CANDIDATE_BLOCK_SIZE;
+    let raw_score_stride = if cand_mode == 2 {
+        comp_needed.min(cand_span)
+    } else {
+        comp_needed
+    };
+    let score_stride = raw_score_stride
+        .next_multiple_of(16)
+        .min(max_comp_len.max(16));
+    let raw_cand_stride = comp_needed.div_ceil(ds41::CANDIDATE_BLOCK_SIZE).max(1);
+    let max_cand_blocks = max_comp_len.div_ceil(ds41::CANDIDATE_BLOCK_SIZE).max(1);
+    let cand_block_stride = raw_cand_stride
+        .next_multiple_of(16)
+        .min(max_cand_blocks.max(16));
+
+    let cap_scores = (score_scratch_elems / score_stride).max(1);
+    let cap_cands = if cand_mode == 1 {
+        (cand_block_scores_elems / cand_block_stride).max(1)
+    } else {
+        usize::MAX
+    };
+    let raw_batch = sub_m.min(cap_scores).min(cap_cands).max(1);
+    let batch = if raw_batch == sub_m || raw_batch < 16 {
+        raw_batch
+    } else {
+        raw_batch & !15
+    };
+    (score_stride, cand_block_stride, batch)
+}
+
 /// Decompose a count `rem` into power-of-2 strips capped at `cap` (matching pre-warmed cuBLASLt sizes).
 #[inline]
 pub(crate) fn prefill_strip_pow2(rem: usize, cap: usize) -> usize {
@@ -5904,12 +5949,23 @@ impl Gb300ModelRunner {
                         .scratch
                         .max_seq_len
                         .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
+                    let max_pos_in_strip = start_pos + so + sub_m.saturating_sub(1);
+                    let (score_stride, cand_block_stride, idx_batch) =
+                        prefill_indexer_compact_plan(
+                            max_pos_in_strip,
+                            sub_m,
+                            idx.ratio,
+                            self.scratch.compress_max_lens[idx.kv_src_idx],
+                            cand_mode,
+                            self.scratch.idx_score_scratch.len(),
+                            self.scratch.cand_block_scores.len(),
+                        );
                     let mut off = 0usize;
                     while off < sub_m {
-                        let sub = (sub_m - off).min(max_b);
+                        let sub = (sub_m - off).min(idx_batch);
                         check_cuda(
                             unsafe {
-                                ffi::ds_indexer_score_topk_candidates_ring_bf16(
+                                ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
                                     prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
                                     prefill.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
                                     self.scratch.index_k[idx.kv_src_idx].as_ptr(),
@@ -5925,7 +5981,9 @@ impl Gb300ModelRunner {
                                     ds41::INDEX_TOPK as i32,
                                     idx.ratio as i32,
                                     self.scratch.compress_max_lens[idx.kv_src_idx] as i32,
+                                    score_stride as i32,
                                     max_cand_blocks as i32,
+                                    cand_block_stride as i32,
                                     ds41::CANDIDATE_TOPK_BLOCKS as i32,
                                     ds41::CANDIDATE_BLOCK_SIZE as i32,
                                     cand_mode,
@@ -8243,5 +8301,40 @@ mod tests {
             }
             assert_eq!(so, k);
         }
+    }
+
+    #[test]
+    fn prefill_indexer_compact_stride_and_batch_planning() {
+        let score_cap = 16 * 1_048_576; // 64 MiB existing idx_score_scratch
+        let cand_cap = 16 * (1_048_576 / 8); // 8 MiB existing cand_block_scores
+        // 8k prompt (~16k tokens): full 512-token strip fits in 1 launch across all modes!
+        for &(mode, ratio, max_clen) in &[(0, 2, 524_288), (1, 1, 1_048_576), (2, 1, 1_048_576)] {
+            let (ss, cs, b) =
+                prefill_indexer_compact_plan(16_000, 512, ratio, max_clen, mode, score_cap, cand_cap);
+            assert_eq!(b, 512);
+            assert!(b * ss <= score_cap);
+            if mode == 1 {
+                assert!(b * cs <= cand_cap);
+            }
+        }
+        // 32k prompt (~63.2k tokens): L2/8/14 (512), L20 (256 = exact 2 launches), L24..36 (512)!
+        let (ss0, _, b0) = prefill_indexer_compact_plan(63_200, 512, 2, 524_288, 0, score_cap, cand_cap);
+        assert_eq!(b0, 512);
+        assert!(b0 * ss0 <= score_cap);
+        let (ss1, cs1, b1) = prefill_indexer_compact_plan(63_200, 512, 1, 1_048_576, 1, score_cap, cand_cap);
+        assert_eq!(b1, 256);
+        assert!(b1 * ss1 <= score_cap && b1 * cs1 <= cand_cap);
+        let (ss2, _, b2) = prefill_indexer_compact_plan(63_200, 512, 1, 1_048_576, 2, score_cap, cand_cap);
+        assert_eq!(b2, 512);
+        assert_eq!(ss2, 16_384);
+        assert!(b2 * ss2 <= score_cap);
+        // Full 1M context (1,048,575): scales cleanly down to 16 on L20, 32 on L2/8/14, 512 on L24..36!
+        let (ss_1m, cs_1m, b_1m) =
+            prefill_indexer_compact_plan(1_048_575, 512, 1, 1_048_576, 1, score_cap, cand_cap);
+        assert_eq!(b_1m, 16);
+        assert!(b_1m * ss_1m <= score_cap && b_1m * cs_1m <= cand_cap);
+        let (_, _, b_1m_c2) =
+            prefill_indexer_compact_plan(1_048_575, 512, 1, 1_048_576, 2, score_cap, cand_cap);
+        assert_eq!(b_1m_c2, 512);
     }
 }
