@@ -52,21 +52,24 @@ use tracing::info;
 /// shared-memory grouping tables in `ds_moe.cu` / `ds_megakernel.cu` / `ds_cublaslt.cu`).
 pub const MAX_RUNNER_TOKENS: usize = 64;
 
-/// Maximum tokens per large-chunk prefill step (`PrefillScratch` sized for M=2048).
-pub const PREFILL_MAX_M: usize = 2048;
+/// Maximum tokens per large-chunk prefill step (`PrefillScratch` sized for M=4096).
+pub const PREFILL_MAX_M: usize = 4096;
 
 /// Sub-strip token width for attention, Engram, shared expert, and cuBLASLt GEMMs inside
 /// `forward_real_prefill_large` so strip buffers (`q_or_shared`, `act_fp8`, `HC_PARTIALS_CAP`)
-/// stay compact at 512 tokens while routed MXFP4 MoE executes across the full `M <= 2048` chunk!
+/// stay compact at 512 tokens while routed MXFP4 MoE executes across the full `M <= 4096` chunk!
 pub const PREFILL_ATTN_STRIP_M: usize = 512;
 
-/// Per-layer prefill sliding-window ring capacity (`2560 > SLIDING_WINDOW (128) + PREFILL_MAX_M (2048)`).
+/// Per-layer prefill sliding-window ring capacity (`4608 > SLIDING_WINDOW (128) + PREFILL_MAX_M (4096)`).
 /// Exact multiple of both `128` (`PREFIX_WIN_BLOCK`) and `256` (`WINDOW_RING_CAP`), guaranteeing
-/// zero wraparound overwrite during causal M<=2048 prefill chunks and exact 128-token block alignment.
-const PREFILL_WIN_RING: usize = 2560;
+/// zero wraparound overwrite during causal M<=4096 prefill chunks and exact 128-token block alignment.
+const PREFILL_WIN_RING: usize = 4608;
 
-/// Maximum cold Grace-UVA experts staged per HBM ping-pong bank (`2 banks x up to 4 experts`).
+/// Maximum cold Grace-UVA experts staged per HBM ping-pong bank (`up to 12 ring banks x 4 experts`).
 const PREFILL_STAGE_MAX_PER_BANK: usize = 4;
+const PREFILL_STAGE_MAX_BANKS: usize = 12;
+/// HBM safety headroom kept strictly free after `PrefillScratch` + cold staging for CUDA graphs/runtime.
+const PREFILL_HBM_RESERVE_BYTES: usize = 384 * 1024 * 1024;
 
 /// Sliding-window KV ring capacity (`256 >= SLIDING_WINDOW (128) + MAX_RUNNER_TOKENS (64)`).
 /// Prevents ring-slot overwrite collisions during causal multi-token prefill/verify chunks!
@@ -567,23 +570,50 @@ impl ScratchBuffers {
     }
 }
 
-/// Dedicated reusable large-chunk prefill scratch (`PREFILL_MAX_M = 2048`, `PREFILL_ATTN_STRIP_M = 512`).
-/// Uses ~321 MiB HBM3e for activations (aliasing `moe_a_f16`+`moe_act_f16` inside dead `h_hc` during MoE
-/// and `dspark_main_hidden` inside dead `cand_blocks` at layers 37..39) plus an adaptive 2-bank
-/// Copy-Engine HBM staging slab (`up to 2x4 = 8` cold experts = 143 MiB, graceful fallback to 2x2/2x1/0).
+/// Double-buffered Grace UVA pinned input bank for zero-bubble pipelined large-chunk prefill (0 HBM).
+pub struct PrefillInputBank {
+    pub d_token_ids: UvaPinnedBuf<u32>,         // [max_m]
+    pub d_pos_ids: UvaPinnedBuf<i32>,           // [max_m]
+    pub d_seq_slots: UvaPinnedBuf<i32>,         // [max_m]
+    pub engram_emb_uva: [UvaPinnedBuf<u16>; 2], // [max_m * 6144] x 2
+    pub done_ev: CudaEvent,
+    pub in_flight: bool,
+}
+
+impl PrefillInputBank {
+    fn alloc(max_m: usize) -> Result<Self> {
+        Ok(Self {
+            d_token_ids: UvaPinnedBuf::alloc(max_m)?,
+            d_pos_ids: UvaPinnedBuf::alloc(max_m)?,
+            d_seq_slots: UvaPinnedBuf::alloc(max_m)?,
+            engram_emb_uva: [
+                UvaPinnedBuf::alloc(max_m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM)?,
+                UvaPinnedBuf::alloc(max_m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM)?,
+            ],
+            done_ev: CudaEvent::new()?,
+            in_flight: false,
+        })
+    }
+}
+
+/// Dedicated reusable large-chunk prefill scratch (`PREFILL_MAX_M = 4096`, `PREFILL_ATTN_STRIP_M = 512`).
+/// Uses ~588 MiB HBM3e for activations (aliasing `moe_a_f16`+`moe_act_f16` inside dead `h_hc` during MoE
+/// and `dspark_main_hidden` inside dead `cand_blocks` at layers 37..39) plus an adaptive multi-bank
+/// Copy-Engine HBM staging ring (`2..=12` banks x `4` experts, dynamically sized from free HBM while
+/// always leaving >= 384 MiB safety headroom) so cold Grace-C2C copies hide deeply behind HBM MoE!
 pub struct PrefillScratch {
     pub max_m: usize,
     pub strip_m: usize,
-    /// `[max_m, 4, 5120]` BF16 (80 MiB at M=2048). Also aliases `moe_a_f16` `[0..max_m*5120)` and
+    /// `[max_m, 4, 5120]` BF16 (160 MiB at M=4096). Also aliases `moe_a_f16` `[0..max_m*5120)` and
     /// `moe_act_f16` `[max_m*5120..max_m*(5120+6*2304))` during routed MoE when `h_a` is dead!
     pub h_hc: DeviceBuf<u16>,
-    pub h_hc_alt: DeviceBuf<u16>,         // [2048, 4, 5120] (80.0 MiB)
-    pub h_norm: DeviceBuf<u16>,           // [2048, 5120]    (20.0 MiB)
-    pub pre_mix: DeviceBuf<f32>,          // [2048, 4]
-    pub post_mix: DeviceBuf<f32>,         // [2048, 4]
-    pub comb_mix: DeviceBuf<f32>,         // [2048, 16]
-    pub next_pre_mix: DeviceBuf<f32>,     // [2048, 4]
-    pub d_init_pre: DeviceBuf<f32>,       // [2048, 4]
+    pub h_hc_alt: DeviceBuf<u16>,         // [4096, 4, 5120] (160.0 MiB)
+    pub h_norm: DeviceBuf<u16>,           // [4096, 5120]    (40.0 MiB)
+    pub pre_mix: DeviceBuf<f32>,          // [4096, 4]
+    pub post_mix: DeviceBuf<f32>,         // [4096, 4]
+    pub comb_mix: DeviceBuf<f32>,         // [4096, 16]
+    pub next_pre_mix: DeviceBuf<f32>,     // [4096, 4]
+    pub d_init_pre: DeviceBuf<f32>,       // [4096, 4]
     // 512-token strip-sized attention/Engram/shared buffers (0 extra HBM vs M=512!):
     pub qr: DeviceBuf<u16>,               // [512, 1792]     (1.75 MiB)
     pub qr_norm: DeviceBuf<u16>,          // [512, 1280]     (1.25 MiB)
@@ -596,32 +626,30 @@ pub struct PrefillScratch {
     pub idx_k_raw_f32: DeviceBuf<f32>,    // [512, 128]
     pub idx_q_bf16: DeviceBuf<u16>,       // [512, 4096]     (4.0 MiB)
     pub idx_w_f32: DeviceBuf<f32>,        // [512, 32]
-    // Full-chunk M=2048 MoE & cross-layer attention index buffers:
-    pub sub_out: DeviceBuf<u16>,          // [2048, 5120]    (20.0 MiB)
-    pub sub_out_f32: DeviceBuf<f32>,      // [2048, 5120]    (40.0 MiB)
-    pub gate_logits: DeviceBuf<f32>,      // [2048, 384]     (3.0 MiB)
-    pub moe_weights: DeviceBuf<f32>,      // [2048, 6]
-    pub moe_indices: DeviceBuf<i32>,      // [2048, 6]
-    pub moe_group_ws: DeviceBuf<i32>,     // [16384]
-    pub prefill_win_kv: DeviceBuf<u16>,   // [2560, 512]     (2.5 MiB)
-    pub d_active_topk_idxs: DeviceBuf<i32>, // [2048, 640]   (5.0 MiB)
-    /// `[2048, 2048]` i32 (16.0 MiB, live L20..L36). Also aliases `dspark_main_hidden`
+    // Full-chunk M=4096 MoE & cross-layer attention index buffers:
+    pub sub_out: DeviceBuf<u16>,          // [4096, 5120]    (40.0 MiB)
+    pub sub_out_f32: DeviceBuf<f32>,      // [4096, 5120]    (80.0 MiB)
+    pub gate_logits: DeviceBuf<f32>,      // [4096, 384]     (6.0 MiB)
+    pub moe_weights: DeviceBuf<f32>,      // [4096, 6]
+    pub moe_indices: DeviceBuf<i32>,      // [4096, 6]
+    pub moe_group_ws: DeviceBuf<i32>,     // [32768]
+    pub prefill_win_kv: DeviceBuf<u16>,   // [4608, 512]     (4.5 MiB)
+    pub d_active_topk_idxs: DeviceBuf<i32>, // [4096, 640]   (10.0 MiB)
+    /// `[4096, 2048]` i32 (32.0 MiB, live L20..L36). Also aliases `dspark_main_hidden`
     /// (`[512, 3, 5120]` BF16 = 15.0 MiB) at layers 37..39 after L36 finishes!
     pub cand_blocks: DeviceBuf<i32>,
-    // Double-buffered HBM cold-expert Copy-Engine staging slab (`2 * cold_stage_per_bank * EXP_STRIDE`)
+    // Adaptive multi-bank HBM cold-expert Copy-Engine staging ring (`cold_stage_banks * cold_stage_per_bank * EXP_STRIDE`)
     pub cold_stage_slab: Option<DeviceBuf<u8>>,
+    pub cold_stage_banks: usize,
     pub cold_stage_per_bank: usize,
     pub ev_routes_ready: CudaEvent,
-    pub ev_stage_dma_done: [CudaEvent; 2],
-    pub ev_stage_comp_done: [CudaEvent; 2],
-    // Grace UVA pinned staging (0 HBM!)
+    pub ev_stage_dma_done: Vec<CudaEvent>,
+    pub ev_stage_comp_done: Vec<CudaEvent>,
+    // Grace UVA pinned staging (0 HBM! 2-bank ping-pong removes inter-chunk stream.sync stalls!)
     pub d_cold_meta_uva: UvaPinnedBuf<i32>, // [1 + 3 * 384] ATS cold-expert tile metadata
-    pub d_token_ids: UvaPinnedBuf<u32>,     // [2048]
-    pub d_pos_ids: UvaPinnedBuf<i32>,       // [2048]
-    pub d_seq_slots: UvaPinnedBuf<i32>,     // [2048]
     pub d_zero_slots: UvaPinnedBuf<i32>,    // [512] (all zeros)
-    pub engram_emb_uva: [UvaPinnedBuf<u16>; 2], // [2048 * 6144] x 2
-    pub engram_hashes: Vec<u64>,            // [2048 * 24]
+    pub input_banks: [PrefillInputBank; 2],
+    pub input_bank_idx: usize,
     pub approx_hbm_bytes: usize,
 }
 
@@ -685,21 +713,53 @@ impl PrefillScratch {
         let gate_logits = DeviceBuf::alloc(max_m * ds41::N_ROUTED_EXPERTS)?;
         let moe_weights = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
         let moe_indices = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
-        let moe_group_ws = DeviceBuf::alloc(16_384)?;
+        let moe_group_ws = DeviceBuf::alloc(32_768)?;
         let prefill_win_kv = DeviceBuf::alloc(PREFILL_WIN_RING * ds41::HEAD_DIM)?;
         let d_active_topk_idxs = DeviceBuf::alloc(max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?;
         let cand_blocks = DeviceBuf::alloc(cand_elems)?;
 
-        // Adaptive 2-bank HBM cold-expert Copy-Engine staging slab (try 2x4 -> 2x2 -> 2x1 -> None)
+        // Adaptive multi-bank HBM cold-expert Copy-Engine staging ring:
+        // Query live free HBM, strictly keep PREFILL_HBM_RESERVE_BYTES (384 MiB) free, and size
+        // 2..=12 ring banks of 4 experts each so swap_stream stays saturated across the full HBM MoE phase!
+        let mut free_b = 0usize;
+        let mut total_b = 0usize;
+        let _ = unsafe { ffi::ds_cuda_mem_info(&mut free_b, &mut total_b) };
+        let avail_stage = free_b.saturating_sub(PREFILL_HBM_RESERVE_BYTES);
         let mut cold_stage_slab = None;
+        let mut cold_stage_banks = 0usize;
         let mut cold_stage_per_bank = 0usize;
-        for &per_bank in &[PREFILL_STAGE_MAX_PER_BANK, 2usize, 1usize] {
-            let bytes = 2 * per_bank * EXP_STRIDE;
-            if let Ok(buf) = DeviceBuf::<u8>::alloc(bytes) {
-                cold_stage_slab = Some(buf);
-                cold_stage_per_bank = per_bank;
-                break;
+
+        let bank4_bytes = PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
+        let target_banks4 = (avail_stage / bank4_bytes).min(PREFILL_STAGE_MAX_BANKS);
+        if target_banks4 >= 2 {
+            for nb in (2..=target_banks4).rev() {
+                if let Ok(buf) = DeviceBuf::<u8>::alloc(nb * bank4_bytes) {
+                    cold_stage_slab = Some(buf);
+                    cold_stage_banks = nb;
+                    cold_stage_per_bank = PREFILL_STAGE_MAX_PER_BANK;
+                    break;
+                }
             }
+        }
+        if cold_stage_slab.is_none() {
+            for &per_bank in &[2usize, 1usize] {
+                let bytes = 2 * per_bank * EXP_STRIDE;
+                if bytes <= avail_stage {
+                    if let Ok(buf) = DeviceBuf::<u8>::alloc(bytes) {
+                        cold_stage_slab = Some(buf);
+                        cold_stage_banks = 2;
+                        cold_stage_per_bank = per_bank;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut ev_stage_dma_done = Vec::with_capacity(cold_stage_banks);
+        let mut ev_stage_comp_done = Vec::with_capacity(cold_stage_banks);
+        for _ in 0..cold_stage_banks {
+            ev_stage_dma_done.push(CudaEvent::new()?);
+            ev_stage_comp_done.push(CudaEvent::new()?);
         }
 
         let approx_hbm_bytes =
@@ -713,12 +773,12 @@ impl PrefillScratch {
             + strip_m * inter * 2 * 2
             + max_m * ds41::N_ROUTED_EXPERTS * 4
             + max_m * ds41::NUM_EXPERTS_PER_TOK * 8
-            + 16_384 * 4
+            + 32_768 * 4
             + PREFILL_WIN_RING * ds41::HEAD_DIM * 2
             + strip_m * (ds41::HEAD_DIM * 10 + ds41::INDEX_HEAD_DIM * 4 + ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM * 2 + ds41::INDEX_N_HEADS * 4)
             + max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) * 4
             + cand_elems * 4
-            + 2 * cold_stage_per_bank * EXP_STRIDE;
+            + cold_stage_banks * cold_stage_per_bank * EXP_STRIDE;
 
         Ok(Self {
             max_m,
@@ -752,20 +812,15 @@ impl PrefillScratch {
             d_active_topk_idxs,
             cand_blocks,
             cold_stage_slab,
+            cold_stage_banks,
             cold_stage_per_bank,
             ev_routes_ready: CudaEvent::new()?,
-            ev_stage_dma_done: [CudaEvent::new()?, CudaEvent::new()?],
-            ev_stage_comp_done: [CudaEvent::new()?, CudaEvent::new()?],
+            ev_stage_dma_done,
+            ev_stage_comp_done,
             d_cold_meta_uva,
-            d_token_ids: UvaPinnedBuf::alloc(max_m)?,
-            d_pos_ids: UvaPinnedBuf::alloc(max_m)?,
-            d_seq_slots: UvaPinnedBuf::alloc(max_m)?,
             d_zero_slots,
-            engram_emb_uva: [
-                UvaPinnedBuf::alloc(max_m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM)?,
-                UvaPinnedBuf::alloc(max_m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM)?,
-            ],
-            engram_hashes: vec![0u64; max_m * ds41::ENGRAM_HASH_COLS],
+            input_banks: [PrefillInputBank::alloc(max_m)?, PrefillInputBank::alloc(max_m)?],
+            input_bank_idx: 0,
             approx_hbm_bytes,
         })
     }
@@ -905,15 +960,139 @@ pub struct DsparkState {
     pub seed_graphs: HashMap<usize, CudaGraphExec>,
 }
 
-/// One 128-token block of sliding-window KV (40 backbone + 3 MTP layers) stored in Grace pinned RAM.
-/// `Arc`-shared across derived `PrefixSnapshot`s so multi-turn conversations never duplicate history.
+/// One 128-token block of sliding-window KV (40 backbone + 3 MTP layers) stored in plain Grace RAM.
+/// `Arc`-shared across derived `PrefixSnapshot`s so multi-turn conversations never duplicate history,
+/// and populated from a pre-allocated 2-bank pinned bounce pool (ZERO per-block `cudaHostAlloc`!).
 const PREFIX_WIN_BLOCK: usize = 128; // matches SLIDING_WINDOW (half of WINDOW_RING_CAP = 256)
 const MAX_PREFIX_WIN_BLOCKS_PER_SNAP: usize = 256; // up to 32,768 tokens (~1.4 GiB/snap cap)
+const MAX_WIN_BOUNCE_SLOTS: usize = PREFILL_MAX_M / PREFIX_WIN_BLOCK; // 32 blocks per M<=4096 chunk
+const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_ATTN_STRIP_M / PREFIX_WIN_BLOCK; // 4 blocks in trailing 512
 
 struct WindowBlock {
-    window_kv: UvaPinnedBuf<u16>,             // [40, 128, 512] = 5.24 MiB
-    mtp_window_kv: Option<UvaPinnedBuf<u16>>, // [3, 128, 512] = 0.39 MiB
+    window_kv: Vec<u16>,             // [40, 128, 512] = 5.24 MiB plain Grace RAM (0 cudaHostAlloc!)
+    mtp_window_kv: Option<Vec<u16>>, // [3, 128, 512] = 0.39 MiB plain Grace RAM
     approx_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingWinBlock {
+    seq_slot: usize,
+    block_idx: usize,
+    bounce_slot: usize,
+    mtp_bounce_slot: Option<usize>,
+}
+
+/// One ping-pong bank of pre-allocated pinned Grace UVA bounce buffers for async D2H WindowBlock capture.
+struct WinBlockBounceBank {
+    window_kv: UvaPinnedBuf<u16>,     // [MAX_WIN_BOUNCE_SLOTS, n_layers, 128, 512] (~168 MiB Grace RAM)
+    mtp_window_kv: UvaPinnedBuf<u16>, // [MAX_MTP_BOUNCE_SLOTS, 3, 128, 512] (~1.6 MiB Grace RAM)
+    ready_ev: CudaEvent,
+    dma_in_flight: bool,
+    pending: Vec<PendingWinBlock>,
+}
+
+/// Reusable 2-bank pinned bounce pool allocated ONCE at model load (0 HBM, ~339 MiB Grace RAM).
+struct WinBlockBouncePool {
+    banks: [WinBlockBounceBank; 2],
+    next_bank: usize,
+    n_layers: usize,
+    blk_elems: usize,
+}
+
+impl WinBlockBouncePool {
+    fn alloc(n_layers: usize) -> Result<Self> {
+        let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
+        let win_total = MAX_WIN_BOUNCE_SLOTS * n_layers * blk_elems;
+        let mtp_total = MAX_MTP_BOUNCE_SLOTS * ds41::NUM_MTP_LAYERS * blk_elems;
+        let make_bank = || -> Result<WinBlockBounceBank> {
+            Ok(WinBlockBounceBank {
+                window_kv: UvaPinnedBuf::alloc(win_total)?,
+                mtp_window_kv: UvaPinnedBuf::alloc(mtp_total)?,
+                ready_ev: CudaEvent::new()?,
+                dma_in_flight: false,
+                pending: Vec::with_capacity(MAX_WIN_BOUNCE_SLOTS),
+            })
+        };
+        Ok(Self {
+            banks: [make_bank()?, make_bank()?],
+            next_bank: 0,
+            n_layers,
+            blk_elems,
+        })
+    }
+
+    fn drain_bank(
+        &mut self,
+        bank_idx: usize,
+        slot_win_blocks: &mut [Vec<Arc<WindowBlock>>],
+    ) -> Result<()> {
+        let bank = &mut self.banks[bank_idx];
+        if bank.dma_in_flight {
+            bank.ready_ev.sync()?;
+            bank.dma_in_flight = false;
+        }
+        if bank.pending.is_empty() {
+            return Ok(());
+        }
+        let win_blk_elems = self.n_layers * self.blk_elems;
+        let mtp_blk_elems = ds41::NUM_MTP_LAYERS * self.blk_elems;
+        let win_sl = bank.window_kv.as_slice();
+        let mtp_sl = bank.mtp_window_kv.as_slice();
+        for p in bank.pending.drain(..) {
+            let Some(slot_v) = slot_win_blocks.get_mut(p.seq_slot) else {
+                continue;
+            };
+            if p.block_idx != slot_v.len() {
+                continue;
+            }
+            let w_off = p.bounce_slot * win_blk_elems;
+            let mut window_kv = vec![0u16; win_blk_elems];
+            window_kv.copy_from_slice(&win_sl[w_off..w_off + win_blk_elems]);
+            let mtp_window_kv = if let Some(ms) = p.mtp_bounce_slot {
+                let m_off = ms * mtp_blk_elems;
+                let mut buf = vec![0u16; mtp_blk_elems];
+                buf.copy_from_slice(&mtp_sl[m_off..m_off + mtp_blk_elems]);
+                Some(buf)
+            } else {
+                None
+            };
+            let approx_bytes = win_blk_elems * 2
+                + if mtp_window_kv.is_some() {
+                    mtp_blk_elems * 2
+                } else {
+                    0
+                };
+            slot_v.push(Arc::new(WindowBlock {
+                window_kv,
+                mtp_window_kv,
+                approx_bytes,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Drain both banks in strict chronological order (oldest `next_bank` first, newest `next_bank ^ 1` second).
+    fn drain_all(&mut self, slot_win_blocks: &mut [Vec<Arc<WindowBlock>>]) -> Result<()> {
+        let oldest = self.next_bank;
+        let newest = oldest ^ 1;
+        self.drain_bank(oldest, slot_win_blocks)?;
+        self.drain_bank(newest, slot_win_blocks)?;
+        Ok(())
+    }
+
+    fn count_pending_for_slot(&self, seq_slot: usize) -> usize {
+        self.banks
+            .iter()
+            .flat_map(|b| b.pending.iter())
+            .filter(|p| p.seq_slot == seq_slot)
+            .count()
+    }
+
+    fn discard_slot(&mut self, seq_slot: usize) {
+        for bank in &mut self.banks {
+            bank.pending.retain(|p| p.seq_slot != seq_slot);
+        }
+    }
 }
 
 /// Complete, bit-exact KV + DSpark + Engram snapshot for a shared prompt prefix stored in Grace UVA (0 HBM!).
@@ -1046,6 +1225,8 @@ pub struct Gb300ModelRunner {
     prefix_cache_clock: u64,
     /// Per-slot incremental 128-token window blocks captured during prefill for arbitrary-prefix reuse.
     slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
+    /// Pre-allocated 2-bank pinned bounce pool for zero-cudaHostAlloc async WindowBlock capture (0 HBM).
+    win_bounce: Option<WinBlockBouncePool>,
     pub is_probe_mode: bool,
     pub in_warmup: bool,
     pub swap_step_clock: u32,
@@ -1829,6 +2010,7 @@ impl Gb300ModelRunner {
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
+            win_bounce: None,
             is_probe_mode: true,
             in_warmup: false,
             swap_step_clock: 0,
@@ -2008,23 +2190,35 @@ impl Gb300ModelRunner {
         store.drop_non_engram_page_cache();
         stream.sync()?;
 
-        on_phase("Allocating reusable M=2048 large-chunk prefill scratch");
-        let prefill_scratch = match PrefillScratch::alloc(PREFILL_MAX_M, &stream) {
-            Ok(ps) => {
-                info!(
-                    max_m = ps.max_m,
-                    strip_m = ps.strip_m,
-                    cold_stage_per_bank = ps.cold_stage_per_bank,
-                    approx_mib = ps.approx_hbm_bytes as f64 / (1024.0 * 1024.0),
-                    "Allocated dedicated large-chunk prefill scratch in HBM3e"
-                );
-                Some(ps)
+        on_phase("Allocating reusable M=4096 large-chunk prefill scratch");
+        let prefill_scratch = {
+            let mut chosen = None;
+            for &try_m in &[PREFILL_MAX_M, 2048usize, 512usize] {
+                match PrefillScratch::alloc(try_m, &stream) {
+                    Ok(ps) => {
+                        info!(
+                            max_m = ps.max_m,
+                            strip_m = ps.strip_m,
+                            cold_stage_banks = ps.cold_stage_banks,
+                            cold_stage_per_bank = ps.cold_stage_per_bank,
+                            approx_mib = ps.approx_hbm_bytes as f64 / (1024.0 * 1024.0),
+                            "Allocated dedicated large-chunk prefill scratch in HBM3e"
+                        );
+                        chosen = Some(ps);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            try_m,
+                            error = %e,
+                            "PREFILL_SCRATCH_ALLOC_FAILED; trying smaller M"
+                        );
+                    }
+                }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "PREFILL_SCRATCH_ALLOC_FAILED; falling back to k<=16 prefill");
-                None
-            }
+            chosen
         };
+        let win_bounce = Some(WinBlockBouncePool::alloc(layers.len())?);
         stream.sync()?;
 
         if let Ok((free_b, total_b)) = device.mem_info() {
@@ -2108,6 +2302,7 @@ impl Gb300ModelRunner {
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
+            win_bounce,
             is_probe_mode: false,
             in_warmup: false,
             swap_step_clock: 0,
@@ -5066,6 +5261,8 @@ impl Gb300ModelRunner {
 
         let n_layers = self.layers.len();
         let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
+        let win_blk_elems = n_layers * blk_elems;
+        let mtp_blk_elems = ds41::NUM_MTP_LAYERS * blk_elems;
         let strip_m = self
             .prefill_scratch
             .as_ref()
@@ -5078,10 +5275,7 @@ impl Gb300ModelRunner {
         let dspark_tail_m = k.min(strip_m);
         let dspark_tail_off = k - dspark_tail_m;
 
-        let existing_blocks = self
-            .slot_win_blocks
-            .get(seq_slot_u)
-            .map_or(0, |v| v.len());
+        let existing_blocks = self.slot_total_win_blocks(seq_slot_u);
         let block_ids = if self.is_probe_mode || self.in_warmup {
             Vec::new()
         } else {
@@ -5093,21 +5287,40 @@ impl Gb300ModelRunner {
                 MAX_PREFIX_WIN_BLOCKS_PER_SNAP,
             )
         };
-        let mut pending_blocks: Vec<(usize, UvaPinnedBuf<u16>, Option<UvaPinnedBuf<u16>>)> =
-            Vec::with_capacity(block_ids.len());
+        debug_assert!(block_ids.len() <= MAX_WIN_BOUNCE_SLOTS);
+        let mut block_mtp_slots: Vec<Option<usize>> = Vec::with_capacity(block_ids.len());
+        let mut next_mtp_slot = 0usize;
         for &b_idx in &block_ids {
-            let win_buf = UvaPinnedBuf::<u16>::alloc(n_layers * blk_elems)?;
             let blk_start = b_idx * PREFIX_WIN_BLOCK;
-            let mtp_buf = if need_dspark_seed && blk_start >= start_pos + dspark_tail_off {
-                Some(UvaPinnedBuf::<u16>::alloc(ds41::NUM_MTP_LAYERS * blk_elems)?)
+            if need_dspark_seed
+                && blk_start >= start_pos + dspark_tail_off
+                && next_mtp_slot < MAX_MTP_BOUNCE_SLOTS
+            {
+                block_mtp_slots.push(Some(next_mtp_slot));
+                next_mtp_slot += 1;
             } else {
-                None
-            };
-            pending_blocks.push((b_idx, win_buf, mtp_buf));
+                block_mtp_slots.push(None);
+            }
         }
 
-        // 1. Populate UVA pinned inputs and parallel 72-core Grace Engram gathers.
-        {
+        // Claim the next reusable pinned bounce bank and drain ONLY its older DMA (already finished
+        // from 2 chunks ago -> plain Grace Vec<u16> copy, ZERO per-block cudaHostAlloc / stream.sync!).
+        let wb_bank_idx = if !block_ids.is_empty() {
+            if let Some(ref mut pool) = self.win_bounce {
+                let b_idx = pool.next_bank;
+                pool.drain_bank(b_idx, &mut self.slot_win_blocks)?;
+                pool.next_bank = b_idx ^ 1;
+                Some(b_idx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 1. Claim the next ping-pong PrefillInputBank, sync ONLY its older event (overlaps 72-core
+        //    Grace NEON Engram gather + input staging behind the previous GPU chunk!).
+        let in_bank_idx = {
             let prefill = self
                 .prefill_scratch
                 .as_mut()
@@ -5117,9 +5330,16 @@ impl Gb300ModelRunner {
                 "prefill k={k} exceeds PrefillScratch max_m={}",
                 prefill.max_m
             );
-            prefill.d_token_ids.as_mut_slice()[..k].copy_from_slice(tokens);
-            let pos_sl = prefill.d_pos_ids.as_mut_slice();
-            let slot_sl = prefill.d_seq_slots.as_mut_slice();
+            let idx = prefill.input_bank_idx;
+            prefill.input_bank_idx = idx ^ 1;
+            let bank = &mut prefill.input_banks[idx];
+            if bank.in_flight {
+                bank.done_ev.sync()?;
+                bank.in_flight = false;
+            }
+            bank.d_token_ids.as_mut_slice()[..k].copy_from_slice(tokens);
+            let pos_sl = bank.d_pos_ids.as_mut_slice();
+            let slot_sl = bank.d_seq_slots.as_mut_slice();
             for i in 0..k {
                 pos_sl[i] = (start_pos + i) as i32;
                 slot_sl[i] = seq_slot;
@@ -5133,7 +5353,7 @@ impl Gb300ModelRunner {
                             std::slice::from_raw_parts(s_addr as *const u8, s_len),
                         )
                     };
-                    let out_u16 = &mut prefill.engram_emb_uva[eng_idx].as_mut_slice()
+                    let out_u16 = &mut bank.engram_emb_uva[eng_idx].as_mut_slice()
                         [..k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
                     let out_bf16: &mut [bf16] = unsafe {
                         std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
@@ -5148,14 +5368,22 @@ impl Gb300ModelRunner {
                     )?;
                 }
             }
-        }
+            idx
+        };
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        // 2. Execute all 40 layers: 512-token dense/attention/shared strips + full-chunk 2048-token MoE!
+        // 2. Execute all 40 layers: 512-token dense/attention/shared strips + full-chunk 4096-token MoE!
         let prefill = self
             .prefill_scratch
             .as_ref()
             .expect("prefill_scratch checked Some");
+        let in_bank = &prefill.input_banks[in_bank_idx];
+        let win_bounce_win_ptr: *mut u16 = wb_bank_idx
+            .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].window_kv.as_ptr() as *mut u16))
+            .unwrap_or(std::ptr::null_mut());
+        let win_bounce_mtp_ptr: *mut u16 = wb_bank_idx
+            .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].mtp_window_kv.as_ptr() as *mut u16))
+            .unwrap_or(std::ptr::null_mut());
         let s = self.stream.raw();
         let aux = self.aux_stream.raw();
         let swap_s = self.swap_stream.raw();
@@ -5200,7 +5428,7 @@ impl Gb300ModelRunner {
                     check_cuda(
                         unsafe {
                             ffi::ds_embed_expand_hc_bf16(
-                                prefill.d_token_ids.as_ptr(),
+                                in_bank.d_token_ids.as_ptr(),
                                 embed.as_ptr(),
                                 h_a,
                                 m,
@@ -5222,7 +5450,7 @@ impl Gb300ModelRunner {
                     check_cuda(
                         unsafe {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                prefill.engram_emb_uva[eng.layer_hash_idx]
+                                in_bank.engram_emb_uva[eng.layer_hash_idx]
                                     .as_ptr()
                                     .add(so * eng_row),
                                 eng.wkv.weight.as_ptr(),
@@ -5340,7 +5568,7 @@ impl Gb300ModelRunner {
                                 qr_kv_stride,
                                 layer.kv_norm.as_ptr(),
                                 rope_ptr,
-                                prefill.d_pos_ids.as_ptr().add(so),
+                                in_bank.d_pos_ids.as_ptr().add(so),
                                 prefill.d_zero_slots.as_ptr(),
                                 prefill.prefill_win_kv.as_ptr() as *mut u16,
                                 PREFILL_WIN_RING as i32,
@@ -5370,21 +5598,23 @@ impl Gb300ModelRunner {
                     },
                     "prefill_last_win_kv_commit",
                 )?;
-                for (b_idx, win_buf, _) in &mut pending_blocks {
-                    let ring_blk_off =
-                        ((*b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
-                    let dst_off = lid * blk_elems;
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_cuda_memcpy_d2h(
-                                win_buf.as_mut_ptr().add(dst_off).cast(),
-                                prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
-                                blk_elems * 2,
-                                s,
-                            )
-                        },
-                        "prefill_last_blk_save_win_kv",
-                    )?;
+                if !win_bounce_win_ptr.is_null() {
+                    for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                        let ring_blk_off =
+                            ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
+                        let dst_off = bounce_slot * win_blk_elems + lid * blk_elems;
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_cuda_memcpy_d2h(
+                                    win_bounce_win_ptr.add(dst_off).cast(),
+                                    prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
+                                    blk_elems * 2,
+                                    s,
+                                )
+                            },
+                            "prefill_last_blk_save_win_kv",
+                        )?;
+                    }
                 }
                 break;
             }
@@ -5418,8 +5648,8 @@ impl Gb300ModelRunner {
                 let post_s = unsafe { (prefill.post_mix.as_ptr() as *mut f32).add(so * hc_u) };
                 let comb_s =
                     unsafe { (prefill.comb_mix.as_ptr() as *mut f32).add(so * hc_u * hc_u) };
-                let pos_s = unsafe { prefill.d_pos_ids.as_ptr().add(so) };
-                let slot_s = unsafe { prefill.d_seq_slots.as_ptr().add(so) };
+                let pos_s = unsafe { in_bank.d_pos_ids.as_ptr().add(so) };
+                let slot_s = unsafe { in_bank.d_seq_slots.as_ptr().add(so) };
                 let topk_s =
                     unsafe { (prefill.d_active_topk_idxs.as_ptr() as *mut i32).add(so * topk_row) };
                 let cand_s = unsafe {
@@ -5940,21 +6170,23 @@ impl Gb300ModelRunner {
                 },
                 "prefill_win_kv_commit_aux",
             )?;
-            for (b_idx, win_buf, _) in &mut pending_blocks {
-                let ring_blk_off =
-                    ((*b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
-                let dst_off = lid * blk_elems;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_cuda_memcpy_d2h(
-                            win_buf.as_mut_ptr().add(dst_off).cast(),
-                            prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
-                            blk_elems * 2,
-                            aux,
-                        )
-                    },
-                    "prefill_blk_save_win_kv_aux",
-                )?;
+            if !win_bounce_win_ptr.is_null() {
+                for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                    let ring_blk_off =
+                        ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
+                    let dst_off = bounce_slot * win_blk_elems + lid * blk_elems;
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2h(
+                                win_bounce_win_ptr.add(dst_off).cast(),
+                                prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
+                                blk_elems * 2,
+                                aux,
+                            )
+                        },
+                        "prefill_blk_save_win_kv_aux",
+                    )?;
+                }
             }
             self.ev_join_kv.record(&self.aux_stream)?;
 
@@ -6028,14 +6260,15 @@ impl Gb300ModelRunner {
             let _ = self.stream.is_idle();
             prefill.ev_routes_ready.sync()?;
 
-            // Stage 2: Overlap Copy-Engine H2D DMA of active cold Grace-UVA experts into 2-bank HBM
-            // staging behind HBM MoE & prior cold batches (each cold expert copied ONCE over C2C!).
+            // Stage 2: Overlap Copy-Engine H2D DMA of active cold Grace-UVA experts into the
+            // multi-bank HBM ring (`2..=12` banks x `4` experts) behind HBM MoE & prior cold batches!
             let cold_meta = prefill.d_cold_meta_uva.as_slice();
             let n_uva = (cold_meta[0].max(0) as usize).min(ds41::N_ROUTED_EXPERTS);
             if n_uva > 0 {
                 if let (Some(stage_slab), Some(uva_slab)) =
                     (prefill.cold_stage_slab.as_ref(), layer.uva_expert_slab.as_ref())
                 {
+                    let num_banks = prefill.cold_stage_banks;
                     let per_bank = prefill.cold_stage_per_bank.min(PREFILL_STAGE_MAX_PER_BANK);
                     let mut u_idx = 0usize;
                     let mut bi = 0usize;
@@ -6060,9 +6293,9 @@ impl Gb300ModelRunner {
                         let t_start = cold_meta[1 + ds41::N_ROUTED_EXPERTS + u_idx];
                         let t_end = cold_meta[1 + 2 * ds41::N_ROUTED_EXPERTS + (b_end - 1)];
 
-                        if all_backed && per_bank > 0 {
-                            let bank = bi & 1;
-                            if bi >= 2 {
+                        if all_backed && per_bank > 0 && num_banks >= 2 {
+                            let bank = bi % num_banks;
+                            if bi >= num_banks {
                                 prefill.ev_stage_comp_done[bank].wait_on(&self.swap_stream)?;
                             }
                             let bank_base = unsafe {
@@ -6342,7 +6575,7 @@ impl Gb300ModelRunner {
                                     ds41::HEAD_DIM as i32,
                                     dlayer.kv_norm.as_ptr(),
                                     self.rope_cos_sin_sw.as_ptr(),
-                                    prefill.d_pos_ids.as_ptr().add(dspark_tail_off + so),
+                                    in_bank.d_pos_ids.as_ptr().add(dspark_tail_off + so),
                                     prefill.d_zero_slots.as_ptr(),
                                     prefill.prefill_win_kv.as_ptr() as *mut u16,
                                     PREFILL_WIN_RING as i32,
@@ -6372,60 +6605,74 @@ impl Gb300ModelRunner {
                         },
                         "prefill_dspark_win_commit",
                     )?;
-                    for (b_idx, _, mtp_opt) in &mut pending_blocks {
-                        if let Some(mtp_buf) = mtp_opt.as_mut() {
-                            let ring_blk_off =
-                                ((*b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
-                            let dst_off = m_lid * blk_elems;
-                            check_cuda(
-                                unsafe {
-                                    ffi::ds_cuda_memcpy_d2h(
-                                        mtp_buf.as_mut_ptr().add(dst_off).cast(),
-                                        prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
-                                        blk_elems * 2,
-                                        s,
-                                    )
-                                },
-                                "prefill_blk_save_mtp_win_kv",
-                            )?;
+                    if !win_bounce_mtp_ptr.is_null() {
+                        for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                            if let Some(ms) = block_mtp_slots[bounce_slot] {
+                                let ring_blk_off =
+                                    ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
+                                let dst_off = ms * mtp_blk_elems + m_lid * blk_elems;
+                                check_cuda(
+                                    unsafe {
+                                        ffi::ds_cuda_memcpy_d2h(
+                                            win_bounce_mtp_ptr.add(dst_off).cast(),
+                                            prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
+                                            blk_elems * 2,
+                                            s,
+                                        )
+                                    },
+                                    "prefill_blk_save_mtp_win_kv",
+                                )?;
+                            }
                         }
                     }
                 }
             }
         }
 
-        self.stream.sync()?;
-
-        // Commit captured 128-token WindowBlocks for partial prefix reuse.
-        for (_b_idx, window_kv, mtp_window_kv) in pending_blocks {
-            let approx_bytes = n_layers * blk_elems * 2
-                + if mtp_window_kv.is_some() {
-                    ds41::NUM_MTP_LAYERS * blk_elems * 2
-                } else {
-                    0
-                };
-            if let Some(slot_v) = self.slot_win_blocks.get_mut(seq_slot_u) {
-                slot_v.push(Arc::new(WindowBlock {
-                    window_kv,
-                    mtp_window_kv,
-                    approx_bytes,
-                }));
+        // Record completion events on main_stream (all aux_stream WindowBlock D2H copies already
+        // joined via ev_join_kv, and DSpark MTP D2H copies ran on main_stream).
+        in_bank.done_ev.record(&self.stream)?;
+        if let (Some(bi), Some(pool)) = (wb_bank_idx, self.win_bounce.as_mut()) {
+            let bank = &mut pool.banks[bi];
+            bank.ready_ev.record(&self.stream)?;
+            bank.dma_in_flight = true;
+            for (bounce_slot, &block_idx) in block_ids.iter().enumerate() {
+                bank.pending.push(PendingWinBlock {
+                    seq_slot: seq_slot_u,
+                    block_idx,
+                    bounce_slot,
+                    mtp_bounce_slot: block_mtp_slots[bounce_slot],
+                });
             }
+        }
+        if let Some(ref mut ps) = self.prefill_scratch {
+            ps.input_banks[in_bank_idx].in_flight = true;
         }
 
         let mut pred_tok = 0u32;
-        if is_final && self.head_weight.is_some() {
-            if temperature <= 1e-4 {
-                pred_tok = self.scratch.out_ids.as_slice()[0];
-                self.validate_output_tokens("forward_real_prefill_large", &[pred_tok])?;
-            } else {
-                let vocab = ds41::VOCAB_SIZE;
-                let mut host_logits = vec![0.0f32; vocab];
-                self.scratch
-                    .logits
-                    .copy_prefix_to_host(&mut host_logits, &self.stream)?;
-                pred_tok = sample_batch_logits(&host_logits, vocab, &[temperature], &[top_p], rng_state)?[0];
+        if is_final {
+            self.stream.sync()?;
+            if let Some(ref mut ps) = self.prefill_scratch {
+                ps.input_banks[in_bank_idx].in_flight = false;
             }
+            self.flush_pending_win_blocks()?;
+            if self.head_weight.is_some() {
+                if temperature <= 1e-4 {
+                    pred_tok = self.scratch.out_ids.as_slice()[0];
+                    self.validate_output_tokens("forward_real_prefill_large", &[pred_tok])?;
+                } else {
+                    let vocab = ds41::VOCAB_SIZE;
+                    let mut host_logits = vec![0.0f32; vocab];
+                    self.scratch
+                        .logits
+                        .copy_prefix_to_host(&mut host_logits, &self.stream)?;
+                    pred_tok = sample_batch_logits(&host_logits, vocab, &[temperature], &[top_p], rng_state)?[0];
+                }
+            }
+        } else {
+            // Non-blocking intermediate chunk: flush pushbuffer doorbell so GPU finishes Layer 38/39
+            // while Grace CPU advances to drain older bounce bank & prepare the next chunk!
+            let _ = self.stream.is_idle();
         }
 
         self.step_arena.reset();
@@ -6521,17 +6768,39 @@ impl Gb300ModelRunner {
         self.prefix_cache.len()
     }
 
+    /// Total 128-token `WindowBlock`s already captured or queued in bounce DMA for `seq_slot`.
+    #[inline]
+    fn slot_total_win_blocks(&self, seq_slot: usize) -> usize {
+        let committed = self.slot_win_blocks.get(seq_slot).map_or(0, |v| v.len());
+        let pending = self
+            .win_bounce
+            .as_ref()
+            .map_or(0, |p| p.count_pending_for_slot(seq_slot));
+        committed + pending
+    }
+
+    /// Drain all in-flight pinned bounce banks into plain Grace RAM `WindowBlock`s in strict order.
+    fn flush_pending_win_blocks(&mut self) -> Result<()> {
+        if let Some(ref mut pool) = self.win_bounce {
+            pool.drain_all(&mut self.slot_win_blocks)?;
+        }
+        Ok(())
+    }
+
     /// Clear per-slot incremental 128-token sliding-window history at the start of a new sequence.
     #[inline]
     pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
+        if let Some(ref mut pool) = self.win_bounce {
+            pool.discard_slot(seq_slot);
+        }
         if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
             v.clear();
         }
     }
 
     /// Capture one contiguous 128-token half of the 256-slot sliding-window ring buffer in Grace RAM
-    /// right when prefill crosses `end_pos = 128 * m`. Enables arbitrary-length even-aligned partial
-    /// prefix restore (0 HBM, ~15us async D2H over NVLink-C2C).
+    /// right when prefill crosses `end_pos = 128 * m`, using the pre-allocated 2-bank pinned bounce
+    /// pool (ZERO per-block `cudaHostAlloc`, ZERO `self.stream.sync()` GPU pipeline drain!).
     pub fn capture_prefill_window_block(
         &mut self,
         seq_slot: usize,
@@ -6541,13 +6810,21 @@ impl Gb300ModelRunner {
         if self.is_probe_mode || end_pos == 0 || end_pos % PREFIX_WIN_BLOCK != 0 {
             return Ok(());
         }
-        let Some(slot_blocks) = self.slot_win_blocks.get(seq_slot) else {
-            return Ok(());
-        };
-        let block_idx = end_pos / PREFIX_WIN_BLOCK - 1;
-        if block_idx != slot_blocks.len() || block_idx >= MAX_PREFIX_WIN_BLOCKS_PER_SNAP {
+        if seq_slot >= self.slot_win_blocks.len() {
             return Ok(());
         }
+        let block_idx = end_pos / PREFIX_WIN_BLOCK - 1;
+        if block_idx != self.slot_total_win_blocks(seq_slot)
+            || block_idx >= MAX_PREFIX_WIN_BLOCKS_PER_SNAP
+        {
+            return Ok(());
+        }
+        let Some(ref mut pool) = self.win_bounce else {
+            return Ok(());
+        };
+        let bank_idx = pool.next_bank;
+        pool.drain_bank(bank_idx, &mut self.slot_win_blocks)?;
+        pool.next_bank = bank_idx ^ 1;
 
         let n_layers = self.layers.len();
         let max_b = self.scratch.max_batch;
@@ -6555,15 +6832,21 @@ impl Gb300ModelRunner {
         let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
         // Block 0, 2, 4... live in ring slots [0..128); block 1, 3, 5... live in [128..256).
         let ring_half_off = (block_idx & 1) * blk_elems;
-        let mut window_kv = UvaPinnedBuf::<u16>::alloc(n_layers * blk_elems)?;
         let s = self.stream.raw();
+        let win_dst = self
+            .win_bounce
+            .as_ref()
+            .expect("win_bounce checked Some")
+            .banks[bank_idx]
+            .window_kv
+            .as_ptr() as *mut u16;
         for lid in 0..n_layers {
             let src_off = (lid * max_b + seq_slot) * ring_elems + ring_half_off;
             let dst_off = lid * blk_elems;
             check_cuda(
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
-                        window_kv.as_mut_ptr().add(dst_off).cast(),
+                        win_dst.add(dst_off).cast(),
                         self.scratch.window_kv.as_ptr().add(src_off).cast(),
                         blk_elems * 2,
                         s,
@@ -6572,43 +6855,45 @@ impl Gb300ModelRunner {
                 "prefix_blk_save_win_kv",
             )?;
         }
-        let mtp_window_kv = if capture_mtp {
-            if let Some(ref dsp) = self.dspark {
-                let mut buf = UvaPinnedBuf::<u16>::alloc(ds41::NUM_MTP_LAYERS * blk_elems)?;
-                for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                    let src_off = (m_lid * max_b + seq_slot) * ring_elems + ring_half_off;
-                    let dst_off = m_lid * blk_elems;
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_cuda_memcpy_d2h(
-                                buf.as_mut_ptr().add(dst_off).cast(),
-                                dsp.window_kv.as_ptr().add(src_off).cast(),
-                                blk_elems * 2,
-                                s,
-                            )
-                        },
-                        "prefix_blk_save_mtp_win_kv",
-                    )?;
-                }
-                Some(buf)
-            } else {
-                None
+        let has_mtp = capture_mtp && self.dspark.is_some();
+        if has_mtp {
+            let dsp = self.dspark.as_ref().expect("dspark checked Some");
+            let mtp_dst = self
+                .win_bounce
+                .as_ref()
+                .expect("win_bounce checked Some")
+                .banks[bank_idx]
+                .mtp_window_kv
+                .as_ptr() as *mut u16;
+            for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                let src_off = (m_lid * max_b + seq_slot) * ring_elems + ring_half_off;
+                let dst_off = m_lid * blk_elems;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2h(
+                            mtp_dst.add(dst_off).cast(),
+                            dsp.window_kv.as_ptr().add(src_off).cast(),
+                            blk_elems * 2,
+                            s,
+                        )
+                    },
+                    "prefix_blk_save_mtp_win_kv",
+                )?;
             }
-        } else {
-            None
-        };
-        self.stream.sync()?;
-        let approx_bytes = n_layers * blk_elems * 2
-            + if mtp_window_kv.is_some() {
-                ds41::NUM_MTP_LAYERS * blk_elems * 2
-            } else {
-                0
-            };
-        self.slot_win_blocks[seq_slot].push(Arc::new(WindowBlock {
-            window_kv,
-            mtp_window_kv,
-            approx_bytes,
-        }));
+        }
+        let bank = &mut self
+            .win_bounce
+            .as_mut()
+            .expect("win_bounce checked Some")
+            .banks[bank_idx];
+        bank.ready_ev.record(&self.stream)?;
+        bank.dma_in_flight = true;
+        bank.pending.push(PendingWinBlock {
+            seq_slot,
+            block_idx,
+            bounce_slot: 0,
+            mtp_bounce_slot: if has_mtp { Some(0) } else { None },
+        });
         Ok(())
     }
 
@@ -6626,6 +6911,8 @@ impl Gb300ModelRunner {
         if self.prefix_cache.iter().any(|s| s.prefix_tokens.as_slice() == prefix_tokens) {
             return Ok(());
         }
+        // Ensure all asynchronously captured WindowBlocks are materialized before snapshot creation.
+        self.flush_pending_win_blocks()?;
         let n_layers = self.layers.len();
         let max_b = self.scratch.max_batch;
         let win_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
@@ -6818,9 +7105,7 @@ impl Gb300ModelRunner {
         seq_slot: usize,
         prompt_tokens: &[u32],
     ) -> Result<Option<(usize, [i64; 3], bool)>> {
-        if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
-            v.clear();
-        }
+        self.reset_slot_prefix_blocks(seq_slot);
         if self.is_probe_mode || self.prefix_cache.is_empty() || prompt_tokens.len() <= 1 {
             return Ok(None);
         }
@@ -7157,6 +7442,13 @@ impl Gb300ModelRunner {
         self.reset_slot_prefix_blocks(0);
 
         self.stream.sync()?;
+        if let Some(ref mut ps) = self.prefill_scratch {
+            for bank in &mut ps.input_banks {
+                bank.in_flight = false;
+            }
+            ps.input_bank_idx = 0;
+        }
+        self.flush_pending_win_blocks()?;
         self.prefill_swap_tick = 0;
         self.scratch.d_layer_uva_miss.as_mut_slice().fill(-1);
         self.scratch.d_layer_used_mask.as_mut_slice().fill(0);
@@ -7912,15 +8204,17 @@ mod tests {
     }
 
     #[test]
-    fn prefill_m2048_ring_aliases_and_strip_decomposition_invariants() {
-        assert_eq!(PREFILL_MAX_M, 2048);
+    fn prefill_m4096_ring_aliases_and_strip_decomposition_invariants() {
+        assert_eq!(PREFILL_MAX_M, 4096);
         assert_eq!(PREFILL_ATTN_STRIP_M, 512);
         assert_eq!(EXP_STRIDE, 18_800_640);
-        // Ring must hold prior SLIDING_WINDOW (128) + PREFILL_MAX_M (2048) with zero wraparound
+        // Ring must hold prior SLIDING_WINDOW (128) + PREFILL_MAX_M (4096) with zero wraparound
         // and be an exact multiple of both 128 (WindowBlock) and 256 (WINDOW_RING_CAP).
         assert!(PREFILL_WIN_RING >= ds41::SLIDING_WINDOW + PREFILL_MAX_M);
         assert_eq!(PREFILL_WIN_RING % PREFIX_WIN_BLOCK, 0);
         assert_eq!(PREFILL_WIN_RING % WINDOW_RING_CAP, 0);
+        assert_eq!(MAX_WIN_BOUNCE_SLOTS, 32);
+        assert_eq!(MAX_MTP_BOUNCE_SLOTS, 4);
 
         // Non-overlapping alias checks:
         // 1) h_hc holds moe_a_f16 + moe_act_f16 during routed MoE
@@ -7933,14 +8227,14 @@ mod tests {
         let dspark_bytes = PREFILL_ATTN_STRIP_M * 3 * ds41::HIDDEN_SIZE * std::mem::size_of::<u16>();
         assert!(dspark_bytes <= cand_bytes);
 
-        // 2048-token chunk captures 16 consecutive 128-token WindowBlocks cleanly.
+        // 4096-token chunk captures 32 consecutive 128-token WindowBlocks cleanly.
         assert_eq!(
-            prefill_completed_window_blocks(0, 0, 2048, 4000, MAX_PREFIX_WIN_BLOCKS_PER_SNAP),
-            (0..16).collect::<Vec<_>>()
+            prefill_completed_window_blocks(0, 0, 4096, 8000, MAX_PREFIX_WIN_BLOCKS_PER_SNAP),
+            (0..32).collect::<Vec<_>>()
         );
 
         // Strip decomposition of arbitrary multiple-of-64 chunks only yields pre-warmed {64,128,256,512}!
-        for &k in &[64usize, 128, 192, 512, 1408, 1728, 2048] {
+        for &k in &[64usize, 128, 192, 512, 1408, 1728, 2048, 3456, 3776, 4096] {
             let mut so = 0usize;
             while so < k {
                 let sub = prefill_strip_pow2(k - so, PREFILL_ATTN_STRIP_M);

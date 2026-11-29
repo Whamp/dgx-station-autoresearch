@@ -1910,12 +1910,12 @@ __global__ void __launch_bounds__(128, 4) moe_grouped_w2_async_tc_kernel(
 }
 
 // =============================================================================
-// 4b. General-M Large-Chunk Prefill MXFP4 MoE (M <= 2048, all 384 experts,
+// 4b. General-M Large-Chunk Prefill MXFP4 MoE (M <= 4096, all 384 experts,
 //     fused W13+SwiGLU + split HBM/Copy-Engine-staged cold Grace-UVA experts).
 // =============================================================================
 static constexpr int MAX_PREFILL_EXPERTS = 384;
-static constexpr int MAX_PREFILL_M = 2048;
-static constexpr int MAX_PREFILL_TILES = 1024;
+static constexpr int MAX_PREFILL_M = 4096;
+static constexpr int MAX_PREFILL_TILES = 1536;
 static constexpr int TC32_STAGES = 2;
 static constexpr size_t TC32_SMEM_BYTES =
     TC32_STAGES * (32ULL * 132ULL * 4ULL + 64ULL * 144ULL) + 128ULL;
@@ -1934,8 +1934,8 @@ static constexpr size_t PREFILL_EXP_W3_SC_OFF = PREFILL_EXP_W3_OFF + PREFILL_EXP
 static constexpr size_t PREFILL_EXP_STRIDE = PREFILL_EXP_W3_SC_OFF + PREFILL_EXP_W1_SC_BYTES;
 static_assert(PREFILL_EXP_STRIDE == 18800640ULL, "EXP_STRIDE must match model.rs");
 
-// Parallel GPU grouping + 32-token tiling over ALL 384 experts for arbitrary M <= 2048!
-// Layout of group_ws (requires >= 1 + 3 * MAX_PREFILL_TILES + m * topk i32s <= 16384):
+// Parallel GPU grouping + 32-token tiling over ALL 384 experts for arbitrary M <= 4096!
+// Layout of group_ws (requires >= 1 + 3 * MAX_PREFILL_TILES + m * topk i32s <= 32768):
 //   [0]                                = num_hbm_tiles (if cold_meta_uva!=NULL) else num_total_tiles
 //   [1 .. 1+T)                         = tile_exp[t]
 //   [1+T .. 1+2T)                      = tile_off[t] (into all_pairs)

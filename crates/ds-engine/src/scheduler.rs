@@ -2273,6 +2273,8 @@ mod tests {
         assert_eq!(choose_prefill_chunk(1751, 2048), 1728);
         assert_eq!(choose_prefill_chunk(3799, 2048), 2048);
         assert_eq!(choose_prefill_chunk(63200, 2048), 2048);
+        assert_eq!(choose_prefill_chunk(3799, 4096), 3776);
+        assert_eq!(choose_prefill_chunk(63200, 4096), 4096);
         assert_eq!(choose_prefill_chunk(3799, 16), 16);
     }
 }
