@@ -454,12 +454,19 @@ impl EngineHandle {
                                 let seq = &active[p_idx];
                                 let plen = seq.req.prompt_tokens.len();
                                 let cur = seq.prefill_idx;
-                                let next_128 = ((cur / 128) + 1) * 128;
+                                let max_prefill_chunk = r.max_prefill_chunk();
                                 let mut stop_at = target.unwrap_or(plen);
-                                if next_128 < plen && next_128 < stop_at {
-                                    stop_at = next_128;
+                                // When using the small-chunk (k<=16) path, stop on 128-token
+                                // boundaries so `capture_prefill_window_block` snapshots cleanly.
+                                // Large-chunk prefill (k>=32) captures all crossed 128-token
+                                // WindowBlocks internally from its 1024-slot per-layer ring.
+                                if max_prefill_chunk <= 16 || stop_at.saturating_sub(cur) < 32 {
+                                    let next_128 = ((cur / 128) + 1) * 128;
+                                    if next_128 < plen && next_128 < stop_at {
+                                        stop_at = next_128;
+                                    }
                                 }
-                                let k = highest_pow2_chunk(stop_at - cur, max_batch.min(16));
+                                let k = highest_pow2_chunk(stop_at - cur, max_prefill_chunk);
                                 let is_final = cur + k >= plen;
                                 let temp = if is_final { seq.req.temperature } else { 0.0 };
                                 let top_p = if is_final { seq.req.top_p } else { 1.0 };
@@ -472,6 +479,9 @@ impl EngineHandle {
                                     hist,
                                     temp,
                                     top_p,
+                                    is_final,
+                                    plen,
+                                    target,
                                     &mut rng_state,
                                 );
                                 match res {
@@ -481,7 +491,7 @@ impl EngineHandle {
                                         active[p_idx].prefill_idx = new_pos;
                                         active[p_idx].pos = new_pos;
                                         active[p_idx].engram_hist = new_hist;
-                                        if new_pos % 128 == 0 && new_pos < plen {
+                                        if k <= 16 && new_pos % 128 == 0 && new_pos < plen {
                                             let _ = r.capture_prefill_window_block(slot_u, new_pos);
                                         }
                                         if target == Some(new_pos) && new_pos >= 64 {
@@ -1344,17 +1354,10 @@ fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
 
 fn highest_pow2_chunk(rem: usize, max_chunk: usize) -> usize {
     let cap = rem.min(max_chunk);
-    if cap >= 16 {
-        16
-    } else if cap >= 8 {
-        8
-    } else if cap >= 4 {
-        4
-    } else if cap >= 2 {
-        2
-    } else {
-        1
+    if cap == 0 {
+        return 0;
     }
+    1usize << (usize::BITS - 1 - cap.leading_zeros())
 }
 
 fn compute_shared_prefix_target(
@@ -2208,5 +2211,21 @@ mod tests {
             }
         }
         assert!(finished);
+    }
+
+    #[test]
+    fn highest_pow2_chunk_supports_large_prefill_and_small_decode() {
+        assert_eq!(highest_pow2_chunk(0, 512), 0);
+        assert_eq!(highest_pow2_chunk(1, 512), 1);
+        assert_eq!(highest_pow2_chunk(15, 512), 8);
+        assert_eq!(highest_pow2_chunk(16, 512), 16);
+        assert_eq!(highest_pow2_chunk(31, 512), 16);
+        assert_eq!(highest_pow2_chunk(32, 512), 32);
+        assert_eq!(highest_pow2_chunk(255, 512), 128);
+        assert_eq!(highest_pow2_chunk(256, 512), 256);
+        assert_eq!(highest_pow2_chunk(511, 512), 256);
+        assert_eq!(highest_pow2_chunk(512, 512), 512);
+        assert_eq!(highest_pow2_chunk(15667, 512), 512);
+        assert_eq!(highest_pow2_chunk(15667, 16), 16);
     }
 }

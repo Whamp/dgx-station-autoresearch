@@ -321,9 +321,9 @@ struct CublasLtCtx {
     void ensure_init() {
         if (handle) return;
         cublasLtCreate(&handle);
-        cudaMalloc(&act_fp8, 64ULL * 32768ULL);
+        cudaMalloc(&act_fp8, 512ULL * 32768ULL);
         cudaMalloc(&act_sf, 2ULL * 1024ULL * 1024ULL);
-        cudaMalloc(&act_fp8_aux, 64ULL * 32768ULL);
+        cudaMalloc(&act_fp8_aux, 512ULL * 8192ULL);
         cudaMalloc(&act_sf_aux, 2ULL * 1024ULL * 1024ULL);
         cudaEventCreateWithFlags(&start_ev, cudaEventDisableTiming);
         for (int i = 0; i < NUM_MOE_STREAMS; ++i) {
@@ -625,14 +625,19 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
         return heurs[0].algo;
     }
 
-    // Low-noise deterministic SM103 micro-autotune (6 warmup, 32 timed iters, 5% hysteresis -> zero noise flips!)
+    // Low-noise deterministic SM103 micro-autotune (6 warmup, 32 timed iters for B<=16;
+    // fast top-8 heuristic scan with 2 warmup + 6 timed iters for large prefill M>16!).
     cudaEvent_t ev0, ev1;
     cudaEventCreate(&ev0);
     cudaEventCreate(&ev1);
     uint64_t c_cols = 0;
     size_t c_cols_sz = sizeof(c_cols);
     cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_COLS, &c_cols, c_cols_sz, &c_cols_sz);
+    const bool large_m = (c_cols > 16);
     const float hyst = (c_cols <= 6) ? 0.95f : 0.985f;
+    const int n_warmup = large_m ? 2 : 5;
+    const int n_iters = large_m ? 6 : 32;
+    const int max_heur_eval = large_m ? min(ret, 8) : ret;
     float best_ms = 1e30f;
     cublasLtMatmulAlgo_t best_algo = heurs[0].algo;
     float alpha = 1.0f, beta = 0.0f;
@@ -641,13 +646,13 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
             handle, desc, &alpha, A, lA, B, lB, &beta, C, lC, C, lC,
             &cand, ws, ws_bytes, st);
         if (st0 != CUBLAS_STATUS_SUCCESS) return;
-        for (int w = 0; w < 5; ++w) {
+        for (int w = 0; w < n_warmup; ++w) {
             cublasLtMatmul(
                 handle, desc, &alpha, A, lA, B, lB, &beta, C, lC, C, lC,
                 &cand, ws, ws_bytes, st);
         }
         cudaEventRecord(ev0, st);
-        for (int it = 0; it < 32; ++it) {
+        for (int it = 0; it < n_iters; ++it) {
             cublasLtMatmul(
                 handle, desc, &alpha, A, lA, B, lB, &beta, C, lC, C, lC,
                 &cand, ws, ws_bytes, st);
@@ -662,10 +667,10 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
         }
     };
     static const int splitk_vals[] = {1, 2, 3, 4, 6, 8};
-    for (int i = 0; i < ret; ++i) {
+    for (int i = 0; i < max_heur_eval; ++i) {
         if (heurs[i].state != CUBLAS_STATUS_SUCCESS) continue;
         eval_algo(heurs[i].algo);
-        if (i < 4) {
+        if (!large_m && i < 4) {
             for (int sk : splitk_vals) {
                 cublasLtMatmulAlgo_t cand = heurs[i].algo;
                 cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
