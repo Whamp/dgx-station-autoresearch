@@ -57,8 +57,11 @@ pub const PREFILL_MAX_M: usize = 4096;
 
 /// Sub-strip token width for attention, Engram, shared expert, and cuBLASLt GEMMs inside
 /// `forward_real_prefill_large` so strip buffers (`q_or_shared`, `act_fp8`, `HC_PARTIALS_CAP`)
-/// stay compact at 512 tokens while routed MXFP4 MoE executes across the full `M <= 4096` chunk!
-pub const PREFILL_ATTN_STRIP_M: usize = 512;
+/// run at 1024 tokens (4 strips per M=4096 chunk -> higher cuBLASLt MFU & 2x fewer launches)
+/// while routed MXFP4 MoE executes across the full `M <= 4096` chunk!
+pub const PREFILL_ATTN_STRIP_M: usize = 1024;
+/// Trailing token cap for DSpark KV seeding on large prefill chunks (covers WINDOW_RING_CAP=256).
+const PREFILL_DSPARK_TAIL_M: usize = 512;
 
 /// Per-layer prefill sliding-window ring capacity (`4608 > SLIDING_WINDOW (128) + PREFILL_MAX_M (4096)`).
 /// Exact multiple of both `128` (`PREFIX_WIN_BLOCK`) and `256` (`WINDOW_RING_CAP`), guaranteeing
@@ -675,7 +678,7 @@ impl PrefillScratch {
             "h_hc alias overflow: moe_alias_elems={moe_alias_elems} > hc_elems={hc_elems}"
         );
         let cand_bytes = max_m * ds41::CANDIDATE_TOPK_BLOCKS * std::mem::size_of::<i32>();
-        let dspark_hidden_bytes = strip_m * 3 * d * std::mem::size_of::<u16>();
+        let dspark_hidden_bytes = PREFILL_DSPARK_TAIL_M.min(max_m) * 3 * d * std::mem::size_of::<u16>();
         let cand_elems = cand_bytes.max(dspark_hidden_bytes).div_ceil(std::mem::size_of::<i32>());
 
         let mut d_init_pre = DeviceBuf::<f32>::alloc(max_m * hc)?;
@@ -966,7 +969,7 @@ pub struct DsparkState {
 const PREFIX_WIN_BLOCK: usize = 128; // matches SLIDING_WINDOW (half of WINDOW_RING_CAP = 256)
 const MAX_PREFIX_WIN_BLOCKS_PER_SNAP: usize = 256; // up to 32,768 tokens (~1.4 GiB/snap cap)
 const MAX_WIN_BOUNCE_SLOTS: usize = PREFILL_MAX_M / PREFIX_WIN_BLOCK; // 32 blocks per M<=4096 chunk
-const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_ATTN_STRIP_M / PREFIX_WIN_BLOCK; // 4 blocks in trailing 512
+const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_DSPARK_TAIL_M / PREFIX_WIN_BLOCK; // 4 blocks in trailing 512
 
 struct WindowBlock {
     window_kv: Vec<u16>,             // [40, 128, 512] = 5.24 MiB plain Grace RAM (0 cudaHostAlloc!)
@@ -5272,7 +5275,7 @@ impl Gb300ModelRunner {
             && (self.in_warmup
                 || is_final
                 || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target));
-        let dspark_tail_m = k.min(strip_m);
+        let dspark_tail_m = k.min(PREFILL_DSPARK_TAIL_M.min(strip_m));
         let dspark_tail_off = k - dspark_tail_m;
 
         let existing_blocks = self.slot_total_win_blocks(seq_slot_u);
@@ -5675,7 +5678,8 @@ impl Gb300ModelRunner {
                     "prefill_hc_pre_attn_norm",
                 )?;
 
-                // 2. wq_a_kv (pre-quantized MXFP8 cuBLASLt)
+                // 2. wq_a_kv + KV scatter + Compressor + Indexer K-append directly on main_stream
+                //    (eliminates redundant cross-stream event syncs on SM-saturated 1024-tok strips!).
                 check_cuda(
                     unsafe {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
@@ -5690,10 +5694,6 @@ impl Gb300ModelRunner {
                     },
                     "prefill_wq_a_kv",
                 )?;
-
-                // Fork aux_stream for KV scatter into 2560-slot ring + Compressor + Indexer K-append!
-                self.ev_fork_attn.record(&self.stream)?;
-                self.ev_fork_attn.wait_on(&self.aux_stream)?;
                 check_cuda(
                     unsafe {
                         ffi::ds_kv_norm_rope_scatter_strided_bf16(
@@ -5709,7 +5709,7 @@ impl Gb300ModelRunner {
                             ds41::HEAD_DIM as i32,
                             ds41::QK_ROPE_HEAD_DIM as i32,
                             ds41::RMS_NORM_EPS,
-                            aux,
+                            s,
                         )
                     },
                     "prefill_kv_norm_rope_scatter",
@@ -5725,10 +5725,10 @@ impl Gb300ModelRunner {
                                     sm,
                                     ds41::HEAD_DIM as i32,
                                     d,
-                                    aux,
+                                    s,
                                 )
                             },
-                            "prefill_comp_wkv_aux",
+                            "prefill_comp_wkv",
                         )?;
                         let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
                             check_cuda(
@@ -5740,10 +5740,10 @@ impl Gb300ModelRunner {
                                         sm,
                                         ds41::HEAD_DIM as i32,
                                         d,
-                                        aux,
+                                        s,
                                     )
                                 },
-                                "prefill_comp_wgate_aux",
+                                "prefill_comp_wgate",
                             )?;
                             (
                                 prefill.comp_sc_f32.as_ptr(),
@@ -5768,10 +5768,10 @@ impl Gb300ModelRunner {
                                     ds41::HEAD_DIM as i32,
                                     comp.ratio as i32,
                                     ds41::RMS_NORM_EPS,
-                                    aux,
+                                    s,
                                 )
                             },
-                            "prefill_compressor_pool_norm_aux",
+                            "prefill_compressor_pool_norm",
                         )?;
                         let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
                         let kn = idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
@@ -5784,10 +5784,10 @@ impl Gb300ModelRunner {
                                     sm,
                                     ds41::INDEX_HEAD_DIM as i32,
                                     ds41::HEAD_DIM as i32,
-                                    aux,
+                                    s,
                                 )
                             },
-                            "prefill_indexer_wk_aux",
+                            "prefill_indexer_wk",
                         )?;
                         check_cuda(
                             unsafe {
@@ -5807,10 +5807,10 @@ impl Gb300ModelRunner {
                                     ds41::INDEX_HEAD_DIM as i32,
                                     ds41::QK_ROPE_HEAD_DIM as i32,
                                     ds41::RMS_NORM_EPS,
-                                    aux,
+                                    s,
                                 )
                             },
-                            "prefill_indexer_append_k_aux",
+                            "prefill_indexer_append_k",
                         )?;
                     }
                     check_cuda(
@@ -5822,45 +5822,32 @@ impl Gb300ModelRunner {
                                 sm,
                                 ds41::INDEX_N_HEADS as i32,
                                 d,
-                                aux,
-                            )
-                        },
-                        "prefill_indexer_weights_proj_aux",
-                    )?;
-                }
-                self.ev_join_kv.record(&self.aux_stream)?;
-
-                // 3. Q projection + tiled Lightning Indexer scoring (reusing scratch.idx_score_scratch!)
-                if let Some(ref idx) = layer.indexer {
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_rmsnorm_strided_bf16(
-                                prefill.qr.as_ptr(),
-                                qr_kv_stride,
-                                layer.q_norm.as_ptr(),
-                                prefill.qr_norm.as_ptr() as *mut _,
-                                sm,
-                                ds41::Q_LORA_RANK as i32,
-                                ds41::RMS_NORM_EPS,
                                 s,
                             )
                         },
-                        "prefill_q_norm_strided",
+                        "prefill_indexer_weights_proj",
                     )?;
+                }
+
+                // 3. Fused 1-pass q_norm + MXFP8 quant -> wq_b (+ prequant idx.wq_b on 8 indexer layers!)
+                if let Some(ref idx) = layer.indexer {
                     check_cuda(
                         unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                prefill.qr_norm.as_ptr(),
+                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                prefill.qr.as_ptr(),
+                                qr_kv_stride,
+                                layer.q_norm.as_ptr(),
                                 layer.wq_b.weight.as_ptr(),
                                 layer.wq_b.scale_swizzled.as_ptr(),
                                 prefill.q_or_shared.as_ptr() as *mut _,
                                 sm,
                                 layer.wq_b.n as i32,
                                 layer.wq_b.k as i32,
+                                ds41::RMS_NORM_EPS,
                                 s,
                             )
                         },
-                        "prefill_wq_b",
+                        "prefill_q_norm_wq_b_idx_fused",
                     )?;
                     check_cuda(
                         unsafe {
@@ -5892,7 +5879,6 @@ impl Gb300ModelRunner {
                         },
                         "prefill_indexer_rope_q",
                     )?;
-                    self.ev_join_kv.wait_on(&self.stream)?;
                     let cand_mode = if lid == ds41::CANDIDATE_SOURCE_LAYER_ID {
                         1
                     } else if lid > ds41::CANDIDATE_SOURCE_LAYER_ID {
@@ -5972,12 +5958,10 @@ impl Gb300ModelRunner {
                             "prefill_build_window_topk_idxs",
                         )?;
                     }
-                    self.ev_join_kv.wait_on(&self.stream)?;
                 }
 
-                // 4. Tensor Core Sparse MLA + overlapped hc_attn_mixes on aux_stream
-                self.ev_fork_shared.record(&self.stream)?;
-                self.ev_fork_shared.wait_on(&self.aux_stream)?;
+                // 4. Tensor Core Sparse MLA + grouped_wo_a + wo_b + hc_attn_mixes on main_stream
+                //    (eliminates cross-stream sync overhead & L2 contention on 1024-tok strips!)
                 check_cuda(
                     unsafe {
                         ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
@@ -6003,29 +5987,6 @@ impl Gb300ModelRunner {
                     },
                     "prefill_sparse_mla_attn_mxfp8",
                 )?;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_hc_mixes_sinkhorn_bf16(
-                            h_a_s,
-                            layer.hc_attn_fn.as_ptr(),
-                            layer.hc_attn_scale.as_ptr(),
-                            layer.hc_attn_base.as_ptr(),
-                            pm_b_s,
-                            post_s,
-                            comb_s,
-                            sm,
-                            d,
-                            hc,
-                            ds41::HC_SINKHORN_ITERS as i32,
-                            ds41::RMS_NORM_EPS,
-                            ds41::HC_EPS,
-                            aux,
-                        )
-                    },
-                    "prefill_hc_attn_mixes_aux",
-                )?;
-                self.ev_join_attn.record(&self.aux_stream)?;
-
                 check_cuda(
                     unsafe {
                         ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
@@ -6056,7 +6017,27 @@ impl Gb300ModelRunner {
                     },
                     "prefill_wo_b",
                 )?;
-                self.ev_join_attn.wait_on(&self.stream)?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_hc_mixes_sinkhorn_bf16(
+                            h_a_s,
+                            layer.hc_attn_fn.as_ptr(),
+                            layer.hc_attn_scale.as_ptr(),
+                            layer.hc_attn_base.as_ptr(),
+                            pm_b_s,
+                            post_s,
+                            comb_s,
+                            sm,
+                            d,
+                            hc,
+                            ds41::HC_SINKHORN_ITERS as i32,
+                            ds41::RMS_NORM_EPS,
+                            ds41::HC_EPS,
+                            s,
+                        )
+                    },
+                    "prefill_hc_attn_mixes",
+                )?;
 
                 // 5. Fused hc_post_attn + hc_pre_ffn_norm + MXFP8 aux quant (out_extra=4)
                 check_cuda(
@@ -6082,9 +6063,7 @@ impl Gb300ModelRunner {
                     "prefill_hc_post_attn_pre_ffn_norm",
                 )?;
 
-                // 6. Overlapped Shared Expert (aux_stream) + hc_ffn_mixes (main_stream) per strip!
-                self.ev_fork_shared.record(&self.stream)?;
-                self.ev_fork_shared.wait_on(&self.aux_stream)?;
+                // 6. Shared Expert (reading prequant act_fp8_aux) + hc_ffn_mixes directly on main_stream
                 check_cuda(
                     unsafe {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
@@ -6094,10 +6073,10 @@ impl Gb300ModelRunner {
                             sm,
                             layer.shared_w13.n as i32,
                             layer.shared_w13.k as i32,
-                            aux,
+                            s,
                         )
                     },
-                    "prefill_shared_w13_aux",
+                    "prefill_shared_w13",
                 )?;
                 check_cuda(
                     unsafe {
@@ -6106,10 +6085,10 @@ impl Gb300ModelRunner {
                             sm,
                             ds41::MOE_INTERMEDIATE_SIZE as i32,
                             ds41::SWIGLU_LIMIT,
-                            aux,
+                            s,
                         )
                     },
-                    "prefill_shared_swiglu_aux",
+                    "prefill_shared_swiglu",
                 )?;
                 check_cuda(
                     unsafe {
@@ -6120,12 +6099,11 @@ impl Gb300ModelRunner {
                             sm,
                             layer.shared_w2.n as i32,
                             layer.shared_w2.k as i32,
-                            aux,
+                            s,
                         )
                     },
-                    "prefill_shared_w2_aux",
+                    "prefill_shared_w2",
                 )?;
-                self.ev_join_ffn.record(&self.aux_stream)?;
                 check_cuda(
                     unsafe {
                         ffi::ds_hc_mixes_sinkhorn_bf16(
@@ -6147,7 +6125,6 @@ impl Gb300ModelRunner {
                     },
                     "prefill_hc_ffn_mixes",
                 )?;
-                self.ev_join_ffn.wait_on(&self.stream)?;
 
                 so += sub_m;
             }
@@ -7417,7 +7394,7 @@ impl Gb300ModelRunner {
                 }
             }
             if let Some(max_pm) = self.prefill_scratch.as_ref().map(|p| p.max_m) {
-                for &pm in &[64usize, 128, 256, 512] {
+                for &pm in &[64usize, 128, 256, 512, 1024] {
                     if pm <= max_pm {
                         let tids = vec![ds41::BOS_TOKEN_ID; pm];
                         let _ = self.forward_real_prefill_large(
@@ -8206,7 +8183,8 @@ mod tests {
     #[test]
     fn prefill_m4096_ring_aliases_and_strip_decomposition_invariants() {
         assert_eq!(PREFILL_MAX_M, 4096);
-        assert_eq!(PREFILL_ATTN_STRIP_M, 512);
+        assert_eq!(PREFILL_ATTN_STRIP_M, 1024);
+        assert_eq!(PREFILL_DSPARK_TAIL_M, 512);
         assert_eq!(EXP_STRIDE, 18_800_640);
         // Ring must hold prior SLIDING_WINDOW (128) + PREFILL_MAX_M (4096) with zero wraparound
         // and be an exact multiple of both 128 (WindowBlock) and 256 (WINDOW_RING_CAP).
@@ -8224,8 +8202,23 @@ mod tests {
         assert!(moe_alias_elems <= hc_elems);
         // 2) cand_blocks (L20..L36) holds dspark_main_hidden (L37..L39)
         let cand_bytes = PREFILL_MAX_M * ds41::CANDIDATE_TOPK_BLOCKS * std::mem::size_of::<i32>();
-        let dspark_bytes = PREFILL_ATTN_STRIP_M * 3 * ds41::HIDDEN_SIZE * std::mem::size_of::<u16>();
+        let dspark_bytes = PREFILL_DSPARK_TAIL_M * 3 * ds41::HIDDEN_SIZE * std::mem::size_of::<u16>();
         assert!(dspark_bytes <= cand_bytes);
+        // 3) cuBLASLt M=1024 activation & swizzled scale factor buffer bounds
+        let max_act_fp8 = PREFILL_ATTN_STRIP_M * (ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM);
+        assert!(max_act_fp8 <= 1024 * 32768);
+        let max_act_fp8_aux = PREFILL_ATTN_STRIP_M * ds41::HIDDEN_SIZE;
+        assert!(max_act_fp8_aux <= 1024 * 8192);
+        let pad_m = PREFILL_ATTN_STRIP_M.div_ceil(128) * 128;
+        let wo_a_group_k_blks = (ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS) / 32;
+        let wo_a_pad_k = wo_a_group_k_blks.div_ceil(4) * 4;
+        assert!(ds41::O_GROUPS * pad_m * wo_a_pad_k <= 2 * 1024 * 1024);
+        let engram_k_blks = (ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM) / 32;
+        let engram_pad_k = engram_k_blks.div_ceil(4) * 4;
+        assert!(pad_m * engram_pad_k <= 2 * 1024 * 1024);
+        let engram_out_elems = PREFILL_ATTN_STRIP_M * (ds41::HC_MULT + 1) * ds41::HIDDEN_SIZE;
+        let q_out_elems = PREFILL_ATTN_STRIP_M * ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM;
+        assert!(engram_out_elems <= q_out_elems);
 
         // 4096-token chunk captures 32 consecutive 128-token WindowBlocks cleanly.
         assert_eq!(
@@ -8233,12 +8226,15 @@ mod tests {
             (0..32).collect::<Vec<_>>()
         );
 
-        // Strip decomposition of arbitrary multiple-of-64 chunks only yields pre-warmed {64,128,256,512}!
-        for &k in &[64usize, 128, 192, 512, 1408, 1728, 2048, 3456, 3776, 4096] {
+        // Strip decomposition of arbitrary multiple-of-64 chunks only yields pre-warmed {64,128,256,512,1024}!
+        for &k in &[64usize, 128, 192, 512, 1024, 1408, 1728, 2048, 3456, 3776, 4096] {
             let mut so = 0usize;
             while so < k {
                 let sub = prefill_strip_pow2(k - so, PREFILL_ATTN_STRIP_M);
-                assert!(matches!(sub, 64 | 128 | 256 | 512), "unexpected strip {sub} for k={k}");
+                assert!(
+                    matches!(sub, 64 | 128 | 256 | 512 | 1024),
+                    "unexpected strip {sub} for k={k}"
+                );
                 so += sub;
             }
             assert_eq!(so, k);
