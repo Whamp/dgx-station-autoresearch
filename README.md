@@ -163,6 +163,65 @@ servers alone. Use `--pi-bin PATH` to select Pi.
 The serving contract prioritizes reasoning and tool-call workflows through the
 Responses API. Chat Completions compatibility is not required.
 
+### Zero-to-Pi bootstrap
+
+The Rust server also serves `/`: a small model-status page with a copyable install
+command. `/pi.sh` is an inspectable Bash installer; `/pi-status` reports the engine
+mode, model IDs, and actual context guard (mock is explicitly labeled).
+
+```bash
+curl -fsSL https://YOUR-SERVER/pi.sh | bash
+# Later, from any project:
+pi-local
+```
+
+Linux/macOS clients need Bash, curl, internet access, and access to this server
+(e.g. the same Tailscale network). Windows clients can use WSL; this is not a native
+Windows installer. No sudo or local GPU is needed. Only run installers from a
+trusted server; HTTPS is recommended. Prompts and attached code go to this server.
+
+The installer reuses mise when available, installs **Bun 1.4.5** without changing
+any global mise tool selection, and installs **Pi 1.6.1** into
+`~/.pi-local/runtime`. `~/.local/bin/pi-local` uses `mise exec bun@1.4.5` to run
+Pi under Bun, with `PI_CODING_AGENT_DIR=~/.pi-local`. Configuration and sessions
+are isolated from the normal `~/.pi` installation. Bash/zsh login and interactive
+startup files and fish's `conf.d/pi-local.fish` gain idempotent PATH setup. A child
+installer cannot change its parent shell's PATH; the initial launch uses the full
+path, and new shells pick up the PATH addition.
+
+`~/.pi-local/models.json` (Pi uses the plural filename) contains exactly the
+server's advertised model IDs and the request's server origin. Model scope and
+startup selection are set in `settings.json`, with compaction budgets matched to
+the actual context limit. Re-running refreshes that snapshot, including context
+increases from autoresearch, while preserving other settings and sessions. Changed
+configuration gets a `.previous` backup. This installer owns `models.json` and
+`pi-local`; it does not merge unrelated providers into this isolated installation.
+Pi's automatic catalog/update checks are disabled; rerun the installer to refresh.
+The installer always writes `~/.pi-local/skills/herdr/SKILL.md` for longer tasks,
+background servers, multiplexing, splits, and cross-terminal coordination. Its
+shell expansion checks for `hc`: when present it runs `hc --skill` for local CLI
+guidance; otherwise it displays `curl -fsSL https://releases.herdr.dev/app/install.sh | sh`
+to install Herdr. The bootstrap itself does not execute the Herdr installer.
+
+A reverse proxy must preserve `Host` and set `X-Forwarded-Proto` to `http` or
+`https`; the installer rejects unsafe origin headers. Deploy the site with the
+inference API on the **same origin**, not as a standalone static page. These routes
+add no API authentication; keep access restricted to trusted clients.
+
+The one-liner reconnects stdin to `/dev/tty` and launches Pi. Without an interactive
+terminal it finishes installation and prints how to start Pi instead.
+
+Focused checks (no GPU allocation or live-service changes):
+
+```bash
+./scripts/run_test_cycle.sh --command bash -lc 'cargo test --release -p ds-server && mise exec bun@1.4.5 -- bun scripts/test_pi_bootstrap.mjs'
+./scripts/run_test_cycle.sh --command mise exec bun@1.4.5 -- bun scripts/test_pi_bootstrap_real.mjs
+```
+
+The latter uses disposable homes to download the real Bun/Pi packages, verify the
+Pi model catalog, and exercise the terminal handoff with `--version`. It does not
+validate real inference or model quality.
+
 ## Autoresearch workflow
 
 1. Choose a model or bottleneck and state a testable hypothesis.
@@ -200,6 +259,7 @@ full-model inference results. Missing measurements are not passes or zeroes.
 | `crates/ds-bench` | Benchmark and verification runner |
 | `models/{name}` | Required symlinks to local model checkpoints |
 | `scripts/` | Bounded test and benchmark entry points |
+| `docs/knowledge/` | Notes on non-obvious engine facts (KV layout, exbert residency, audit blind spots, receipt provenance) |
 | `results/` | Experiment receipts and summaries |
 
 See [AGENTS.md](AGENTS.md) before changing providers, kernels, or benchmarks.
