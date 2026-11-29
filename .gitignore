@@ -10,3 +10,11 @@ results/*.json
 
 # Local checkpoint links and any model directory contents are never versioned.
 /models
+
+# Python / LightEval virtualenvs, caches, and eval logs
+.venv/
+__pycache__/
+*.pyc
+/evals/logs/
+/evals/lighteval-logs-*/
+*.eval
