@@ -332,7 +332,7 @@ __global__ void rmsnorm_bf16_kernel(
 // Stage 1: Grid (24 * 8 = 192, n_tokens) saturates all 160 SM103 SMs even at B=1!
 static constexpr int HC_K_SPLITS = 8;
 static float* g_hc_partials = nullptr;
-static constexpr size_t HC_PARTIALS_CAP = 1024ULL * 24ULL * HC_K_SPLITS;
+static constexpr size_t HC_PARTIALS_CAP = 1024ULL * 25ULL * HC_K_SPLITS;
 
 static inline float* get_hc_partials() {
     if (!g_hc_partials) {
@@ -499,6 +499,253 @@ __global__ void hc_sinkhorn_finalize_kernel(
         if (lane < 16) {
             out_comb[static_cast<size_t>(tok) * 16 + lane] = val;
         }
+    }
+}
+
+__device__ __forceinline__ void hc_cp_async_16(void* smem_ptr, const void* glob_ptr) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+}
+
+__device__ __forceinline__ void hc_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template <int N>
+__device__ __forceinline__ void hc_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
+
+// Fast Large-M (M >= 32, hc_mult == 4, hc_dim % 256 == 0) Exact-FP32 HC Mixes + Sum-of-Squares Kernel!
+// - Shares each 16-token K=256 tile of x_hc in 16 KiB 2-stage cp.async SMEM across all 8 warps (24 rows) -> 1x HBM X read!
+// - Shares each 1024B coalesced L2 load of hc_fn across all 16 tokens in registers -> 16x fewer W loads!
+// - Fuses sum(x_hc^2) into the same single pass (2 tokens/warp -> 0 extra X reads & -14 regs/thread)!
+__global__ void __launch_bounds__(256, 2) hc_mixes_dot_sq_m16_kernel(
+    const uint16_t* __restrict__ x_hc, // [n_tokens, hc_dim] BF16
+    const float* __restrict__ hc_fn,   // [24, hc_dim] F32
+    float* __restrict__ partials,      // [n_tokens, 25, k_splits] F32 (row 24 = sq!)
+    int n_tokens,
+    int hc_dim,
+    int k_splits) {
+    int split = blockIdx.x;
+    int tok_base = static_cast<int>(blockIdx.y) * 16;
+    int tok_cnt = min(16, n_tokens - tok_base);
+    if (tok_cnt <= 0) return;
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;  // 0..7 -> rows warp*3 + {0, 1, 2}
+    int lane = tid & 31;  // 0..31 -> uint4 col inside 256-elem K-tile
+    int r0 = warp * 3;
+    int r1 = r0 + 1;
+    int r2 = r0 + 2;
+
+    int num_k_tiles = hc_dim >> 8; // K_CHUNK = 256 BF16 = 32 uint4s
+    int tiles_per_split = (num_k_tiles + k_splits - 1) / k_splits;
+    int t_start = split * tiles_per_split;
+    int t_end = min(t_start + tiles_per_split, num_k_tiles);
+
+    if (t_start >= t_end) {
+        if (lane == 0) {
+            for (int m = 0; m < tok_cnt; ++m) {
+                size_t p_base = static_cast<size_t>(tok_base + m) * 25;
+                partials[(p_base + r0) * k_splits + split] = 0.0f;
+                partials[(p_base + r1) * k_splits + split] = 0.0f;
+                partials[(p_base + r2) * k_splits + split] = 0.0f;
+            }
+            int ms0 = warp * 2;
+            int ms1 = ms0 + 1;
+            if (ms0 < tok_cnt) partials[(static_cast<size_t>(tok_base + ms0) * 25 + 24) * k_splits + split] = 0.0f;
+            if (ms1 < tok_cnt) partials[(static_cast<size_t>(tok_base + ms1) * 25 + 24) * k_splits + split] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ uint4 s_x[2][16][32]; // 16 KiB double-buffered cp.async SMEM
+
+    int hc_dim8 = hc_dim >> 3;
+    const uint4* x4_base = reinterpret_cast<const uint4*>(x_hc);
+    const float4* fn4_r0 = reinterpret_cast<const float4*>(hc_fn + static_cast<size_t>(r0) * hc_dim);
+    const float4* fn4_r1 = reinterpret_cast<const float4*>(hc_fn + static_cast<size_t>(r1) * hc_dim);
+    const float4* fn4_r2 = reinterpret_cast<const float4*>(hc_fn + static_cast<size_t>(r2) * hc_dim);
+
+    // 256 threads load 16 tokens x 32 uint4s = exactly 2 coalesced cp.async.16 per thread!
+    int c32 = lane;
+    int m_ld0 = warp;     // 0..7
+    int m_ld1 = warp + 8; // 8..15
+    const uint4* x_ptr0 = (m_ld0 < tok_cnt) ? (x4_base + static_cast<size_t>(tok_base + m_ld0) * hc_dim8 + c32) : nullptr;
+    const uint4* x_ptr1 = (m_ld1 < tok_cnt) ? (x4_base + static_cast<size_t>(tok_base + m_ld1) * hc_dim8 + c32) : nullptr;
+
+    auto issue_x = [&](int kt, int stg) {
+        size_t koff = static_cast<size_t>(kt) << 5;
+        if (x_ptr0 != nullptr) hc_cp_async_16(&s_x[stg][m_ld0][c32], x_ptr0 + koff);
+        if (x_ptr1 != nullptr) hc_cp_async_16(&s_x[stg][m_ld1][c32], x_ptr1 + koff);
+        hc_cp_async_commit();
+    };
+
+    // Zero any tail tokens (when n_tokens % 16 != 0) once so inner loop has zero branches.
+    if (tok_cnt < 16) {
+        uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        if (m_ld0 >= tok_cnt) { s_x[0][m_ld0][c32] = z4; s_x[1][m_ld0][c32] = z4; }
+        if (m_ld1 >= tok_cnt) { s_x[0][m_ld1][c32] = z4; s_x[1][m_ld1][c32] = z4; }
+    }
+
+    issue_x(t_start, 0);
+
+    float acc0[16], acc1[16], acc2[16];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+        acc2[m] = 0.0f;
+    }
+    float sq0 = 0.0f, sq1 = 0.0f;
+    int ms0 = warp * 2;
+    int ms1 = ms0 + 1;
+
+    int n_iters = t_end - t_start;
+    for (int it = 0; it < n_iters; ++it) {
+        int stg = it & 1;
+        int kt = t_start + it;
+        if (it + 1 < n_iters) {
+            issue_x(kt + 1, stg ^ 1);
+            hc_cp_async_wait<1>();
+        } else {
+            hc_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        size_t w_off = (static_cast<size_t>(kt) * 32 + lane) * 2;
+        float4 w0_a = __ldg(fn4_r0 + w_off);
+        float4 w0_b = __ldg(fn4_r0 + w_off + 1);
+        float4 w1_a = __ldg(fn4_r1 + w_off);
+        float4 w1_b = __ldg(fn4_r1 + w_off + 1);
+        float4 w2_a = __ldg(fn4_r2 + w_off);
+        float4 w2_b = __ldg(fn4_r2 + w_off + 1);
+
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            uint4 xv = s_x[stg][m][lane];
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            float2 a0 = __bfloat1622float2(x2[0]);
+            float2 a1 = __bfloat1622float2(x2[1]);
+            float2 a2 = __bfloat1622float2(x2[2]);
+            float2 a3 = __bfloat1622float2(x2[3]);
+
+            acc0[m] = fmaf(a0.x, w0_a.x, fmaf(a0.y, w0_a.y, fmaf(a1.x, w0_a.z, fmaf(a1.y, w0_a.w, acc0[m]))));
+            acc0[m] = fmaf(a2.x, w0_b.x, fmaf(a2.y, w0_b.y, fmaf(a3.x, w0_b.z, fmaf(a3.y, w0_b.w, acc0[m]))));
+
+            acc1[m] = fmaf(a0.x, w1_a.x, fmaf(a0.y, w1_a.y, fmaf(a1.x, w1_a.z, fmaf(a1.y, w1_a.w, acc1[m]))));
+            acc1[m] = fmaf(a2.x, w1_b.x, fmaf(a2.y, w1_b.y, fmaf(a3.x, w1_b.z, fmaf(a3.y, w1_b.w, acc1[m]))));
+
+            acc2[m] = fmaf(a0.x, w2_a.x, fmaf(a0.y, w2_a.y, fmaf(a1.x, w2_a.z, fmaf(a1.y, w2_a.w, acc2[m]))));
+            acc2[m] = fmaf(a2.x, w2_b.x, fmaf(a2.y, w2_b.y, fmaf(a3.x, w2_b.z, fmaf(a3.y, w2_b.w, acc2[m]))));
+
+            if (m == ms0) {
+                sq0 = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, sq0))));
+                sq0 = fmaf(a2.x, a2.x, fmaf(a2.y, a2.y, fmaf(a3.x, a3.x, fmaf(a3.y, a3.y, sq0))));
+            } else if (m == ms1) {
+                sq1 = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, sq1))));
+                sq1 = fmaf(a2.x, a2.x, fmaf(a2.y, a2.y, fmaf(a3.x, a3.x, fmaf(a3.y, a3.y, sq1))));
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int m = 0; m < tok_cnt; ++m) {
+        float s0 = warp_reduce_sum(acc0[m]);
+        float s1 = warp_reduce_sum(acc1[m]);
+        float s2 = warp_reduce_sum(acc2[m]);
+        if (lane == 0) {
+            size_t p_base = static_cast<size_t>(tok_base + m) * 25;
+            partials[(p_base + r0) * k_splits + split] = s0;
+            partials[(p_base + r1) * k_splits + split] = s1;
+            partials[(p_base + r2) * k_splits + split] = s2;
+        }
+    }
+    float q0 = warp_reduce_sum(sq0);
+    float q1 = warp_reduce_sum(sq1);
+    if (lane == 0) {
+        if (ms0 < tok_cnt) partials[(static_cast<size_t>(tok_base + ms0) * 25 + 24) * k_splits + split] = q0;
+        if (ms1 < tok_cnt) partials[(static_cast<size_t>(tok_base + ms1) * 25 + 24) * k_splits + split] = q1;
+    }
+}
+
+// Stage 2 (ZERO x_hc reads, ZERO SMEM, ZERO __syncthreads()): 1 warp/token, 4 tokens/CTA!
+// Reduces L2-resident partials[tok, 0..24, 0..k_splits) and runs exact 16-lane warp-shuffle Sinkhorn-20.
+__global__ void __launch_bounds__(128, 8) hc_sinkhorn_finalize_fast_kernel(
+    const float* __restrict__ partials, // [n_tokens, 25, k_splits]
+    const float* __restrict__ hc_scale,
+    const float* __restrict__ hc_base,
+    float* __restrict__ out_pre,
+    float* __restrict__ out_post,
+    float* __restrict__ out_comb,
+    int n_tokens,
+    int hc_dim,
+    int k_splits,
+    int sinkhorn_iters,
+    float norm_eps,
+    float hc_eps) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int tok = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (tok >= n_tokens) return;
+
+    float v = 0.0f;
+    if (lane < 25) {
+        const float* pr = partials + (static_cast<size_t>(tok) * 25 + lane) * k_splits;
+        for (int sp = 0; sp < k_splits; ++sp) v += pr[sp];
+    }
+
+    float rsqrt_val = rsqrtf(v / static_cast<float>(hc_dim) + norm_eps);
+    rsqrt_val = __shfl_sync(0xFFFFFFFFu, rsqrt_val, 24);
+
+    float sc0 = hc_scale[0];
+    float sc1 = hc_scale[1];
+    float sc2 = hc_scale[2];
+
+    if (lane < 4) {
+        float p = v * rsqrt_val * sc0 + hc_base[lane];
+        out_pre[static_cast<size_t>(tok) * 4 + lane] = 1.0f / (1.0f + expf(-p)) + hc_eps;
+    } else if (lane < 8) {
+        float q = v * rsqrt_val * sc1 + hc_base[lane];
+        out_post[static_cast<size_t>(tok) * 4 + (lane - 4)] = 2.0f / (1.0f + expf(-q));
+    }
+
+    // Gather mixes[8..23] into lanes 0..15 via warp shuffle!
+    float comb_mix_v = __shfl_sync(0xFFFFFFFFu, v, (lane < 16) ? (8 + lane) : 8);
+    float val = (lane < 16) ? (comb_mix_v * rsqrt_val * sc2 + hc_base[8 + lane]) : 0.0f;
+
+    // Initial row softmax + eps
+    float rmax = val;
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
+    val = expf(val - rmax);
+    float rsum = val;
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+    val = val / rsum + hc_eps;
+
+    // First column normalization
+    float csum = val;
+    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
+    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
+    val *= __frcp_rn(csum + hc_eps);
+
+    // Remaining (sinkhorn_iters - 1) row + col normalizations
+    for (int it = 1; it < sinkhorn_iters; ++it) {
+        float rs = val;
+        rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
+        rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
+        val *= __frcp_rn(rs + hc_eps);
+
+        float cs = val;
+        cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
+        cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
+        val *= __frcp_rn(cs + hc_eps);
+    }
+
+    if (lane < 16) {
+        out_comb[static_cast<size_t>(tok) * 16 + lane] = val;
     }
 }
 
@@ -3199,13 +3446,24 @@ int ds_hc_mixes_sinkhorn_bf16(
     if (n_tokens <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     float* partials = get_hc_partials();
+    int hc_dim = dim * hc_mult;
+    if (n_tokens >= 32 && n_tokens <= 1024 && hc_mult == 4 && (hc_dim & 255) == 0) {
+        int k_splits = (n_tokens <= 256) ? 8 : (n_tokens <= 512) ? 5 : 4;
+        dim3 dot_grid(k_splits, (n_tokens + 15) / 16);
+        hc_mixes_dot_sq_m16_kernel<<<dot_grid, 256, 0, st>>>(
+            x_hc, hc_fn, partials, n_tokens, hc_dim, k_splits);
+        hc_sinkhorn_finalize_fast_kernel<<<(n_tokens + 3) / 4, 128, 0, st>>>(
+            partials, hc_scale, hc_base, out_pre, out_post, out_comb,
+            n_tokens, hc_dim, k_splits, sinkhorn_iters, norm_eps, hc_eps);
+        return static_cast<int>(cudaGetLastError());
+    }
     int mix_hc = (2 + hc_mult) * hc_mult;
     dim3 dot_grid(mix_hc * HC_K_SPLITS, n_tokens);
     hc_mixes_dot_splitk_kernel<<<dot_grid, 128, 0, st>>>(
-        x_hc, hc_fn, partials, dim * hc_mult, hc_mult);
+        x_hc, hc_fn, partials, hc_dim, hc_mult);
     hc_sinkhorn_finalize_kernel<<<n_tokens, 256, 0, st>>>(
         x_hc, partials, hc_scale, hc_base, out_pre, out_post, out_comb,
-        dim * hc_mult, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
+        hc_dim, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
     return static_cast<int>(cudaGetLastError());
 }
 
