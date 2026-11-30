@@ -2718,12 +2718,18 @@ __global__ void moe_bf16_to_mxfp8_kernel(
 static constexpr int TCGEN05_SUB_N    = 96;  // 96 tokens per sub-tile (32-col aligned TMEM!)
 static constexpr int TCGEN05_TILE_MAX = 192; // 2x96 tokens/CTA: shares 1 weight load across up to 192 tokens (~2x less HBM weight BW at M=8192!)
 static constexpr int TCGEN05_STAGES   = 3;   // 3-stage cp_async_wait<1>() pipeline hides 2x HBM latency!
+// +1 row padding (A_LBO=2064B, B_LBO=1552B) shifts consecutive (c_kb, c_kh) slices by +4 SMEM banks,
+// turning 8-way cp.async bank conflicts into 100% conflict-free 32-bank writes (+1.5 KiB SMEM)!
+static constexpr int TCGEN05_A_ROWS   = 129;
+static constexpr int TCGEN05_B_ROWS   = TCGEN05_SUB_N + 1; // 97
+static constexpr uint32_t TCGEN05_A_LBO = static_cast<uint32_t>(TCGEN05_A_ROWS * 16); // 2064 B
+static constexpr uint32_t TCGEN05_B_LBO = static_cast<uint32_t>(TCGEN05_B_ROWS * 16); // 1552 B
 
 struct alignas(128) Tcgen05W13Smem {
-    uint8_t s_a1[TCGEN05_STAGES][4][2][128][16];             // 48 KiB (shared across both 96-tok sub-tiles!)
-    uint8_t s_a3[TCGEN05_STAGES][4][2][128][16];             // 48 KiB (shared across both 96-tok sub-tiles!)
-    uint8_t s_b0[TCGEN05_STAGES][4][2][TCGEN05_SUB_N][16];   // 36 KiB (tokens 0..96)
-    uint8_t s_b1[TCGEN05_STAGES][4][2][TCGEN05_SUB_N][16];   // 36 KiB (tokens 96..192)
+    uint8_t s_a1[TCGEN05_STAGES][4][2][TCGEN05_A_ROWS][16];  // 48.4 KiB (conflict-free!)
+    uint8_t s_a3[TCGEN05_STAGES][4][2][TCGEN05_A_ROWS][16];  // 48.4 KiB (conflict-free!)
+    uint8_t s_b0[TCGEN05_STAGES][4][2][TCGEN05_B_ROWS][16];  // 36.4 KiB (conflict-free!)
+    uint8_t s_b1[TCGEN05_STAGES][4][2][TCGEN05_B_ROWS][16];  // 36.4 KiB (conflict-free!)
     uint8_t s_sfa1[TCGEN05_STAGES][32][16];                  // 1.5 KiB
     uint8_t s_sfa3[TCGEN05_STAGES][32][16];                  // 1.5 KiB
     uint8_t s_sfb0[TCGEN05_STAGES][32][16];                  // 1.5 KiB
@@ -2736,9 +2742,9 @@ struct alignas(128) Tcgen05W13Smem {
 };
 
 struct alignas(128) Tcgen05W2Smem {
-    uint8_t s_a[TCGEN05_STAGES][4][2][128][16];              // 48 KiB (shared across both 96-tok sub-tiles!)
-    uint8_t s_b0[TCGEN05_STAGES][4][2][TCGEN05_SUB_N][16];   // 36 KiB
-    uint8_t s_b1[TCGEN05_STAGES][4][2][TCGEN05_SUB_N][16];   // 36 KiB
+    uint8_t s_a[TCGEN05_STAGES][4][2][TCGEN05_A_ROWS][16];   // 48.4 KiB (conflict-free!)
+    uint8_t s_b0[TCGEN05_STAGES][4][2][TCGEN05_B_ROWS][16];  // 36.4 KiB (conflict-free!)
+    uint8_t s_b1[TCGEN05_STAGES][4][2][TCGEN05_B_ROWS][16];  // 36.4 KiB (conflict-free!)
     uint8_t s_sfa[TCGEN05_STAGES][32][16];                   // 1.5 KiB
     uint8_t s_sfb0[TCGEN05_STAGES][32][16];                  // 1.5 KiB
     uint8_t s_sfb1[TCGEN05_STAGES][32][16];                  // 1.5 KiB
@@ -2914,7 +2920,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
     if (num_tiles_k > 0) issue_stage(0, 0);
     if (num_tiles_k > 1) issue_stage(1, 1);
 
-    constexpr uint32_t B_LBO = static_cast<uint32_t>(TCGEN05_SUB_N * 16); // 1536 B
+    constexpr uint32_t B_LBO = TCGEN05_B_LBO;
     for (int t = 0; t < num_tiles_k; ++t) {
         int stg = t % 3;
         if (t + 1 < num_tiles_k) {
@@ -2939,8 +2945,8 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
 #pragma unroll
             for (int kb = 0; kb < 4; ++kb) {
                 uint32_t idesc0 = tcgen05_make_mxf8f4_idesc(n_dim0, kb);
-                uint64_t da1 = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_a1[stg][kb]), 2048, 128);
-                uint64_t da3 = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_a3[stg][kb]), 2048, 128);
+                uint64_t da1 = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_a1[stg][kb]), TCGEN05_A_LBO, 128);
+                uint64_t da3 = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_a3[stg][kb]), TCGEN05_A_LBO, 128);
                 uint64_t db0 = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_b0[stg][kb]), B_LBO, 128);
                 int en_d = (t > 0 || kb > 0) ? 1 : 0;
                 tcgen05_mma_mxf8f4_1x(tmem,        da1, db0, idesc0, t_sfa1, t_sfb0, en_d);
@@ -3182,7 +3188,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_tcgen05_kernel(
     if (num_tiles_k > 0) issue_stage(0, 0);
     if (num_tiles_k > 1) issue_stage(1, 1);
 
-    constexpr uint32_t B_LBO = static_cast<uint32_t>(TCGEN05_SUB_N * 16); // 1536 B
+    constexpr uint32_t B_LBO = TCGEN05_B_LBO;
     for (int t = 0; t < num_tiles_k; ++t) {
         int stg = t % 3;
         if (t + 1 < num_tiles_k) {
@@ -3205,7 +3211,7 @@ __global__ void __launch_bounds__(256, 1) moe_prefill_w2_tcgen05_kernel(
 #pragma unroll
             for (int kb = 0; kb < 4; ++kb) {
                 uint32_t idesc0 = tcgen05_make_mxf8f4_idesc(n_dim0, kb);
-                uint64_t da  = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_a[stg][kb]), 2048, 128);
+                uint64_t da  = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_a[stg][kb]), TCGEN05_A_LBO, 128);
                 uint64_t db0 = tcgen05_make_smem_desc(tcgen05_smem_u32(sm.s_b0[stg][kb]), B_LBO, 128);
                 int en_d = (t > 0 || kb > 0) ? 1 : 0;
                 tcgen05_mma_mxf8f4_1x(tmem, da, db0, idesc0, t_sfa, t_sfb0, en_d);
