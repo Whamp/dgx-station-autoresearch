@@ -1,5 +1,5 @@
 //! Non-alt-screen `ratatui` inline UI components for the `ds` CLI:
-//! - Live phase-by-phase startup timer counting up elapsed seconds per phase
+//! - Compact startup tree with cumulative weight, memory-setup, and warmup timers
 //! - Clean inline banners, streaming `<think>` + answer renderer, and metrics strip
 
 use std::collections::{HashSet, VecDeque};
@@ -26,6 +26,7 @@ struct PhaseEntry {
     label: String,
     started_at: Instant,
     elapsed_done: Option<Duration>,
+    elapsed_before: Duration,
 }
 
 struct StartupState {
@@ -34,10 +35,38 @@ struct StartupState {
     started_at: Instant,
     phases: Vec<PhaseEntry>,
     done: bool,
+    total_done: Option<Duration>,
     failed: Option<String>,
 }
 
-/// Live inline `ratatui` startup tracker that counts up elapsed seconds for every phase
+impl StartupState {
+    fn seal_phase(&mut self, now: Instant) {
+        if let Some(prev) = self.phases.last_mut() {
+            if prev.elapsed_done.is_none() {
+                prev.elapsed_done = Some(prev.elapsed_before + now.duration_since(prev.started_at));
+            }
+        }
+    }
+
+    fn advance_phase(&mut self, label: String, now: Instant) {
+        self.seal_phase(now);
+        // Repeated layer subphases accumulate instead of filling the card with 40 copies.
+        let elapsed_before = self
+            .phases
+            .iter()
+            .position(|p| p.label == label)
+            .map(|idx| self.phases.remove(idx).elapsed_done.unwrap_or_default())
+            .unwrap_or_default();
+        self.phases.push(PhaseEntry {
+            label,
+            started_at: now,
+            elapsed_done: None,
+            elapsed_before,
+        });
+    }
+}
+
+/// Live inline `ratatui` startup tree with grouped cumulative elapsed times
 /// without entering the alternate screen.
 pub struct StartupSequence {
     state: Arc<Mutex<StartupState>>,
@@ -56,6 +85,7 @@ impl StartupSequence {
             started_at: Instant::now(),
             phases: Vec::new(),
             done: false,
+            total_done: None,
             failed: None,
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -68,7 +98,7 @@ impl StartupSequence {
                 let Ok(mut terminal) = Terminal::with_options(
                     backend,
                     TerminalOptions {
-                        viewport: Viewport::Inline(14),
+                        viewport: Viewport::Inline(6),
                     },
                 ) else {
                     return;
@@ -86,14 +116,21 @@ impl StartupSequence {
                     tick = tick.wrapping_add(1);
                     thread::sleep(Duration::from_millis(80));
                 }
-                let last_row = terminal.get_frame().area().bottom().saturating_sub(1);
+                // Keep the finished 5-line boot tree on screen; position cursor cleanly right below it.
+                let area = terminal.get_frame().area();
+                let rendered_rows = {
+                    let guard = st.lock();
+                    startup_tree(&guard, tick, Instant::now()).len() as u16
+                };
+                let next_row = area
+                    .y
+                    .saturating_add(rendered_rows.min(area.height))
+                    .saturating_sub(1);
                 let _ = crossterm::execute!(
                     io::stderr(),
-                    crossterm::cursor::MoveTo(0, last_row),
+                    crossterm::cursor::MoveTo(0, next_row),
                     crossterm::cursor::Show
                 );
-                // Advance off the bottom border row + leave one blank line before the next card.
-                let _ = writeln!(io::stderr());
                 let _ = writeln!(io::stderr());
             }))
         } else {
@@ -110,29 +147,13 @@ impl StartupSequence {
         }
     }
 
-    /// Advance to a new named phase, sealing the previous phase's elapsed seconds.
+    /// Advance the internal phase timer without printing each transition.
+    /// The live tree rolls these timings into three stable branches.
     pub fn phase(&self, label: impl Into<String>) {
         let label = label.into();
         let now = Instant::now();
         let mut guard = self.state.lock();
-        if let Some(prev) = guard.phases.last_mut() {
-            if prev.elapsed_done.is_none() {
-                prev.elapsed_done = Some(now.duration_since(prev.started_at));
-                if !self.is_tty {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "  ✓ {:>5.1}s  {}",
-                        prev.elapsed_done.unwrap().as_secs_f64(),
-                        prev.label
-                    );
-                }
-            }
-        }
-        guard.phases.push(PhaseEntry {
-            label,
-            started_at: now,
-            elapsed_done: None,
-        });
+        guard.advance_phase(label, now);
     }
 
     /// Complete the startup sequence cleanly and return total elapsed seconds.
@@ -140,31 +161,24 @@ impl StartupSequence {
         let now = Instant::now();
         let total = {
             let mut guard = self.state.lock();
-            if let Some(prev) = guard.phases.last_mut() {
-                if prev.elapsed_done.is_none() {
-                    prev.elapsed_done = Some(now.duration_since(prev.started_at));
-                    if !self.is_tty {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "  ✓ {:>5.1}s  {}",
-                            prev.elapsed_done.unwrap().as_secs_f64(),
-                            prev.label
-                        );
-                    }
-                }
-            }
+            guard.seal_phase(now);
             if let Some(note) = ready_note {
                 guard.subtitle = note.to_string();
             }
             guard.done = true;
-            now.duration_since(guard.started_at).as_secs_f64()
+            let elapsed = now.duration_since(guard.started_at);
+            guard.total_done = Some(elapsed);
+            elapsed.as_secs_f64()
         };
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
         if !self.is_tty {
-            let _ = writeln!(io::stderr(), "  ◆ ready in {:.1}s\n", total);
+            let guard = self.state.lock();
+            for line in startup_tree(&guard, 0, now) {
+                let _ = writeln!(io::stderr(), "{line}");
+            }
         }
         total
     }
@@ -173,11 +187,7 @@ impl StartupSequence {
         let now = Instant::now();
         {
             let mut guard = self.state.lock();
-            if let Some(prev) = guard.phases.last_mut() {
-                if prev.elapsed_done.is_none() {
-                    prev.elapsed_done = Some(now.duration_since(prev.started_at));
-                }
-            }
+            guard.seal_phase(now);
             guard.failed = Some(err.to_string());
         }
         self.stop_flag.store(true, Ordering::Relaxed);
@@ -201,118 +211,220 @@ fn draw_startup(
     st: &StartupState,
     tick: usize,
 ) -> io::Result<()> {
-    terminal.draw(|frame| {
-        let area = frame.area();
-        let border_color = if st.failed.is_some() {
-            Color::LightRed
-        } else if st.done {
-            Color::LightGreen
-        } else {
-            Color::Cyan
-        };
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(border_color))
-            .padding(Padding::horizontal(1))
-            .title(Span::styled(
-                format!(" ◆ {} ", st.title),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .title_bottom(Line::from(vec![
-                Span::styled(" total ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{:.1}s ", st.started_at.elapsed().as_secs_f64()),
-                    Style::default()
-                        .fg(border_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(inner);
-
-        let sub = Paragraph::new(Line::from(vec![Span::styled(
-            st.subtitle.as_str(),
-            Style::default().fg(Color::Gray),
-        )]));
-        frame.render_widget(sub, chunks[0]);
-
-        let max_rows = chunks[1].height as usize;
-        let start_idx = st.phases.len().saturating_sub(max_rows);
-        let mut lines = Vec::with_capacity(max_rows);
-        for phase in &st.phases[start_idx..] {
-            if let Some(done_dur) = phase.elapsed_done {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "✓ ",
-                        Style::default()
-                            .fg(Color::LightGreen)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{:>5.1}s  ", done_dur.as_secs_f64()),
-                        Style::default().fg(Color::Green),
-                    ),
-                    Span::styled(phase.label.as_str(), Style::default().fg(Color::DarkGray)),
-                ]));
-            } else {
-                let spin = SPINNER[tick % SPINNER.len()];
-                let sec = phase.started_at.elapsed().as_secs_f64();
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{spin} "),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{sec:>5.1}s  "),
-                        Style::default()
-                            .fg(Color::LightCyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        phase.label.as_str(),
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-            }
-        }
-        if let Some(ref err) = st.failed {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "✗ ",
-                    Style::default()
-                        .fg(Color::LightRed)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(err.as_str(), Style::default().fg(Color::LightRed)),
-            ]));
-        }
-
-        frame.render_widget(Paragraph::new(lines), chunks[1]);
-    })?;
+    terminal.draw(|frame| render_startup(frame, st, tick))?;
     Ok(())
 }
 
-/// Render a sleek inline `ratatui` header card for `ds chat` or `ds serve` (stays in scrollback!).
+fn render_startup(frame: &mut ratatui::Frame, st: &StartupState, tick: usize) {
+    let lines = startup_tree(st, tick, Instant::now());
+    let mut area = frame.area();
+    area.height = area.height.min(lines.len().min(u16::MAX as usize) as u16);
+    area.width = area.width.min(
+        lines
+            .iter()
+            .map(Line::width)
+            .max()
+            .unwrap_or(0)
+            .min(u16::MAX as usize) as u16,
+    );
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+// Group detailed boot phase callbacks into 4 stable, informative branches that stay on screen:
+//   0 = Init    (tokenizer, safetensors mmap, Engram hasher, GB300 SM103 init)
+//   1 = Weights (embeddings/head/RoPE, 40-layer slabs, DSpark-5 MTP)
+//   2 = Memory  (MLA KV, scratch, M=8192 prefill scratch, HBM/UVA placement & transfers)
+//   3 = Warmup  (CUDA Graphs, API router)
+fn startup_branch(label: &str) -> usize {
+    if label.starts_with("Warming") || label.starts_with("Starting OpenAI") {
+        3
+    } else if label.contains("tokenizer")
+        || label.starts_with("Opening")
+        || label.starts_with("Building Engram")
+        || label.starts_with("Initializing")
+    {
+        0
+    } else if label.starts_with("Reading / packing")
+        || label.starts_with("Loading")
+        || label.starts_with("Copying hot-expert")
+    {
+        1
+    } else {
+        2
+    }
+}
+
+/// Concise human-friendly chip for a boot callback so every branch retains all rich info
+/// without wrapping or scrolling.
+fn phase_chip(label: &str) -> Option<&'static str> {
+    if label.starts_with("Warming") {
+        Some("B=1,6 + DSpark graphs")
+    } else if label.starts_with("Starting OpenAI") {
+        Some("API router")
+    } else if label.contains("tokenizer") {
+        Some("129k vocab")
+    } else if label.contains("safetensors") {
+        Some("48 shards (475G)")
+    } else if label.starts_with("Building Engram") {
+        Some("Engram")
+    } else if label.contains("GB300") {
+        Some("GB300 SM103")
+    } else if label.contains("mock") {
+        Some("mock backend")
+    } else if label.contains("embeddings") {
+        Some("embed/head/RoPE")
+    } else if label.starts_with("Loading 40-layer")
+        || label.contains("hot checkpoint")
+        || label.contains("cold checkpoint")
+        || label.contains("dense checkpoint")
+    {
+        Some("40 layers (HBM+UVA)")
+    } else if label.contains("DSpark-5") {
+        Some("DSpark-5")
+    } else if label.contains("MLA KV") {
+        Some("1M MLA KV")
+    } else if label.contains("M=8192") || label.contains("prefill scratch") {
+        Some("M=8192 prefill")
+    } else if label.contains("Allocating HBM") || label.contains("Allocating Grace") {
+        Some("HBM/UVA slabs")
+    } else {
+        None
+    }
+}
+
+fn startup_tree(st: &StartupState, tick: usize, now: Instant) -> Vec<Line<'static>> {
+    const BRANCH_NAMES: [&str; 4] = ["Init", "Weights", "Memory", "Warmup"];
+    let mut elapsed = [Duration::ZERO; 4];
+    let mut seen = [false; 4];
+    let mut chips: [Vec<&'static str>; 4] = Default::default();
+    let mut active_branch = None;
+    let mut active_raw_label: Option<&str> = None;
+
+    for phase in &st.phases {
+        let branch = startup_branch(&phase.label);
+        seen[branch] = true;
+        if let Some(chip) = phase_chip(&phase.label) {
+            if !chips[branch].contains(&chip) {
+                chips[branch].push(chip);
+            }
+        }
+        let duration = match phase.elapsed_done {
+            Some(duration) => duration,
+            None => {
+                active_branch = Some(branch);
+                active_raw_label = Some(phase.label.as_str());
+                phase.elapsed_before + now.saturating_duration_since(phase.started_at)
+            }
+        };
+        elapsed[branch] += duration;
+    }
+
+    let failed = st.failed.is_some();
+    let total_secs = st
+        .total_done
+        .unwrap_or_else(|| now.saturating_duration_since(st.started_at))
+        .as_secs_f64();
+
+    let (hdr_icon, hdr_color) = if failed {
+        ("✗", Color::LightRed)
+    } else if st.done {
+        ("✓", Color::LightGreen)
+    } else {
+        (SPINNER[tick % SPINNER.len()], Color::Cyan)
+    };
+    let mut hdr_spans = vec![
+        Span::styled(
+            format!("{hdr_icon} {}", st.title),
+            Style::default().fg(hdr_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{total_secs:.1}s"),
+            Style::default().fg(if st.done { Color::LightGreen } else { Color::White }),
+        ),
+    ];
+    if st.done && !st.subtitle.is_empty() {
+        hdr_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        hdr_spans.push(Span::styled(
+            st.subtitle.clone(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    let mut lines = vec![Line::from(hdr_spans)];
+
+    for (branch, name) in BRANCH_NAMES.iter().enumerate() {
+        let is_active = !st.done && !failed && active_branch == Some(branch);
+        let is_done = st.done || (seen[branch] && active_branch != Some(branch));
+        let connector = if branch == BRANCH_NAMES.len() - 1 {
+            "└─"
+        } else {
+            "├─"
+        };
+        let (icon, icon_color, name_color, time_color) = if is_active {
+            (
+                SPINNER[tick % SPINNER.len()],
+                Color::LightCyan,
+                Color::LightCyan,
+                Color::White,
+            )
+        } else if failed && active_branch == Some(branch) {
+            ("✗", Color::LightRed, Color::LightRed, Color::LightRed)
+        } else if is_done {
+            ("✓", Color::LightGreen, Color::White, Color::DarkGray)
+        } else {
+            ("·", Color::DarkGray, Color::DarkGray, Color::DarkGray)
+        };
+
+        let detail = if !chips[branch].is_empty() {
+            chips[branch].join(" · ")
+        } else if is_active {
+            active_raw_label.unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
+
+        let mut spans = vec![
+            Span::styled(format!("  {connector} "), Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
+            Span::styled(format!("{name:<7} "), Style::default().fg(name_color)),
+            Span::styled(
+                format!("{:4.1}s", elapsed[branch].as_secs_f64()),
+                Style::default().fg(time_color),
+            ),
+        ];
+        if !detail.is_empty() {
+            spans.push(Span::styled("  ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                detail,
+                Style::default().fg(if is_active { Color::Gray } else { Color::DarkGray }),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    if let Some(err) = &st.failed {
+        let phase = st
+            .phases
+            .last()
+            .map(|p| p.label.as_str())
+            .unwrap_or("Startup");
+        lines.push(Line::styled(
+            format!("  ✗ {phase}: {err}"),
+            Style::default().fg(Color::LightRed),
+        ));
+    }
+    lines
+}
+
+/// Render content-sized metadata rows for `ds chat` or `ds serve` (stays in scrollback).
 pub fn print_inline_banner(title: &str, lines_in: Vec<(String, String)>, accent: Color) {
     if !io::stderr().is_terminal() || std::env::var_os("RUST_LOG").is_some() {
-        let _ = writeln!(io::stderr(), "◆ {title}");
-        for (k, v) in lines_in {
-            let _ = writeln!(io::stderr(), "  {k}: {v}");
+        for line in metadata_lines(title, &lines_in, accent) {
+            let _ = writeln!(io::stderr(), "{line}");
         }
         return;
     }
-    let h = (lines_in.len() as u16 + 2).max(4);
+    let h = (lines_in.len() + 3).min(u16::MAX as usize) as u16;
     let backend = CrosstermBackend::new(io::stderr());
     if let Ok(mut terminal) = Terminal::with_options(
         backend,
@@ -321,27 +433,17 @@ pub fn print_inline_banner(title: &str, lines_in: Vec<(String, String)>, accent:
         },
     ) {
         let _ = terminal.draw(|frame| {
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(accent))
-                .padding(Padding::horizontal(1))
-                .title(Span::styled(
-                    format!(" ◆ {title} "),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            let text_lines: Vec<Line> = lines_in
-                .iter()
-                .map(|(k, v)| {
-                    Line::from(vec![
-                        Span::styled(format!("{k:<11} "), Style::default().fg(Color::DarkGray)),
-                        Span::styled(v.as_str(), Style::default().fg(Color::White)),
-                    ])
-                })
-                .collect();
-            frame.render_widget(Paragraph::new(text_lines).block(block), frame.area());
+            let text_lines = metadata_lines(title, &lines_in, accent);
+            let mut area = frame.area();
+            area.width = area.width.min(
+                text_lines
+                    .iter()
+                    .map(Line::width)
+                    .max()
+                    .unwrap_or(0)
+                    .min(u16::MAX as usize) as u16,
+            );
+            frame.render_widget(Paragraph::new(text_lines), area);
         });
         let last_row = terminal.get_frame().area().bottom().saturating_sub(1);
         let _ = crossterm::execute!(
@@ -350,8 +452,30 @@ pub fn print_inline_banner(title: &str, lines_in: Vec<(String, String)>, accent:
             crossterm::cursor::Show
         );
         let _ = writeln!(io::stderr());
-        let _ = writeln!(io::stderr());
     }
+}
+
+fn metadata_lines<'a>(
+    title: &str,
+    entries: &'a [(String, String)],
+    accent: Color,
+) -> Vec<Line<'a>> {
+    let key_width = entries.iter()
+        .map(|(key, _)| Line::from(key.as_str()).width())
+        .max().unwrap_or(0);
+    let mut lines = vec![
+        Line::default(),
+        Line::styled(format!("◆ {title}"), Style::default().fg(accent)),
+    ];
+    lines.extend(entries.iter().map(|(key, value)| {
+        let padding = " ".repeat(key_width.saturating_sub(Line::from(key.as_str()).width()));
+        Line::from(vec![
+            Span::styled(format!("  {key}{padding} · "), Style::default().fg(Color::DarkGray)),
+            Span::styled(value.as_str(), Style::default().fg(Color::White)),
+        ])
+    }));
+    lines.push(Line::default());
+    lines
 }
 
 #[derive(Clone, Copy)]
@@ -372,7 +496,7 @@ struct SecBucket {
     output_tokens: u64,
     prompt_tokens: u64,
     cached_tokens: u64,
-    peak_conc: u64,
+    concurrency: u64,
 }
 
 /// Live inline `ratatui` stats panel for `ds serve` with multi-horizon summaries (`1m`, `5m`,
@@ -460,12 +584,12 @@ impl ServeStatsPanel {
                     }
                     self.sec_buckets.push_back(SecBucket {
                         epoch_sec: s,
-                        peak_conc: live_conc as u64,
+                        concurrency: live_conc as u64,
                         ..Default::default()
                     });
                 }
             } else if let Some(cur) = self.sec_buckets.back_mut() {
-                cur.peak_conc = cur.peak_conc.max(live_conc as u64);
+                cur.concurrency = live_conc as u64;
             }
         }
         let cutoff = Instant::now()
@@ -501,11 +625,14 @@ impl ServeStatsPanel {
         let now_sec = self.current_sec();
         let running = self.metrics.requests_running.load(Ordering::Relaxed);
         let waiting = self.metrics.requests_waiting.load(Ordering::Relaxed);
-        let conc_now = (running + waiting).max(1);
+        let live_conc = running + waiting;
+        // A completed request implies at least one historical stream, but must not
+        // turn an idle live-concurrency sample into a height-one sparkline bar.
+        let conc_now = live_conc.max(1);
         if conc_now > self.all_peak_conc {
             self.all_peak_conc = conc_now;
         }
-        self.advance_buckets(now_sec, conc_now);
+        self.advance_buckets(now_sec, live_conc);
 
         // Distinguish sessions by cached-prefix bucket / request stream signature
         let session_key = if stats.cached_tokens > 0 {
@@ -543,7 +670,7 @@ impl ServeStatsPanel {
             cur.output_tokens += stats.output_tokens as u64;
             cur.prompt_tokens += stats.prompt_tokens as u64;
             cur.cached_tokens += stats.cached_tokens.min(stats.prompt_tokens) as u64;
-            cur.peak_conc = cur.peak_conc.max(conc_now as u64);
+            cur.concurrency = live_conc as u64;
         }
 
         if !self.is_tty {
@@ -675,6 +802,7 @@ impl ServeStatsPanel {
             0.0
         };
         let snapshots = self.metrics.prefix_cache_snapshots.load(Ordering::Relaxed);
+        let draft_acceptance = draft_acceptance_line(&self.metrics);
         let spec_avg = if self.all_dspark_steps > 0 {
             Some((self.all_dspark_steps + self.all_dspark_accepted) as f64 / self.all_dspark_steps as f64)
         } else {
@@ -700,7 +828,7 @@ impl ServeStatsPanel {
                 }
             })
             .collect();
-        let conc_series: Vec<u64> = self.sec_buckets.iter().map(|b| b.peak_conc).collect();
+        let conc_series: Vec<u64> = self.sec_buckets.iter().map(|b| b.concurrency).collect();
 
         let req_max = req_series.iter().copied().max().unwrap_or(0);
         let out_max = out_series.iter().copied().max().unwrap_or(0);
@@ -741,7 +869,7 @@ impl ServeStatsPanel {
                 Constraint::Length(1), // live status bar
                 Constraint::Length(1), // table header
                 Constraint::Length(4), // 1m / 5m / 15m / all
-                Constraint::Length(1), // blank spacer
+                Constraint::Length(1), // speculative draft acceptance
                 Constraint::Length(2), // top sparklines (reqs/s + out tok/s)
                 Constraint::Length(2), // bottom sparklines (cache hit % + concurrency)
             ])
@@ -788,6 +916,7 @@ impl ServeStatsPanel {
                 ));
             }
             frame.render_widget(Paragraph::new(Line::from(status_spans)), rows[0]);
+            frame.render_widget(Paragraph::new(draft_acceptance), rows[3]);
 
             // 2. Multi-horizon table header + rows
             let hdr = Line::from(vec![Span::styled(
@@ -867,6 +996,21 @@ impl Drop for ServeStatsPanel {
             let _ = writeln!(io::stderr());
         }
     }
+}
+
+fn draft_acceptance_line(metrics: &EngineMetrics) -> Line<'static> {
+    let drafted = metrics.spec_decode_num_draft_tokens_total.load(Ordering::Relaxed);
+    let accepted = metrics.spec_decode_num_accepted_tokens_total.load(Ordering::Relaxed);
+    let (value, color) = if drafted > 0 {
+        let percent = (accepted as f64 / drafted as f64).clamp(0.0, 1.0) * 100.0;
+        (format!("{percent:.1}% accepted · {accepted}/{drafted} draft tokens"), Color::LightGreen)
+    } else {
+        ("— (no drafts yet)".into(), Color::DarkGray)
+    };
+    Line::from(vec![
+        Span::styled("Speculation · ", Style::default().fg(Color::DarkGray)),
+        Span::styled(value, Style::default().fg(color)),
+    ])
 }
 
 fn render_labeled_sparkline(
@@ -1257,6 +1401,235 @@ impl StreamPrinter {
             ResetColor
         );
         let _ = out.flush();
+    }
+}
+
+#[cfg(test)]
+mod startup_ui_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn state(now: Instant) -> StartupState {
+        StartupState {
+            title: "ds".into(),
+            subtitle: "Loading".into(),
+            started_at: now,
+            phases: vec![],
+            done: false,
+            total_done: None,
+            failed: None,
+        }
+    }
+
+    #[test]
+    fn repeated_weight_subphases_accumulate_without_duplicate_rows() {
+        let now = Instant::now();
+        let mut st = state(now);
+        st.advance_phase("Weights".into(), now);
+        st.advance_phase("Memory copies".into(), now + Duration::from_secs(3));
+        st.advance_phase("Weights".into(), now + Duration::from_secs(5));
+        st.seal_phase(now + Duration::from_secs(9));
+        st.seal_phase(now + Duration::from_secs(10)); // sealing twice is idempotent
+        assert_eq!(st.phases.len(), 2);
+        assert_eq!(st.phases[0].label, "Memory copies");
+        assert_eq!(st.phases[0].elapsed_done, Some(Duration::from_secs(2)));
+        assert_eq!(st.phases[1].label, "Weights");
+        assert_eq!(st.phases[1].elapsed_done, Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn completed_boot_keeps_full_five_line_tree_on_screen() {
+        let now = Instant::now();
+        let mut st = state(now);
+        st.advance_phase("Loading DeepSeek-V4.1 tokenizer (129,280 vocab)".into(), now);
+        st.advance_phase(
+            "Loading 40-layer slabs (HBM3e + Grace UVA)".into(),
+            now + Duration::from_secs(1),
+        );
+        st.advance_phase(
+            "Allocating MLA KV caches & SM103 scratch buffers".into(),
+            now + Duration::from_secs(5),
+        );
+        st.advance_phase(
+            "Warming SM103 B=1..16 real-KV + Engram CUDA Graphs".into(),
+            now + Duration::from_secs(6),
+        );
+        st.seal_phase(now + Duration::from_secs(8));
+        st.done = true;
+        st.total_done = Some(Duration::from_millis(7900));
+        let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
+        terminal.draw(|f| render_startup(f, &st, 0)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..5)
+            .map(|y| {
+                (0..120)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        assert!(rows[0].starts_with("✓ ds · 7.9s"), "row0={:?}", rows[0]);
+        assert!(rows[1].contains("Init") && rows[1].contains("129k vocab"));
+        assert!(rows[2].contains("Weights") && rows[2].contains("40 layers (HBM+UVA)"));
+        assert!(rows[3].contains("Memory") && rows[3].contains("1M MLA KV"));
+        assert!(rows[4].contains("Warmup") && rows[4].contains("B=1,6 + DSpark graphs"));
+    }
+
+    #[test]
+    fn tree_is_content_sized_and_failure_keeps_internal_phase_detail() {
+        let mut st = state(Instant::now());
+        // Internal steps never expand the tree beyond 5+1 lines, and failure names the exact step.
+        for i in 0..20 {
+            st.advance_phase(format!("Phase {i}"), Instant::now());
+        }
+        st.failed = Some("out of memory".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
+        terminal.draw(|f| render_startup(f, &st, 0)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..6 {
+            for x in 0..120 {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+        }
+        assert!(text.contains("Phase 19: out of memory"));
+        assert!(text.contains("✗ ds"));
+    }
+
+    #[test]
+    fn internal_steps_roll_up_into_four_stable_tree_branches() {
+        let now = Instant::now();
+        let mut st = state(now);
+        st.advance_phase("Opening 48 safetensors shards".into(), now);
+        st.advance_phase(
+            "Reading / packing hot checkpoint weights (Grace staging)".into(),
+            now + Duration::from_secs(1),
+        );
+        st.advance_phase(
+            "Allocating MLA KV caches & SM103 scratch buffers".into(),
+            now + Duration::from_secs(5),
+        );
+        st.advance_phase(
+            "Warming SM103 CUDA Graphs".into(),
+            now + Duration::from_secs(6),
+        );
+        let lines = startup_tree(&st, 0, now + Duration::from_secs(8));
+        assert_eq!(lines.len(), 5);
+        assert_eq!(startup_branch("Loading DeepSeek-V4.1 tokenizer"), 0);
+        assert_eq!(startup_branch("Opening 48 safetensors shards"), 0);
+        assert_eq!(startup_branch("Loading 40-layer slabs"), 1);
+        assert_eq!(startup_branch("Allocating MLA KV caches"), 2);
+        assert_eq!(startup_branch("Warming SM103 CUDA Graphs"), 3);
+        let text: Vec<_> = lines.iter().map(Line::to_string).collect();
+        assert!(text[1].contains("Init") && text[1].contains("1.0s"));
+        assert!(text[2].contains("Weights") && text[2].contains("4.0s"));
+        assert!(text[3].contains("Memory") && text[3].contains("1.0s"));
+        assert!(text[4].contains("Warmup") && text[4].contains("2.0s"));
+    }
+
+    #[test]
+    fn metadata_aligns_labels_and_has_one_blank_line_before_and_after() {
+        let entries = vec![
+            ("Engine".into(), "gb300".into()),
+            ("URL".into(), "localhost".into()),
+        ];
+        let lines = metadata_lines("Ready", &entries, Color::Cyan);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0].to_string(), "");
+        assert_eq!(lines[1].to_string(), "◆ Ready");
+        assert_eq!(lines[2].to_string(), "  Engine · gb300");
+        assert_eq!(lines[3].to_string(), "  URL    · localhost");
+        assert_eq!(lines[4].to_string(), "");
+        assert!(lines.iter().all(|line| line.width() < 30));
+    }
+
+    #[test]
+    fn boot_summary_handles_narrow_and_short_terminals() {
+        let mut st = state(Instant::now());
+        st.done = true;
+        st.total_done = Some(Duration::from_secs(42));
+        for (width, height) in [(8, 1), (1, 1), (80, 2)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|f| render_startup(f, &st, 0)).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod stats_panel_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn panel() -> ServeStatsPanel {
+        ServeStatsPanel {
+            terminal: None,
+            metrics: Arc::new(EngineMetrics::default()),
+            started_at: Instant::now(),
+            is_tty: false,
+            rust_log_set: true,
+            events: VecDeque::new(),
+            sec_buckets: VecDeque::from([SecBucket::default()]),
+            all_reqs: 0, all_in_tokens: 0, all_out_tokens: 0,
+            all_cached_tokens: 0, all_elapsed_ms_sum: 0.0, all_peak_conc: 0,
+            all_sessions: HashSet::new(), all_dspark_steps: 0, all_dspark_accepted: 0,
+        }
+    }
+
+    #[test]
+    fn idle_tick_clears_live_concurrency_without_erasing_historical_peak() {
+        let mut panel = panel();
+        panel.metrics.requests_running.store(4, Ordering::Relaxed);
+        panel.tick();
+        assert_eq!(panel.sec_buckets.back().unwrap().concurrency, 4);
+        panel.metrics.requests_running.store(0, Ordering::Relaxed);
+        panel.tick();
+        assert_eq!(panel.sec_buckets.back().unwrap().concurrency, 0);
+        assert_eq!(panel.all_peak_conc, 4);
+    }
+
+    #[test]
+    fn completed_request_does_not_create_a_phantom_live_stream() {
+        let mut panel = panel();
+        panel.record(RequestStats {
+            request_id: "test".into(), prompt_tokens: 4, cached_tokens: 0,
+            output_tokens: 1, finish_reason: "stop", elapsed_ms: 1.0,
+            dspark_steps: 0, dspark_accepted: 0, avg_tok_per_step: 1.0,
+            draft_ms: 0.0, verify_ms: 0.0, seed_ms: 0.0,
+        });
+        assert_eq!(panel.sec_buckets.back().unwrap().concurrency, 0);
+        assert_eq!(panel.all_peak_conc, 1);
+        assert_eq!(panel.events.back().unwrap().conc_at_finish, 1);
+    }
+
+    #[test]
+    fn speculative_acceptance_uses_actual_draft_tokens_and_handles_no_drafts() {
+        let metrics = EngineMetrics::default();
+        assert_eq!(draft_acceptance_line(&metrics).to_string(),
+            "Speculation · — (no drafts yet)");
+        metrics.spec_decode_num_draft_tokens_total.store(7, Ordering::Relaxed);
+        metrics.spec_decode_num_accepted_tokens_total.store(3, Ordering::Relaxed);
+        assert_eq!(draft_acceptance_line(&metrics).to_string(),
+            "Speculation · 42.9% accepted · 3/7 draft tokens");
+        metrics.spec_decode_num_accepted_tokens_total.store(0, Ordering::Relaxed);
+        assert_eq!(draft_acceptance_line(&metrics).to_string(),
+            "Speculation · 0.0% accepted · 0/7 draft tokens");
+    }
+
+    #[test]
+    fn zero_concurrency_renders_as_a_blank_bar() {
+        let mut terminal = Terminal::new(TestBackend::new(3, 2)).unwrap();
+        for data in [[2, 0, 1], [0, 0, 0]] {
+            terminal.draw(|frame| render_labeled_sparkline(
+                frame, frame.area(), "live", &data, 2, Color::Cyan,
+            )).unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(1, 1)].symbol(), " ");
+            if data[0] == 0 {
+                assert_eq!(buffer[(0, 1)].symbol(), " ");
+                assert_eq!(buffer[(2, 1)].symbol(), " ");
+            }
+        }
     }
 }
 

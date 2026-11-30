@@ -654,12 +654,12 @@ struct LtDiskCache {
         std::string dir = std::string(home) + "/.cache/deepseek-scratch";
         mkdir((std::string(home) + "/.cache").c_str(), 0755);
         mkdir(dir.c_str(), 0755);
-        path = dir + "/cublaslt-sm103-v1.bin";
+        path = dir + "/cublaslt-sm103-v2.bin";
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) return;
         char magic[8];
         uint32_t ver = 0, cnt = 0;
-        if (fread(magic, 1, 8, f) == 8 && memcmp(magic, "DSLTALG1", 8) == 0
+        if (fread(magic, 1, 8, f) == 8 && memcmp(magic, "DSLTALG2", 8) == 0
             && fread(&ver, sizeof(ver), 1, f) == 1
             && ver == static_cast<uint32_t>(cublasLtGetVersion())
             && fread(&cnt, sizeof(cnt), 1, f) == 1
@@ -678,7 +678,7 @@ struct LtDiskCache {
         std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(getpid()));
         FILE* f = fopen(tmp.c_str(), "wb");
         if (!f) return;
-        const char magic[8] = {'D','S','L','T','A','L','G','1'};
+        const char magic[8] = {'D','S','L','T','A','L','G','2'};
         uint32_t ver = static_cast<uint32_t>(cublasLtGetVersion());
         uint32_t cnt = static_cast<uint32_t>(map.size());
         bool ok = fwrite(magic, 1, 8, f) == 8
@@ -706,22 +706,36 @@ static LtDiskCache& lt_disk_cache() {
 }
 
 static uint64_t compute_lt_algo_cache_key(
+    cublasLtMatmulDesc_t desc,
     cublasLtMatrixLayout_t lA,
     cublasLtMatrixLayout_t lB,
     cublasLtMatrixLayout_t lC,
     size_t ws_bytes) {
     uint64_t a_r = 0, a_c = 0, b_r = 0, b_c = 0, c_r = 0, c_c = 0;
+    int64_t a_ld = 0, b_ld = 0, c_ld = 0, a_st = 0, b_st = 0, c_st = 0;
     uint32_t a_t = 0, b_t = 0, c_t = 0;
-    int32_t bc = 1;
+    int32_t bc = 1, op_a = 0, op_b = 0, comp_t = 0, scale_t = 0, sa_m = 0, sb_m = 0;
     size_t sz8 = sizeof(uint64_t), sz4 = sizeof(uint32_t);
+    cublasLtMatmulDescGetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sz4, &sz4);
+    cublasLtMatmulDescGetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sz4, &sz4);
+    cublasLtMatmulDescGetAttribute(desc, CUBLASLT_MATMUL_DESC_COMPUTE_TYPE, &comp_t, sz4, &sz4);
+    cublasLtMatmulDescGetAttribute(desc, CUBLASLT_MATMUL_DESC_SCALE_TYPE, &scale_t, sz4, &sz4);
+    cublasLtMatmulDescGetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sa_m, sz4, &sz4);
+    cublasLtMatmulDescGetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sb_m, sz4, &sz4);
     cublasLtMatrixLayoutGetAttribute(lA, CUBLASLT_MATRIX_LAYOUT_ROWS, &a_r, sz8, &sz8);
     cublasLtMatrixLayoutGetAttribute(lA, CUBLASLT_MATRIX_LAYOUT_COLS, &a_c, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lA, CUBLASLT_MATRIX_LAYOUT_LD, &a_ld, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lA, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &a_st, sz8, &sz8);
     cublasLtMatrixLayoutGetAttribute(lA, CUBLASLT_MATRIX_LAYOUT_TYPE, &a_t, sz4, &sz4);
     cublasLtMatrixLayoutGetAttribute(lB, CUBLASLT_MATRIX_LAYOUT_ROWS, &b_r, sz8, &sz8);
     cublasLtMatrixLayoutGetAttribute(lB, CUBLASLT_MATRIX_LAYOUT_COLS, &b_c, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lB, CUBLASLT_MATRIX_LAYOUT_LD, &b_ld, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lB, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &b_st, sz8, &sz8);
     cublasLtMatrixLayoutGetAttribute(lB, CUBLASLT_MATRIX_LAYOUT_TYPE, &b_t, sz4, &sz4);
     cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_ROWS, &c_r, sz8, &sz8);
     cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_COLS, &c_c, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_LD, &c_ld, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &c_st, sz8, &sz8);
     cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_TYPE, &c_t, sz4, &sz4);
     cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sz4, &sz4);
     uint64_t h = 0xCBF29CE484222325ULL;
@@ -729,9 +743,12 @@ static uint64_t compute_lt_algo_cache_key(
         h ^= v;
         h *= 0x100000001B3ULL;
     };
-    mix(a_r); mix(a_c); mix(a_t);
-    mix(b_r); mix(b_c); mix(b_t);
-    mix(c_r); mix(c_c); mix(c_t);
+    mix(static_cast<uint64_t>(op_a)); mix(static_cast<uint64_t>(op_b));
+    mix(static_cast<uint64_t>(comp_t)); mix(static_cast<uint64_t>(scale_t));
+    mix(static_cast<uint64_t>(sa_m)); mix(static_cast<uint64_t>(sb_m));
+    mix(a_r); mix(a_c); mix(static_cast<uint64_t>(a_ld)); mix(static_cast<uint64_t>(a_st)); mix(a_t);
+    mix(b_r); mix(b_c); mix(static_cast<uint64_t>(b_ld)); mix(static_cast<uint64_t>(b_st)); mix(b_t);
+    mix(c_r); mix(c_c); mix(static_cast<uint64_t>(c_ld)); mix(static_cast<uint64_t>(c_st)); mix(c_t);
     mix(static_cast<uint64_t>(bc));
     mix(static_cast<uint64_t>(ws_bytes));
     return h;
@@ -750,17 +767,30 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
     size_t ws_bytes,
     cudaStream_t st,
     bool* ok) {
-    // Fast path: check persistent SM103 cuBLASLt algo cache (validated with AlgoCheck -> ~2us vs ~150ms tune!).
+    // Fast path: check persistent SM103 cuBLASLt algo cache (validated with AlgoCheck + 1 dry-run).
     auto& dcache = lt_disk_cache();
     dcache.ensure_loaded();
-    uint64_t ckey = compute_lt_algo_cache_key(lA, lB, lC, ws_bytes);
+    uint64_t ckey = compute_lt_algo_cache_key(desc, lA, lB, lC, ws_bytes);
+    cudaStreamCaptureStatus cap_pre = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(st, &cap_pre);
     auto it_c = dcache.map.find(ckey);
     if (it_c != dcache.map.end()) {
         cublasLtMatmulHeuristicResult_t chk{};
         if (cublasLtMatmulAlgoCheck(handle, desc, lA, lB, lC, lC, &it_c->second, &chk) == CUBLAS_STATUS_SUCCESS
             && chk.workspaceSize <= ws_bytes) {
-            *ok = true;
-            return it_c->second;
+            if (cap_pre != cudaStreamCaptureStatusNone) {
+                *ok = true;
+                return it_c->second;
+            }
+            float a1 = 1.0f, b0 = 0.0f;
+            if (cublasLtMatmul(
+                    handle, desc, &a1, A, lA, B, lB, &b0, C, lC, C, lC,
+                    &it_c->second, ws, ws_bytes, st) == CUBLAS_STATUS_SUCCESS) {
+                *ok = true;
+                return it_c->second;
+            }
+            // Clear any sticky error and fall through to fresh autotune.
+            cudaGetLastError();
         }
     }
 
