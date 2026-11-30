@@ -230,10 +230,10 @@ fn render_startup(frame: &mut ratatui::Frame, st: &StartupState, tick: usize) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-// Group detailed boot phase callbacks into 4 stable, informative branches that stay on screen:
+// Group detailed boot phase callbacks into 4 strictly monotonic top-to-bottom branches:
 //   0 = Init    (tokenizer, safetensors mmap, Engram hasher, GB300 SM103 init)
-//   1 = Weights (embeddings/head/RoPE, 40-layer slabs, DSpark-5 MTP)
-//   2 = Memory  (MLA KV, scratch, M=8192 prefill scratch, HBM/UVA placement & transfers)
+//   1 = Weights (embed/head, 40-layer HBM+UVA slabs/transfers/tables, DSpark-5 MTP)
+//   2 = Memory  (dual 1M YaRN RoPE, 1M MLA KV & scratch, hot/overflow placement, M=8192 prefill)
 //   3 = Warmup  (CUDA Graphs, API router)
 fn startup_branch(label: &str) -> usize {
     if label.starts_with("Warming") || label.starts_with("Starting OpenAI") {
@@ -246,6 +246,11 @@ fn startup_branch(label: &str) -> usize {
         0
     } else if label.starts_with("Reading / packing")
         || label.starts_with("Loading")
+        || label.starts_with("Preparing 40-layer")
+        || label.starts_with("Ranking experts")
+        || label.starts_with("Allocating HBM")
+        || label.starts_with("Allocating Grace")
+        || label.starts_with("Waiting for HBM")
         || label.starts_with("Copying hot-expert")
     {
         1
@@ -272,8 +277,9 @@ fn phase_chip(label: &str) -> Option<&'static str> {
     } else if label.contains("mock") {
         Some("mock backend")
     } else if label.contains("embeddings") {
-        Some("embed/head/RoPE")
+        Some("embed/head")
     } else if label.starts_with("Loading 40-layer")
+        || label.starts_with("Preparing 40-layer")
         || label.contains("hot checkpoint")
         || label.contains("cold checkpoint")
         || label.contains("dense checkpoint")
@@ -281,12 +287,12 @@ fn phase_chip(label: &str) -> Option<&'static str> {
         Some("40 layers (HBM+UVA)")
     } else if label.contains("DSpark-5") {
         Some("DSpark-5")
+    } else if label.contains("RoPE") {
+        Some("1M YaRN RoPE")
     } else if label.contains("MLA KV") {
         Some("1M MLA KV")
     } else if label.contains("M=8192") || label.contains("prefill scratch") {
         Some("M=8192 prefill")
-    } else if label.contains("Allocating HBM") || label.contains("Allocating Grace") {
-        Some("HBM/UVA slabs")
     } else {
         None
     }

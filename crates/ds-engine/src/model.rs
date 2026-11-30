@@ -2003,9 +2003,10 @@ impl DsparkState {
         let mut free_b = 0usize;
         let mut total_b = 0usize;
         let _ = unsafe { ffi::ds_cuda_mem_info(&mut free_b, &mut total_b) };
-        // Reserve 1.0 GiB HBM safety headroom after dense DSpark + KV buffers; with 330 backbone experts/layer
-        // this fits ALL 128/128 (100%) DSpark MTP experts in HBM3e (~1.2 GiB free headroom, zero UVA misses!).
-        let reserve_b: usize = 1_073_741_824 + 512 * 1024 * 1024;
+        // Reserve 3.5 GiB HBM safety headroom because DSpark loads BEFORE dual 1M RoPE (~0.1 GiB),
+        // MLA KV + decode scratch (~1.9 GiB), and M=8192 prefill scratch + headroom (~1.5 GiB).
+        // With 330 backbone experts/layer this still fits ALL 128/128 (100%) DSpark MTP experts in HBM3e!
+        let reserve_b: usize = 3_758_096_384; // 3.5 GiB
         let avail_for_exp = free_b.saturating_sub(reserve_b);
         let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * EXP_STRIDE)).min(n_exp);
         let uva_exp = n_exp - hbm_exp;
@@ -2402,30 +2403,6 @@ impl Gb300ModelRunner {
         let final_norm = load_u16_hbm(store, "norm.weight", &stream)?;
         let head_weight = Some(load_u16_hbm(store, "head.weight", &stream)?);
 
-        on_phase("Building dual YaRN RoPE tables in memory");
-        // Layers 2..39: full 1,048,576-position compressed YaRN RoPE (theta=160000, orig=65536, factor=16)
-        let rope_cos_sin = precompute_yarn_cos_sin_ats_hbm_hot(
-            ds41::QK_ROPE_HEAD_DIM,
-            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
-            65_536,
-            160_000.0,
-            16.0,
-            32.0,
-            1.0,
-            &stream,
-        )?;
-        // Layers 0..1 & DSpark: full 1,048,576-position sliding-window base RoPE (theta=10000, no YaRN)
-        let rope_cos_sin_sw = precompute_yarn_cos_sin_ats_hbm_hot(
-            ds41::QK_ROPE_HEAD_DIM,
-            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
-            0,
-            10_000.0,
-            16.0,
-            32.0,
-            1.0,
-            &stream,
-        )?;
-
         on_phase("Preparing 40-layer weight staging (HBM + Grace UVA)");
         store.advise_engram_random();
         let hot_per_layer = ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER;
@@ -2457,7 +2434,6 @@ impl Gb300ModelRunner {
             uva_total += u;
             layers.push(lw);
             if (lid + 1) % 4 == 0 {
-                on_phase("Releasing non-Engram checkpoint page cache");
                 store.drop_non_engram_page_cache();
             }
             if lid % 10 == 0 || lid == ds41::NUM_HIDDEN_LAYERS - 1 {
@@ -2467,6 +2443,45 @@ impl Gb300ModelRunner {
         drop(staging);
 
         let max_batch = max_batch.max(8);
+        on_phase("Loading DSpark-5 MTP draft head (3 layers + 128 HBM experts)");
+        let dspark = match DsparkState::load(store, max_batch, &stream) {
+            Ok(ds) => {
+                info!("Loaded native DSpark-5 (3-layer MTP) draft engine");
+                Some(ds)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "DSPARK_LOAD_FAILED; continuing with AR=1");
+                None
+            }
+        };
+        store.drop_non_engram_page_cache();
+        stream.sync()?;
+
+        // === All weights are now resident in HBM3e + Grace UVA. Now set up runtime memory! ===
+        on_phase("Building dual YaRN RoPE tables in memory");
+        // Layers 2..39: full 1,048,576-position compressed YaRN RoPE (theta=160000, orig=65536, factor=16)
+        let rope_cos_sin = precompute_yarn_cos_sin_ats_hbm_hot(
+            ds41::QK_ROPE_HEAD_DIM,
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            65_536,
+            160_000.0,
+            16.0,
+            32.0,
+            1.0,
+            &stream,
+        )?;
+        // Layers 0..1 & DSpark: full 1,048,576-position sliding-window base RoPE (theta=10000, no YaRN)
+        let rope_cos_sin_sw = precompute_yarn_cos_sin_ats_hbm_hot(
+            ds41::QK_ROPE_HEAD_DIM,
+            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            0,
+            10_000.0,
+            16.0,
+            32.0,
+            1.0,
+            &stream,
+        )?;
+
         on_phase("Allocating MLA KV caches & SM103 scratch buffers");
         let mut scratch = ScratchBuffers::alloc(ds41::NUM_HIDDEN_LAYERS, max_batch, ds41::VOCAB_SIZE)?;
         let mut init_pre = Vec::with_capacity(max_batch * ds41::HC_MULT);
@@ -2547,21 +2562,6 @@ impl Gb300ModelRunner {
         );
         for buf in &mut scratch.comp_kv_state { buf.zero_async(&stream)?; }
         for buf in &mut scratch.comp_sc_state { buf.zero_async(&stream)?; }
-
-        on_phase("Loading DSpark-5 MTP draft head (3 layers + 128 HBM experts)");
-        let dspark = match DsparkState::load(store, max_batch, &stream) {
-            Ok(ds) => {
-                info!("Loaded native DSpark-5 (3-layer MTP) draft engine");
-                Some(ds)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "DSPARK_LOAD_FAILED; continuing with AR=1");
-                None
-            }
-        };
-        on_phase("Releasing non-Engram checkpoint page cache");
-        store.drop_non_engram_page_cache();
-        on_phase("Finishing DSpark transfers & KV placement (GPU wait)");
         stream.sync()?;
 
         on_phase("Allocating reusable M=8192 large-chunk prefill scratch");
