@@ -4688,19 +4688,21 @@ __global__ void __launch_bounds__(256) dspark_markov_add_inplace_kernel(
     }
 }
 
-// Stage 1 (11 CTAs in parallel!): compute exact FP64 distribution metadata for all 6 target rows
-// (blockIdx.x = 0..5) and all 5 draft rows (blockIdx.x = 6..10) simultaneously across 11 SMs!
+// Stage 1 ((2*k_drafts + 1) CTAs in parallel!): compute exact FP64 distribution metadata for
+// (k_drafts + 1) target rows (bid = 0..=k_drafts) and k_drafts draft rows (bid = k_drafts+1..2*k_drafts)!
 __global__ void __launch_bounds__(SAMPLE_THREADS, 2) dspark_reject_prep_f32_kernel(
-    const float* __restrict__ target_logits, // [6, vocab]
-    const float* __restrict__ draft_logits,  // [5, vocab]
+    const float* __restrict__ target_logits, // [k_drafts + 1, vocab]
+    const float* __restrict__ draft_logits,  // [k_drafts, vocab]
     const float* __restrict__ params,        // [8]: temp, top_p, ...
-    DsDistMeta* __restrict__ meta_out,       // [11]
+    DsDistMeta* __restrict__ meta_out,       // [2 * k_drafts + 1]
+    int k_drafts,
     int vocab) {
     int bid = static_cast<int>(blockIdx.x);
     int tid = threadIdx.x;
-    const float* row = (bid < 6)
+    int n_target = k_drafts + 1;
+    const float* row = (bid < n_target)
                            ? (target_logits + static_cast<size_t>(bid) * vocab)
-                           : (draft_logits + static_cast<size_t>(bid - 6) * vocab);
+                           : (draft_logits + static_cast<size_t>(bid - n_target) * vocab);
 
     __shared__ float s_max[SAMPLE_WARPS];
     __shared__ uint32_t s_idx[SAMPLE_WARPS];
@@ -4724,17 +4726,19 @@ __global__ void __launch_bounds__(SAMPLE_THREADS, 2) dspark_reject_prep_f32_kern
     }
 }
 
-// Stage 2 (1 CTA): O(5) scalar accept/reject decisions + 1-pass draw on ONLY the winning row!
+// Stage 2 (1 CTA): O(k_drafts) scalar accept/reject decisions + 1-pass draw on ONLY the winning row!
 __global__ void __launch_bounds__(SAMPLE_THREADS, 1) dspark_reject_decide_f32_kernel(
-    const float* __restrict__ target_logits, // [6, vocab]
-    const float* __restrict__ draft_logits,  // [5, vocab]
-    const uint32_t* __restrict__ draft_ids,  // [5]
+    const float* __restrict__ target_logits, // [k_drafts + 1, vocab]
+    const float* __restrict__ draft_logits,  // [k_drafts, vocab]
+    const uint32_t* __restrict__ draft_ids,  // [k_drafts]
     const float* __restrict__ params,        // [8]: temp, top_p, u_acc[0..5], u_tail
-    const DsDistMeta* __restrict__ meta,     // [11]: 0..5 target, 6..10 draft
-    uint32_t* __restrict__ out_tokens,       // [6]
-    uint32_t* __restrict__ out_count,        // [1] in 1..=6
+    const DsDistMeta* __restrict__ meta,     // [2 * k_drafts + 1]
+    uint32_t* __restrict__ out_tokens,       // [k_drafts + 1]
+    uint32_t* __restrict__ out_count,        // [1] in 1..=(k_drafts + 1)
+    int k_drafts,
     int vocab) {
     int tid = threadIdx.x;
+    int n_target = k_drafts + 1;
     __shared__ double s_warp[SAMPLE_WARPS];
     __shared__ double s_th[SAMPLE_THREADS];
     __shared__ uint32_t s_out_tok;
@@ -4742,11 +4746,11 @@ __global__ void __launch_bounds__(SAMPLE_THREADS, 1) dspark_reject_decide_f32_ke
     __shared__ int s_invalid;
 
     if (tid == 0) {
-        int rej_k = 5;
+        int rej_k = k_drafts;
         int invalid = 0;
-        for (int k = 0; k < 5; ++k) {
+        for (int k = 0; k < k_drafts; ++k) {
             const DsDistMeta mp = meta[k];
-            const DsDistMeta mq = meta[6 + k];
+            const DsDistMeta mq = meta[n_target + k];
             if (mp.argmax_idx == 0xFFFFFFFFu || !isfinite(mp.max_val) || !(mp.nuc_sum > 0.0)) {
                 out_tokens[k] = mp.argmax_idx;
                 out_count[0] = static_cast<uint32_t>(k + 1);
@@ -4788,9 +4792,9 @@ __global__ void __launch_bounds__(SAMPLE_THREADS, 1) dspark_reject_decide_f32_ke
 
     float u_tail = params[7];
     int k = s_rej_k;
-    if (k < 5) {
+    if (k < k_drafts) {
         const DsDistMeta mp = meta[k];
-        const DsDistMeta mq = meta[6 + k];
+        const DsDistMeta mq = meta[n_target + k];
         const float* t_row = target_logits + static_cast<size_t>(k) * vocab;
         const float* d_row = draft_logits + static_cast<size_t>(k) * vocab;
         uint32_t resampled;
@@ -4812,9 +4816,9 @@ __global__ void __launch_bounds__(SAMPLE_THREADS, 1) dspark_reject_decide_f32_ke
         return;
     }
 
-    // All 5 drafts accepted -> draw exact 6th bonus token from target_logits[5].
-    const DsDistMeta mb = meta[5];
-    const float* bonus_row = target_logits + static_cast<size_t>(5) * vocab;
+    // All k_drafts accepted -> draw exact bonus token from target_logits[k_drafts].
+    const DsDistMeta mb = meta[k_drafts];
+    const float* bonus_row = target_logits + static_cast<size_t>(k_drafts) * vocab;
     uint32_t bonus = mb.argmax_idx;
     if (mb.argmax_idx != 0xFFFFFFFFu && isfinite(mb.max_val) && mb.nuc_sum > 0.0) {
         bonus = block_categorical_draw(
@@ -4822,8 +4826,8 @@ __global__ void __launch_bounds__(SAMPLE_THREADS, 1) dspark_reject_decide_f32_ke
             s_th, s_warp, &s_out_tok);
     }
     if (tid == 0) {
-        out_tokens[5] = bonus;
-        out_count[0] = 6u;
+        out_tokens[k_drafts] = bonus;
+        out_count[0] = static_cast<uint32_t>(k_drafts + 1);
     }
 }
 
@@ -4869,6 +4873,31 @@ extern "C" int ds_dspark_markov_add_sample_f32(
     return static_cast<int>(cudaGetLastError());
 }
 
+extern "C" int ds_dspark_reject_sample_k_f32(
+    const float* target_logits,
+    const float* draft_logits,
+    const uint32_t* draft_ids,
+    const float* params,
+    uint32_t* out_tokens,
+    uint32_t* out_count,
+    int k_drafts,
+    int vocab,
+    ds_stream_t stream) {
+    if (k_drafts < 1 || k_drafts > 5) return 1;
+    auto st = static_cast<cudaStream_t>(stream);
+    if (!g_dspark_reject_meta) {
+        cudaMalloc(&g_dspark_reject_meta, 11 * sizeof(DsDistMeta));
+    }
+    dspark_reject_prep_f32_kernel<<<2 * k_drafts + 1, SAMPLE_THREADS, 0, st>>>(
+        target_logits, draft_logits, params, g_dspark_reject_meta, k_drafts, vocab);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    dspark_reject_decide_f32_kernel<<<1, SAMPLE_THREADS, 0, st>>>(
+        target_logits, draft_logits, draft_ids, params, g_dspark_reject_meta,
+        out_tokens, out_count, k_drafts, vocab);
+    return static_cast<int>(cudaGetLastError());
+}
+
 extern "C" int ds_dspark_reject_sample_f32(
     const float* target_logits,
     const float* draft_logits,
@@ -4878,16 +4907,6 @@ extern "C" int ds_dspark_reject_sample_f32(
     uint32_t* out_count,
     int vocab,
     ds_stream_t stream) {
-    auto st = static_cast<cudaStream_t>(stream);
-    if (!g_dspark_reject_meta) {
-        cudaMalloc(&g_dspark_reject_meta, 11 * sizeof(DsDistMeta));
-    }
-    dspark_reject_prep_f32_kernel<<<11, SAMPLE_THREADS, 0, st>>>(
-        target_logits, draft_logits, params, g_dspark_reject_meta, vocab);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
-    dspark_reject_decide_f32_kernel<<<1, SAMPLE_THREADS, 0, st>>>(
-        target_logits, draft_logits, draft_ids, params, g_dspark_reject_meta,
-        out_tokens, out_count, vocab);
-    return static_cast<int>(cudaGetLastError());
+    return ds_dspark_reject_sample_k_f32(
+        target_logits, draft_logits, draft_ids, params, out_tokens, out_count, 5, vocab, stream);
 }

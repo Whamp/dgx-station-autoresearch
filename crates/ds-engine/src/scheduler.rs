@@ -19,8 +19,8 @@ use crate::kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
 use crate::lane::{self, Lane, SeqPhase, seq_phase};
 use crate::metrics::EngineMetrics;
 use crate::model::{
-    GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS, WINDOW_RING_CAP,
-    prefill_block_has_dspark_seed,
+    DsparkBatchItem, GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS,
+    WINDOW_RING_CAP, prefill_block_has_dspark_seed,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -724,6 +724,93 @@ impl EngineHandle {
                                                         .saturating_sub(seq.reserved_decode_blocks);
                                                     free_slots.push_back(seq.seq_slot);
                                                     let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+
+                                // Batched multi-stream exact DSpark-5 speculative decode for `B == 2`
+                                // (`k = 5`, 12 verify tokens in `real_graphs[&12]`; measured win at C=2,
+                                // while B>=3 stays on AR=1 to avoid cold-expert amplification on prose).
+                                if decode_indices.len() == 2 && r.has_dspark() && max_batch >= 12 {
+                                    let nb = 2usize;
+                                    let k_drafts = 5usize;
+                                    let all_eligible = decode_indices.iter().all(|&idx| {
+                                        let s = &active[idx];
+                                        let me = s.req.max_output_tokens.saturating_sub(s.generated);
+                                        slot_dspark_synced[s.seq_slot]
+                                            && me >= 2
+                                            && s.pos > 0
+                                            && s.pos + k_drafts + 1 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
+                                    });
+                                    if all_eligible {
+                                        let batch_items: Vec<DsparkBatchItem> = decode_indices
+                                            .iter()
+                                            .map(|&idx| {
+                                                let s = &active[idx];
+                                                DsparkBatchItem {
+                                                    seq_slot: s.seq_slot as i32,
+                                                    pos: s.pos,
+                                                    tok_cur: s.last_token,
+                                                    init_hist: s.engram_hist,
+                                                    max_emit: s
+                                                        .req
+                                                        .max_output_tokens
+                                                        .saturating_sub(s.generated),
+                                                    ignore_eos: s.req.ignore_eos,
+                                                    temperature: s.req.temperature,
+                                                    top_p: s.req.top_p,
+                                                }
+                                            })
+                                            .collect();
+                                        match r.forward_real_dspark_decode_batch(
+                                            &batch_items,
+                                            &mut rng_state,
+                                        ) {
+                                            Ok(batch_out) => {
+                                                // Retire in descending index order so removals never shift lower indices!
+                                                for bi in (0..nb).rev() {
+                                                    let d_idx = decode_indices[bi];
+                                                    let slot_u = active[d_idx].seq_slot;
+                                                    let (ref emitted, new_hist, n_acc, step_us) =
+                                                        batch_out[bi];
+                                                    active[d_idx].pos += emitted.len();
+                                                    active[d_idx].engram_hist = new_hist;
+                                                    slot_dspark_steps[slot_u] += 1;
+                                                    slot_dspark_accepted[slot_u] += n_acc;
+                                                    slot_dspark_us[slot_u][0] += step_us[0];
+                                                    slot_dspark_us[slot_u][1] += step_us[1];
+                                                    slot_dspark_us[slot_u][2] += step_us[2];
+                                                    emit_gb300_tokens_and_retire(
+                                                        &mut active,
+                                                        d_idx,
+                                                        emitted,
+                                                        &mut kv,
+                                                        &mut free_slots,
+                                                        &mut reserved_decode_blocks,
+                                                        &slot_dspark_steps,
+                                                        &slot_dspark_accepted,
+                                                        &slot_dspark_us,
+                                                        &stats_tx_thread,
+                                                        &metrics_thread,
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let msg = format!("{e:#}");
+                                                error!(
+                                                    error = %msg,
+                                                    "GPU batched DSpark decode step failed"
+                                                );
+                                                for seq in active.drain(..) {
+                                                    kv.release_blocks(&seq.kv_blocks);
+                                                    reserved_decode_blocks = reserved_decode_blocks
+                                                        .saturating_sub(seq.reserved_decode_blocks);
+                                                    free_slots.push_back(seq.seq_slot);
+                                                    let _ =
+                                                        seq.tx.send(StreamEvent::Error(msg.clone()));
                                                 }
                                             }
                                         }

@@ -1059,6 +1059,18 @@ pub struct DsparkLayerWeights {
     pub expert_ptr_table: DeviceBuf<ffi::DsMxfp4ExpertPtrs>,
 }
 
+/// Input descriptor for one sequence participating in batched multi-stream DSpark decode (`B = 2..=4`).
+pub struct DsparkBatchItem {
+    pub seq_slot: i32,
+    pub pos: usize,
+    pub tok_cur: u32,
+    pub init_hist: [i64; 3],
+    pub max_emit: usize,
+    pub ignore_eos: bool,
+    pub temperature: f32,
+    pub top_p: f32,
+}
+
 /// Complete DeepSeek-V4.1 DSpark-5 (3-layer MTP) native draft engine on GB300 SM103.
 pub struct DsparkState {
     pub main_proj: Fp8Weight,            // [5120, 15360] FP8
@@ -1081,8 +1093,11 @@ pub struct DsparkState {
     pub d_start_pos: UvaPinnedBuf<i32>,  // [1]
     pub d_topk_idxs: DeviceBuf<i32>,       // [5, 128 + 5]
     pub d_out_ids: UvaPinnedBuf<u32>,      // [6]: [0]=first_tok, [1..6]=draft[0..5]
-    /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM) for exact T>0 rejection sampling.
+    /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM) for B=1 rejection sampling.
     pub draft_logits: DeviceBuf<f32>,
+    /// Multi-stream batched draft logits `[12, vocab]` (5.93 MiB HBM) for B=2..=4 (2x5=10, 3x4=12, 4x3=12).
+    pub draft_logits_batch: DeviceBuf<f32>,
+    pub d_batch_draft_ids: UvaPinnedBuf<u32>, // [12]
     pub d_prob_temp: UvaPinnedBuf<f32>,    // [1]
     pub d_prob_top_p: UvaPinnedBuf<f32>,   // [1]
     pub d_prob_rng_u: UvaPinnedBuf<f32>,   // [5]
@@ -2036,6 +2051,8 @@ impl DsparkState {
             )?,
             d_out_ids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
             draft_logits: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
+            draft_logits_batch: DeviceBuf::alloc(12 * ds41::VOCAB_SIZE)?,
+            d_batch_draft_ids: UvaPinnedBuf::alloc(12)?,
             d_prob_temp: UvaPinnedBuf::alloc(1)?,
             d_prob_top_p: UvaPinnedBuf::alloc(1)?,
             d_prob_rng_u: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
@@ -3693,10 +3710,11 @@ impl Gb300ModelRunner {
         }
 
         if is_last {
-            // Overlap DSpark-5 KV seeding (main_proj + main_norm + 3x wkv prequant + scatter, ~95us) on aux_stream
-            // (workspace[2]) completely behind Layer 39 lm_head (~207us, workspace[1]) for B=6 DSpark verify!
-            // Gated to b == 6 so C=8/C=16 batched decode pays zero extra HBM traffic!
-            let overlap_dspark_seed = real_kv && self.dspark.is_some() && b == 6;
+            // Overlap DSpark-5 KV seeding (main_proj + main_norm + 3x wkv prequant + scatter, ~95us)
+            // on aux_stream (workspace[2]) completely behind Layer 39 lm_head (~207us, workspace[1])!
+            // Gated strictly to b == 6 (B=1 k=5 verify) and b == 12 (B=2 k=5 verify) so C=4/8/16
+            // batched decode pays zero extra HBM traffic (measured -2.5% if enabled at C=8..16!).
+            let overlap_dspark_seed = real_kv && self.dspark.is_some() && (b == 6 || b == 12);
             if overlap_dspark_seed {
                 let dsp = self.dspark.as_ref().unwrap();
                 let aux = self.aux_stream.raw();
@@ -7188,6 +7206,194 @@ impl Gb300ModelRunner {
         let consumed = emitted.len();
         // DSpark KV for all accepted positions already seeded on aux_stream behind Layer 39 lm_head!
         Ok((emitted, after_hists[consumed - 1], n_accepted, [draft_us, verify_us, 0]))
+    }
+
+    /// Batched multi-stream exact DSpark speculative decode for `B in 2..=4`:
+    ///   - `B = 2`: `k = 5` drafts/seq (`12` verify tokens in `real_graphs[&12]`)
+    ///   - `B = 3`: `k = 4` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
+    ///   - `B = 4`: `k = 3` drafts/seq (`16` verify tokens in `real_graphs[&16]`)
+    /// Preserves exact greedy (`T <= 1e-4`) and exact probabilistic rejection (`T > 1e-4`) per stream!
+    pub fn forward_real_dspark_decode_batch(
+        &mut self,
+        items: &[DsparkBatchItem],
+        rng_state: &mut u64,
+    ) -> Result<Vec<(Vec<u32>, [i64; 3], usize, [u64; 3])>> {
+        let nb = items.len();
+        ensure!((2..=4).contains(&nb), "dspark batch size {nb} must be in 2..=4");
+        let k_drafts: usize = match nb {
+            2 => 5,
+            3 => 4,
+            4 => 3,
+            _ => unreachable!(),
+        };
+        let stride = k_drafts + 1;
+        let total_toks = nb * stride;
+        ensure!(total_toks <= self.scratch.max_batch);
+        self.flush_async_prefill()?;
+        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_toks);
+        _flight.set_subop(FlightSubop::DsparkDraft);
+
+        let t0 = Instant::now();
+        let mut all_drafts: Vec<[u32; 5]> = Vec::with_capacity(nb);
+        let vocab = ds41::VOCAB_SIZE;
+        for (s_idx, it) in items.iter().enumerate() {
+            ensure!(it.pos > 0 && it.pos + stride < self.scratch.max_seq_len);
+            let draft = if it.temperature > 1e-4 {
+                let d = self.dspark_draft_5_prob(
+                    it.seq_slot,
+                    (it.pos - 1) as i32,
+                    it.tok_cur,
+                    it.temperature,
+                    it.top_p,
+                    rng_state,
+                )?;
+                // Stash k_drafts Markov-augmented draft logit rows in HBM (~0.5us D2D at 5 TB/s)
+                let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+                let dst = unsafe {
+                    (dsp.draft_logits_batch.as_ptr() as *mut f32).add(s_idx * k_drafts * vocab)
+                };
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2d(
+                            dst.cast(),
+                            dsp.draft_logits.as_ptr().cast(),
+                            k_drafts * vocab * std::mem::size_of::<f32>(),
+                            self.stream.raw(),
+                        )
+                    },
+                    "dspark_batch_save_draft_logits",
+                )?;
+                let b_ids = dsp.d_batch_draft_ids.as_mut_slice();
+                b_ids[s_idx * k_drafts..(s_idx + 1) * k_drafts].copy_from_slice(&d[..k_drafts]);
+                d
+            } else {
+                self.dspark_draft_5(it.seq_slot, (it.pos - 1) as i32, it.tok_cur)?
+            };
+            all_drafts.push(draft);
+        }
+        let draft_us = t0.elapsed().as_micros() as u64;
+
+        _flight.set_subop(FlightSubop::DsparkVerify);
+        let t1 = Instant::now();
+        let pad_cid = self
+            .engram_hasher
+            .as_ref()
+            .map(|h| h.pad_compressed_id())
+            .unwrap_or(2);
+        let mut verify_tids = Vec::with_capacity(total_toks);
+        let mut verify_pos = Vec::with_capacity(total_toks);
+        let mut verify_slots = Vec::with_capacity(total_toks);
+        let mut hists = Vec::with_capacity(total_toks);
+        let mut after_hists: Vec<Vec<[i64; 3]>> = Vec::with_capacity(nb);
+        for (s_idx, it) in items.iter().enumerate() {
+            let mut cur_h = it.init_hist;
+            let mut seq_after = Vec::with_capacity(stride);
+            for j in 0..stride {
+                let tid = if j == 0 {
+                    it.tok_cur
+                } else {
+                    all_drafts[s_idx][j - 1]
+                };
+                verify_tids.push(tid);
+                verify_pos.push((it.pos + j) as i32);
+                verify_slots.push(it.seq_slot);
+                hists.push(cur_h);
+                let cid = self
+                    .engram_hasher
+                    .as_deref()
+                    .map(|h| h.compress_id(tid))
+                    .unwrap_or(pad_cid);
+                cur_h = [cur_h[1], cur_h[2], cid];
+                seq_after.push(cur_h);
+            }
+            after_hists.push(seq_after);
+        }
+        let zero_temps = vec![0.0f32; total_toks];
+        let one_top_ps = vec![1.0f32; total_toks];
+        let target_preds = self.forward_real_step(
+            &verify_tids,
+            &verify_pos,
+            &verify_slots,
+            &hists,
+            &zero_temps,
+            &one_top_ps,
+            rng_state,
+        )?;
+
+        let mut results = Vec::with_capacity(nb);
+        for (s_idx, it) in items.iter().enumerate() {
+            let mut emitted = Vec::with_capacity(stride);
+            let mut n_accepted = 0usize;
+            if it.temperature > 1e-4 {
+                let (raw_count, raw_tokens) = {
+                    let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+                    let p = dsp.d_reject_params.as_mut_slice();
+                    p[0] = it.temperature;
+                    p[1] = it.top_p;
+                    for i in 0..5 {
+                        p[2 + i] = next_uniform_f32(rng_state);
+                    }
+                    p[7] = next_uniform_f32(rng_state);
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_dspark_reject_sample_k_f32(
+                                self.scratch.logits.as_ptr().add(s_idx * stride * vocab),
+                                dsp.draft_logits_batch.as_ptr().add(s_idx * k_drafts * vocab),
+                                dsp.d_batch_draft_ids.as_ptr().add(s_idx * k_drafts),
+                                dsp.d_reject_params.as_ptr(),
+                                dsp.d_reject_tokens.as_mut_ptr(),
+                                dsp.d_reject_count.as_mut_ptr(),
+                                k_drafts as i32,
+                                vocab as i32,
+                                self.stream.raw(),
+                            )
+                        },
+                        "ds_dspark_reject_sample_k_f32",
+                    )?;
+                    self.stream.sync()?;
+                    let cnt = (dsp.d_reject_count.as_slice()[0] as usize).clamp(1, stride);
+                    let mut toks = [0u32; 6];
+                    toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
+                    (cnt, toks)
+                };
+                self.validate_output_tokens("dspark_batch_reject", &raw_tokens[..raw_count])?;
+                for k in 0..raw_count {
+                    let tok = raw_tokens[k];
+                    emitted.push(tok);
+                    let is_eos = !it.ignore_eos && tok == ds41::EOS_TOKEN_ID;
+                    if is_eos || emitted.len() >= it.max_emit {
+                        break;
+                    }
+                    if k + 1 < raw_count {
+                        n_accepted += 1;
+                    }
+                }
+            } else {
+                let pred_slice = &target_preds[s_idx * stride..(s_idx + 1) * stride];
+                let draft = &all_drafts[s_idx];
+                for k in 0..stride {
+                    let pred = pred_slice[k];
+                    emitted.push(pred);
+                    let is_eos = !it.ignore_eos && pred == ds41::EOS_TOKEN_ID;
+                    if is_eos || emitted.len() >= it.max_emit {
+                        break;
+                    }
+                    if k < k_drafts && pred == draft[k] {
+                        n_accepted += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let consumed = emitted.len();
+            results.push((emitted, after_hists[s_idx][consumed - 1], n_accepted, [draft_us, 0, 0]));
+        }
+        let verify_us = t1.elapsed().as_micros() as u64;
+        for r in &mut results {
+            r.3[1] = verify_us;
+        }
+        Ok(results)
     }
 
     pub fn has_dspark(&self) -> bool {

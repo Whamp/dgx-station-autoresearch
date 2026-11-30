@@ -111,8 +111,8 @@ PrefillFinish(s, synced) ==
   /\ prefillStreak' = IF DecodeSlots /= {} THEN prefillStreak + 1 ELSE 0
   /\ UNCHANGED <<kvAlloc, kvReserved, kvFree, totalReserved, dsparkViolation>>
 
-\* Single-stream DSpark-5 fast path (`scheduler.rs:677`): requires exactly 1 active decoding slot
-\* with `dsparkSynced[s] = TRUE`. Consumes 1 reserved decode block if available.
+\* Single- or 2-stream DSpark-5 fast path (`scheduler.rs:677..740`): requires 1 or 2 decoding slots
+\* with `dsparkSynced[s] = TRUE` on every participating slot. Consumes 1 reserved decode block if available.
 DecodeDsparkB1(s) ==
   /\ ActiveSlots = {s}
   /\ slotPhase[s] = "decode"
@@ -129,6 +129,17 @@ DecodeDsparkB1(s) ==
      /\ prefillStreak' = 0
      /\ dsparkViolation' = (dsparkViolation \/ ~dsparkSynced[s] \/ Cardinality(ActiveSlots) /= 1)
      /\ UNCHANGED <<slotPhase, dsparkSynced>>
+
+DecodeDsparkB2(s1, s2) ==
+  /\ s1 /= s2
+  /\ DecodeSlots = {s1, s2}
+  /\ dsparkSynced[s1] /\ dsparkSynced[s2]
+  /\ (PrefillSlots = {} \/ laneTurn = "decode")
+  /\ laneTurn' = "prefill"
+  /\ lastLane' = "decode"
+  /\ prefillStreak' = 0
+  /\ dsparkViolation' = (dsparkViolation \/ ~dsparkSynced[s1] \/ ~dsparkSynced[s2])
+  /\ UNCHANGED <<slotPhase, kvAlloc, kvReserved, kvFree, totalReserved, dsparkSynced>>
 
 \* Batched decode step across all decoding slots (`scheduler.rs:748`).
 \* Invalidates `dsparkSynced` on all decoding slots because batched verify does not advance MTP KV.
@@ -170,6 +181,7 @@ Next ==
   \/ (\E s \in Slots : Admit(s) \/ PrefillChunk(s)
                        \/ (\E syn \in BOOLEAN : PrefillFinish(s, syn))
                        \/ DecodeDsparkB1(s) \/ CompleteDecode(s) \/ AbortSlot(s))
+  \/ (\E s1, s2 \in Slots : DecodeDsparkB2(s1, s2))
   \/ DecodeBatched
 
 Spec == Init /\ [][Next]_vars

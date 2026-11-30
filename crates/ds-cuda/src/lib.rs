@@ -1101,6 +1101,17 @@ pub mod ffi {
             rank: i32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_dspark_reject_sample_k_f32(
+            target_logits: *const f32,
+            draft_logits: *const f32,
+            draft_ids: *const u32,
+            params: *const f32,
+            out_tokens: *mut u32,
+            out_count: *mut u32,
+            k_drafts: i32,
+            vocab: i32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_dspark_reject_sample_f32(
             target_logits: *const f32,
             draft_logits: *const f32,
