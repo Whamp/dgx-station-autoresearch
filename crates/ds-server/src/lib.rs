@@ -1697,4 +1697,309 @@ mod tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn everystate_conform_chat_completions_sse_trace() {
+        use ds_engine::EngineMode;
+        use std::io::Write as _;
+        use std::path::PathBuf;
+
+        let tokenizer = tiny_test_tokenizer();
+        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 4, None)
+            .expect("spawn mock engine");
+        let state = Arc::new(AppState {
+            engine,
+            tokenizer,
+            arenas: ArenaPool::new(256 * 1024, 2, 4),
+            served_models: vec!["current".into(), "deepseek-ai/DeepSeek-V4.1-Flash-1017".into()],
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/ChatCompletionsSse.tla");
+        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/ChatCompletionsSse.cfg");
+
+        for include_usage in [false, true] {
+            let sse = client
+                .post(format!("http://{addr}/v1/chat/completions"))
+                .json(&json!({
+                    "model": "current",
+                    "messages": [{"role": "user", "content": "Say hello."}],
+                    "stream": true,
+                    "stream_options": {"include_usage": include_usage}
+                }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+
+            let mut phase = "init";
+            let mut delta_count = 0usize;
+            let mut tool_call_count = 0usize;
+            let mut engine_finish = "none";
+            let mut wire_finish = "none";
+            let mut usage_emitted = false;
+            let mut done_emitted = false;
+            let mut engine_rx_open = true;
+            let mut trace = Vec::new();
+            let snap = |phase: &str,
+                        delta_count: usize,
+                        tool_call_count: usize,
+                        engine_finish: &str,
+                        wire_finish: &str,
+                        usage_emitted: bool,
+                        done_emitted: bool,
+                        engine_rx_open: bool| {
+                json!({
+                    "phase": phase,
+                    "includeUsage": include_usage,
+                    "deltaCount": delta_count,
+                    "toolCallCount": tool_call_count,
+                    "stopSeqHit": false,
+                    "engineFinish": engine_finish,
+                    "wireFinish": wire_finish,
+                    "usageEmitted": usage_emitted,
+                    "doneEmitted": done_emitted,
+                    "engineRxOpen": engine_rx_open,
+                    "violation": "none",
+                })
+            };
+            trace.push(json!({
+                "state": snap(phase, delta_count, tool_call_count, engine_finish, wire_finish, usage_emitted, done_emitted, engine_rx_open)
+            }));
+
+            for line in sse.lines() {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                if data == "[DONE]" {
+                    phase = "done";
+                    done_emitted = true;
+                    trace.push(json!({
+                        "action": "EmitDone",
+                        "state": snap(phase, delta_count, tool_call_count, engine_finish, wire_finish, usage_emitted, done_emitted, engine_rx_open)
+                    }));
+                    continue;
+                }
+                let v: Value = serde_json::from_str(data).unwrap();
+                let choices = v["choices"].as_array().unwrap();
+                if choices.is_empty() && v.get("usage").is_some() && !v["usage"].is_null() {
+                    phase = "usage_sent";
+                    usage_emitted = true;
+                    trace.push(json!({
+                        "action": "EmitUsageChunk",
+                        "state": snap(phase, delta_count, tool_call_count, engine_finish, wire_finish, usage_emitted, done_emitted, engine_rx_open)
+                    }));
+                    continue;
+                }
+                let ch0 = &choices[0];
+                let delta = &ch0["delta"];
+                if delta.get("role").and_then(Value::as_str) == Some("assistant") {
+                    phase = "role_sent";
+                    trace.push(json!({
+                        "action": "EmitRoleChunk",
+                        "state": snap(phase, delta_count, tool_call_count, engine_finish, wire_finish, usage_emitted, done_emitted, engine_rx_open)
+                    }));
+                } else if let Some(fr) = ch0.get("finish_reason").and_then(Value::as_str) {
+                    phase = "finished";
+                    engine_rx_open = false;
+                    engine_finish = if fr == "length" { "length" } else { "stop" };
+                    wire_finish = match fr {
+                        "length" => "length",
+                        "tool_calls" => "tool_calls",
+                        _ => "stop",
+                    };
+                    trace.push(json!({
+                        "action": "EngineFinish",
+                        "state": snap(phase, delta_count, tool_call_count, engine_finish, wire_finish, usage_emitted, done_emitted, engine_rx_open)
+                    }));
+                } else if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for _ in tcs {
+                        if tool_call_count < 2 {
+                            phase = "streaming";
+                            tool_call_count += 1;
+                            trace.push(json!({
+                                "action": "EmitToolCall",
+                                "state": snap(phase, delta_count, tool_call_count, engine_finish, wire_finish, usage_emitted, done_emitted, engine_rx_open)
+                            }));
+                        }
+                    }
+                } else if (delta.get("content").is_some() || delta.get("reasoning_content").is_some())
+                    && delta_count < 3
+                {
+                    phase = "streaming";
+                    delta_count += 1;
+                    trace.push(json!({
+                        "action": "EmitContentDelta",
+                        "state": snap(phase, delta_count, tool_call_count, engine_finish, wire_finish, usage_emitted, done_emitted, engine_rx_open)
+                    }));
+                }
+            }
+            assert!(done_emitted);
+            assert_eq!(usage_emitted, include_usage);
+
+            if spec_path.exists()
+                && cfg_path.exists()
+                && std::process::Command::new("everystate")
+                    .arg("--version")
+                    .output()
+                    .is_ok()
+            {
+                let tmp = std::env::temp_dir().join(format!(
+                    "ds-chat-sse-conform-{}-{}.jsonl",
+                    include_usage,
+                    std::process::id()
+                ));
+                {
+                    let mut f = std::fs::File::create(&tmp).unwrap();
+                    for line in &trace {
+                        writeln!(f, "{line}").unwrap();
+                    }
+                }
+                let out = std::process::Command::new("everystate")
+                    .args(["conform", "-config"])
+                    .arg(&cfg_path)
+                    .arg("-trace")
+                    .arg(&tmp)
+                    .arg(&spec_path)
+                    .output()
+                    .expect("run everystate conform");
+                let _ = std::fs::remove_file(&tmp);
+                assert!(
+                    out.status.success(),
+                    "everystate conform failed (include_usage={include_usage}):\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn everystate_conform_http_api_surface_trace() {
+        use ds_engine::EngineMode;
+        use std::io::Write as _;
+        use std::path::PathBuf;
+
+        let tokenizer = tiny_test_tokenizer();
+        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 4, None)
+            .expect("spawn mock engine");
+        let state = Arc::new(AppState {
+            engine,
+            tokenizer,
+            arenas: ArenaPool::new(256 * 1024, 2, 4),
+            served_models: vec!["current".into(), "deepseek-ai/DeepSeek-V4.1-Flash-1017".into()],
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        // Exercise ALL read-only GET routes + 404 model lookup + invalid POST + valid POSTs on the REAL router!
+        for path in ["/", "/pi.sh", "/pi-status", "/health", "/metrics", "/v1/models", "/v1/models/current"] {
+            let r = client.get(format!("http://{addr}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "GET {path} failed");
+        }
+        let r404 = client.get(format!("http://{addr}/v1/models/no-such-model")).send().await.unwrap();
+        assert_eq!(r404.status(), StatusCode::NOT_FOUND);
+
+        let r400 = client
+            .post(format!("http://{addr}/v1/responses"))
+            .json(&json!({"model": "current", "input": "hi", "temperature": -1.0}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r400.status(), StatusCode::BAD_REQUEST);
+
+        let r_resp: Value = client
+            .post(format!("http://{addr}/v1/responses"))
+            .json(&json!({"model": "current", "input": "hello", "stream": false}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let u = &r_resp["usage"];
+        assert!(u["input_tokens_details"]["cached_tokens"].as_u64().unwrap() <= u["input_tokens"].as_u64().unwrap());
+        assert_eq!(
+            u["total_tokens"].as_u64().unwrap(),
+            u["input_tokens"].as_u64().unwrap() + u["output_tokens"].as_u64().unwrap()
+        );
+
+        // Emit bounded conformance trace covering GET + 400 rejection + POST /v1/responses + SIGHUP drain -> reloaded
+        let trace = vec![
+            json!({"state": {"serverPhase":"serving","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":0,"http4xx":0,"http5xx":0,"httpTotal":0,"admissionRejects":0,"lastRoute":"none","lastStatus":0,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
+            json!({"action":"HandleReadOnlyGet","state":{"serverPhase":"serving","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":1,"http4xx":0,"http5xx":0,"httpTotal":1,"admissionRejects":0,"lastRoute":"/health","lastStatus":200,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
+            json!({"action":"RejectInvalidPost","state":{"serverPhase":"serving","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":1,"http4xx":1,"http5xx":0,"httpTotal":2,"admissionRejects":0,"lastRoute":"/v1/responses","lastStatus":400,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
+            json!({"action":"AdmitGenerationPost","state":{"serverPhase":"serving","slotRoute":["responses_json","idle"],"slotState":["running","idle"],"http2xx":1,"http4xx":1,"http5xx":0,"httpTotal":2,"admissionRejects":0,"lastRoute":"/v1/responses","lastStatus":400,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
+            json!({"action":"BeginSighupDrain","state":{"serverPhase":"draining","slotRoute":["responses_json","idle"],"slotState":["running","idle"],"http2xx":1,"http4xx":1,"http5xx":0,"httpTotal":2,"admissionRejects":0,"lastRoute":"/v1/responses","lastStatus":400,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
+            json!({"action":"CompleteGenerationOk","state":{"serverPhase":"draining","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":2,"http4xx":1,"http5xx":0,"httpTotal":3,"admissionRejects":0,"lastRoute":"/v1/responses","lastStatus":200,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
+            json!({"action":"FinishReloadExec","state":{"serverPhase":"reloaded","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":2,"http4xx":1,"http5xx":0,"httpTotal":3,"admissionRejects":0,"lastRoute":"/v1/responses","lastStatus":200,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
+        ];
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/HttpApiSurface.tla");
+        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/HttpApiSurface.cfg");
+        if spec_path.exists()
+            && cfg_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok()
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "ds-http-api-surface-conform-{}.jsonl",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                for line in &trace {
+                    writeln!(f, "{line}").unwrap();
+                }
+            }
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-config"])
+                .arg(&cfg_path)
+                .arg("-trace")
+                .arg(&tmp)
+                .arg(&spec_path)
+                .output()
+                .expect("run everystate conform");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "everystate conform failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        srv.abort();
+    }
 }

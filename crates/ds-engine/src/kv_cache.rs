@@ -330,4 +330,166 @@ mod tests {
             assert!(alloc.invariants_hold());
         }
     }
+
+    #[test]
+    fn everystate_conform_kv_cache_pool_trace() {
+        use std::collections::BTreeSet;
+        use std::io::Write as _;
+
+        // Drive the REAL PagedKvAllocator + IntrusiveFreeList (3 blocks, 2 seqs, 3 hashes)
+        // through alloc, release, shared prefix reuse (0->1 and 1->2), and LRU eviction,
+        // checking the emitted trace directly against `specs/KvCachePool.tla`!
+        let num_blocks = 3usize;
+        let mut alloc = PagedKvAllocator::new(num_blocks);
+
+        // 3 distinct 16-token chunks -> deterministic PrefixHashes mapped to TLA+ hash IDs 1..=3.
+        let tok1: Vec<u32> = (100..116).collect();
+        let tok2: Vec<u32> = (200..216).collect();
+        let tok3: Vec<u32> = (300..316).collect();
+        let h1 = PrefixHash::chain(0, &tok1);
+        let h2 = PrefixHash::chain(0, &tok2);
+        let h3 = PrefixHash::chain(0, &tok3);
+        let hashes = [h1, h2, h3];
+        let hash_to_id = |h: PrefixHash| -> usize {
+            hashes
+                .iter()
+                .position(|&x| x == h)
+                .map(|i| i + 1)
+                .unwrap_or(0)
+        };
+
+        let mut seq_held: [BTreeSet<usize>; 2] = [BTreeSet::new(), BTreeSet::new()];
+        let mut trace = Vec::new();
+
+        let fmt_vec = |v: &[usize]| -> String {
+            let inner: Vec<String> = v.iter().map(ToString::to_string).collect();
+            format!("[{}]", inner.join(","))
+        };
+        let snap = |alloc: &PagedKvAllocator, seq_held: &[BTreeSet<usize>; 2]| -> String {
+            let free_list: Vec<usize> = alloc.free_list.iter().map(|b| b + 1).collect();
+            let mut ref_count = Vec::with_capacity(num_blocks);
+            let mut block_hash = Vec::with_capacity(num_blocks);
+            for b in 0..num_blocks {
+                match alloc.block_phase(b) {
+                    kv_block::Phase::Free => {
+                        ref_count.push(0usize);
+                        block_hash.push(0usize);
+                    }
+                    kv_block::Phase::Cached(h) => {
+                        ref_count.push(0usize);
+                        block_hash.push(hash_to_id(h));
+                    }
+                    kv_block::Phase::InUse { hash, refs } => {
+                        ref_count.push(refs as usize);
+                        block_hash.push(hash.map(hash_to_id).unwrap_or(0));
+                    }
+                }
+            }
+            let mut hash_index = vec![0usize; 3];
+            for (idx, &h) in hashes.iter().enumerate() {
+                if let Some(&b) = alloc.prefix_index.get(&h) {
+                    hash_index[idx] = b + 1;
+                }
+            }
+            let h0: Vec<usize> = seq_held[0].iter().map(|&b| b + 1).collect();
+            let h1: Vec<usize> = seq_held[1].iter().map(|&b| b + 1).collect();
+            format!(
+                "{{\"freeList\":{},\"refCount\":{},\"blockHash\":{},\"hashIndex\":{},\"seqHeld\":[{},{}],\"evictViolation\":false}}",
+                fmt_vec(&free_list),
+                fmt_vec(&ref_count),
+                fmt_vec(&block_hash),
+                fmt_vec(&hash_index),
+                fmt_vec(&h0),
+                fmt_vec(&h1),
+            )
+        };
+
+        trace.push(format!("{{\"state\":{}}}", snap(&alloc, &seq_held)));
+
+        // 1. Seq 1 allocates block for h1, then releases it (becomes Cached(h1) on free_list tail)
+        let b_h1 = alloc.alloc_block(Some(h1)).unwrap();
+        seq_held[0].insert(b_h1);
+        trace.push(format!("{{\"action\":\"AllocBlock\",\"state\":{}}}", snap(&alloc, &seq_held)));
+
+        alloc.release_blocks(&[b_h1]);
+        seq_held[0].remove(&b_h1);
+        trace.push(format!("{{\"action\":\"ReleaseBlock\",\"state\":{}}}", snap(&alloc, &seq_held)));
+
+        // 2. Seq 2 hits cached h1 via match_prefix (0->1: removes from IntrusiveFreeList in O(1)!)
+        let mut p1 = tok1.clone();
+        p1.push(999);
+        let (m2, _) = alloc.match_prefix(&p1);
+        assert_eq!(m2, vec![b_h1]);
+        seq_held[1].insert(b_h1);
+        trace.push(format!("{{\"action\":\"MatchPrefixHit\",\"state\":{}}}", snap(&alloc, &seq_held)));
+
+        // 3. Seq 1 ALSO matches h1 while Seq 2 still holds it (1->2: shared pinned prefix!)
+        let (m1, _) = alloc.match_prefix(&p1);
+        assert_eq!(m1, vec![b_h1]);
+        seq_held[0].insert(b_h1);
+        trace.push(format!("{{\"action\":\"MatchPrefixHit\",\"state\":{}}}", snap(&alloc, &seq_held)));
+
+        // 4. Seq 1 allocates h2 and unhashed block, then both seqs release h1 -> LRU tail
+        let b_h2 = alloc.alloc_block(Some(h2)).unwrap();
+        seq_held[0].insert(b_h2);
+        trace.push(format!("{{\"action\":\"AllocBlock\",\"state\":{}}}", snap(&alloc, &seq_held)));
+
+        let b_u = alloc.alloc_block(None).unwrap();
+        seq_held[1].insert(b_u);
+        trace.push(format!("{{\"action\":\"AllocBlock\",\"state\":{}}}", snap(&alloc, &seq_held)));
+        assert_eq!(alloc.free_blocks(), 0);
+
+        alloc.release_blocks(&[b_h1]);
+        seq_held[0].remove(&b_h1);
+        trace.push(format!("{{\"action\":\"ReleaseBlock\",\"state\":{}}}", snap(&alloc, &seq_held)));
+
+        alloc.release_blocks(&[b_h1]);
+        seq_held[1].remove(&b_h1);
+        trace.push(format!("{{\"action\":\"ReleaseBlock\",\"state\":{}}}", snap(&alloc, &seq_held)));
+
+        // 5. Seq 2 allocates h3 -> evicts oldest free block (b_h1) and MUST clear stale h1 from prefix_index!
+        let b_ev = alloc.alloc_block(Some(h3)).unwrap();
+        assert_eq!(b_ev, b_h1);
+        seq_held[1].insert(b_ev);
+        trace.push(format!("{{\"action\":\"AllocBlock\",\"state\":{}}}", snap(&alloc, &seq_held)));
+        assert!(alloc.invariants_hold());
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/KvCachePool.tla");
+        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/KvCachePool.cfg");
+        if spec_path.exists()
+            && cfg_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok()
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "ds-kv-cache-pool-conform-{}.jsonl",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                for line in &trace {
+                    writeln!(f, "{line}").unwrap();
+                }
+            }
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-config"])
+                .arg(&cfg_path)
+                .arg("-trace")
+                .arg(&tmp)
+                .arg(&spec_path)
+                .output()
+                .expect("run everystate conform");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "everystate conform failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }

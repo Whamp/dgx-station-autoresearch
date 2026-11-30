@@ -13,6 +13,6 @@ verify-specs:
 # Run Rust trace-conformance tests (`everystate conform`) across engine, server, and CLI.
 test-conform:
     cargo test --release -p ds-frontend everystate_conform_prefix_cache_thinking_trace -- --nocapture
-    cargo test --release -p ds-engine everystate_conform_scheduler_lane_trace -- --nocapture
-    cargo test --release -p ds-server everystate_conform_responses_sse_trace -- --nocapture
+    cargo test --release -p ds-engine everystate_conform_ -- --nocapture
+    cargo test --release -p ds-server everystate_conform_ -- --nocapture
     cargo test --release -p ds-cli --bin ds printer_fsm_tests -- --nocapture

@@ -25,6 +25,9 @@ just test-conform
 | `ResponsesSse.tla` | `crates/ds-server/src/sse_fsm.rs`, `crates/ds-server/src/lib.rs` (`stream_responses_sse`) | `SingleOpenItem`, `NoEmitAfterTerminal`, `AllItemsClosedOnTerminal`, `IndexAccounting`, exact wire `seqNum`, deadlock-freedom | `ResponsesSseBroken.cfg` (exit 12: legacy dual-open reasoning + message item bug) |
 | `StreamPrinter.tla` | `crates/ds-cli/src/ui.rs` (`printer_fsm`, `StreamPrinter`) | `NoFormatViolation`, `NoRailOpenDuringAnswerOrFinish`, `HiddenThinkingNeverOpensRail`, deadlock-freedom | `StreamPrinterBroken.cfg` (exit 12: legacy `think_started` blocking second thinking rail) |
 | `PrefixCacheThinking.tla` | `crates/ds-frontend/src/template.rs` (`format_deepseek_v41_prompt`), `crates/ds-engine/src/scheduler.rs` (`save_prefix_snapshot`), `crates/ds-engine/src/model.rs` (`restore_prefix_snapshot`) | `CachedPrefixExactMatch`, `EvenAlignedPartialRestore`, `NeverMissPriorPromptOnNextTurn`, `ToolContinuationHitsPostDecode`, `PreThinkSnapStopsBeforeThink`, deadlock-freedom | `PrefixCacheThinkingBrokenSnap.cfg` (exit 12: caching `<think>` at `plen` instead of `plen - 1`), `PrefixCacheThinkingBrokenEvict.cfg` (exit 12: overwriting pre-`<think>` snapshot with post-decode snapshot loses odd-boundary hit on Turn 3) |
+| `ChatCompletionsSse.tla` | `crates/ds-server/src/chat.rs` (`stream_chat_completion_sse`, `StopSequenceMatcher`) | `RoleChunkFirst`, `FinishReasonSound`, `UsageChunkContract`, `DoneOnlyAfterTerminalFinish`, `EngineRxClosedAtTerminal`, deadlock-freedom | `ChatCompletionsSseBroken.cfg` (exit 12: emitting usage chunk when `include_usage = FALSE`) |
+| `HttpApiSurface.tla` | `crates/ds-server/src/{lib,chat,bootstrap}.rs` (all 9 routes, admission validation, HTTP metrics middleware, `SIGHUP` graceful drain) | `HttpMetricsExactAccounting`, `InFlightBoundedAndClean`, `InvalidRequestNeverEntersEngine`, `UsageBoundsExact`, `GracefulReloadNeverDropsActiveStream`, plus `DrainingAlwaysCompletesReload` liveness | `HttpApiSurfaceBrokenReload.cfg` (exit 12: forced `SIGHUP` exec while `inFlight > 0`), `HttpApiSurfaceBrokenValidation.cfg` (exit 12: admitting invalid request to engine) |
+| `KvCachePool.tla` | `crates/ds-engine/src/{kv_block,kv_cache}.rs` (`PagedKvAllocator`, `IntrusiveFreeList`) | `NeverEvictPinned`, `FreeListUnique`, `FreeListMatchesZeroRef`, `BlockConservation`, `SeqRefCountsExact`, `HashIndexExact`, deadlock-freedom | `KvCachePoolBrokenEvictPinned.cfg` (exit 12: evicting a `refCount > 0` pinned block), `KvCachePoolBrokenStaleHash.cfg` (exit 12: leaving stale prefix hash in `hashIndex` after LRU recycle) |
 
 ## Trace Conformance (`everystate conform`)
 
@@ -33,7 +36,10 @@ and check them against the `.tla` specs using `everystate conform`:
 
 - `ds-frontend`: `template::tests::everystate_conform_prefix_cache_thinking_trace` → `specs/PrefixCacheThinking.tla`
 - `ds-engine`: `lane::tests::everystate_conform_scheduler_lane_trace` → `specs/SchedulerLane.tla`
+- `ds-engine`: `kv_cache::tests::everystate_conform_kv_cache_pool_trace` → `specs/KvCachePool.tla`
 - `ds-server`: `sse_fsm::tests::everystate_conform_responses_sse_trace` → `specs/ResponsesSse.tla`
+- `ds-server`: `tests::everystate_conform_chat_completions_sse_trace` → `specs/ChatCompletionsSse.tla`
+- `ds-server`: `tests::everystate_conform_http_api_surface_trace` → `specs/HttpApiSurface.tla`
 - `ds-cli`: `ui::printer_fsm_tests::everystate_conform_stream_printer_trace` → `specs/StreamPrinter.tla`
 
 ## Bounds & Scope
