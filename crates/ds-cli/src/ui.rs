@@ -493,6 +493,8 @@ struct ReqEvent {
     elapsed_ms: f64,
     conc_at_finish: usize,
     session_key: u64,
+    dspark_steps: u64,
+    dspark_accepted: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -532,7 +534,7 @@ pub struct ServeStatsPanel {
 
 impl ServeStatsPanel {
     const SPARK_SECS: usize = 60;
-    const PANEL_HEIGHT: u16 = 14;
+    const PANEL_HEIGHT: u16 = 13;
 
     pub fn new(metrics: Arc<EngineMetrics>) -> Self {
         let rust_log_set = std::env::var_os("RUST_LOG").is_some();
@@ -669,6 +671,8 @@ impl ServeStatsPanel {
             elapsed_ms: stats.elapsed_ms,
             conc_at_finish: conc_now,
             session_key,
+            dspark_steps: stats.dspark_steps as u64,
+            dspark_accepted: stats.dspark_accepted as u64,
         });
 
         if let Some(cur) = self.sec_buckets.back_mut() {
@@ -710,7 +714,18 @@ impl ServeStatsPanel {
 
     fn window_row(&self, label: &str, dur: Option<Duration>) -> Line<'static> {
         let now = Instant::now();
-        let (reqs, in_tok, out_tok, cached_tok, lat_sum, peak_c, sessions, span_s) = match dur {
+        let (
+            reqs,
+            in_tok,
+            out_tok,
+            cached_tok,
+            lat_sum,
+            peak_c,
+            sessions,
+            span_s,
+            dspark_steps,
+            dspark_accepted,
+        ) = match dur {
             Some(d) => {
                 let cutoff = now.checked_sub(d).unwrap_or(self.started_at);
                 let mut reqs = 0u64;
@@ -720,6 +735,8 @@ impl ServeStatsPanel {
                 let mut lat_sum = 0.0f64;
                 let mut peak_c = 0usize;
                 let mut sess = HashSet::new();
+                let mut ds_steps = 0u64;
+                let mut ds_acc = 0u64;
                 for e in &self.events {
                     if e.at >= cutoff {
                         reqs += 1;
@@ -729,10 +746,28 @@ impl ServeStatsPanel {
                         lat_sum += e.elapsed_ms;
                         peak_c = peak_c.max(e.conc_at_finish);
                         sess.insert(e.session_key);
+                        ds_steps += e.dspark_steps;
+                        ds_acc += e.dspark_accepted;
                     }
                 }
-                let elapsed = self.started_at.elapsed().as_secs_f64().min(d.as_secs_f64()).max(1.0);
-                (reqs, in_tok, out_tok, cached_tok, lat_sum, peak_c, sess.len(), elapsed)
+                let elapsed = self
+                    .started_at
+                    .elapsed()
+                    .as_secs_f64()
+                    .min(d.as_secs_f64())
+                    .max(1.0);
+                (
+                    reqs,
+                    in_tok,
+                    out_tok,
+                    cached_tok,
+                    lat_sum,
+                    peak_c,
+                    sess.len(),
+                    elapsed,
+                    ds_steps,
+                    ds_acc,
+                )
             }
             None => (
                 self.all_reqs,
@@ -743,6 +778,8 @@ impl ServeStatsPanel {
                 self.all_peak_conc,
                 self.all_sessions.len(),
                 self.started_at.elapsed().as_secs_f64().max(1.0),
+                self.all_dspark_steps,
+                self.all_dspark_accepted,
             ),
         };
 
@@ -762,30 +799,44 @@ impl ServeStatsPanel {
         } else {
             Color::Yellow
         };
+        let (spec_str, spec_color) = if dspark_steps > 0 {
+            let avg_acc = dspark_accepted as f64 / dspark_steps as f64;
+            let color = if avg_acc >= 2.5 {
+                Color::LightGreen
+            } else if avg_acc >= 1.5 {
+                Color::LightCyan
+            } else {
+                Color::Yellow
+            };
+            (format!("{avg_acc:>6.2} "), color)
+        } else {
+            (format!("{:>6} ", "—"), Color::DarkGray)
+        };
 
         Line::from(vec![
             Span::styled(
                 format!("{label:<4} "),
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("{reqs:>6} "), Style::default().fg(Color::White)),
+            Span::styled(format!("{reqs:>5} "), Style::default().fg(Color::White)),
             Span::styled(
-                format!("{:>8} ", fmt_compact(in_tok)),
+                format!("{:>7} ", fmt_compact(in_tok)),
                 Style::default().fg(Color::Gray),
             ),
             Span::styled(
-                format!("{:>8} ", fmt_compact(out_tok)),
+                format!("{:>7} ", fmt_compact(out_tok)),
                 Style::default().fg(Color::White),
             ),
             Span::styled(
-                format!("{out_tps:>7.1} "),
+                format!("{out_tps:>6.1} "),
                 Style::default().fg(Color::LightGreen),
             ),
             Span::styled(
-                format!("{hit_pct:>6.1}% "),
+                format!("{hit_pct:>5.1}% "),
                 Style::default().fg(hit_color).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("{sessions:>5} "), Style::default().fg(Color::Gray)),
+            Span::styled(spec_str, Style::default().fg(spec_color)),
+            Span::styled(format!("{sessions:>4} "), Style::default().fg(Color::Gray)),
             Span::styled(format!("{peak_c:>5} "), Style::default().fg(Color::LightCyan)),
             Span::styled(
                 format!("{:>7}", fmt_ms(avg_lat_ms)),
@@ -808,12 +859,6 @@ impl ServeStatsPanel {
             0.0
         };
         let snapshots = self.metrics.prefix_cache_snapshots.load(Ordering::Relaxed);
-        let draft_acceptance = draft_acceptance_line(&self.metrics);
-        let spec_avg = if self.all_dspark_steps > 0 {
-            Some((self.all_dspark_steps + self.all_dspark_accepted) as f64 / self.all_dspark_steps as f64)
-        } else {
-            None
-        };
         let uptime_s = self.started_at.elapsed().as_secs();
 
         let row_1m = self.window_row("1m", Some(Duration::from_secs(60)));
@@ -875,14 +920,13 @@ impl ServeStatsPanel {
                 Constraint::Length(1), // live status bar
                 Constraint::Length(1), // table header
                 Constraint::Length(4), // 1m / 5m / 15m / all
-                Constraint::Length(1), // speculative draft acceptance
                 Constraint::Length(2), // top sparklines (reqs/s + out tok/s)
                 Constraint::Length(2), // bottom sparklines (cache hit % + concurrency)
             ])
             .split(inner);
 
-            // 1. Live concurrency / sessions / KV / DSpark strip
-            let mut status_spans = vec![
+            // 1. Live concurrency / sessions / KV strip
+            let status_spans = vec![
                 Span::styled("running ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
                     format!("{running}"),
@@ -912,23 +956,13 @@ impl ServeStatsPanel {
                 Span::styled("  snaps ", Style::default().fg(Color::DarkGray)),
                 Span::styled(format!("{snapshots}"), Style::default().fg(Color::Gray)),
             ];
-            if let Some(avg) = spec_avg {
-                status_spans.push(Span::styled("  spec ", Style::default().fg(Color::DarkGray)));
-                status_spans.push(Span::styled(
-                    format!("{avg:.2} tok/step"),
-                    Style::default()
-                        .fg(Color::LightGreen)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
             frame.render_widget(Paragraph::new(Line::from(status_spans)), rows[0]);
-            frame.render_widget(Paragraph::new(draft_acceptance), rows[3]);
 
-            // 2. Multi-horizon table header + rows
+            // 2. Multi-horizon table header + rows (SPEC = avg speculative draft tokens accepted per step)
             let hdr = Line::from(vec![Span::styled(
                 format!(
-                    "{:<4} {:>6} {:>8} {:>8} {:>7} {:>7} {:>5} {:>5} {:>7}",
-                    "WIN", "REQS", "IN TOK", "OUT TOK", "OUT/S", "CACHE%", "SESS", "PEAKC", "AVGLAT"
+                    "{:<4} {:>5} {:>7} {:>7} {:>6} {:>6} {:>6} {:>4} {:>5} {:>7}",
+                    "WIN", "REQS", "IN TOK", "OUT TOK", "OUT/S", "CACHE%", "SPEC", "SESS", "PEAKC", "AVGLAT"
                 ),
                 Style::default()
                     .fg(Color::DarkGray)
@@ -946,13 +980,13 @@ impl ServeStatsPanel {
                 Constraint::Length(2),
                 Constraint::Percentage(50),
             ])
-            .split(rows[4]);
+            .split(rows[3]);
             let bot_cols = Layout::horizontal([
                 Constraint::Percentage(50),
                 Constraint::Length(2),
                 Constraint::Percentage(50),
             ])
-            .split(rows[5]);
+            .split(rows[4]);
 
             render_labeled_sparkline(
                 frame,
@@ -1002,21 +1036,6 @@ impl Drop for ServeStatsPanel {
             let _ = writeln!(io::stderr());
         }
     }
-}
-
-fn draft_acceptance_line(metrics: &EngineMetrics) -> Line<'static> {
-    let drafted = metrics.spec_decode_num_draft_tokens_total.load(Ordering::Relaxed);
-    let accepted = metrics.spec_decode_num_accepted_tokens_total.load(Ordering::Relaxed);
-    let (value, color) = if drafted > 0 {
-        let percent = (accepted as f64 / drafted as f64).clamp(0.0, 1.0) * 100.0;
-        (format!("{percent:.1}% accepted · {accepted}/{drafted} draft tokens"), Color::LightGreen)
-    } else {
-        ("— (no drafts yet)".into(), Color::DarkGray)
-    };
-    Line::from(vec![
-        Span::styled("Speculation · ", Style::default().fg(Color::DarkGray)),
-        Span::styled(value, Style::default().fg(color)),
-    ])
 }
 
 fn render_labeled_sparkline(
@@ -1609,17 +1628,49 @@ mod stats_panel_tests {
     }
 
     #[test]
-    fn speculative_acceptance_uses_actual_draft_tokens_and_handles_no_drafts() {
-        let metrics = EngineMetrics::default();
-        assert_eq!(draft_acceptance_line(&metrics).to_string(),
-            "Speculation · — (no drafts yet)");
-        metrics.spec_decode_num_draft_tokens_total.store(7, Ordering::Relaxed);
-        metrics.spec_decode_num_accepted_tokens_total.store(3, Ordering::Relaxed);
-        assert_eq!(draft_acceptance_line(&metrics).to_string(),
-            "Speculation · 42.9% accepted · 3/7 draft tokens");
-        metrics.spec_decode_num_accepted_tokens_total.store(0, Ordering::Relaxed);
-        assert_eq!(draft_acceptance_line(&metrics).to_string(),
-            "Speculation · 0.0% accepted · 0/7 draft tokens");
+    fn speculative_acceptance_reports_avg_accepted_per_window_and_handles_no_drafts() {
+        let mut panel = panel();
+        // No speculative steps yet -> shows `—`
+        let empty_1m = panel.window_row("1m", Some(Duration::from_secs(60))).to_string();
+        assert!(empty_1m.contains("—"), "row={empty_1m}");
+
+        // Record a request with 10 DSpark steps and 32 accepted draft tokens (avg 3.20)
+        panel.record(RequestStats {
+            request_id: "r1".into(),
+            prompt_tokens: 100,
+            cached_tokens: 80,
+            output_tokens: 42,
+            finish_reason: "stop",
+            elapsed_ms: 120.0,
+            dspark_steps: 10,
+            dspark_accepted: 32,
+            avg_tok_per_step: 4.2,
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            seed_ms: 0.0,
+        });
+        let row_1m = panel.window_row("1m", Some(Duration::from_secs(60))).to_string();
+        let row_all = panel.window_row("all", None).to_string();
+        assert!(row_1m.contains("3.20"), "row_1m={row_1m}");
+        assert!(row_all.contains("3.20"), "row_all={row_all}");
+
+        // Record a second request with 10 steps and 20 accepted -> combined avg 2.60
+        panel.record(RequestStats {
+            request_id: "r2".into(),
+            prompt_tokens: 50,
+            cached_tokens: 0,
+            output_tokens: 30,
+            finish_reason: "stop",
+            elapsed_ms: 100.0,
+            dspark_steps: 10,
+            dspark_accepted: 20,
+            avg_tok_per_step: 3.0,
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            seed_ms: 0.0,
+        });
+        let row_1m_2 = panel.window_row("1m", Some(Duration::from_secs(60))).to_string();
+        assert!(row_1m_2.contains("2.60"), "row_1m_2={row_1m_2}");
     }
 
     #[test]
