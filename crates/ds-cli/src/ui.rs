@@ -944,13 +944,139 @@ fn short_req_id(id: &str) -> String {
     }
 }
 
+/// Pure `State`/`Event`/`Effect`/`step` machine for `StreamPrinter`, formally verified
+/// against `specs/StreamPrinter.tla` via `everystate` (`NoFormatViolation`,
+/// `NoRailOpenDuringAnswerOrFinish`, `HiddenThinkingNeverOpensRail`).
+pub mod printer_fsm {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PrinterPhase {
+        Idle,
+        Thinking,
+        Answering,
+        Finished,
+    }
+
+    impl PrinterPhase {
+        pub fn as_tla_str(self) -> &'static str {
+            match self {
+                Self::Idle => "idle",
+                Self::Thinking => "thinking",
+                Self::Answering => "answering",
+                Self::Finished => "finished",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PrinterState {
+        pub phase: PrinterPhase,
+        pub rail_open: bool,
+        pub ever_opened_rail: bool,
+        pub at_line_start: bool,
+        pub show_thinking: bool,
+    }
+
+    impl PrinterState {
+        pub fn new(show_thinking: bool) -> Self {
+            Self {
+                phase: PrinterPhase::Idle,
+                rail_open: false,
+                ever_opened_rail: false,
+                at_line_start: true,
+                show_thinking,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PrinterEvent<'a> {
+        PushReasoning(&'a str),
+        FinishReasoning,
+        PushText(&'a str),
+        Finish,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum PrinterEffect {
+        OpenThinkingRail,
+        WriteThinkingChunk { text: String, started_at_line_start: bool },
+        CloseThinkingRail { needs_leading_newline: bool },
+        WriteAnswerText(String),
+        WriteFooter,
+    }
+
+    /// Pure deterministic transition matching `specs/StreamPrinter.tla`.
+    pub fn step(mut state: PrinterState, event: PrinterEvent<'_>) -> (PrinterState, Vec<PrinterEffect>) {
+        let mut effects = Vec::new();
+        if state.phase == PrinterPhase::Finished {
+            return (state, effects);
+        }
+        match event {
+            PrinterEvent::PushReasoning(delta) => {
+                if delta.is_empty() || !state.show_thinking {
+                    return (state, effects);
+                }
+                if !state.rail_open {
+                    state.rail_open = true;
+                    state.ever_opened_rail = true;
+                    state.at_line_start = true;
+                    effects.push(PrinterEffect::OpenThinkingRail);
+                }
+                let started_at_line_start = state.at_line_start;
+                for ch in delta.chars() {
+                    state.at_line_start = ch == '\n';
+                }
+                state.phase = PrinterPhase::Thinking;
+                effects.push(PrinterEffect::WriteThinkingChunk {
+                    text: delta.to_string(),
+                    started_at_line_start,
+                });
+            }
+            PrinterEvent::FinishReasoning => {
+                if state.rail_open {
+                    let needs_leading_newline = !state.at_line_start;
+                    state.rail_open = false;
+                    state.at_line_start = true;
+                    effects.push(PrinterEffect::CloseThinkingRail {
+                        needs_leading_newline,
+                    });
+                }
+            }
+            PrinterEvent::PushText(delta) => {
+                if delta.is_empty() {
+                    return (state, effects);
+                }
+                if state.rail_open {
+                    let needs_leading_newline = !state.at_line_start;
+                    state.rail_open = false;
+                    state.at_line_start = true;
+                    effects.push(PrinterEffect::CloseThinkingRail {
+                        needs_leading_newline,
+                    });
+                }
+                state.phase = PrinterPhase::Answering;
+                effects.push(PrinterEffect::WriteAnswerText(delta.to_string()));
+            }
+            PrinterEvent::Finish => {
+                if state.rail_open {
+                    let needs_leading_newline = !state.at_line_start;
+                    state.rail_open = false;
+                    state.at_line_start = true;
+                    effects.push(PrinterEffect::CloseThinkingRail {
+                        needs_leading_newline,
+                    });
+                }
+                state.phase = PrinterPhase::Finished;
+                effects.push(PrinterEffect::WriteFooter);
+            }
+        }
+        (state, effects)
+    }
+}
+
 /// Non-alt-screen streaming output printer with styled `<think>` rail and crisp answer text.
 pub struct StreamPrinter {
-    in_thinking: bool,
-    think_started: bool,
-    think_at_line_start: bool,
-    answer_started: bool,
-    show_thinking: bool,
+    fsm: printer_fsm::PrinterState,
     started_at: Instant,
     first_token_at: Option<Instant>,
     pub output_tokens: usize,
@@ -959,11 +1085,7 @@ pub struct StreamPrinter {
 impl StreamPrinter {
     pub fn new(show_thinking: bool) -> Self {
         Self {
-            in_thinking: false,
-            think_started: false,
-            think_at_line_start: true,
-            answer_started: false,
-            show_thinking,
+            fsm: printer_fsm::PrinterState::new(show_thinking),
             started_at: Instant::now(),
             first_token_at: None,
             output_tokens: 0,
@@ -985,6 +1107,73 @@ impl StreamPrinter {
         let _ = out.flush();
     }
 
+    fn perform_effects(&self, effects: Vec<printer_fsm::PrinterEffect>) {
+        if effects.is_empty() {
+            return;
+        }
+        let mut out = io::stdout();
+        for eff in effects {
+            match eff {
+                printer_fsm::PrinterEffect::OpenThinkingRail => {
+                    let _ = write!(
+                        out,
+                        "{}┌─ thinking{}\n",
+                        SetForegroundColor(CtColor::DarkCyan),
+                        ResetColor
+                    );
+                }
+                printer_fsm::PrinterEffect::WriteThinkingChunk {
+                    text,
+                    started_at_line_start,
+                } => {
+                    let _ = write!(
+                        out,
+                        "{}{}",
+                        SetForegroundColor(CtColor::DarkGrey),
+                        SetAttribute(Attribute::Italic)
+                    );
+                    let mut at_start = started_at_line_start;
+                    for ch in text.chars() {
+                        if at_start {
+                            let _ = write!(
+                                out,
+                                "{}{}│ {}{}",
+                                SetAttribute(Attribute::Reset),
+                                SetForegroundColor(CtColor::DarkCyan),
+                                SetForegroundColor(CtColor::DarkGrey),
+                                SetAttribute(Attribute::Italic)
+                            );
+                            at_start = false;
+                        }
+                        let _ = write!(out, "{ch}");
+                        if ch == '\n' {
+                            at_start = true;
+                        }
+                    }
+                    let _ = write!(out, "{}", SetAttribute(Attribute::Reset));
+                }
+                printer_fsm::PrinterEffect::CloseThinkingRail {
+                    needs_leading_newline,
+                } => {
+                    if needs_leading_newline {
+                        let _ = writeln!(out);
+                    }
+                    let _ = write!(
+                        out,
+                        "{}└─{}\n",
+                        SetForegroundColor(CtColor::DarkCyan),
+                        ResetColor
+                    );
+                }
+                printer_fsm::PrinterEffect::WriteAnswerText(delta) => {
+                    let _ = write!(out, "{delta}");
+                }
+                printer_fsm::PrinterEffect::WriteFooter => {}
+            }
+        }
+        let _ = out.flush();
+    }
+
     pub fn push_reasoning(&mut self, delta: &str) {
         if delta.is_empty() {
             return;
@@ -992,63 +1181,17 @@ impl StreamPrinter {
         if self.first_token_at.is_none() {
             self.first_token_at = Some(Instant::now());
         }
-        if !self.show_thinking {
-            return;
-        }
-        let mut out = io::stdout();
-        if !self.think_started {
-            self.think_started = true;
-            self.in_thinking = true;
-            self.think_at_line_start = true;
-            let _ = write!(
-                out,
-                "{}┌─ thinking{}\n",
-                SetForegroundColor(CtColor::DarkCyan),
-                ResetColor
-            );
-        }
-        let _ = write!(
-            out,
-            "{}{}",
-            SetForegroundColor(CtColor::DarkGrey),
-            SetAttribute(Attribute::Italic)
-        );
-        for ch in delta.chars() {
-            if self.think_at_line_start {
-                let _ = write!(
-                    out,
-                    "{}{}│ {}{}",
-                    SetAttribute(Attribute::Reset),
-                    SetForegroundColor(CtColor::DarkCyan),
-                    SetForegroundColor(CtColor::DarkGrey),
-                    SetAttribute(Attribute::Italic)
-                );
-                self.think_at_line_start = false;
-            }
-            let _ = write!(out, "{ch}");
-            if ch == '\n' {
-                self.think_at_line_start = true;
-            }
-        }
-        let _ = write!(out, "{}", SetAttribute(Attribute::Reset));
-        let _ = out.flush();
+        let (next, effects) =
+            printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::PushReasoning(delta));
+        self.fsm = next;
+        self.perform_effects(effects);
     }
 
     pub fn finish_reasoning(&mut self) {
-        if self.in_thinking {
-            self.in_thinking = false;
-            let mut out = io::stdout();
-            if !self.think_at_line_start {
-                let _ = writeln!(out);
-            }
-            let _ = write!(
-                out,
-                "{}└─{}\n",
-                SetForegroundColor(CtColor::DarkCyan),
-                ResetColor
-            );
-            let _ = out.flush();
-        }
+        let (next, effects) =
+            printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::FinishReasoning);
+        self.fsm = next;
+        self.perform_effects(effects);
     }
 
     pub fn push_text(&mut self, delta: &str) {
@@ -1058,13 +1201,10 @@ impl StreamPrinter {
         if self.first_token_at.is_none() {
             self.first_token_at = Some(Instant::now());
         }
-        if self.in_thinking {
-            self.finish_reasoning();
-        }
-        self.answer_started = true;
-        let mut out = io::stdout();
-        let _ = write!(out, "{delta}");
-        let _ = out.flush();
+        let (next, effects) =
+            printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::PushText(delta));
+        self.fsm = next;
+        self.perform_effects(effects);
     }
 
     pub fn finish(
@@ -1073,9 +1213,9 @@ impl StreamPrinter {
         output_tokens: usize,
         cache: Option<CacheUsage>,
     ) {
-        if self.in_thinking {
-            self.finish_reasoning();
-        }
+        let (next, effects) = printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::Finish);
+        self.fsm = next;
+        self.perform_effects(effects);
         let total_s = self.started_at.elapsed().as_secs_f64();
         let ttft_ms = self
             .first_token_at
@@ -1116,6 +1256,109 @@ impl StreamPrinter {
             ResetColor
         );
         let _ = out.flush();
+    }
+}
+
+#[cfg(test)]
+mod printer_fsm_tests {
+    use super::printer_fsm::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn reopens_second_thinking_rail_cleanly_and_closes_idempotently() {
+        let s0 = PrinterState::new(true);
+        let (s1, e1) = step(s0, PrinterEvent::PushReasoning("first"));
+        assert!(s1.rail_open);
+        assert!(matches!(e1[0], PrinterEffect::OpenThinkingRail));
+
+        let (s2, e2) = step(s1, PrinterEvent::FinishReasoning);
+        assert!(!s2.rail_open);
+        assert!(matches!(
+            e2.as_slice(),
+            [PrinterEffect::CloseThinkingRail { needs_leading_newline: true }]
+        ));
+
+        // Second finish_reasoning is a strict no-op (no duplicate `└─`).
+        let (s2b, e2b) = step(s2, PrinterEvent::FinishReasoning);
+        assert!(e2b.is_empty());
+
+        // Second thinking block MUST reopen the rail (fixes legacy `think_started` bug).
+        let (s3, e3) = step(s2b, PrinterEvent::PushReasoning("second\n"));
+        assert!(s3.rail_open);
+        assert!(s3.at_line_start);
+        assert!(matches!(e3[0], PrinterEffect::OpenThinkingRail));
+
+        let (s4, e4) = step(s3, PrinterEvent::PushText("answer"));
+        assert!(!s4.rail_open);
+        assert_eq!(s4.phase, PrinterPhase::Answering);
+        assert!(matches!(
+            e4[0],
+            PrinterEffect::CloseThinkingRail { needs_leading_newline: false }
+        ));
+    }
+
+    #[test]
+    fn everystate_conform_stream_printer_trace() {
+        let mut s = PrinterState::new(true);
+        let mut trace = Vec::new();
+        let snap = |st: PrinterState| {
+            serde_json::json!({
+                "phase": st.phase.as_tla_str(),
+                "railOpen": st.rail_open,
+                "everOpenedRail": st.ever_opened_rail,
+                "atLineStart": st.at_line_start,
+                "showThinking": st.show_thinking,
+                "violation": "none",
+            })
+        };
+        trace.push(serde_json::json!({ "state": snap(s) }));
+
+        let steps: &[(&str, PrinterEvent<'_>)] = &[
+            ("PushReasoning", PrinterEvent::PushReasoning("step1")),
+            ("PushReasoning", PrinterEvent::PushReasoning(" done\n")),
+            ("FinishReasoning", PrinterEvent::FinishReasoning),
+            ("PushReasoning", PrinterEvent::PushReasoning("round2")),
+            ("PushText", PrinterEvent::PushText("hello")),
+            ("Finish", PrinterEvent::Finish),
+        ];
+        for (action, ev) in steps {
+            let (next, _) = step(s, *ev);
+            s = next;
+            trace.push(serde_json::json!({ "action": action, "state": snap(s) }));
+        }
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/StreamPrinter.tla");
+        if spec_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok()
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "ds-stream-printer-conform-{}.jsonl",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                for line in &trace {
+                    writeln!(f, "{line}").unwrap();
+                }
+            }
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-trace"])
+                .arg(&tmp)
+                .arg(&spec_path)
+                .output()
+                .expect("run everystate conform");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "everystate conform failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
 

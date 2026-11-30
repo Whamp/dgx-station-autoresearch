@@ -186,4 +186,108 @@ mod tests {
         assert_eq!(seq_phase(6, 5), SeqPhase::Decoding);
         assert_eq!(seq_phase(0, 0), SeqPhase::Decoding, "an empty prompt decodes immediately");
     }
+
+    #[test]
+    fn everystate_conform_scheduler_lane_trace() {
+        use std::io::Write as _;
+
+        let turn_str = |t: Turn| match t {
+            Turn::PrefillNext => "prefill",
+            Turn::DecodeNext => "decode",
+        };
+        let lane_str = |l: Lane| match l {
+            Lane::Prefill => "prefill",
+            Lane::Decode => "decode",
+            Lane::Batched => "batched",
+        };
+
+        // Drive real `lane::step` across a 2-slot interleaved prefill + decode + abort sequence
+        // and verify every state transition conforms to `specs/SchedulerLane.tla`.
+        let mut s = State::new();
+        let mut lines = vec![format!(
+            r#"{{"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0,"dsparkViolation":false}}}}"#,
+            turn_str(s.turn),
+            lane_str(s.chosen),
+        )];
+        // Admit slot 1 (leaves laneTurn/lastLane unchanged)
+        lines.push(format!(
+            r#"{{"action":"Admit","params":[1],"state":{{"laneTurn":"{}","lastLane":"{}"}}}}"#,
+            turn_str(s.turn),
+            lane_str(s.chosen),
+        ));
+        // PrefillFinish slot 1 (synced=true)
+        s = step(s, ev(true, false));
+        assert_eq!(s.chosen, Lane::Prefill);
+        lines.push(format!(
+            r#"{{"action":"PrefillFinish","params":[1,true],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0}}}}"#,
+            turn_str(s.turn),
+            lane_str(s.chosen),
+        ));
+        // DecodeDsparkB1 slot 1 (only active slot, dsparkSynced=true)
+        s = step(s, ev(false, true));
+        assert_eq!(s.chosen, Lane::Decode);
+        lines.push(format!(
+            r#"{{"action":"DecodeDsparkB1","params":[1],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0,"dsparkViolation":false}}}}"#,
+            turn_str(s.turn),
+            lane_str(s.chosen),
+        ));
+        // Admit slot 2 while slot 1 is decoding
+        lines.push(format!(
+            r#"{{"action":"Admit","params":[2],"state":{{"laneTurn":"{}","lastLane":"{}"}}}}"#,
+            turn_str(s.turn),
+            lane_str(s.chosen),
+        ));
+        // Interleaved: PrefillChunk slot 2 -> yields turn to Decode
+        s = step(s, ev(true, true));
+        assert_eq!(s.chosen, Lane::Prefill);
+        lines.push(format!(
+            r#"{{"action":"PrefillChunk","params":[2],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":1}}}}"#,
+            turn_str(s.turn),
+            lane_str(s.chosen),
+        ));
+        // Next tick MUST serve DecodeBatched -> resets prefillStreak to 0
+        s = step(s, ev(true, true));
+        assert_eq!(s.chosen, Lane::Decode);
+        lines.push(format!(
+            r#"{{"action":"DecodeBatched","state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0}}}}"#,
+            turn_str(s.turn),
+            lane_str(s.chosen),
+        ));
+        // Abort slot 2 mid-prefill, then complete slot 1
+        lines.push(r#"{"action":"AbortSlot","params":[2],"state":{"prefillStreak":0}}"#.into());
+        lines.push(r#"{"action":"CompleteDecode","params":[1],"state":{"kvFree":6,"totalReserved":0}}"#.into());
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/SchedulerLane.tla");
+        if spec_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok()
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "ds-scheduler-lane-conform-{}.jsonl",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                for l in &lines {
+                    writeln!(f, "{l}").unwrap();
+                }
+            }
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-trace"])
+                .arg(&tmp)
+                .arg(&spec_path)
+                .output()
+                .expect("run everystate conform");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "everystate conform failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }

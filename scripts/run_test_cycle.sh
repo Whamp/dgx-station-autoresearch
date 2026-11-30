@@ -371,6 +371,20 @@ else
   exit "$EXIT_CODE"
 fi
 
+# [1b/3] Formal TLA+ state-machine verification via everystate (fast <1s CPU gate)
+if command -v everystate >/dev/null 2>&1 && [[ -x "${ROOT_DIR}/scripts/verify_specs.sh" ]]; then
+  echo "[1b/3] Verifying TLA+ state-machine specs (specs/*.tla via everystate)..."
+  if ! run_bounded_step "${ROOT_DIR}/scripts/verify_specs.sh"; then
+    rc=$?
+    EXIT_CODE=$rc
+    UNIT_ST="fail"
+    FAILURE_MSG="everystate formal spec verification failed (exit ${rc})"
+    emit_fallback_receipt "$MODE_TITLE" "$ENGINE_MODE" "$EXIT_CODE" "$TIMED_OUT" "$FAILURE_MSG" \
+      "$BUILD_ST" "$UNIT_ST" "$CUDA_ST" "$CUDA_DETAIL" "$BENCH_ST" "responses_api_agentic_coding_shared_prefix"
+    exit "$EXIT_CODE"
+  fi
+fi
+
 # [2/3] Workspace unit tests (CPU/mock always; ds-cuda GPU tests skipped in mock mode)
 echo "[2/3] Running CPU/mock workspace unit tests..."
 if run_bounded_step cargo test --release --workspace --exclude ds-cuda -- --nocapture; then

@@ -4,6 +4,7 @@
 
 mod bootstrap;
 mod chat;
+pub mod sse_fsm;
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -21,9 +22,9 @@ use ds_engine::{EngineHandle, GenerationRequest, StreamEvent};
 use ds_frontend::{
     DeepSeekTokenizer, DeepSeekV41OutputParser, IncompleteDetails, InputTokensDetails,
     OutputTextPart, OutputTokensDetails, ParsedEvent, ReasoningTextPart, ResponseOutputItem,
-    ResponseUsage, ResponsesRequest, ResponsesResponse, SequencedSseEvent,
-    format_deepseek_v41_prompt,
+    ResponseUsage, ResponsesRequest, ResponsesResponse, format_deepseek_v41_prompt,
 };
+use sse_fsm::{SseEffect, SseInput, SseMachine, TerminalStatus};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -574,63 +575,40 @@ fn stream_responses_sse(
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
 
     tokio::spawn(async move {
-        let mut seq = 0u64;
-        let emit = |sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
-                    seq: &mut u64,
-                    event_type: &'static str,
-                    body: Value|
+        let perform = |sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
+                       effects: Vec<SseEffect>|
          -> bool {
-            let payload = SequencedSseEvent {
-                event_type,
-                sequence_number: *seq,
-                body,
-            };
-            *seq += 1;
-            if let Ok(data) = serde_json::to_string(&payload) {
-                sse_tx
-                    .send(Ok(Event::default().event(event_type).data(data)))
-                    .is_ok()
-            } else {
-                !sse_tx.is_closed()
+            for eff in effects {
+                match eff {
+                    SseEffect::Event {
+                        event_type,
+                        sequence_number,
+                        body,
+                    } => {
+                        if let Ok(data) =
+                            SseEffect::serialize_event_data(event_type, sequence_number, &body)
+                        {
+                            if sse_tx
+                                .send(Ok(Event::default().event(event_type).data(data)))
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        } else if sse_tx.is_closed() {
+                            return false;
+                        }
+                    }
+                    SseEffect::DoneFrame => {}
+                }
             }
+            !sse_tx.is_closed()
         };
 
-        let base_resp = |status: &'static str,
-                         output: Vec<ResponseOutputItem>,
-                         output_text: String,
-                         usage: Option<ResponseUsage>,
-                         incomplete_details: Option<IncompleteDetails>,
-                         error: Option<Value>| {
-            ResponsesResponse {
-                id: response_id.clone(),
-                object: "response",
-                created_at,
-                status,
-                model: model.clone(),
-                output,
-                output_text,
-                usage,
-                reasoning: reasoning_cfg.clone(),
-                incomplete_details,
-                error,
-            }
-        };
-
-        // response.created & response.in_progress
-        if !emit(
-            &sse_tx,
-            &mut seq,
-            "response.created",
-            json!({"response": base_resp("in_progress", vec![], String::new(), None, None, None)}),
-        ) {
+        let mut fsm = SseMachine::new(response_id, created_at, model, reasoning_cfg);
+        if !perform(&sse_tx, fsm.step(SseInput::EmitCreated)) {
             return;
         }
-        if !emit(
-            &sse_tx,
-            &mut seq,
-            "response.in_progress",
-            json!({"response": base_resp("in_progress", vec![], String::new(), None, None, None)}),
-        ) {
+        if !perform(&sse_tx, fsm.step(SseInput::EmitInProgress)) {
             return;
         }
 
@@ -639,172 +617,19 @@ fn stream_responses_sse(
         let mut stopper = chat::StopSequenceMatcher::new(stop_sequences);
         let mut parsed_events = Vec::new();
 
-        let mut output_items: Vec<ResponseOutputItem> = Vec::new();
-        let mut next_output_index = 0u32;
-
-        // Track open reasoning item
-        let mut open_reasoning: Option<(u32, String, String)> = None; // (out_idx, item_id, text)
-        // Track open assistant message item
-        let mut open_message: Option<(u32, String, String)> = None;
         let mut output_tokens_seen = 0usize;
         let mut reasoning_tokens = 0usize;
         let mut known_prompt_tokens = fallback_prompt_tokens;
         let mut known_cached_tokens = 0usize;
-
-        let close_reasoning = |open_reasoning: &mut Option<(u32, String, String)>,
-                               output_items: &mut Vec<ResponseOutputItem>,
-                               sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
-                               seq: &mut u64| {
-            if let Some((out_idx, item_id, text)) = open_reasoning.take() {
-                emit(
-                    sse_tx,
-                    seq,
-                    "response.reasoning_text.done",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": out_idx,
-                        "content_index": 0,
-                        "text": text,
-                    }),
-                );
-                let item = ResponseOutputItem::Reasoning {
-                    id: item_id,
-                    status: "completed",
-                    content: vec![ReasoningTextPart {
-                        kind: "reasoning_text".into(),
-                        text,
-                    }],
-                    summary: vec![],
-                };
-                emit(
-                    sse_tx,
-                    seq,
-                    "response.output_item.done",
-                    json!({"output_index": out_idx, "item": item}),
-                );
-                output_items.push(item);
-            }
-        };
-
-        let close_message = |open_message: &mut Option<(u32, String, String)>,
-                             output_items: &mut Vec<ResponseOutputItem>,
-                             sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
-                             seq: &mut u64| {
-            if let Some((out_idx, item_id, text)) = open_message.take() {
-                emit(
-                    sse_tx,
-                    seq,
-                    "response.output_text.done",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": out_idx,
-                        "content_index": 0,
-                        "text": text,
-                        "logprobs": [],
-                    }),
-                );
-                let part = OutputTextPart::new(text.clone());
-                emit(
-                    sse_tx,
-                    seq,
-                    "response.content_part.done",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": out_idx,
-                        "content_index": 0,
-                        "part": part,
-                    }),
-                );
-                let item = ResponseOutputItem::Message {
-                    id: item_id,
-                    status: "completed",
-                    role: "assistant",
-                    content: vec![OutputTextPart::new(text)],
-                };
-                emit(
-                    sse_tx,
-                    seq,
-                    "response.output_item.done",
-                    json!({"output_index": out_idx, "item": item}),
-                );
-                output_items.push(item);
-            }
-        };
-
-        let emit_text_delta = |delta: String,
-                               open_reasoning: &mut Option<(u32, String, String)>,
-                               open_message: &mut Option<(u32, String, String)>,
-                               output_items: &mut Vec<ResponseOutputItem>,
-                               next_output_index: &mut u32,
-                               final_text: &mut String,
-                               sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
-                               seq: &mut u64| {
-            if delta.is_empty() {
-                return;
-            }
-            close_reasoning(open_reasoning, output_items, sse_tx, seq);
-            if open_message.is_none() {
-                let out_idx = *next_output_index;
-                *next_output_index += 1;
-                let item_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
-                let item = ResponseOutputItem::Message {
-                    id: item_id.clone(),
-                    status: "in_progress",
-                    role: "assistant",
-                    content: vec![],
-                };
-                emit(
-                    sse_tx,
-                    seq,
-                    "response.output_item.added",
-                    json!({"output_index": out_idx, "item": item}),
-                );
-                emit(
-                    sse_tx,
-                    seq,
-                    "response.content_part.added",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": out_idx,
-                        "content_index": 0,
-                        "part": OutputTextPart::new(String::new()),
-                    }),
-                );
-                *open_message = Some((out_idx, item_id, String::new()));
-            }
-            let (out_idx, item_id, text) = open_message.as_mut().unwrap();
-            text.push_str(&delta);
-            final_text.push_str(&delta);
-            emit(
-                sse_tx,
-                seq,
-                "response.output_text.delta",
-                json!({
-                    "item_id": item_id,
-                    "output_index": *out_idx,
-                    "content_index": 0,
-                    "delta": delta,
-                    "logprobs": [],
-                }),
-            );
-        };
-
-        let mut final_text = String::new();
         let mut final_usage = None;
-        let mut final_status = "completed";
+        let mut final_status = TerminalStatus::Completed;
         let mut final_incomplete = None;
 
-        #[allow(clippy::too_many_arguments)]
         let dispatch_parsed = |events: &mut Vec<ParsedEvent>,
-                               open_reasoning: &mut Option<(u32, String, String)>,
-                               open_message: &mut Option<(u32, String, String)>,
-                               output_items: &mut Vec<ResponseOutputItem>,
-                               next_output_index: &mut u32,
-                               final_text: &mut String,
+                               fsm: &mut SseMachine,
                                reasoning_tokens: &mut usize,
                                stopper: &mut chat::StopSequenceMatcher,
-                               sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
-                               seq: &mut u64|
+                               sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>|
          -> (bool, bool) {
             for pe in events.drain(..) {
                 if sse_tx.is_closed() {
@@ -813,54 +638,21 @@ fn stream_responses_sse(
                 match pe {
                     ParsedEvent::ReasoningDelta(delta) => {
                         *reasoning_tokens += 1;
-                        if open_reasoning.is_none() {
-                            let out_idx = *next_output_index;
-                            *next_output_index += 1;
-                            let item_id =
-                                format!("rs_{}", &Uuid::new_v4().simple().to_string()[..16]);
-                            let item = ResponseOutputItem::Reasoning {
-                                id: item_id.clone(),
-                                status: "in_progress",
-                                content: vec![],
-                                summary: vec![],
-                            };
-                            emit(
-                                sse_tx,
-                                seq,
-                                "response.output_item.added",
-                                json!({"output_index": out_idx, "item": item}),
-                            );
-                            *open_reasoning = Some((out_idx, item_id, String::new()));
+                        if !perform(sse_tx, fsm.step(SseInput::ReasoningDelta(delta))) {
+                            return (false, false);
                         }
-                        let (out_idx, item_id, text) = open_reasoning.as_mut().unwrap();
-                        text.push_str(&delta);
-                        emit(
-                            sse_tx,
-                            seq,
-                            "response.reasoning_text.delta",
-                            json!({
-                                "item_id": item_id,
-                                "output_index": *out_idx,
-                                "content_index": 0,
-                                "delta": delta,
-                            }),
-                        );
                     }
                     ParsedEvent::ReasoningDone => {
-                        close_reasoning(open_reasoning, output_items, sse_tx, seq);
+                        if !perform(sse_tx, fsm.step(SseInput::ReasoningDone)) {
+                            return (false, false);
+                        }
                     }
                     ParsedEvent::TextDelta(delta) => {
                         let (safe, hit) = stopper.push(&delta);
-                        emit_text_delta(
-                            safe,
-                            open_reasoning,
-                            open_message,
-                            output_items,
-                            next_output_index,
-                            final_text,
-                            sse_tx,
-                            seq,
-                        );
+                        if !safe.is_empty() && !perform(sse_tx, fsm.step(SseInput::TextDelta(safe)))
+                        {
+                            return (false, false);
+                        }
                         if hit {
                             return (true, true);
                         }
@@ -871,70 +663,17 @@ fn stream_responses_sse(
                         arguments,
                     } => {
                         let rem = stopper.flush();
-                        emit_text_delta(
-                            rem,
-                            open_reasoning,
-                            open_message,
-                            output_items,
-                            next_output_index,
-                            final_text,
-                            sse_tx,
-                            seq,
-                        );
-                        close_reasoning(open_reasoning, output_items, sse_tx, seq);
-                        close_message(open_message, output_items, sse_tx, seq);
-                        let out_idx = *next_output_index;
-                        *next_output_index += 1;
-                        let item_id =
-                            format!("fc_{}", &Uuid::new_v4().simple().to_string()[..16]);
-                        let added = ResponseOutputItem::FunctionCall {
-                            id: item_id.clone(),
-                            status: "in_progress",
-                            call_id: call_id.clone(),
-                            name: name.clone(),
-                            arguments: String::new(),
-                        };
-                        emit(
-                            sse_tx,
-                            seq,
-                            "response.output_item.added",
-                            json!({"output_index": out_idx, "item": added}),
-                        );
-                        emit(
-                            sse_tx,
-                            seq,
-                            "response.function_call_arguments.delta",
-                            json!({
-                                "item_id": item_id,
-                                "output_index": out_idx,
-                                "delta": arguments,
-                            }),
-                        );
-                        emit(
-                            sse_tx,
-                            seq,
-                            "response.function_call_arguments.done",
-                            json!({
-                                "item_id": item_id,
-                                "output_index": out_idx,
-                                "name": name,
-                                "arguments": arguments,
-                            }),
-                        );
-                        let done_item = ResponseOutputItem::FunctionCall {
-                            id: item_id,
-                            status: "completed",
+                        if !rem.is_empty() && !perform(sse_tx, fsm.step(SseInput::TextDelta(rem))) {
+                            return (false, false);
+                        }
+                        let eff = fsm.step(SseInput::ToolCall {
                             call_id,
                             name,
                             arguments,
-                        };
-                        emit(
-                            sse_tx,
-                            seq,
-                            "response.output_item.done",
-                            json!({"output_index": out_idx, "item": done_item}),
-                        );
-                        output_items.push(done_item);
+                        });
+                        if !perform(sse_tx, eff) {
+                            return (false, false);
+                        }
                     }
                 }
             }
@@ -968,22 +707,15 @@ fn stream_responses_sse(
                     parser.push(&piece, &mut parsed_events);
                     let (open, hit) = dispatch_parsed(
                         &mut parsed_events,
-                        &mut open_reasoning,
-                        &mut open_message,
-                        &mut output_items,
-                        &mut next_output_index,
-                        &mut final_text,
+                        &mut fsm,
                         &mut reasoning_tokens,
                         &mut stopper,
                         &sse_tx,
-                        &mut seq,
                     );
                     if !open {
                         return;
                     }
                     if hit {
-                        close_reasoning(&mut open_reasoning, &mut output_items, &sse_tx, &mut seq);
-                        close_message(&mut open_message, &mut output_items, &sse_tx, &mut seq);
                         final_usage = Some(ResponseUsage {
                             input_tokens: known_prompt_tokens,
                             input_tokens_details: InputTokensDetails {
@@ -1010,37 +742,25 @@ fn stream_responses_sse(
                     parser.finish(&mut parsed_events);
                     let (open, hit) = dispatch_parsed(
                         &mut parsed_events,
-                        &mut open_reasoning,
-                        &mut open_message,
-                        &mut output_items,
-                        &mut next_output_index,
-                        &mut final_text,
+                        &mut fsm,
                         &mut reasoning_tokens,
                         &mut stopper,
                         &sse_tx,
-                        &mut seq,
                     );
                     if !open {
                         return;
                     }
                     if !hit {
                         let rem = stopper.flush();
-                        emit_text_delta(
-                            rem,
-                            &mut open_reasoning,
-                            &mut open_message,
-                            &mut output_items,
-                            &mut next_output_index,
-                            &mut final_text,
-                            &sse_tx,
-                            &mut seq,
-                        );
+                        if !rem.is_empty()
+                            && !perform(&sse_tx, fsm.step(SseInput::TextDelta(rem)))
+                        {
+                            return;
+                        }
                     }
-                    close_reasoning(&mut open_reasoning, &mut output_items, &sse_tx, &mut seq);
-                    close_message(&mut open_message, &mut output_items, &sse_tx, &mut seq);
 
                     if !hit && finish_reason == "length" {
-                        final_status = "incomplete";
+                        final_status = TerminalStatus::Incomplete;
                         final_incomplete = Some(IncompleteDetails {
                             reason: "max_output_tokens",
                         });
@@ -1056,46 +776,31 @@ fn stream_responses_sse(
                 }
                 StreamEvent::Error(msg) => {
                     let err_obj = json!({"code": "server_error", "message": msg});
-                    emit(
+                    let _ = perform(
                         &sse_tx,
-                        &mut seq,
-                        "response.failed",
-                        json!({
-                            "response": base_resp(
-                                "failed",
-                                output_items,
-                                final_text,
-                                final_usage,
-                                None,
-                                Some(err_obj),
-                            )
+                        fsm.step(SseInput::Finish {
+                            status: TerminalStatus::Failed,
+                            usage: final_usage,
+                            incomplete_details: None,
+                            error: Some(err_obj),
                         }),
                     );
+                    let _ = perform(&sse_tx, fsm.step(SseInput::EmitDone));
                     return;
                 }
             }
         }
 
-        let terminal_type = if final_status == "incomplete" {
-            "response.incomplete"
-        } else {
-            "response.completed"
-        };
-        emit(
+        let _ = perform(
             &sse_tx,
-            &mut seq,
-            terminal_type,
-            json!({
-                "response": base_resp(
-                    final_status,
-                    output_items,
-                    final_text,
-                    final_usage,
-                    final_incomplete,
-                    None,
-                )
+            fsm.step(SseInput::Finish {
+                status: final_status,
+                usage: final_usage,
+                incomplete_details: final_incomplete,
+                error: None,
             }),
         );
+        let _ = perform(&sse_tx, fsm.step(SseInput::EmitDone));
     });
 
     Sse::new(UnboundedReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default())

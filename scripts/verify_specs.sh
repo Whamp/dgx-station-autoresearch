@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Exhaustively model-check all TLA+ state machines under specs/ using `everystate`,
+# and confirm every broken-mutation config still fails with its expected exit code.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+if ! command -v everystate >/dev/null 2>&1; then
+  echo "ERROR: everystate binary not found on PATH (install with: cargo install everystate)" >&2
+  exit 127
+fi
+
+echo "=== everystate formal verification ($(everystate --version 2>/dev/null || echo 'everystate')) ==="
+
+check_pass() {
+  local label="$1"
+  local cfg="$2"
+  local spec="$3"
+  local workers="${4:-auto}"
+  local out rc
+  set +e
+  if [[ "$workers" == "1" ]]; then
+    out="$(everystate -json -config "$cfg" "$spec" 2>&1)"
+  else
+    out="$(everystate -json -workers "$workers" -config "$cfg" "$spec" 2>&1)"
+  fi
+  rc=$?
+  set -e
+  local last_line
+  last_line="$(printf '%s\n' "$out" | tail -n 1)"
+  if (( rc != 0 )); then
+    echo "FAIL [$label] expected exit 0, got $rc: $last_line" >&2
+    exit 1
+  fi
+  local distinct depth
+  distinct="$(printf '%s\n' "$last_line" | jq -r '.distinct // "?"')"
+  depth="$(printf '%s\n' "$last_line" | jq -r '.depth // "?"')"
+  printf "  PASS  %-26s distinct=%-6s depth=%s\n" "$label" "$distinct" "$depth"
+}
+
+check_expected_fail() {
+  local label="$1"
+  local cfg="$2"
+  local spec="$3"
+  local want_rc="$4"
+  local want_status="$5"
+  local out rc
+  set +e
+  out="$(everystate -json -config "$cfg" "$spec" 2>&1)"
+  rc=$?
+  set -e
+  local last_line
+  last_line="$(printf '%s\n' "$out" | tail -n 1)"
+  local got_status got_name depth
+  got_status="$(printf '%s\n' "$last_line" | jq -r '.status // "?"')"
+  got_name="$(printf '%s\n' "$last_line" | jq -r '.name // "-"' )"
+  depth="$(printf '%s\n' "$last_line" | jq -r '.depth // "?"')"
+  if (( rc != want_rc )) || [[ "$got_status" != "$want_status" ]]; then
+    echo "FAIL [$label] expected rc=$want_rc status=$want_status, got rc=$rc status=$got_status ($last_line)" >&2
+    exit 1
+  fi
+  printf "  CAUGHT %-25s status=%-9s prop=%-22s depth=%s\n" "$label" "$got_status" "$got_name" "$depth"
+}
+
+# 1. Fixed designs must pass safety, deadlock-freedom, and temporal liveness.
+check_pass "Gb300Engine (3-slot)"     specs/Gb300Engine.cfg         specs/Gb300Engine.tla   auto
+check_pass "Gb300Engine (liveness)"   specs/Gb300EngineLiveness.cfg specs/Gb300Engine.tla   1
+check_pass "SchedulerLane (3-slot)"   specs/SchedulerLane.cfg       specs/SchedulerLane.tla auto
+check_pass "ResponsesSse"             specs/ResponsesSse.cfg        specs/ResponsesSse.tla  auto
+check_pass "StreamPrinter"            specs/StreamPrinter.cfg       specs/StreamPrinter.tla auto
+
+# 2. Broken-mutation configs must keep catching their exact real-world bugs.
+check_expected_fail "Gb300EngineDeadlock"  specs/Gb300EngineDeadlock.cfg specs/Gb300Engine.tla   11 deadlock
+check_expected_fail "Gb300EngineCurrent"   specs/Gb300EngineCurrent.cfg  specs/Gb300Engine.tla   12 invariant
+check_expected_fail "SchedulerLaneBroken"  specs/SchedulerLaneBroken.cfg specs/SchedulerLane.tla 12 invariant
+check_expected_fail "ResponsesSseBroken"   specs/ResponsesSseBroken.cfg  specs/ResponsesSse.tla  12 invariant
+check_expected_fail "StreamPrinterBroken"  specs/StreamPrinterBroken.cfg specs/StreamPrinter.tla 12 invariant
+
+echo "=== All 5 specs + 5 mutation checks verified ==="
