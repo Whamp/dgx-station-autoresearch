@@ -67,6 +67,46 @@ environment variables. Never mix ATS and non-ATS devices in one CUDA process.
 explicit operator approval.** Full-model loading requires sufficient free HBM;
 check the live GPU state first.
 
+## Memory and KV budget (`DeepSeek-V4.1-Flash-1017`)
+
+The 475.24 GiB checkpoint is tiered across GB300 HBM3e (NUMA Node 1) and coherent
+Grace LPDDR5x (NUMA Node 0) over ATS NVLink-C2C, preserving native MXFP4/FP8
+weights and native BF16/FP32 KV with full 1,048,576-token context per stream:
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│ GB300 HBM3e — NUMA Node 1 (~250.7 GiB total)                               │
+│  ├─ Hot routed experts (330/384 × 40 layers, MXFP4+E8M0) ....... ~231.1 GiB│
+│  ├─ Embeddings/head, attn, shared experts, HC, norms (FP8/BF16) .. ~8.2 GiB│
+│  ├─ DSpark-5 MTP draft head (3 layers, 128/128 experts, MXFP4) ... ~7.2 GiB│
+│  ├─ Decode scratch, logits, window ring, M=8192 prefill scratch .. ~2.6 GiB│
+│  ├─ Hot KV prefix [0..8,192) × 16 slots (ATS GPU-prefaulted) ..... ~0.4 GiB│
+│  └─ Safety headroom + OS page cache .............................. ~1.2 GiB│
+└───────────────────────────────────┬────────────────────────────────────────┘
+                                    │ ATS NVLink-C2C (UVA, zero copy)
+┌───────────────────────────────────▼────────────────────────────────────────┐
+│ Grace LPDDR5x — NUMA Node 0 (~494.5 GiB total; ~373 GiB available live)    │
+│  ├─ Engram hash tables (L1 & L14, mmap resident, CPU gathered) .. 189.0 GiB│
+│  ├─ Cold routed experts (54/384 + 16 lazy spare slots × 40 L) ... ~52.6 GiB│
+│  ├─ Overflow KV [8k..1M) × 16 slots (`mbind(MPOL_BIND, node0)`) . ≤49.5 GiB│
+│  │    └─ 3.12 GiB/slot virtual (2.50 GiB compress_kv + 0.62 GiB index_k)   │
+│  ├─ Prefix snapshot cache (up to 64 snaps / 16 GiB cap) ......... ≤16.0 GiB│
+│  └─ Linux page cache (warm reload shards) + free headroom ..... ~187+ GiB  │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Tier / Pool | Capacity | Measured / Budget | Code |
+| --- | --- | --- | --- |
+| **GB300 HBM3e (Node 1)** | 250.7 GiB (`256,703 MiB`) | ~249.5 GiB allocated, ~1 GiB headroom | `ds-config::hw`, `model.rs` |
+| **Grace LPDDR5x (Node 0)** | 494.5 GiB (744 GiB unified) | ~373 GiB Linux `available` (0 swap) | `ds-weights`, `ds-cuda` |
+| **Active KV Pool (`16 × 1M`)** | **16,777,216 tokens** (`1,048,576` blocks × 16 tok) | `3.12 GiB`/full-1M slot; `~0.22%` live under C=4 Terminal-Bench | `kv_cache.rs`, `ScratchBuffers::alloc` |
+| **Prefix Snapshot Cache** | **64 snapshots / 16 GiB** cap (`128`-tok `WindowBlock`s) | `49` live snaps (`91.5%` hit rate) | `model.rs` (`PrefixSnapshot`) |
+| **Hot ↔ Cold Expert Residency** | 330 HBM / 54 UVA + 16 lazy spare per layer | Dynamic runtime `expert_ptr_table` swap (`3.0×` hysteresis) | `model.rs` (`step_async_hot_swap`) |
+
+See [docs/knowledge/memory-and-expert-residency.md](docs/knowledge/memory-and-expert-residency.md)
+and [specs/README.md](specs/README.md) (`Gb300Engine.tla`, `KvCachePool.tla`, `PrefixCacheThinking.tla`)
+for implementation details and formally verified memory/KV invariants.
+
 ## Models: symlinks only
 
 Every checkpoint must be exposed through **`./models/{name}`**, relative to the
