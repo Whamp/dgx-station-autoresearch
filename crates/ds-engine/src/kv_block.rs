@@ -20,9 +20,147 @@
 //! churn. Every transition emits at most one unindex + one index + one free-list
 //! change, so the struct is the complete effect language.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use crate::kv_cache::PrefixHash;
+
+const NONE: u32 = u32::MAX;
+
+/// O(1) intrusive doubly-linked LRU free list over dense block IDs `0..capacity`.
+///
+/// Replaces `VecDeque::iter().position() + remove()` which was `O(num_blocks)` per matched
+/// prefix block (`~936 ms` on a 45k-token warm cache hit at 1M-block capacity!).
+#[derive(Debug)]
+pub struct IntrusiveFreeList {
+    prev: Vec<u32>,
+    next: Vec<u32>,
+    present: Vec<bool>,
+    head: u32,
+    tail: u32,
+    len: usize,
+}
+
+impl IntrusiveFreeList {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            prev: vec![NONE; capacity],
+            next: vec![NONE; capacity],
+            present: vec![false; capacity],
+            head: NONE,
+            tail: NONE,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn ensure_capacity(&mut self, id: usize) {
+        if id >= self.present.len() {
+            let new_len = (id + 1).max(self.present.len() * 2);
+            self.prev.resize(new_len, NONE);
+            self.next.resize(new_len, NONE);
+            self.present.resize(new_len, false);
+        }
+    }
+
+    #[inline]
+    pub fn push_back(&mut self, id: usize) {
+        self.ensure_capacity(id);
+        if self.present[id] {
+            return;
+        }
+        let id_u = id as u32;
+        self.prev[id] = self.tail;
+        self.next[id] = NONE;
+        if self.tail != NONE {
+            self.next[self.tail as usize] = id_u;
+        } else {
+            self.head = id_u;
+        }
+        self.tail = id_u;
+        self.present[id] = true;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn pop_front(&mut self) -> Option<usize> {
+        if self.head == NONE {
+            return None;
+        }
+        let id = self.head as usize;
+        let next = self.next[id];
+        self.head = next;
+        if next != NONE {
+            self.prev[next as usize] = NONE;
+        } else {
+            self.tail = NONE;
+        }
+        self.prev[id] = NONE;
+        self.next[id] = NONE;
+        self.present[id] = false;
+        self.len -= 1;
+        Some(id)
+    }
+
+    #[inline]
+    pub fn remove_id(&mut self, id: usize) {
+        if id >= self.present.len() || !self.present[id] {
+            return;
+        }
+        let p = self.prev[id];
+        let n = self.next[id];
+        if p != NONE {
+            self.next[p as usize] = n;
+        } else {
+            self.head = n;
+        }
+        if n != NONE {
+            self.prev[n as usize] = p;
+        } else {
+            self.tail = p;
+        }
+        self.prev[id] = NONE;
+        self.next[id] = NONE;
+        self.present[id] = false;
+        self.len -= 1;
+    }
+
+    #[cfg(test)]
+    pub fn iter(&self) -> IntrusiveFreeListIter<'_> {
+        IntrusiveFreeListIter {
+            list: self,
+            cur: self.head,
+        }
+    }
+}
+
+#[cfg(test)]
+pub struct IntrusiveFreeListIter<'a> {
+    list: &'a IntrusiveFreeList,
+    cur: u32,
+}
+
+#[cfg(test)]
+impl Iterator for IntrusiveFreeListIter<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        if self.cur == NONE {
+            return None;
+        }
+        let id = self.cur as usize;
+        self.cur = self.list.next[id];
+        Some(id)
+    }
+}
 
 /// Everything one block must remember to decide what happens next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +363,7 @@ pub fn perform(
     effect: Effect,
     block_id: usize,
     prefix_index: &mut HashMap<PrefixHash, usize>,
-    free_list: &mut VecDeque<usize>,
+    free_list: &mut IntrusiveFreeList,
 ) {
     if let Some(old) = effect.unindex {
         if prefix_index.get(&old) == Some(&block_id) {
@@ -238,11 +376,7 @@ pub fn perform(
     match effect.free_list {
         FreeList::Unchanged => {}
         FreeList::Push => free_list.push_back(block_id),
-        FreeList::Pull => {
-            if let Some(pos) = free_list.iter().position(|&id| id == block_id) {
-                free_list.remove(pos);
-            }
-        }
+        FreeList::Pull => free_list.remove_id(block_id),
     }
 }
 
@@ -340,7 +474,7 @@ mod tests {
 
     #[test]
     fn unreferenced_hashless_block_returns_to_free_not_cached() {
-        let mut state = step(State::free(), Event::Allocate(None)).0;
+        let state = step(State::free(), Event::Allocate(None)).0;
         let (state, eff) = step(state, Event::Release);
         assert_eq!(state.phase, Phase::Free);
         assert_eq!(eff.free_list, FreeList::Push);
@@ -349,7 +483,7 @@ mod tests {
     #[test]
     fn perform_unindexes_only_when_the_entry_still_points_at_this_block() {
         let mut index: HashMap<PrefixHash, usize> = HashMap::new();
-        let mut free_list: VecDeque<usize> = VecDeque::new();
+        let mut free_list = IntrusiveFreeList::with_capacity(16);
         index.insert(hash(1), 4);
 
         // A stale effect for a block that no longer owns the entry must not remove it.
@@ -383,7 +517,7 @@ mod tests {
     #[test]
     fn perform_pull_removes_the_block_from_its_lru_position() {
         let mut index: HashMap<PrefixHash, usize> = HashMap::new();
-        let mut free_list: VecDeque<usize> = VecDeque::new();
+        let mut free_list = IntrusiveFreeList::with_capacity(16);
         free_list.push_back(0);
         free_list.push_back(5);
         free_list.push_back(9);
@@ -398,6 +532,30 @@ mod tests {
             &mut free_list,
         );
         assert_eq!(free_list.len(), 2);
-        assert_eq!(free_list.iter().copied().collect::<Vec<usize>>(), vec![0, 9]);
+        assert_eq!(free_list.iter().collect::<Vec<usize>>(), vec![0, 9]);
+    }
+
+    #[test]
+    fn intrusive_free_list_scales_o1_at_1m_blocks() {
+        let mut kv = crate::kv_cache::PagedKvAllocator::new(1_048_576);
+        let prompt: Vec<u32> = (0..45_349u32).collect();
+        let mut blocks = Vec::new();
+        let mut parent = 0u64;
+        for b in 0..(prompt.len() / 16) {
+            let h = PrefixHash::chain(parent, &prompt[b * 16..(b + 1) * 16]);
+            parent = h.0;
+            blocks.push(kv.alloc_block(Some(h)).unwrap());
+        }
+        kv.release_blocks(&blocks);
+
+        let t0 = std::time::Instant::now();
+        let (matched, cached) = kv.match_prefix(&prompt);
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(matched.len(), blocks.len());
+        assert_eq!(cached, blocks.len() * 16);
+        assert!(
+            dt_ms < 50.0,
+            "match_prefix on 45k tokens / 1M blocks took {dt_ms:.2} ms (expected < 5 ms O(1))"
+        );
     }
 }

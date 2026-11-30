@@ -5,9 +5,9 @@
 //! extraordinarily compact (~2 KiB/token in FP8 across the entire 40-layer model!), allowing
 //! huge shared-prefix concurrency across 24+ concurrent coding agents.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
-use crate::kv_block;
+use crate::kv_block::{self, IntrusiveFreeList};
 
 pub const KV_BLOCK_TOKENS: usize = 16;
 
@@ -40,7 +40,7 @@ struct BlockEntry {
 /// machine's effects are applied to, plus the hit/miss counters.
 pub struct PagedKvAllocator {
     blocks: Vec<BlockEntry>,
-    free_list: VecDeque<usize>,
+    free_list: IntrusiveFreeList,
     prefix_index: HashMap<PrefixHash, usize>,
     pub cache_hits: u64,
     pub cache_misses: u64,
@@ -49,7 +49,7 @@ pub struct PagedKvAllocator {
 impl PagedKvAllocator {
     pub fn new(num_blocks: usize) -> Self {
         let mut blocks = Vec::with_capacity(num_blocks);
-        let mut free_list = VecDeque::with_capacity(num_blocks);
+        let mut free_list = IntrusiveFreeList::with_capacity(num_blocks);
         for id in 0..num_blocks {
             blocks.push(BlockEntry {
                 state: kv_block::State::free(),
@@ -136,7 +136,7 @@ impl PagedKvAllocator {
     #[cfg(test)]
     pub fn invariants_hold(&self) -> bool {
         let mut free_seen: HashMap<usize, bool> = HashMap::new();
-        for &id in self.free_list.iter() {
+        for id in self.free_list.iter() {
             if free_seen.insert(id, true).is_some() {
                 return false; // duplicate free-list entry
             }

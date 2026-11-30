@@ -446,6 +446,11 @@ impl EngineHandle {
 
                     // Admit waiting sequences up to max_batch with prefix-cache matching
                     // and pool-exhaustion safety (reject impossible requests, defer transient OOM).
+                    let trace_admit_t0 = if crate::trace_dump::is_trace_active() && !waiting.is_empty() {
+                        Some((Instant::now(), waiting.len()))
+                    } else {
+                        None
+                    };
                     admit_waiting_sequences(
                         &mut waiting,
                         &mut active,
@@ -456,6 +461,28 @@ impl EngineHandle {
                         mode,
                         pad_cid,
                     );
+                    if let Some((t0, prev_wait)) = trace_admit_t0 {
+                        crate::trace_dump::record_engine_step(crate::trace_dump::StepTraceEvent {
+                            dur_us: t0.elapsed().as_micros() as u64,
+                            kind: "admit",
+                            active: active.len(),
+                            waiting: waiting.len(),
+                            decode_ready: 0,
+                            prefill_ready: prev_wait,
+                            batch: prev_wait.saturating_sub(waiting.len()),
+                            pos_max: active.iter().map(|s| s.req.prompt_tokens.len()).max().unwrap_or(0),
+                            prompt_tokens: active.last().map(|s| s.req.prompt_tokens.len()).unwrap_or(0),
+                            cached_tokens: 0,
+                            temps: Vec::new(),
+                            dspark_synced: 0,
+                            dspark_emitted: 0,
+                            dspark_accepted: 0,
+                            dspark_skip_reason: None,
+                            draft_us: 0,
+                            verify_us: 0,
+                            node1_hbm_free_mib: None,
+                        });
+                    }
 
                     // Cancel any active sequences whose client disconnected (covers both prefill and decode)
                     prune_cancelled_active(
@@ -490,6 +517,11 @@ impl EngineHandle {
                                     slot_dspark_steps[seq.seq_slot] = 0;
                                     slot_dspark_accepted[seq.seq_slot] = 0;
                                     slot_dspark_us[seq.seq_slot] = [0; 3];
+                                    let trace_pr_t0 = if crate::trace_dump::is_trace_active() {
+                                        Some(Instant::now())
+                                    } else {
+                                        None
+                                    };
                                     if let Ok(Some((restored_len, hist, dspark_restored))) =
                                         r.restore_prefix_snapshot(seq.seq_slot, &seq.req.prompt_tokens)
                                     {
@@ -498,6 +530,30 @@ impl EngineHandle {
                                         seq.engram_hist = hist;
                                         seq.cached_tokens = restored_len;
                                         slot_dspark_synced[seq.seq_slot] = dspark_restored;
+                                        if let Some(t0) = trace_pr_t0 {
+                                            crate::trace_dump::record_engine_step(
+                                                crate::trace_dump::StepTraceEvent {
+                                                    dur_us: t0.elapsed().as_micros() as u64,
+                                                    kind: "prefix_restore",
+                                                    active: 0,
+                                                    waiting: 0,
+                                                    decode_ready: 0,
+                                                    prefill_ready: 1,
+                                                    batch: restored_len,
+                                                    pos_max: restored_len,
+                                                    prompt_tokens: seq.req.prompt_tokens.len(),
+                                                    cached_tokens: restored_len,
+                                                    temps: Vec::new(),
+                                                    dspark_synced: usize::from(dspark_restored),
+                                                    dspark_emitted: 0,
+                                                    dspark_accepted: 0,
+                                                    dspark_skip_reason: None,
+                                                    draft_us: 0,
+                                                    verify_us: 0,
+                                                    node1_hbm_free_mib: None,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -623,12 +679,41 @@ impl EngineHandle {
                                                 || active[p_idx].cached_tokens == 0
                                                 || snap_len.saturating_sub(active[p_idx].cached_tokens)
                                                     >= WINDOW_RING_CAP;
+                                            let trace_ps_t0 = if crate::trace_dump::is_trace_active() {
+                                                Some(Instant::now())
+                                            } else {
+                                                None
+                                            };
                                             let _ = r.save_prefix_snapshot(
                                                 slot_u,
                                                 &active[p_idx].req.prompt_tokens[..snap_len],
                                                 new_hist,
                                                 save_mtp,
                                             );
+                                            if let Some(t0) = trace_ps_t0 {
+                                                crate::trace_dump::record_engine_step(
+                                                    crate::trace_dump::StepTraceEvent {
+                                                        dur_us: t0.elapsed().as_micros() as u64,
+                                                        kind: "prefix_save",
+                                                        active: active.len(),
+                                                        waiting: waiting.len(),
+                                                        decode_ready: 0,
+                                                        prefill_ready: 1,
+                                                        batch: snap_len,
+                                                        pos_max: snap_len,
+                                                        prompt_tokens: plen,
+                                                        cached_tokens: active[p_idx].cached_tokens,
+                                                        temps: Vec::new(),
+                                                        dspark_synced: usize::from(save_mtp),
+                                                        dspark_emitted: 0,
+                                                        dspark_accepted: 0,
+                                                        dspark_skip_reason: None,
+                                                        draft_us: 0,
+                                                        verify_us: 0,
+                                                        node1_hbm_free_mib: None,
+                                                    },
+                                                );
+                                            }
                                             for j in 0..active.len() {
                                                 if j == p_idx {
                                                     continue;
