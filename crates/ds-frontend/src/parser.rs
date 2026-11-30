@@ -352,4 +352,190 @@ mod tests {
         assert_eq!(parsed["path"], "dsml.md");
         assert_eq!(parsed["content"], doc);
     }
+
+    #[test]
+    fn everystate_conform_dsml_parser_trace() {
+        use std::io::Write as _;
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/DsmlParser.tla");
+        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/DsmlParser.cfg");
+
+        // Exercise BOTH thinking mode (with EOF final-invoke preservation, no closing `</｜DSML｜ calls>`)
+        // AND chat mode (no thinking, 2 structural invokes + closing `</｜DSML｜ calls>`).
+        for (thinking_enabled, stream_chunks) in [
+            (
+                true,
+                vec![
+                    "Step 1 reasoning",
+                    "</think>Visible text",
+                    "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter>\n</｜DSML｜ invoke>",
+                ],
+            ),
+            (
+                false,
+                vec![
+                    "Checking files.",
+                    "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">pwd</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                ],
+            ),
+        ] {
+            let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+            let mut mode = if thinking_enabled { "thinking" } else { "text" };
+            let mut reasoning_deltas = 0usize;
+            let mut reasoning_closed = false;
+            let mut text_deltas = 0usize;
+            let mut tool_calls = 0usize;
+            let mut pending_invoke = false;
+            let mut trace = Vec::new();
+            let snap = |mode: &str,
+                        reasoning_deltas: usize,
+                        reasoning_closed: bool,
+                        text_deltas: usize,
+                        tool_calls: usize,
+                        pending_invoke: bool| {
+                serde_json::json!({
+                    "thinkingEnabled": thinking_enabled,
+                    "mode": mode,
+                    "reasoningDeltas": reasoning_deltas,
+                    "reasoningClosed": reasoning_closed,
+                    "textDeltas": text_deltas,
+                    "toolCalls": tool_calls,
+                    "pendingInvoke": pending_invoke,
+                    "droppedInvoke": false,
+                    "violation": "none",
+                })
+            };
+            trace.push(serde_json::json!({
+                "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+            }));
+
+            let mut evs = Vec::new();
+            for chunk in &stream_chunks {
+                evs.clear();
+                parser.push(chunk, &mut evs);
+                for ev in &evs {
+                    match ev {
+                        ParsedEvent::ReasoningDelta(_) => {
+                            if reasoning_deltas < 2 {
+                                reasoning_deltas += 1;
+                                trace.push(serde_json::json!({
+                                    "action": "PushReasoning",
+                                    "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+                                }));
+                            }
+                        }
+                        ParsedEvent::ReasoningDone => {
+                            mode = "text";
+                            reasoning_closed = true;
+                            trace.push(serde_json::json!({
+                                "action": "CloseThink",
+                                "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+                            }));
+                        }
+                        ParsedEvent::TextDelta(_) => {
+                            if text_deltas < 2 {
+                                text_deltas += 1;
+                                trace.push(serde_json::json!({
+                                    "action": "PushText",
+                                    "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+                                }));
+                            }
+                        }
+                        ParsedEvent::ToolCall { .. } => {
+                            if mode == "text" {
+                                mode = "tool_block";
+                                trace.push(serde_json::json!({
+                                    "action": "OpenToolBlock",
+                                    "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+                                }));
+                            }
+                            pending_invoke = true;
+                            trace.push(serde_json::json!({
+                                "action": "BufferInvoke",
+                                "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+                            }));
+                            tool_calls += 1;
+                            pending_invoke = false;
+                            trace.push(serde_json::json!({
+                                "action": "EmitInvoke",
+                                "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+                            }));
+                        }
+                    }
+                }
+                if parser.mode == Mode::ToolBlock && mode == "text" {
+                    mode = "tool_block";
+                    trace.push(serde_json::json!({
+                        "action": "OpenToolBlock",
+                        "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+                    }));
+                    pending_invoke = true;
+                    trace.push(serde_json::json!({
+                        "action": "BufferInvoke",
+                        "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+                    }));
+                }
+            }
+            evs.clear();
+            parser.finish(&mut evs);
+            let eof_tool_calls = evs
+                .iter()
+                .filter(|e| matches!(e, ParsedEvent::ToolCall { .. }))
+                .count();
+            if eof_tool_calls > 0 {
+                assert!(pending_invoke, "EOF preserved buffered invoke");
+                tool_calls += eof_tool_calls;
+                pending_invoke = false;
+                mode = "done";
+                trace.push(serde_json::json!({
+                    "action": "FinishEof",
+                    "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+                }));
+            } else if mode == "tool_block" {
+                mode = "done";
+                trace.push(serde_json::json!({
+                    "action": "CloseToolBlock",
+                    "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
+                }));
+            }
+            assert_eq!(tool_calls, if thinking_enabled { 1 } else { 2 });
+
+            if spec_path.exists()
+                && cfg_path.exists()
+                && std::process::Command::new("everystate")
+                    .arg("--version")
+                    .output()
+                    .is_ok()
+            {
+                let tmp = std::env::temp_dir().join(format!(
+                    "ds-dsml-parser-conform-{}-{}.jsonl",
+                    thinking_enabled,
+                    std::process::id()
+                ));
+                {
+                    let mut f = std::fs::File::create(&tmp).unwrap();
+                    for line in &trace {
+                        writeln!(f, "{line}").unwrap();
+                    }
+                }
+                let out = std::process::Command::new("everystate")
+                    .args(["conform", "-config"])
+                    .arg(&cfg_path)
+                    .arg("-trace")
+                    .arg(&tmp)
+                    .arg(&spec_path)
+                    .output()
+                    .expect("run everystate conform");
+                let _ = std::fs::remove_file(&tmp);
+                assert!(
+                    out.status.success(),
+                    "everystate conform failed (thinking={thinking_enabled}):\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
 }

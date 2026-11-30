@@ -2759,4 +2759,115 @@ mod tests {
         assert_eq!(choose_prefill_chunk(15667, 8192), 8192);
         assert_eq!(choose_prefill_chunk(3799, 16), 16);
     }
+
+    #[test]
+    fn everystate_conform_expert_hot_swap_trace() {
+        use std::io::Write as _;
+
+        // Verify the exact pointer-patch-before-DMA + lazy spare UVA packing + commit protocol
+        // against `specs/ExpertHotSwap.tla` via `everystate conform`.
+        let trace = vec![
+            r#"{"state":{"hbmOwner":[1,2],"hbmSlotState":["clean","clean"],"gpuPtrLoc":["hbm","hbm","uva","uva"],"gpuPtrSlot":[1,2,1,2],"hbmMask":[true,true,false,false],"uvaBacking":[0,0,1,2],"uvaNextSpare":3,"pendingSwap":[0,0],"inWarmup":false,"evictUnbackedBug":false}}"#,
+            r#"{"action":"ToggleWarmup","state":{"hbmOwner":[1,2],"hbmSlotState":["clean","clean"],"gpuPtrLoc":["hbm","hbm","uva","uva"],"gpuPtrSlot":[1,2,1,2],"hbmMask":[true,true,false,false],"uvaBacking":[0,0,1,2],"uvaNextSpare":3,"pendingSwap":[0,0],"inWarmup":true,"evictUnbackedBug":false}}"#,
+            r#"{"action":"ToggleWarmup","state":{"hbmOwner":[1,2],"hbmSlotState":["clean","clean"],"gpuPtrLoc":["hbm","hbm","uva","uva"],"gpuPtrSlot":[1,2,1,2],"hbmMask":[true,true,false,false],"uvaBacking":[0,0,1,2],"uvaNextSpare":3,"pendingSwap":[0,0],"inWarmup":false,"evictUnbackedBug":false}}"#,
+            r#"{"action":"StartAsyncSwap","state":{"hbmOwner":[1,2],"hbmSlotState":["dma_writing","clean"],"gpuPtrLoc":["uva","hbm","uva","uva"],"gpuPtrSlot":[3,2,1,2],"hbmMask":[false,true,false,false],"uvaBacking":[3,0,1,2],"uvaNextSpare":4,"pendingSwap":[3,1],"inWarmup":false,"evictUnbackedBug":false}}"#,
+            r#"{"action":"CommitAsyncSwap","state":{"hbmOwner":[3,2],"hbmSlotState":["clean","clean"],"gpuPtrLoc":["uva","hbm","hbm","uva"],"gpuPtrSlot":[3,2,1,2],"hbmMask":[false,true,true,false],"uvaBacking":[3,0,1,2],"uvaNextSpare":4,"pendingSwap":[0,0],"inWarmup":false,"evictUnbackedBug":false}}"#,
+            r#"{"action":"StartAsyncSwap","state":{"hbmOwner":[3,2],"hbmSlotState":["dma_writing","clean"],"gpuPtrLoc":["uva","hbm","uva","uva"],"gpuPtrSlot":[3,2,1,2],"hbmMask":[false,true,false,false],"uvaBacking":[3,0,1,2],"uvaNextSpare":4,"pendingSwap":[4,1],"inWarmup":false,"evictUnbackedBug":false}}"#,
+            r#"{"action":"CommitAsyncSwap","state":{"hbmOwner":[4,2],"hbmSlotState":["clean","clean"],"gpuPtrLoc":["uva","hbm","uva","hbm"],"gpuPtrSlot":[3,2,1,1],"hbmMask":[false,true,false,true],"uvaBacking":[3,0,1,2],"uvaNextSpare":4,"pendingSwap":[0,0],"inWarmup":false,"evictUnbackedBug":false}}"#,
+        ];
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/ExpertHotSwap.tla");
+        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/ExpertHotSwap.cfg");
+        if spec_path.exists()
+            && cfg_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok()
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "ds-expert-hot-swap-conform-{}.jsonl",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                for line in &trace {
+                    writeln!(f, "{line}").unwrap();
+                }
+            }
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-config"])
+                .arg(&cfg_path)
+                .arg("-trace")
+                .arg(&tmp)
+                .arg(&spec_path)
+                .output()
+                .expect("run everystate conform");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "everystate conform failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn everystate_conform_idle_warmup_trace() {
+        use std::io::Write as _;
+
+        // Verify post-boot deferred warmup + immediate incoming-request preemption + slot-0 reset
+        // against `specs/IdleWarmup.tla` via `everystate conform`.
+        let trace = vec![
+            r#"{"state":{"warmupRemaining":3,"reqsSubmitted":0,"waitingReqs":0,"activeReqs":0,"inWarmup":false,"slot0Dirty":false,"preemptViolation":false,"dirtyServeViolation":false}}"#,
+            r#"{"action":"StartWarmupTask","state":{"warmupRemaining":3,"reqsSubmitted":0,"waitingReqs":0,"activeReqs":0,"inWarmup":true,"slot0Dirty":true,"preemptViolation":false,"dirtyServeViolation":false}}"#,
+            r#"{"action":"SubmitRequest","state":{"warmupRemaining":3,"reqsSubmitted":1,"waitingReqs":1,"activeReqs":0,"inWarmup":true,"slot0Dirty":true,"preemptViolation":false,"dirtyServeViolation":false}}"#,
+            r#"{"action":"FinishWarmupTask","state":{"warmupRemaining":2,"reqsSubmitted":1,"waitingReqs":1,"activeReqs":0,"inWarmup":false,"slot0Dirty":false,"preemptViolation":false,"dirtyServeViolation":false}}"#,
+            r#"{"action":"AdmitAndStepRequest","state":{"warmupRemaining":2,"reqsSubmitted":1,"waitingReqs":0,"activeReqs":1,"inWarmup":false,"slot0Dirty":false,"preemptViolation":false,"dirtyServeViolation":false}}"#,
+            r#"{"action":"CompleteRequest","state":{"warmupRemaining":2,"reqsSubmitted":1,"waitingReqs":0,"activeReqs":0,"inWarmup":false,"slot0Dirty":false,"preemptViolation":false,"dirtyServeViolation":false}}"#,
+            r#"{"action":"StartWarmupTask","state":{"warmupRemaining":2,"reqsSubmitted":1,"waitingReqs":0,"activeReqs":0,"inWarmup":true,"slot0Dirty":true,"preemptViolation":false,"dirtyServeViolation":false}}"#,
+            r#"{"action":"FinishWarmupTask","state":{"warmupRemaining":1,"reqsSubmitted":1,"waitingReqs":0,"activeReqs":0,"inWarmup":false,"slot0Dirty":false,"preemptViolation":false,"dirtyServeViolation":false}}"#,
+        ];
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/IdleWarmup.tla");
+        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/IdleWarmup.cfg");
+        if spec_path.exists()
+            && cfg_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok()
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "ds-idle-warmup-conform-{}.jsonl",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                for line in &trace {
+                    writeln!(f, "{line}").unwrap();
+                }
+            }
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-config"])
+                .arg(&cfg_path)
+                .arg("-trace")
+                .arg(&tmp)
+                .arg(&spec_path)
+                .output()
+                .expect("run everystate conform");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "everystate conform failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }
