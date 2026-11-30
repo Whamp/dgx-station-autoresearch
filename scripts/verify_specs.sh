@@ -70,12 +70,15 @@ check_pass "Gb300Engine (liveness)"   specs/Gb300EngineLiveness.cfg specs/Gb300E
 check_pass "SchedulerLane (3-slot)"   specs/SchedulerLane.cfg       specs/SchedulerLane.tla auto
 check_pass "ResponsesSse"             specs/ResponsesSse.cfg        specs/ResponsesSse.tla  auto
 check_pass "StreamPrinter"            specs/StreamPrinter.cfg       specs/StreamPrinter.tla auto
+check_pass "PrefixCacheThinking"      specs/PrefixCacheThinking.cfg specs/PrefixCacheThinking.tla auto
 
 # 2. Broken-mutation configs must keep catching their exact real-world bugs.
-check_expected_fail "Gb300EngineDeadlock"  specs/Gb300EngineDeadlock.cfg specs/Gb300Engine.tla   11 deadlock
-check_expected_fail "Gb300EngineCurrent"   specs/Gb300EngineCurrent.cfg  specs/Gb300Engine.tla   12 invariant
-check_expected_fail "SchedulerLaneBroken"  specs/SchedulerLaneBroken.cfg specs/SchedulerLane.tla 12 invariant
-check_expected_fail "ResponsesSseBroken"   specs/ResponsesSseBroken.cfg  specs/ResponsesSse.tla  12 invariant
-check_expected_fail "StreamPrinterBroken"  specs/StreamPrinterBroken.cfg specs/StreamPrinter.tla 12 invariant
+check_expected_fail "Gb300EngineDeadlock"          specs/Gb300EngineDeadlock.cfg          specs/Gb300Engine.tla         11 deadlock
+check_expected_fail "Gb300EngineCurrent"           specs/Gb300EngineCurrent.cfg           specs/Gb300Engine.tla         12 invariant
+check_expected_fail "SchedulerLaneBroken"          specs/SchedulerLaneBroken.cfg          specs/SchedulerLane.tla       12 invariant
+check_expected_fail "ResponsesSseBroken"           specs/ResponsesSseBroken.cfg           specs/ResponsesSse.tla        12 invariant
+check_expected_fail "StreamPrinterBroken"          specs/StreamPrinterBroken.cfg          specs/StreamPrinter.tla       12 invariant
+check_expected_fail "PrefixCacheThinkingBrokenSnap"  specs/PrefixCacheThinkingBrokenSnap.cfg  specs/PrefixCacheThinking.tla 12 invariant
+check_expected_fail "PrefixCacheThinkingBrokenEvict" specs/PrefixCacheThinkingBrokenEvict.cfg specs/PrefixCacheThinking.tla 12 invariant
 
-echo "=== All 5 specs + 5 mutation checks verified ==="
+echo "=== All 6 specs + 7 mutation checks verified ==="

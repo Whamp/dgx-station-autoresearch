@@ -24,12 +24,14 @@ just test-conform
 | `SchedulerLane.tla` | `crates/ds-engine/src/lane.rs`, `crates/ds-engine/src/scheduler.rs`, `crates/ds-engine/src/kv_block.rs` | `KvAccountingExact`, `NoDecodeStarvation`, `DsparkSyncSoundness`, `CleanIdleSlots`, deadlock-freedom | `SchedulerLaneBroken.cfg` (exit 12: KV reservation leak on abort) |
 | `ResponsesSse.tla` | `crates/ds-server/src/sse_fsm.rs`, `crates/ds-server/src/lib.rs` (`stream_responses_sse`) | `SingleOpenItem`, `NoEmitAfterTerminal`, `AllItemsClosedOnTerminal`, `IndexAccounting`, exact wire `seqNum`, deadlock-freedom | `ResponsesSseBroken.cfg` (exit 12: legacy dual-open reasoning + message item bug) |
 | `StreamPrinter.tla` | `crates/ds-cli/src/ui.rs` (`printer_fsm`, `StreamPrinter`) | `NoFormatViolation`, `NoRailOpenDuringAnswerOrFinish`, `HiddenThinkingNeverOpensRail`, deadlock-freedom | `StreamPrinterBroken.cfg` (exit 12: legacy `think_started` blocking second thinking rail) |
+| `PrefixCacheThinking.tla` | `crates/ds-frontend/src/template.rs` (`format_deepseek_v41_prompt`), `crates/ds-engine/src/scheduler.rs` (`save_prefix_snapshot`), `crates/ds-engine/src/model.rs` (`restore_prefix_snapshot`) | `CachedPrefixExactMatch`, `EvenAlignedPartialRestore`, `NeverMissPriorPromptOnNextTurn`, `ToolContinuationHitsPostDecode`, `PreThinkSnapStopsBeforeThink`, deadlock-freedom | `PrefixCacheThinkingBrokenSnap.cfg` (exit 12: caching `<think>` at `plen` instead of `plen - 1`), `PrefixCacheThinkingBrokenEvict.cfg` (exit 12: overwriting pre-`<think>` snapshot with post-decode snapshot loses odd-boundary hit on Turn 3) |
 
 ## Trace Conformance (`everystate conform`)
 
 The Rust unit test suites directly emit JSONL traces from the pure Rust state machines
 and check them against the `.tla` specs using `everystate conform`:
 
+- `ds-frontend`: `template::tests::everystate_conform_prefix_cache_thinking_trace` → `specs/PrefixCacheThinking.tla`
 - `ds-engine`: `lane::tests::everystate_conform_scheduler_lane_trace` → `specs/SchedulerLane.tla`
 - `ds-server`: `sse_fsm::tests::everystate_conform_responses_sse_trace` → `specs/ResponsesSse.tla`
 - `ds-cli`: `ui::printer_fsm_tests::everystate_conform_stream_printer_trace` → `specs/StreamPrinter.tla`

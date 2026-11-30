@@ -499,4 +499,248 @@ mod tests {
             "<｜begin▁of▁sentence｜><｜User｜>Quick answer<｜Assistant｜></think>"
         );
     }
+
+    /// Project a real formatted DeepSeek-V4.1 prompt string onto the symbolic token alphabet of
+    /// `specs/PrefixCacheThinking.tla` so `everystate conform` verifies our real Rust formatter!
+    fn project_prompt_to_tla_tokens(prompt: &str) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        let mut rest = prompt;
+        let role_tokens: &[(&str, &'static str)] = &[
+            (BOS_TOKEN, "BOS"),
+            (SYSTEM_TOKEN, "SYS"),
+            (USER_TOKEN, "USER"),
+            (ASSISTANT_TOKEN, "ASST"),
+            (EOS_TOKEN, "EOS"),
+        ];
+        let asst_tokens: &[(&str, &'static str)] = &[
+            (BOS_TOKEN, "BOS"),
+            (SYSTEM_TOKEN, "SYS"),
+            (USER_TOKEN, "USER"),
+            (ASSISTANT_TOKEN, "ASST"),
+            (THINK_START, "THK_OPEN"),
+            (THINK_END, "THK_CLOSE"),
+            (EOS_TOKEN, "EOS"),
+        ];
+        let mut in_asst = false;
+        let mut in_think = false;
+        let mut after_think_close = false;
+        while !rest.is_empty() {
+            let active_set = if in_asst { asst_tokens } else { role_tokens };
+            if let Some((pat, sym)) = active_set.iter().find(|(p, _)| rest.starts_with(p)) {
+                out.push(*sym);
+                rest = &rest[pat.len()..];
+                match *sym {
+                    "ASST" => {
+                        in_asst = true;
+                        in_think = false;
+                        after_think_close = false;
+                    }
+                    "THK_OPEN" => {
+                        in_think = true;
+                        after_think_close = false;
+                    }
+                    "THK_CLOSE" => {
+                        in_think = false;
+                        after_think_close = true;
+                    }
+                    _ => {
+                        in_asst = false;
+                        in_think = false;
+                        after_think_close = false;
+                    }
+                }
+                continue;
+            }
+            let next_pos = active_set
+                .iter()
+                .filter_map(|(p, _)| rest.find(p))
+                .min()
+                .unwrap_or(rest.len());
+            let chunk = &rest[..next_pos];
+            if !chunk.is_empty() && in_asst {
+                if in_think {
+                    if out.last() != Some(&"REASON") {
+                        out.push("REASON");
+                    }
+                } else if after_think_close && out.last() != Some(&"ANS") {
+                    out.push("ANS");
+                }
+            }
+            rest = &rest[next_pos..];
+        }
+        out
+    }
+
+    #[test]
+    fn everystate_conform_prefix_cache_thinking_trace() {
+        use std::collections::BTreeSet;
+        use std::io::Write as _;
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/PrefixCacheThinking.tla");
+        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/PrefixCacheThinking.cfg");
+
+        for (has_tools, client_echoes_think) in [
+            (false, false),
+            (false, true),
+            (true, false),
+            (true, true),
+        ] {
+            let arena = BumpArena::new(1024 * 1024);
+            let mut snaps: BTreeSet<Vec<&'static str>> = BTreeSet::new();
+            let mut last_prompt: Vec<&'static str> = Vec::new();
+            let mut prev_prompt_len = 0usize;
+            let mut last_cached_len = 0usize;
+            let mut last_restore_exact = false;
+            let mut last_restore_snap: Vec<&'static str> = Vec::new();
+            let mut trace = Vec::new();
+
+            let state_json = |phase: &str,
+                              turn: usize,
+                              snaps: &BTreeSet<Vec<&'static str>>,
+                              last_prompt: &[&'static str],
+                              prev_prompt_len: usize,
+                              last_cached_len: usize,
+                              last_restore_exact: bool,
+                              last_restore_snap: &[&'static str]| {
+                json!({
+                    "phase": phase,
+                    "turn": turn,
+                    "hasTools": has_tools,
+                    "clientEchoesThink": client_echoes_think,
+                    "snaps": snaps.iter().collect::<Vec<_>>(),
+                    "lastPrompt": last_prompt,
+                    "prevPromptLen": prev_prompt_len,
+                    "lastCachedLen": last_cached_len,
+                    "lastRestoreExact": last_restore_exact,
+                    "lastRestoreSnap": last_restore_snap,
+                })
+            };
+
+            trace.push(json!({
+                "state": state_json(
+                    "init", 0, &snaps, &last_prompt, prev_prompt_len,
+                    last_cached_len, last_restore_exact, &last_restore_snap
+                )
+            }));
+
+            let mut history: Vec<Value> = vec![json!({"role": "system", "content": "Be concise."})];
+            let tools_json = if has_tools {
+                json!([{
+                    "type": "function",
+                    "name": "bash",
+                    "description": "Run shell command",
+                    "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+                }])
+            } else {
+                json!([])
+            };
+
+            for turn in 1..=3usize {
+                history.push(json!({"role": "user", "content": format!("Turn {turn} question")}));
+                let req: ResponsesRequest = serde_json::from_value(json!({
+                    "model": "current",
+                    "tools": tools_json,
+                    "input": history,
+                }))
+                .unwrap();
+                let (prompt_str, thinking) = format_deepseek_v41_prompt(&req, &arena);
+                assert!(thinking);
+                let sym = project_prompt_to_tla_tokens(prompt_str.as_str());
+
+                let max_strict = sym.len() - 1;
+                let mut best_len = 0usize;
+                let mut best_exact = false;
+                let mut best_snap: Vec<&'static str> = Vec::new();
+                for s in &snaps {
+                    let lcp = s
+                        .iter()
+                        .zip(sym.iter())
+                        .take(max_strict)
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let (mlen, exact) = if lcp == s.len() {
+                        (lcp, true)
+                    } else {
+                        (lcp & !1, false)
+                    };
+                    if mlen > best_len {
+                        best_len = mlen;
+                        best_exact = exact;
+                        best_snap = s.clone();
+                    }
+                }
+                prev_prompt_len = last_prompt.len();
+                last_prompt = sym;
+                last_cached_len = best_len;
+                last_restore_exact = best_exact;
+                last_restore_snap = best_snap;
+                snaps.insert(last_prompt[..last_prompt.len() - 1].to_vec());
+                trace.push(json!({
+                    "action": "PrefillTurn",
+                    "state": state_json(
+                        "prefilled", turn, &snaps, &last_prompt, prev_prompt_len,
+                        last_cached_len, last_restore_exact, &last_restore_snap
+                    )
+                }));
+
+                let mut post_snap = last_prompt.clone();
+                post_snap.extend_from_slice(&["REASON", "THK_CLOSE", "ANS", "EOS"]);
+                snaps.insert(post_snap);
+                let next_phase = if turn == 3 { "done" } else { "decoded" };
+                trace.push(json!({
+                    "action": "DecodeTurn",
+                    "state": state_json(
+                        next_phase, turn, &snaps, &last_prompt, prev_prompt_len,
+                        last_cached_len, last_restore_exact, &last_restore_snap
+                    )
+                }));
+
+                if client_echoes_think {
+                    history.push(json!({
+                        "type": "reasoning",
+                        "content": [{"type": "reasoning_text", "text": format!("Thinking {turn}")}]
+                    }));
+                }
+                history.push(json!({"role": "assistant", "content": format!("Answer {turn}")}));
+            }
+
+            if spec_path.exists()
+                && cfg_path.exists()
+                && std::process::Command::new("everystate")
+                    .arg("--version")
+                    .output()
+                    .is_ok()
+            {
+                let tmp = std::env::temp_dir().join(format!(
+                    "ds-prefix-cache-thinking-{}-{}-{}.jsonl",
+                    has_tools,
+                    client_echoes_think,
+                    std::process::id()
+                ));
+                {
+                    let mut f = std::fs::File::create(&tmp).unwrap();
+                    for line in &trace {
+                        writeln!(f, "{line}").unwrap();
+                    }
+                }
+                let out = std::process::Command::new("everystate")
+                    .args(["conform", "-config"])
+                    .arg(&cfg_path)
+                    .arg("-trace")
+                    .arg(&tmp)
+                    .arg(&spec_path)
+                    .output()
+                    .expect("run everystate conform");
+                let _ = std::fs::remove_file(&tmp);
+                assert!(
+                    out.status.success(),
+                    "everystate conform failed (has_tools={has_tools}, echo={client_echoes_think}):\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
 }
