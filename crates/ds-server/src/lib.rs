@@ -10,7 +10,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -39,6 +39,10 @@ pub struct AppState {
     pub served_models: Vec<String>,
 }
 
+/// Maximum HTTP request body size (64 MiB) so full 1,048,576-token prompts and large
+/// multi-turn tool-call histories are never rejected by Axum's 2 MiB default limit (HTTP 413).
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(bootstrap::index))
@@ -50,6 +54,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/models/{*id}", get(get_model))
         .route("/v1/responses", post(create_response))
         .route("/v1/chat/completions", post(chat::create_chat_completion))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             record_http_metrics,
