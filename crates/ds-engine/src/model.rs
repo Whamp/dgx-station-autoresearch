@@ -1385,8 +1385,86 @@ pub struct Gb300ModelRunner {
     pub is_probe_mode: bool,
     pub in_warmup: bool,
     pub swap_step_clock: u32,
+    /// Cumulative observed GPU expert hits `[num_layers][384]` persisted to
+    /// `$HOME/.cache/deepseek-scratch/hot-experts-v1.bin` to seed warm-boot residency (Card AR6).
+    cumulative_expert_hits: Vec<Vec<u64>>,
     pub loaded_hbm_experts: usize,
     pub loaded_uva_experts: usize,
+}
+
+const HOT_EXPERT_CACHE_MAGIC: &[u8; 8] = b"DSHOTEX1";
+
+fn hot_expert_cache_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join(".cache")
+            .join("deepseek-scratch")
+            .join("hot-experts-v1.bin"),
+    )
+}
+
+fn load_hot_expert_cache(n_layers: usize, n_experts: usize) -> Option<Vec<Vec<u64>>> {
+    let path = hot_expert_cache_path()?;
+    let bytes = std::fs::read(&path).ok()?;
+    let expected_len = 16 + n_layers * n_experts * 8;
+    if bytes.len() != expected_len || &bytes[0..8] != HOT_EXPERT_CACHE_MAGIC {
+        return None;
+    }
+    let layers = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let experts = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    if layers != n_layers || experts != n_experts {
+        return None;
+    }
+    let mut out = vec![vec![0u64; n_experts]; n_layers];
+    let mut off = 16usize;
+    for row in &mut out {
+        for v in row.iter_mut() {
+            *v = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+            off += 8;
+        }
+    }
+    Some(out)
+}
+
+fn save_hot_expert_cache(counts: &[Vec<u64>]) {
+    let Some(path) = hot_expert_cache_path() else {
+        return;
+    };
+    if counts.is_empty() || counts[0].is_empty() {
+        return;
+    }
+    let n_layers = counts.len();
+    let n_experts = counts[0].len();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut buf = Vec::with_capacity(16 + n_layers * n_experts * 8);
+    buf.extend_from_slice(HOT_EXPERT_CACHE_MAGIC);
+    buf.extend_from_slice(&(n_layers as u32).to_le_bytes());
+    buf.extend_from_slice(&(n_experts as u32).to_le_bytes());
+    for row in counts {
+        for &v in row {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let tmp = path.with_extension(format!("bin.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+impl Drop for Gb300ModelRunner {
+    fn drop(&mut self) {
+        if !self.is_probe_mode
+            && self
+                .cumulative_expert_hits
+                .iter()
+                .any(|r| r.iter().any(|&v| v > 0))
+        {
+            save_hot_expert_cache(&self.cumulative_expert_hits);
+        }
+    }
 }
 
 fn load_u16_hbm(store: &SafetensorsStore, name: &str, stream: &CudaStream) -> Result<DeviceBuf<u16>> {
@@ -1515,6 +1593,7 @@ fn load_layer_slabs(
     layer_id: usize,
     max_experts: usize,
     hot_hbm_experts: usize,
+    seed_hits: Option<&[u64]>,
     staging: &mut UvaPinnedBuf<u8>,
     stream: &CudaStream,
 ) -> Result<(LayerWeights, usize, usize)> {
@@ -1522,9 +1601,9 @@ fn load_layer_slabs(
     let hbm_exp = hot_hbm_experts.min(max_experts);
     let uva_exp = max_experts.saturating_sub(hbm_exp);
 
-    // Rank experts for HBM3e placement using first-principles extreme-value top-6 quantile score:
-    //   hotness(e) = sqrt(softplus(2.15 * ||W_gate[e]||_2)) + gate_bias[e]
-    // (Pure checkpoint weights, zero data leakage, 100% bit-identical routing & math via expert_ptr_table!)
+    // Rank experts for HBM3e placement: prefer observed live-traffic seed counts when cached
+    // (J-M-Recipes v26 Card AR6: eliminates cold-boot penalty on request #1), falling back to
+    // first-principles extreme-value top-6 quantile score on clean boot!
     let mut ranked_ids: Vec<usize> = (0..max_experts).collect();
     if max_experts == ds41::N_ROUTED_EXPERTS {
         if let (Ok(bias_bytes), Ok(w_bytes)) = (
@@ -1552,11 +1631,23 @@ fn load_layer_slabs(
                     sp.sqrt() + biases[e]
                 })
                 .collect();
-            ranked_ids.sort_by(|&a, &b| {
-                scores[b]
-                    .partial_cmp(&scores[a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            if let Some(hits) = seed_hits {
+                ranked_ids.sort_by(|&a, &b| {
+                    hits[b]
+                        .cmp(&hits[a])
+                        .then_with(|| {
+                            scores[b]
+                                .partial_cmp(&scores[a])
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                });
+            } else {
+                ranked_ids.sort_by(|&a, &b| {
+                    scores[b]
+                        .partial_cmp(&scores[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
         }
     }
     let hbm_ids = &ranked_ids[..hbm_exp];
@@ -2082,7 +2173,7 @@ impl Gb300ModelRunner {
         let step_arena = PinnedArena::new(16 * 1024 * 1024)?;
 
         let mut staging = UvaPinnedBuf::<u8>::alloc(12 * EXP_STRIDE)?;
-        let (l0, hbm_exp, uva_exp) = load_layer_slabs(store, 0, 16, 12, &mut staging, &stream)?;
+        let (l0, hbm_exp, uva_exp) = load_layer_slabs(store, 0, 16, 12, None, &mut staging, &stream)?;
         assert_eq!(hbm_exp, 12, "probe must have 12 HBM3e experts (75%)");
         assert_eq!(uva_exp, 4, "probe must have 4 Grace-C2C UVA experts (25%)");
 
@@ -2181,6 +2272,7 @@ impl Gb300ModelRunner {
             is_probe_mode: true,
             in_warmup: false,
             swap_step_clock: 0,
+            cumulative_expert_hits: Vec::new(),
             loaded_hbm_experts: hbm_exp,
             loaded_uva_experts: uva_exp,
         })
@@ -2267,6 +2359,10 @@ impl Gb300ModelRunner {
         store.advise_engram_random();
         let hot_per_layer = ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER;
         // ONE reusable pinned staging buffer across all 40 layers -> 1 NVLink-C2C H2D memcpy/layer!
+        let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
+        if seed_cache.is_some() {
+            info!("Seeding 330/384 HBM hot-expert boot placement from ~/.cache/deepseek-scratch/hot-experts-v1.bin");
+        }
         let mut staging = UvaPinnedBuf::<u8>::alloc(hot_per_layer * EXP_STRIDE)?;
         let mut layers = Vec::with_capacity(ds41::NUM_HIDDEN_LAYERS);
         let mut hbm_total = 0usize;
@@ -2277,6 +2373,7 @@ impl Gb300ModelRunner {
                 lid,
                 ds41::N_ROUTED_EXPERTS,
                 hot_per_layer,
+                seed_cache.as_ref().map(|c| c[lid].as_slice()),
                 &mut staging,
                 &stream,
             )?;
@@ -2505,6 +2602,8 @@ impl Gb300ModelRunner {
             is_probe_mode: false,
             in_warmup: false,
             swap_step_clock: 0,
+            cumulative_expert_hits: seed_cache
+                .unwrap_or_else(|| vec![vec![0u64; ds41::N_ROUTED_EXPERTS]; ds41::NUM_HIDDEN_LAYERS]),
             loaded_hbm_experts: hbm_total,
             loaded_uva_experts: uva_total,
         })
@@ -4189,6 +4288,12 @@ impl Gb300ModelRunner {
                             let v = layer.expert_activity[e].saturating_add(1);
                             layer.expert_activity[e] = v;
                             layer.expert_last_seen[e] = now_step;
+                            if lid < self.cumulative_expert_hits.len()
+                                && e < self.cumulative_expert_hits[lid].len()
+                            {
+                                self.cumulative_expert_hits[lid][e] =
+                                    self.cumulative_expert_hits[lid][e].saturating_add(1);
+                            }
                             if v >= 256 {
                                 need_decay = true;
                             }
@@ -4206,6 +4311,9 @@ impl Gb300ModelRunner {
             }
         }
 
+        if now_step % 2048 == 0 && !self.cumulative_expert_hits.is_empty() {
+            save_hot_expert_cache(&self.cumulative_expert_hits);
+        }
         let max_sw = max_swaps.min(32usize.saturating_sub(self.pending_swaps.len()));
         let allow_new_swaps = self.pending_swaps.is_empty() && max_sw > 0;
         let misses = self.scratch.d_layer_uva_miss.as_mut_slice();
