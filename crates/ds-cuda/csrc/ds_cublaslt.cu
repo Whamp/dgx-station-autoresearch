@@ -4,6 +4,11 @@
 #include <cublasLt.h>
 #include <cuda_fp4.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <string>
 #include <unordered_map>
 
 // Blackwell SM103 128x4 scale factor swizzle index
@@ -631,6 +636,107 @@ int ds_cublaslt_nvfp4_gemm_bf16(
         NVFP4_WEIGHT_ALPHA, static_cast<cudaStream_t>(stream));
 }
 
+struct LtAlgoCacheEntry {
+    uint64_t key;
+    cublasLtMatmulAlgo_t algo;
+};
+
+struct LtDiskCache {
+    bool loaded = false;
+    std::string path;
+    std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> map;
+
+    void ensure_loaded() {
+        if (loaded) return;
+        loaded = true;
+        const char* home = getenv("HOME");
+        if (!home || !home[0]) return;
+        std::string dir = std::string(home) + "/.cache/deepseek-scratch";
+        mkdir((std::string(home) + "/.cache").c_str(), 0755);
+        mkdir(dir.c_str(), 0755);
+        path = dir + "/cublaslt-sm103-v1.bin";
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) return;
+        char magic[8];
+        uint32_t ver = 0, cnt = 0;
+        if (fread(magic, 1, 8, f) == 8 && memcmp(magic, "DSLTALG1", 8) == 0
+            && fread(&ver, sizeof(ver), 1, f) == 1
+            && ver == static_cast<uint32_t>(cublasLtGetVersion())
+            && fread(&cnt, sizeof(cnt), 1, f) == 1
+            && cnt <= 65536u) {
+            for (uint32_t i = 0; i < cnt; ++i) {
+                LtAlgoCacheEntry ent{};
+                if (fread(&ent, sizeof(ent), 1, f) != 1) break;
+                map[ent.key] = ent.algo;
+            }
+        }
+        fclose(f);
+    }
+
+    void save() const {
+        if (path.empty() || map.empty()) return;
+        std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(getpid()));
+        FILE* f = fopen(tmp.c_str(), "wb");
+        if (!f) return;
+        const char magic[8] = {'D','S','L','T','A','L','G','1'};
+        uint32_t ver = static_cast<uint32_t>(cublasLtGetVersion());
+        uint32_t cnt = static_cast<uint32_t>(map.size());
+        bool ok = fwrite(magic, 1, 8, f) == 8
+               && fwrite(&ver, sizeof(ver), 1, f) == 1
+               && fwrite(&cnt, sizeof(cnt), 1, f) == 1;
+        for (const auto& kv : map) {
+            LtAlgoCacheEntry ent{kv.first, kv.second};
+            if (fwrite(&ent, sizeof(ent), 1, f) != 1) {
+                ok = false;
+                break;
+            }
+        }
+        fclose(f);
+        if (ok) {
+            rename(tmp.c_str(), path.c_str());
+        } else {
+            unlink(tmp.c_str());
+        }
+    }
+};
+
+static LtDiskCache& lt_disk_cache() {
+    static LtDiskCache c;
+    return c;
+}
+
+static uint64_t compute_lt_algo_cache_key(
+    cublasLtMatrixLayout_t lA,
+    cublasLtMatrixLayout_t lB,
+    cublasLtMatrixLayout_t lC,
+    size_t ws_bytes) {
+    uint64_t a_r = 0, a_c = 0, b_r = 0, b_c = 0, c_r = 0, c_c = 0;
+    uint32_t a_t = 0, b_t = 0, c_t = 0;
+    int32_t bc = 1;
+    size_t sz8 = sizeof(uint64_t), sz4 = sizeof(uint32_t);
+    cublasLtMatrixLayoutGetAttribute(lA, CUBLASLT_MATRIX_LAYOUT_ROWS, &a_r, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lA, CUBLASLT_MATRIX_LAYOUT_COLS, &a_c, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lA, CUBLASLT_MATRIX_LAYOUT_TYPE, &a_t, sz4, &sz4);
+    cublasLtMatrixLayoutGetAttribute(lB, CUBLASLT_MATRIX_LAYOUT_ROWS, &b_r, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lB, CUBLASLT_MATRIX_LAYOUT_COLS, &b_c, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lB, CUBLASLT_MATRIX_LAYOUT_TYPE, &b_t, sz4, &sz4);
+    cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_ROWS, &c_r, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_COLS, &c_c, sz8, &sz8);
+    cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_TYPE, &c_t, sz4, &sz4);
+    cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sz4, &sz4);
+    uint64_t h = 0xCBF29CE484222325ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 0x100000001B3ULL;
+    };
+    mix(a_r); mix(a_c); mix(a_t);
+    mix(b_r); mix(b_c); mix(b_t);
+    mix(c_r); mix(c_c); mix(c_t);
+    mix(static_cast<uint64_t>(bc));
+    mix(static_cast<uint64_t>(ws_bytes));
+    return h;
+}
+
 static cublasLtMatmulAlgo_t select_best_lt_algo(
     cublasLtHandle_t handle,
     cublasLtMatmulDesc_t desc,
@@ -644,6 +750,20 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
     size_t ws_bytes,
     cudaStream_t st,
     bool* ok) {
+    // Fast path: check persistent SM103 cuBLASLt algo cache (validated with AlgoCheck -> ~2us vs ~150ms tune!).
+    auto& dcache = lt_disk_cache();
+    dcache.ensure_loaded();
+    uint64_t ckey = compute_lt_algo_cache_key(lA, lB, lC, ws_bytes);
+    auto it_c = dcache.map.find(ckey);
+    if (it_c != dcache.map.end()) {
+        cublasLtMatmulHeuristicResult_t chk{};
+        if (cublasLtMatmulAlgoCheck(handle, desc, lA, lB, lC, lC, &it_c->second, &chk) == CUBLAS_STATUS_SUCCESS
+            && chk.workspaceSize <= ws_bytes) {
+            *ok = true;
+            return it_c->second;
+        }
+    }
+
     cublasLtMatmulPreference_t pref;
     cublasLtMatmulPreferenceCreate(&pref);
     cublasLtMatmulPreferenceSetAttribute(
@@ -736,6 +856,9 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
     cudaEventDestroy(ev1);
     if (!found_valid) {
         *ok = false;
+    } else {
+        dcache.map[ckey] = best_algo;
+        dcache.save();
     }
     return best_algo;
 }

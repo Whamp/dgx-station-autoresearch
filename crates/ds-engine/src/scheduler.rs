@@ -430,11 +430,28 @@ impl EngineHandle {
                         kv.num_blocks(),
                         snaps,
                     );
-                    // Drain newly submitted requests without blocking if active work exists
+                    // Drain newly submitted requests without blocking if active work exists.
+                    // When idle with deferred post-boot CUDA Graphs still queued, warm ONE graph
+                    // per tick (immediately preempted if a request arrives in `submit_rx`!).
                     if active.is_empty() && waiting.is_empty() {
-                        match submit_rx.blocking_recv() {
-                            Some(job) => waiting.push_back(job),
-                            None => break, // channel closed -> clean shutdown
+                        if let Ok(job) = submit_rx.try_recv() {
+                            waiting.push_back(job);
+                        } else if let Some(ref mut r) = runner {
+                            if r.has_pending_idle_warmup() {
+                                if let Err(e) = r.warmup_next_idle_task() {
+                                    tracing::warn!(error = %e, "Post-boot idle warmup task failed");
+                                }
+                                continue;
+                            }
+                            match submit_rx.blocking_recv() {
+                                Some(job) => waiting.push_back(job),
+                                None => break,
+                            }
+                        } else {
+                            match submit_rx.blocking_recv() {
+                                Some(job) => waiting.push_back(job),
+                                None => break, // channel closed -> clean shutdown
+                            }
                         }
                     }
                     while let Ok(job) = submit_rx.try_recv() {

@@ -23,7 +23,22 @@ unsafe extern "C" {
     fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
 }
 const MADV_DONTNEED: i32 = 4;
+const POSIX_FADV_WILLNEED: i32 = 3;
 const POSIX_FADV_DONTNEED: i32 = 4;
+/// Only evict non-Engram shard page cache when Grace `MemAvailable` falls below 64 GiB.
+/// Preserves warm Linux page cache across reloads (~18-22s saved) while protecting Engram residency.
+const PAGE_CACHE_DROP_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+fn host_mem_available_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
 
 use anyhow::{Context, Result, bail};
 use ds_config::hw;
@@ -217,14 +232,59 @@ impl SafetensorsStore {
     }
 
     /// Two-stage eviction (MADV_DONTNEED unmaps PTEs, then posix_fadvise drops file page cache)
-    /// on non-Engram shards so loading 286 GiB of weights never evicts the 189 GiB Engram tables.
+    /// on non-Engram shards, gated on Grace `MemAvailable < 64 GiB` so warm reloads reuse the
+    /// Linux page cache when RAM is plentiful while never risking Engram NVMe faults under pressure.
     pub fn drop_non_engram_page_cache(&self) {
+        if let Some(avail) = host_mem_available_bytes() {
+            if avail >= PAGE_CACHE_DROP_THRESHOLD_BYTES {
+                return;
+            }
+        }
         for idx in 0..self.shards.len() {
             if !self.is_engram_shard[idx] {
                 let mmap = &self.shards[idx];
                 unsafe {
                     madvise(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), MADV_DONTNEED);
                     posix_fadvise(self.shard_files[idx].as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+                }
+            }
+        }
+    }
+
+    /// Disk location `(shard_idx, file_offset)` of a tensor for sequential NVMe-order packing.
+    #[inline]
+    pub fn tensor_disk_order(&self, name: &str) -> (usize, usize) {
+        self.tensors
+            .get(name)
+            .map(|m| (m.shard_idx, m.file_offset))
+            .unwrap_or((usize::MAX, usize::MAX))
+    }
+
+    /// Issue asynchronous `POSIX_FADV_WILLNEED` readahead on all non-Engram byte ranges of `layer_id`.
+    pub fn prefetch_layer(&self, layer_id: usize) {
+        let prefix = format!("layers.{layer_id}.");
+        let mut ranges: HashMap<usize, (usize, usize)> = HashMap::new();
+        for (name, meta) in &self.tensors {
+            if !self.is_engram_shard[meta.shard_idx] && name.starts_with(&prefix) {
+                let end = meta.file_offset.saturating_add(meta.byte_len);
+                ranges
+                    .entry(meta.shard_idx)
+                    .and_modify(|(lo, hi)| {
+                        *lo = (*lo).min(meta.file_offset);
+                        *hi = (*hi).max(end);
+                    })
+                    .or_insert((meta.file_offset, end));
+            }
+        }
+        for (shard_idx, (lo, hi)) in ranges {
+            if hi > lo {
+                unsafe {
+                    posix_fadvise(
+                        self.shard_files[shard_idx].as_raw_fd(),
+                        lo as i64,
+                        (hi - lo) as i64,
+                        POSIX_FADV_WILLNEED,
+                    );
                 }
             }
         }

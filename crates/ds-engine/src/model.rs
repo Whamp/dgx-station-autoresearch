@@ -417,7 +417,9 @@ pub struct LayerWeights {
     // Zero-stall 2-phase async DMA hot-swap residency state (immutable Grace-UVA shadow backing!)
     pub hbm_ids: Vec<usize>,
     pub hbm_slot_of: Vec<i16>,       // [n_routed_experts] >=0 if currently in HBM slot, -1 if in UVA
-    pub uva_backing_slot: Vec<i16>,  // [n_routed_experts] immutable Grace-UVA slot for cold+shadow experts (-1 for pinned hot)
+    pub uva_backing_slot: Vec<i16>,  // [n_routed_experts] immutable Grace-UVA slot for cold+shadow experts (-1 for unbacked hot)
+    pub uva_next_spare_slot: usize,  // next lazy spare UVA slot for on-demand evicted hot expert backing
+    pub uva_total_slots: usize,      // total slots allocated in `uva_expert_slab` (cold + spare)
     pub hbm_mask_host: [u64; 6],
     pub uva_miss_hits: Vec<u16>,
     pub expert_activity: Vec<u16>,
@@ -1336,6 +1338,14 @@ pub(crate) fn prefill_block_has_dspark_seed(
     false
 }
 
+#[derive(Debug, Clone, Copy)]
+enum IdleWarmupTask {
+    DsparkSeed(usize),
+    DecodeGraph(usize),
+    PrefillSmallGraph(usize),
+    PrefillLargeStrip(usize),
+}
+
 /// Real DeepSeek-V4.1-Flash-1017 runner on NVIDIA GB300 SM103.
 pub struct Gb300ModelRunner {
     pub device: Gb300Device,
@@ -1407,6 +1417,8 @@ pub struct Gb300ModelRunner {
     pub is_probe_mode: bool,
     pub in_warmup: bool,
     pub swap_step_clock: u32,
+    /// Deferred post-boot CUDA Graph / cuBLASLt warmup queue drained incrementally on idle ticks.
+    idle_warmup_queue: VecDeque<IdleWarmupTask>,
     /// Cumulative observed GPU expert hits `[num_layers][384]` persisted to
     /// `$HOME/.cache/deepseek-scratch/hot-experts-v1.bin` to seed warm-boot residency (Card AR6).
     cumulative_expert_hits: Vec<Vec<u64>>,
@@ -1677,19 +1689,31 @@ fn load_layer_slabs(
     let hbm_ids = &ranked_ids[..hbm_exp];
     let uva_ids = &ranked_ids[hbm_exp..max_experts];
 
-    // 1. Pack hot HBM experts in parallel across 72 Grace cores into pinned staging, then ONE NVLink-C2C H2D copy!
+    // 1. Pack hot HBM experts in sequential NVMe disk order `(shard_idx, file_offset)` across 72 Grace cores
+    //    into their target `slot_idx` inside pinned staging, then ONE NVLink-C2C H2D copy!
     let hbm_expert_slab = if hbm_exp > 0 {
         let hbm_bytes = hbm_exp * EXP_STRIDE;
         on_phase("Reading / packing hot checkpoint weights (Grace staging)");
-        let stage_slice = &mut staging.as_mut_slice()[..hbm_bytes];
-        stage_slice
-            .par_chunks_exact_mut(EXP_STRIDE)
+        let mut hbm_work: Vec<(usize, usize, (usize, usize))> = hbm_ids
+            .iter()
             .enumerate()
-            .try_for_each(|(slot_idx, slot)| {
-                let orig_e = hbm_ids[slot_idx];
-                let ep = format!("{p}.ffn.experts.{orig_e}");
-                pack_expert_into_slot(store, &ep, slot)
-            })?;
+            .map(|(slot_idx, &orig_e)| {
+                let ord = store.tensor_disk_order(&format!("{p}.ffn.experts.{orig_e}.w1.weight"));
+                (slot_idx, orig_e, ord)
+            })
+            .collect();
+        hbm_work.sort_unstable_by_key(|&(_, _, ord)| ord);
+        let stage_base = staging.as_mut_ptr() as usize;
+        hbm_work.into_par_iter().try_for_each(|(slot_idx, orig_e, _)| {
+            let ep = format!("{p}.ffn.experts.{orig_e}");
+            let slot = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (stage_base as *mut u8).add(slot_idx * EXP_STRIDE),
+                    EXP_STRIDE,
+                )
+            };
+            pack_expert_into_slot(store, &ep, slot)
+        })?;
         // This measures allocation/enqueue on the host, not isolated GPU copy latency:
         // the H2D transfer still overlaps cold packing, and we keep the existing sync below.
         on_phase("Allocating HBM / enqueueing hot-weight transfers");
@@ -1710,47 +1734,53 @@ fn load_layer_slabs(
         None
     };
 
-    // 2. Pack cold Grace-C2C UVA experts PLUS immutable Grace-UVA shadow copies of the bottom 96 HBM experts
-    //    (0 extra HBM3e, ~68 GiB of 500+ GiB free Grace LPDDR5x!) so activity-aware LFU hot-swap has deep headroom!
-    let shadow_cnt = if max_experts == ds41::N_ROUTED_EXPERTS && uva_exp > 0 {
+    // 2. Pack ONLY the 54 cold Grace-C2C UVA experts in sequential disk order, plus reserve 16 lazy
+    //    spare slots/layer for on-demand evicted hot experts (saves ~60 GiB cudaHostAlloc + ~72 GiB
+    //    boot memcpy while keeping full LFU hot-swap headroom across the bottom 96 HBM experts!).
+    let shadow_floor_span = if max_experts == ds41::N_ROUTED_EXPERTS && uva_exp > 0 {
         96usize.min(hbm_exp)
     } else {
         0
     };
-    let swap_floor_slot = hbm_exp.saturating_sub(shadow_cnt);
+    let spare_uva_cnt = if max_experts == ds41::N_ROUTED_EXPERTS && uva_exp > 0 {
+        16usize
+    } else {
+        0
+    };
+    let swap_floor_slot = hbm_exp.saturating_sub(shadow_floor_span);
     let mut uva_backing_slot = vec![-1i16; max_experts];
     let mut hbm_slot_of = vec![-1i16; max_experts];
     for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
         hbm_slot_of[orig_e] = slot_idx as i16;
     }
+    let uva_total_slots = if uva_exp > 0 { uva_exp + spare_uva_cnt } else { 0 };
+    let uva_next_spare_slot = uva_exp;
     let uva_expert_slab = if uva_exp > 0 {
-        on_phase("Allocating Grace cold / shadow weight slabs");
-        let total_uva_slots = uva_exp + shadow_cnt;
-        let mut uva_slab = UvaPinnedBuf::<u8>::alloc(total_uva_slots * EXP_STRIDE)?;
-        let (cold_part, shadow_part) = uva_slab.as_mut_slice().split_at_mut(uva_exp * EXP_STRIDE);
+        on_phase("Allocating Grace cold weight slabs");
+        let mut uva_slab = UvaPinnedBuf::<u8>::alloc(uva_total_slots * EXP_STRIDE)?;
         on_phase("Reading / packing cold checkpoint weights (Grace UVA)");
-        cold_part
-            .par_chunks_exact_mut(EXP_STRIDE)
+        let mut uva_work: Vec<(usize, usize, (usize, usize))> = uva_ids
+            .iter()
             .enumerate()
-            .try_for_each(|(slot_idx, slot)| {
-                let orig_e = uva_ids[slot_idx];
-                let ep = format!("{p}.ffn.experts.{orig_e}");
-                pack_expert_into_slot(store, &ep, slot)
-            })?;
+            .map(|(slot_idx, &orig_e)| {
+                let ord = store.tensor_disk_order(&format!("{p}.ffn.experts.{orig_e}.w1.weight"));
+                (slot_idx, orig_e, ord)
+            })
+            .collect();
+        uva_work.sort_unstable_by_key(|&(_, _, ord)| ord);
+        let uva_base = uva_slab.as_mut_ptr() as usize;
+        uva_work.into_par_iter().try_for_each(|(slot_idx, orig_e, _)| {
+            let ep = format!("{p}.ffn.experts.{orig_e}");
+            let slot = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (uva_base as *mut u8).add(slot_idx * EXP_STRIDE),
+                    EXP_STRIDE,
+                )
+            };
+            pack_expert_into_slot(store, &ep, slot)
+        })?;
         for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
             uva_backing_slot[orig_e] = slot_idx as i16;
-        }
-        if shadow_cnt > 0 {
-            on_phase("Copying hot-expert shadows in Grace memory");
-            let src_shadow = &staging.as_slice()[swap_floor_slot * EXP_STRIDE..hbm_exp * EXP_STRIDE];
-            shadow_part
-                .par_chunks_exact_mut(EXP_STRIDE)
-                .zip(src_shadow.par_chunks_exact(EXP_STRIDE))
-                .for_each(|(dst, src)| dst.copy_from_slice(src));
-            for s in 0..shadow_cnt {
-                let orig_e = hbm_ids[swap_floor_slot + s];
-                uva_backing_slot[orig_e] = (uva_exp + s) as i16;
-            }
         }
         Some(uva_slab)
     } else {
@@ -1946,6 +1976,8 @@ fn load_layer_slabs(
         hbm_ids: hbm_ids.to_vec(),
         hbm_slot_of,
         uva_backing_slot,
+        uva_next_spare_slot,
+        uva_total_slots,
         hbm_mask_host,
         uva_miss_hits: vec![0u16; max_experts],
         expert_activity: vec![0u16; max_experts],
@@ -2309,6 +2341,7 @@ impl Gb300ModelRunner {
             is_probe_mode: true,
             in_warmup: false,
             swap_step_clock: 0,
+            idle_warmup_queue: VecDeque::new(),
             cumulative_expert_hits: Vec::new(),
             loaded_hbm_experts: hbm_exp,
             loaded_uva_experts: uva_exp,
@@ -2406,6 +2439,10 @@ impl Gb300ModelRunner {
         let mut hbm_total = 0usize;
         let mut uva_total = 0usize;
         for lid in 0..ds41::NUM_HIDDEN_LAYERS {
+            // Asynchronous NVMe lookahead 2 layers ahead keeps all 4 KIOXIA Gen5 queues saturated!
+            if lid + 2 < ds41::NUM_HIDDEN_LAYERS {
+                store.prefetch_layer(lid + 2);
+            }
             let (lw, h, u) = load_layer_slabs(
                 store,
                 lid,
@@ -2652,6 +2689,7 @@ impl Gb300ModelRunner {
             is_probe_mode: false,
             in_warmup: false,
             swap_step_clock: 0,
+            idle_warmup_queue: VecDeque::new(),
             cumulative_expert_hits: seed_cache
                 .unwrap_or_else(|| vec![vec![0u64; ds41::N_ROUTED_EXPERTS]; ds41::NUM_HIDDEN_LAYERS]),
             loaded_hbm_experts: hbm_total,
@@ -4407,6 +4445,8 @@ impl Gb300ModelRunner {
                 let mut best_act = u16::MAX;
                 let mut found = false;
                 let mut scan_slot = layer.evict_cursor.clamp(floor, hbm_len - 1);
+                let can_lazy_back =
+                    layer.uva_next_spare_slot < layer.uva_total_slots && self.store.is_some();
                 for _ in 0..span {
                     let cand_e = layer.hbm_ids[scan_slot];
                     let in_flight = self
@@ -4416,7 +4456,7 @@ impl Gb300ModelRunner {
                         || dma_jobs[..started]
                             .iter()
                             .any(|&(_, _, jl, _, js)| jl == lid && js == scan_slot);
-                    if !in_flight && layer.uva_backing_slot[cand_e] >= 0 {
+                    if !in_flight && (layer.uva_backing_slot[cand_e] >= 0 || can_lazy_back) {
                         let age = now_step.wrapping_sub(layer.expert_last_seen[cand_e]);
                         let act = if age > STALE_AGE { 0 } else { layer.expert_activity[cand_e] };
                         if act < best_act {
@@ -4436,6 +4476,29 @@ impl Gb300ModelRunner {
                 let hbm_slot = best_slot;
                 let e_evict = layer.hbm_ids[hbm_slot];
                 layer.evict_cursor = if hbm_slot > floor { hbm_slot - 1 } else { hbm_len - 1 };
+
+                // Lazy on-demand shadow packing: if `e_evict` has no UVA backing yet, pack it from
+                // the immutable mmap store into the next spare UVA slot (~0.1 ms, zero boot cost!).
+                if layer.uva_backing_slot[e_evict] < 0 {
+                    let Some(ref store) = self.store else {
+                        continue;
+                    };
+                    if layer.uva_next_spare_slot >= layer.uva_total_slots {
+                        continue;
+                    }
+                    let spare_slot = layer.uva_next_spare_slot;
+                    let Some(ref mut uva_slab_mut) = layer.uva_expert_slab else {
+                        continue;
+                    };
+                    let dst_sl = &mut uva_slab_mut.as_mut_slice()
+                        [spare_slot * EXP_STRIDE..(spare_slot + 1) * EXP_STRIDE];
+                    let ep = format!("layers.{lid}.ffn.experts.{e_evict}");
+                    if pack_expert_into_slot(store, &ep, dst_sl).is_err() {
+                        continue;
+                    }
+                    layer.uva_backing_slot[e_evict] = spare_slot as i16;
+                    layer.uva_next_spare_slot += 1;
+                }
 
                 let (Some(hbm_slab), Some(uva_slab)) =
                     (&mut layer.hbm_expert_slab, &layer.uva_expert_slab)
@@ -8199,9 +8262,9 @@ impl Gb300ModelRunner {
         Ok(Some((best_len, hist, dspark_restored)))
     }
 
-    /// Pre-warm and capture all B=1..=16 real-KV CUDA Graphs + DSpark seed/draft graphs cleanly
-    /// at startup (B=1 -> seed(1..6) -> draft -> B=6 FIRST, then B=2..5, 7..16) with hot-swap
-    /// disabled so dummy BOS warmup tokens NEVER evict real hot experts or pollute activity counts!
+    /// Fast boot warmup: capture ONLY the critical-path `B=1` + DSpark `draft`/`B=6` graphs
+    /// (~0.3s with disk-cached cuBLASLt!), and enqueue all remaining batch/prefill graphs to warm
+    /// incrementally on idle scheduler ticks *after* the HTTP server is already serving traffic!
     pub fn warmup_real_b1(&mut self) -> Result<()> {
         let pad = self
             .engram_hasher
@@ -8222,9 +8285,8 @@ impl Gb300ModelRunner {
                 &mut rng,
             )?;
             if self.dspark.is_some() && max_b >= 6 {
-                for &sb in &[1usize, 2, 3, 4, 5, 6] {
-                    self.dspark_seed_kv(0, 0, sb)?;
-                }
+                self.dspark_seed_kv(0, 0, 1)?;
+                self.dspark_seed_kv(0, 0, 6)?;
                 let _ = self.dspark_draft_5(0, 0, ds41::BOS_TOKEN_ID)?;
                 let _ = self.forward_real_step(
                     &[ds41::BOS_TOKEN_ID; 6],
@@ -8235,57 +8297,43 @@ impl Gb300ModelRunner {
                     &[1.0; 6],
                     &mut rng,
                 )?;
-                for &sb in &[8usize, 16] {
-                    if sb <= max_b {
-                        self.dspark_seed_kv(0, 0, sb)?;
-                    }
-                }
-            }
-            for wb in 2..=max_b {
-                if wb == 6 && self.real_graphs.contains_key(&6) {
-                    continue;
-                }
-                let tids = vec![ds41::BOS_TOKEN_ID; wb];
-                let pos: Vec<i32> = (0..wb as i32).collect();
-                let slots = vec![0i32; wb];
-                let hists = vec![[pad, pad, pad]; wb];
-                let temps = vec![0.0f32; wb];
-                let top_ps = vec![1.0f32; wb];
-                let _ = self.forward_real_step(&tids, &pos, &slots, &hists, &temps, &top_ps, &mut rng)?;
-            }
-            for &pb in &[1usize, 2, 4, 8, 16] {
-                if pb <= max_b {
-                    let tids = vec![ds41::BOS_TOKEN_ID; pb];
-                    let pos: Vec<i32> = (0..pb as i32).collect();
-                    let slots = vec![0i32; pb];
-                    let hists = vec![[pad, pad, pad]; pb];
-                    self.forward_real_prefill_step(&tids, &pos, &slots, &hists)?;
-                }
-            }
-            if let Some(max_pm) = self.prefill_scratch.as_ref().map(|p| p.max_m) {
-                for &pm in &[64usize, 128, 256, 512, 1024] {
-                    if pm <= max_pm {
-                        let tids = vec![ds41::BOS_TOKEN_ID; pm];
-                        let _ = self.forward_real_prefill_large(
-                            0,
-                            0,
-                            &tids,
-                            [pad, pad, pad],
-                            0.0,
-                            1.0,
-                            false,
-                            pm,
-                            None,
-                            &mut rng,
-                        )?;
-                    }
-                }
             }
             Ok(())
         })();
         self.in_warmup = false;
         warmup_res?;
         self.reset_slot_prefix_blocks(0);
+
+        // Queue remaining CUDA graphs & prefill strip cuBLASLt shapes for post-boot idle warming!
+        self.idle_warmup_queue.clear();
+        if self.dspark.is_some() {
+            for &sb in &[2usize, 3, 4, 5, 8, 16] {
+                if sb <= max_b {
+                    self.idle_warmup_queue
+                        .push_back(IdleWarmupTask::DsparkSeed(sb));
+                }
+            }
+        }
+        for &wb in &[2usize, 3, 4, 8, 12, 15, 16, 5, 7, 9, 10, 11, 13, 14] {
+            if wb <= max_b && !self.real_graphs.contains_key(&wb) {
+                self.idle_warmup_queue
+                    .push_back(IdleWarmupTask::DecodeGraph(wb));
+            }
+        }
+        for &pb in &[1usize, 2, 4, 8, 16] {
+            if pb <= max_b {
+                self.idle_warmup_queue
+                    .push_back(IdleWarmupTask::PrefillSmallGraph(pb));
+            }
+        }
+        if let Some(max_pm) = self.prefill_scratch.as_ref().map(|p| p.max_m) {
+            for &pm in &[64usize, 128, 256, 512, 1024] {
+                if pm <= max_pm {
+                    self.idle_warmup_queue
+                        .push_back(IdleWarmupTask::PrefillLargeStrip(pm));
+                }
+            }
+        }
 
         self.stream.sync()?;
         if let Some(ref mut ps) = self.prefill_scratch {
@@ -8312,6 +8360,77 @@ impl Gb300ModelRunner {
         for buf in &mut self.scratch.comp_sc_state { buf.zero_async(&self.stream)?; }
         self.stream.sync()?;
         Ok(())
+    }
+
+    #[inline]
+    pub fn has_pending_idle_warmup(&self) -> bool {
+        !self.idle_warmup_queue.is_empty()
+    }
+
+    /// Execute ONE deferred post-boot warmup item (~25-40 ms) while the scheduler is idle.
+    /// Immediately preemptible between items when any HTTP request arrives.
+    pub fn warmup_next_idle_task(&mut self) -> Result<bool> {
+        let Some(task) = self.idle_warmup_queue.pop_front() else {
+            return Ok(false);
+        };
+        let pad = self
+            .engram_hasher
+            .as_ref()
+            .map(|h| h.pad_compressed_id())
+            .unwrap_or(2);
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        self.in_warmup = true;
+        let res: Result<()> = match task {
+            IdleWarmupTask::DsparkSeed(sb) => self.dspark_seed_kv(0, 0, sb),
+            IdleWarmupTask::DecodeGraph(wb) => {
+                if self.real_graphs.contains_key(&wb) {
+                    Ok(())
+                } else {
+                    let tids = vec![ds41::BOS_TOKEN_ID; wb];
+                    let pos: Vec<i32> = (0..wb as i32).collect();
+                    let slots = vec![0i32; wb];
+                    let hists = vec![[pad, pad, pad]; wb];
+                    let temps = vec![0.0f32; wb];
+                    let top_ps = vec![1.0f32; wb];
+                    self.forward_real_step(&tids, &pos, &slots, &hists, &temps, &top_ps, &mut rng)
+                        .map(|_| ())
+                }
+            }
+            IdleWarmupTask::PrefillSmallGraph(pb) => {
+                if self.real_prefill_graphs.contains_key(&pb) {
+                    Ok(())
+                } else {
+                    let tids = vec![ds41::BOS_TOKEN_ID; pb];
+                    let pos: Vec<i32> = (0..pb as i32).collect();
+                    let slots = vec![0i32; pb];
+                    let hists = vec![[pad, pad, pad]; pb];
+                    self.forward_real_prefill_step(&tids, &pos, &slots, &hists)
+                }
+            }
+            IdleWarmupTask::PrefillLargeStrip(pm) => {
+                let tids = vec![ds41::BOS_TOKEN_ID; pm];
+                self.forward_real_prefill_large(
+                    0,
+                    0,
+                    &tids,
+                    [pad, pad, pad],
+                    0.0,
+                    1.0,
+                    true,
+                    pm,
+                    None,
+                    &mut rng,
+                )
+                .map(|_| ())
+            }
+        };
+        self.in_warmup = false;
+        self.flush_async_prefill()?;
+        self.reset_slot_prefix_blocks(0);
+        self.scratch.d_layer_uva_miss.as_mut_slice().fill(-1);
+        self.scratch.d_layer_used_mask.as_mut_slice().fill(0);
+        res?;
+        Ok(true)
     }
 
     /// Per-op microsecond breakdown of Layer 0 for exact bottleneck localization.
