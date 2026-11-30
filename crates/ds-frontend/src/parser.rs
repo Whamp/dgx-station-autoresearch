@@ -196,6 +196,11 @@ fn find_structural_invoke_end(buf: &str, eof: bool) -> Option<usize> {
         }
         search_from = pos + DSML_INVOKE_END.len();
     }
+    // At EOF inside an open ToolBlock, never silently discard an unclosed invoke:
+    // take the final `</｜DSML｜ invoke>` so any earlier literal closer inside args stays intact.
+    if eof {
+        return buf.rfind(DSML_INVOKE_END);
+    }
     None
 }
 

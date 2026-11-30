@@ -338,7 +338,7 @@ def run(base_url: str, model: str, prefix_tokens: int, timeout: float, strict_ga
     )
 
     # --- 6: correctness cold vs warm on a fact embedded deep in the prefix --
-    fact = int(salt[-6:].zfill(6)) or 481516
+    fact = (int(salt[-6:].zfill(6)) % 900000) + 100000
     q = _embed_fact(prefix, fact) + (
         "\n\nThe comment above contains `// SECRET_CODE: <number>`. Reply with only that number."
     )
