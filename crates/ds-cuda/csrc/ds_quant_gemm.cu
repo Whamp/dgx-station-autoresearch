@@ -2748,11 +2748,11 @@ struct alignas(128) Tcgen05W2Smem {
     uint32_t tmem_base;
 };
 
-// Native SM103 tcgen05 v3 (UTCQMMA 5 PFLOPs) Fused W1 + W3 + SwiGLU + MXFP8 Quant!
+// Native SM103 tcgen05 v4 (UTCQMMA 5 PFLOPs) Fused W1 + W3 + SwiGLU + MXFP8 Quant!
+// - 256 threads (8 warps = 2 warps/scheduler on SM103 -> 2x cp.async LSU bandwidth & dual-warpgroup epilogue!)
 // - 2x96 sub-tile weight reuse (N_MAX=192 tokens/CTA) cuts HBM weight traffic ~2x at M=8192!
 // - 3-stage cp_async_wait<1>() + tcgen05.commit mbarrier pipeline keeps 2 K-tiles in flight in HBM!
-// - 512 TMEM cols & ~177 KiB SMEM per CTA (fits SM103 228 KiB SMEM & 512 TMEM cols cleanly).
-__global__ void __launch_bounds__(128, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
+__global__ void __launch_bounds__(256, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
     const uint8_t* __restrict__ a_fp8,
     const uint8_t* __restrict__ a_sf,
     const DsMxfp4ExpertPtrs* __restrict__ experts,
@@ -2797,27 +2797,26 @@ __global__ void __launch_bounds__(128, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
     int e = group_ws[1 + g_idx];
     int offset = group_ws[1 + MAX_PREFILL_TILES + g_idx];
     const int32_t* pairs = group_ws + 1 + 3 * MAX_PREFILL_TILES + offset;
-    for (int i = tid; i < count; i += 128) {
-        int packed = pairs[i];
+    if (tid < count) {
+        int packed = pairs[tid];
         int tok = packed >> 8;
         int sl = packed & 0xFF;
-        sm.s_tok[i] = tok;
-        sm.s_slot[i] = sl;
-        sm.s_wt[i] = moe_weights[static_cast<size_t>(tok) * topk + sl];
+        sm.s_tok[tid] = tok;
+        sm.s_slot[tid] = sl;
+        sm.s_wt[tid] = moe_weights[static_cast<size_t>(tok) * topk + sl];
     }
 
-    // One-time zero-init of s_a1/s_a3/s_b0/s_b1 (keeps upper 8B of E2M1 slots & padded rows zero!)
-    // and 0x7F (1.0) fill of scale buffers so cp.async never needs padding stores inside K-loop.
+    // One-time zero-init of s_a1/s_a3/s_b0/s_b1 (256 threads = 2x faster SMEM init!)
     {
         uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
         uint4* p_z = reinterpret_cast<uint4*>(sm.s_a1);
         constexpr int N_ZERO_U4 =
             (sizeof(sm.s_a1) + sizeof(sm.s_a3) + sizeof(sm.s_b0) + sizeof(sm.s_b1)) / sizeof(uint4);
-        for (int i = tid; i < N_ZERO_U4; i += 128) p_z[i] = z4;
+        for (int i = tid; i < N_ZERO_U4; i += 256) p_z[i] = z4;
         uint32_t* p_sf = reinterpret_cast<uint32_t*>(sm.s_sfa1);
         constexpr int N_SF_U32 =
             (sizeof(sm.s_sfa1) + sizeof(sm.s_sfa3) + sizeof(sm.s_sfb0) + sizeof(sm.s_sfb1)) / sizeof(uint32_t);
-        for (int i = tid; i < N_SF_U32; i += 128) p_sf[i] = 0x7F7F7F7Fu;
+        for (int i = tid; i < N_SF_U32; i += 256) p_sf[i] = 0x7F7F7F7Fu;
     }
     __syncthreads();
 
@@ -2840,33 +2839,43 @@ __global__ void __launch_bounds__(128, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
 
     int k_blocks = k >> 5;
     int k_half = k >> 1;
-    int num_tiles_k = k_blocks >> 2; // 4 K-blocks (K=128) per iteration
+    int num_tiles_k = k_blocks >> 2;
     int count0 = min(count, TCGEN05_SUB_N);
     int count1 = max(0, count - TCGEN05_SUB_N);
     int n_dim0 = (count0 <= 32) ? 32 : (count0 <= 64) ? 64 : 96;
     int n_dim1 = (count1 <= 32) ? 32 : (count1 <= 64) ? 64 : 96;
 
-    // Coalesced thread coordinates: 8 consecutive threads per row (64B/row for w1/w3, 128B/row for a_fp8)!
+    // 256 threads: 8 consecutive threads per row -> 32 rows per iteration (only 4 iters for 128 rows)!
     int vec8 = tid & 7;
-    int r_in16 = tid >> 3; // 0..15
+    int r_in32 = tid >> 3; // 0..31
     int c_kb = vec8 >> 1;  // 0..3
     int c_kh = vec8 & 1;   // 0..1
     int w_boff = vec8 << 3;
     int b_boff = vec8 << 4;
 
-    int gn_sf = block_m + tid;
-    const uint8_t* s1_row = (gn_sf < inter_dim) ? (w1_sc_base + static_cast<size_t>(gn_sf) * k_blocks) : nullptr;
-    const uint8_t* s3_row = (gn_sf < inter_dim) ? (w3_sc_base + static_cast<size_t>(gn_sf) * k_blocks) : nullptr;
-    const uint8_t* b0_sf_row = (tid < count0) ? (a_sf + static_cast<size_t>(sm.s_tok[tid]) * k_blocks) : nullptr;
-    const uint8_t* b1_sf_row = (tid < count1) ? (a_sf + static_cast<size_t>(sm.s_tok[TCGEN05_SUB_N + tid]) * k_blocks) : nullptr;
+    // Split scale-factor loads across both warpgroups: tid 0..127 -> w1/w3 SF, tid 128..255 -> b0/b1 SF!
+    int sf_tid = tid & 127;
+    int gn_sf = block_m + sf_tid;
+    const uint8_t* s1_row = (tid < 128 && gn_sf < inter_dim)
+                                ? (w1_sc_base + static_cast<size_t>(gn_sf) * k_blocks)
+                                : nullptr;
+    const uint8_t* s3_row = (tid < 128 && gn_sf < inter_dim)
+                                ? (w3_sc_base + static_cast<size_t>(gn_sf) * k_blocks)
+                                : nullptr;
+    const uint8_t* b0_sf_row = (tid >= 128 && sf_tid < count0)
+                                   ? (a_sf + static_cast<size_t>(sm.s_tok[sf_tid]) * k_blocks)
+                                   : nullptr;
+    const uint8_t* b1_sf_row = (tid >= 128 && sf_tid < count1)
+                                   ? (a_sf + static_cast<size_t>(sm.s_tok[TCGEN05_SUB_N + sf_tid]) * k_blocks)
+                                   : nullptr;
 
     auto issue_stage = [&](int tile, int stg) {
         int kb_base = tile << 2;
         size_t w_koff = static_cast<size_t>(kb_base << 4) + w_boff;
         size_t b_koff = static_cast<size_t>(kb_base << 5) + b_boff;
 #pragma unroll
-        for (int r_blk = 0; r_blk < 128; r_blk += 16) {
-            int r = r_blk + r_in16;
+        for (int r_blk = 0; r_blk < 128; r_blk += 32) {
+            int r = r_blk + r_in32;
             int gn = block_m + r;
             if (gn < inter_dim) {
                 size_t row_off = static_cast<size_t>(gn) * k_half + w_koff;
@@ -2874,29 +2883,29 @@ __global__ void __launch_bounds__(128, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
                 cp_async_ca_8(&sm.s_a3[stg][c_kb][c_kh][r][0], w3_base + row_off);
             }
         }
-        for (int n_blk = 0; n_blk < count0; n_blk += 16) {
-            int n = n_blk + r_in16;
+        for (int n_blk = 0; n_blk < count0; n_blk += 32) {
+            int n = n_blk + r_in32;
             if (n < count0) {
                 size_t row_off = static_cast<size_t>(sm.s_tok[n]) * k + b_koff;
                 cp_async_16(&sm.s_b0[stg][c_kb][c_kh][n][0], a_fp8 + row_off);
             }
         }
-        for (int n_blk = 0; n_blk < count1; n_blk += 16) {
-            int n = n_blk + r_in16;
+        for (int n_blk = 0; n_blk < count1; n_blk += 32) {
+            int n = n_blk + r_in32;
             if (n < count1) {
                 size_t row_off = static_cast<size_t>(sm.s_tok[TCGEN05_SUB_N + n]) * k + b_koff;
                 cp_async_16(&sm.s_b1[stg][c_kb][c_kh][n][0], a_fp8 + row_off);
             }
         }
         if (s1_row != nullptr) {
-            cp_async_ca_4(&sm.s_sfa1[stg][tid & 31][(tid >> 5) * 4], s1_row + kb_base);
-            cp_async_ca_4(&sm.s_sfa3[stg][tid & 31][(tid >> 5) * 4], s3_row + kb_base);
+            cp_async_ca_4(&sm.s_sfa1[stg][sf_tid & 31][(sf_tid >> 5) * 4], s1_row + kb_base);
+            cp_async_ca_4(&sm.s_sfa3[stg][sf_tid & 31][(sf_tid >> 5) * 4], s3_row + kb_base);
         }
         if (b0_sf_row != nullptr) {
-            cp_async_ca_4(&sm.s_sfb0[stg][tid & 31][(tid >> 5) * 4], b0_sf_row + kb_base);
+            cp_async_ca_4(&sm.s_sfb0[stg][sf_tid & 31][(sf_tid >> 5) * 4], b0_sf_row + kb_base);
         }
         if (b1_sf_row != nullptr) {
-            cp_async_ca_4(&sm.s_sfb1[stg][tid & 31][(tid >> 5) * 4], b1_sf_row + kb_base);
+            cp_async_ca_4(&sm.s_sfb1[stg][sf_tid & 31][(sf_tid >> 5) * 4], b1_sf_row + kb_base);
         }
         cp_async_commit();
     };
@@ -2954,7 +2963,6 @@ __global__ void __launch_bounds__(128, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
                 phase[p_stg] ^= 1u;
                 __syncthreads();
             }
-            // Issue stage `t + 2` while `t + 1` is already in flight and `t` runs on UTCQMMA!
             issue_stage(prefetch_t, p_stg);
         }
     }
@@ -2969,57 +2977,56 @@ __global__ void __launch_bounds__(128, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
     __syncthreads();
     asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
 
-    // 4-warp TMEM epilogue: fused SwiGLU + moe_weights + 32-lane warp MXFP8 quant for sub-tile 0 & 1!
-    uint32_t warp_row_base = tmem + (static_cast<uint32_t>(warp * 32) << 16);
-    int col_out = block_m + warp * 32 + lane;
-    int k_blk_out = (block_m >> 5) + warp;
+    // Parallel dual-warpgroup TMEM epilogue: WG0 (warps 0..3) emits sub-tile 0 while WG1 (warps 4..7) emits sub-tile 1!
+    int wg = warp >> 2;
+    int lw = warp & 3;
+    uint32_t warp_row_base = tmem + (static_cast<uint32_t>(lw * 32) << 16);
+    int col_out = block_m + lw * 32 + lane;
+    int k_blk_out = (block_m >> 5) + lw;
     int inter_blks = inter_dim >> 5;
 
-    auto emit_subtile = [&](uint32_t d1_col_off, uint32_t d3_col_off, int tok_off, int n_cnt) {
-        uint32_t w_d1 = warp_row_base + d1_col_off;
-        uint32_t w_d3 = warp_row_base + d3_col_off;
-        for (int c0 = 0; c0 < n_cnt; c0 += 16) {
-            float g_vals[16], u_vals[16];
-            tcgen05_ld_32x32b_x16(g_vals, w_d1 + static_cast<uint32_t>(c0));
-            tcgen05_ld_32x32b_x16(u_vals, w_d3 + static_cast<uint32_t>(c0));
-            int n_lim = min(16, n_cnt - c0);
-            for (int j = 0; j < n_lim; ++j) {
-                int n = tok_off + c0 + j;
-                float g = g_vals[j];
-                float u = u_vals[j];
-                if (swiglu_limit > 0.0f) {
-                    g = fminf(g, swiglu_limit);
-                    u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
-                }
-                float val = (g / (1.0f + expf(-g))) * u * sm.s_wt[n];
-                float amax = fabsf(val);
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-                }
-                amax = fmaxf(amax, 1e-4f);
-                float scaled = amax * (1.0f / 448.0f);
-                uint32_t bits = __float_as_uint(scaled);
-                int exp_u = static_cast<int>((bits >> 23) & 0xFFu) - 127;
-                if ((bits & 0x7FFFFFu) != 0) exp_u += 1;
-                uint8_t ue8m0 = static_cast<uint8_t>(max(1, min(254, exp_u + 127)));
-                float inv_s = __uint_as_float(static_cast<uint32_t>(254 - ue8m0) << 23);
-                uint8_t q8 = static_cast<uint8_t>(
-                    __nv_cvt_float_to_fp8(fminf(fmaxf(val * inv_s, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+    int n_cnt = (wg == 0) ? count0 : count1;
+    int tok_off = (wg == 0) ? 0 : TCGEN05_SUB_N;
+    uint32_t w_d1 = warp_row_base + ((wg == 0) ? 0u : 192u);
+    uint32_t w_d3 = warp_row_base + ((wg == 0) ? 96u : 288u);
 
-                size_t row_idx = static_cast<size_t>(sm.s_tok[n]) * topk + sm.s_slot[n];
-                if (col_out < inter_dim) {
-                    out_act_fp8[row_idx * inter_dim + col_out] = q8;
-                    if (lane == 0) {
-                        out_act_sf[row_idx * inter_blks + k_blk_out] = ue8m0;
-                    }
+    for (int c0 = 0; c0 < n_cnt; c0 += 16) {
+        float g_vals[16], u_vals[16];
+        tcgen05_ld_32x32b_x16(g_vals, w_d1 + static_cast<uint32_t>(c0));
+        tcgen05_ld_32x32b_x16(u_vals, w_d3 + static_cast<uint32_t>(c0));
+        int n_lim = min(16, n_cnt - c0);
+        for (int j = 0; j < n_lim; ++j) {
+            int n = tok_off + c0 + j;
+            float g = g_vals[j];
+            float u = u_vals[j];
+            if (swiglu_limit > 0.0f) {
+                g = fminf(g, swiglu_limit);
+                u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
+            }
+            float val = (g / (1.0f + expf(-g))) * u * sm.s_wt[n];
+            float amax = fabsf(val);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            }
+            amax = fmaxf(amax, 1e-4f);
+            float scaled = amax * (1.0f / 448.0f);
+            uint32_t bits = __float_as_uint(scaled);
+            int exp_u = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+            if ((bits & 0x7FFFFFu) != 0) exp_u += 1;
+            uint8_t ue8m0 = static_cast<uint8_t>(max(1, min(254, exp_u + 127)));
+            float inv_s = __uint_as_float(static_cast<uint32_t>(254 - ue8m0) << 23);
+            uint8_t q8 = static_cast<uint8_t>(
+                __nv_cvt_float_to_fp8(fminf(fmaxf(val * inv_s, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+
+            size_t row_idx = static_cast<size_t>(sm.s_tok[n]) * topk + sm.s_slot[n];
+            if (col_out < inter_dim) {
+                out_act_fp8[row_idx * inter_dim + col_out] = q8;
+                if (lane == 0) {
+                    out_act_sf[row_idx * inter_blks + k_blk_out] = ue8m0;
                 }
             }
         }
-    };
-    emit_subtile(0u, 96u, 0, count0);
-    if (count1 > 0) {
-        emit_subtile(192u, 288u, TCGEN05_SUB_N, count1);
     }
 
     __syncthreads();
@@ -3028,9 +3035,8 @@ __global__ void __launch_bounds__(128, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
     }
 }
 
-// Native SM103 tcgen05 v3 (UTCQMMA 5 PFLOPs) W2 down-projection with 2x96 weight reuse + 3-stage pipeline!
-// Computes 128 hidden channels x up to 192 tokens per CTA using 256 TMEM cols & ~126 KiB SMEM!
-__global__ void __launch_bounds__(128, 1) moe_prefill_w2_tcgen05_kernel(
+// Native SM103 tcgen05 v4 (UTCQMMA 5 PFLOPs) W2 down-projection with 256 threads + 2x96 weight reuse + 3-stage pipeline!
+__global__ void __launch_bounds__(256, 1) moe_prefill_w2_tcgen05_kernel(
     const uint8_t* __restrict__ act_fp8,
     const uint8_t* __restrict__ act_sf,
     const DsMxfp4ExpertPtrs* __restrict__ experts,
@@ -3072,20 +3078,20 @@ __global__ void __launch_bounds__(128, 1) moe_prefill_w2_tcgen05_kernel(
     int e = group_ws[1 + g_idx];
     int offset = group_ws[1 + MAX_PREFILL_TILES + g_idx];
     const int32_t* pairs = group_ws + 1 + 3 * MAX_PREFILL_TILES + offset;
-    for (int i = tid; i < count; i += 128) {
-        int packed = pairs[i];
-        sm.s_tok[i] = packed >> 8;
-        sm.s_slot[i] = packed & 0xFF;
+    if (tid < count) {
+        int packed = pairs[tid];
+        sm.s_tok[tid] = packed >> 8;
+        sm.s_slot[tid] = packed & 0xFF;
     }
 
     {
         uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
         uint4* p_z = reinterpret_cast<uint4*>(sm.s_a);
         constexpr int N_ZERO_U4 = (sizeof(sm.s_a) + sizeof(sm.s_b0) + sizeof(sm.s_b1)) / sizeof(uint4);
-        for (int i = tid; i < N_ZERO_U4; i += 128) p_z[i] = z4;
+        for (int i = tid; i < N_ZERO_U4; i += 256) p_z[i] = z4;
         uint32_t* p_sf = reinterpret_cast<uint32_t*>(sm.s_sfa);
         constexpr int N_SF_U32 = (sizeof(sm.s_sfa) + sizeof(sm.s_sfb0) + sizeof(sm.s_sfb1)) / sizeof(uint32_t);
-        for (int i = tid; i < N_SF_U32; i += 128) p_sf[i] = 0x7F7F7F7Fu;
+        for (int i = tid; i < N_SF_U32; i += 256) p_sf[i] = 0x7F7F7F7Fu;
     }
     __syncthreads();
 
@@ -3111,22 +3117,25 @@ __global__ void __launch_bounds__(128, 1) moe_prefill_w2_tcgen05_kernel(
     int n_dim1 = (count1 <= 32) ? 32 : (count1 <= 64) ? 64 : 96;
 
     int vec8 = tid & 7;
-    int r_in16 = tid >> 3;
+    int r_in32 = tid >> 3;
     int c_kb = vec8 >> 1;
     int c_kh = vec8 & 1;
     int w_boff = vec8 << 3;
     int b_boff = vec8 << 4;
 
-    int gn_sf = block_m + tid;
-    const uint8_t* s2_row = (gn_sf < hidden_dim) ? (w2_sc_base + static_cast<size_t>(gn_sf) * k_blocks) : nullptr;
+    int sf_tid = tid & 127;
+    int gn_sf = block_m + sf_tid;
+    const uint8_t* s2_row = (tid < 128 && gn_sf < hidden_dim)
+                                ? (w2_sc_base + static_cast<size_t>(gn_sf) * k_blocks)
+                                : nullptr;
     const uint8_t* b0_sf_row = nullptr;
-    if (tid < count0) {
-        size_t ridx = static_cast<size_t>(sm.s_tok[tid]) * topk + sm.s_slot[tid];
+    if (tid >= 128 && sf_tid < count0) {
+        size_t ridx = static_cast<size_t>(sm.s_tok[sf_tid]) * topk + sm.s_slot[sf_tid];
         b0_sf_row = act_sf + ridx * k_blocks;
     }
     const uint8_t* b1_sf_row = nullptr;
-    if (tid < count1) {
-        size_t ridx = static_cast<size_t>(sm.s_tok[TCGEN05_SUB_N + tid]) * topk + sm.s_slot[TCGEN05_SUB_N + tid];
+    if (tid >= 128 && sf_tid < count1) {
+        size_t ridx = static_cast<size_t>(sm.s_tok[TCGEN05_SUB_N + sf_tid]) * topk + sm.s_slot[TCGEN05_SUB_N + sf_tid];
         b1_sf_row = act_sf + ridx * k_blocks;
     }
 
@@ -3135,36 +3144,36 @@ __global__ void __launch_bounds__(128, 1) moe_prefill_w2_tcgen05_kernel(
         size_t w_koff = static_cast<size_t>(kb_base << 4) + w_boff;
         size_t b_koff = static_cast<size_t>(kb_base << 5) + b_boff;
 #pragma unroll
-        for (int r_blk = 0; r_blk < 128; r_blk += 16) {
-            int r = r_blk + r_in16;
+        for (int r_blk = 0; r_blk < 128; r_blk += 32) {
+            int r = r_blk + r_in32;
             int gn = block_m + r;
             if (gn < hidden_dim) {
                 cp_async_ca_8(&sm.s_a[stg][c_kb][c_kh][r][0],
                               w2_base + static_cast<size_t>(gn) * k_half + w_koff);
             }
         }
-        for (int n_blk = 0; n_blk < count0; n_blk += 16) {
-            int n = n_blk + r_in16;
+        for (int n_blk = 0; n_blk < count0; n_blk += 32) {
+            int n = n_blk + r_in32;
             if (n < count0) {
                 size_t ridx = static_cast<size_t>(sm.s_tok[n]) * topk + sm.s_slot[n];
                 cp_async_16(&sm.s_b0[stg][c_kb][c_kh][n][0], act_fp8 + ridx * inter_dim + b_koff);
             }
         }
-        for (int n_blk = 0; n_blk < count1; n_blk += 16) {
-            int n = n_blk + r_in16;
+        for (int n_blk = 0; n_blk < count1; n_blk += 32) {
+            int n = n_blk + r_in32;
             if (n < count1) {
                 size_t ridx = static_cast<size_t>(sm.s_tok[TCGEN05_SUB_N + n]) * topk + sm.s_slot[TCGEN05_SUB_N + n];
                 cp_async_16(&sm.s_b1[stg][c_kb][c_kh][n][0], act_fp8 + ridx * inter_dim + b_koff);
             }
         }
         if (s2_row != nullptr) {
-            cp_async_ca_4(&sm.s_sfa[stg][tid & 31][(tid >> 5) * 4], s2_row + kb_base);
+            cp_async_ca_4(&sm.s_sfa[stg][sf_tid & 31][(sf_tid >> 5) * 4], s2_row + kb_base);
         }
         if (b0_sf_row != nullptr) {
-            cp_async_ca_4(&sm.s_sfb0[stg][tid & 31][(tid >> 5) * 4], b0_sf_row + kb_base);
+            cp_async_ca_4(&sm.s_sfb0[stg][sf_tid & 31][(sf_tid >> 5) * 4], b0_sf_row + kb_base);
         }
         if (b1_sf_row != nullptr) {
-            cp_async_ca_4(&sm.s_sfb1[stg][tid & 31][(tid >> 5) * 4], b1_sf_row + kb_base);
+            cp_async_ca_4(&sm.s_sfb1[stg][sf_tid & 31][(sf_tid >> 5) * 4], b1_sf_row + kb_base);
         }
         cp_async_commit();
     };
@@ -3231,25 +3240,24 @@ __global__ void __launch_bounds__(128, 1) moe_prefill_w2_tcgen05_kernel(
     __syncthreads();
     asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
 
-    uint32_t warp_row_base = tmem + (static_cast<uint32_t>(warp * 32) << 16);
-    int col_out = block_m + warp * 32 + lane;
-    auto emit_w2_subtile = [&](uint32_t col_off, int tok_off, int n_cnt) {
-        uint32_t w_d = warp_row_base + col_off;
-        for (int c0 = 0; c0 < n_cnt; c0 += 16) {
-            float vals[16];
-            tcgen05_ld_32x32b_x16(vals, w_d + static_cast<uint32_t>(c0));
-            int n_lim = min(16, n_cnt - c0);
-            if (col_out < hidden_dim) {
-                for (int j = 0; j < n_lim; ++j) {
-                    size_t base = static_cast<size_t>(sm.s_tok[tok_off + c0 + j]) * hidden_dim;
-                    atomicAdd(sub_out_f32 + base + col_out, vals[j]);
-                }
+    int wg = warp >> 2;
+    int lw = warp & 3;
+    uint32_t warp_row_base = tmem + (static_cast<uint32_t>(lw * 32) << 16);
+    int col_out = block_m + lw * 32 + lane;
+    int n_cnt = (wg == 0) ? count0 : count1;
+    int tok_off = (wg == 0) ? 0 : TCGEN05_SUB_N;
+    uint32_t w_d = warp_row_base + ((wg == 0) ? 0u : 96u);
+
+    for (int c0 = 0; c0 < n_cnt; c0 += 16) {
+        float vals[16];
+        tcgen05_ld_32x32b_x16(vals, w_d + static_cast<uint32_t>(c0));
+        int n_lim = min(16, n_cnt - c0);
+        if (col_out < hidden_dim) {
+            for (int j = 0; j < n_lim; ++j) {
+                size_t base = static_cast<size_t>(sm.s_tok[tok_off + c0 + j]) * hidden_dim;
+                atomicAdd(sub_out_f32 + base + col_out, vals[j]);
             }
         }
-    };
-    emit_w2_subtile(0u, 0, count0);
-    if (count1 > 0) {
-        emit_w2_subtile(96u, TCGEN05_SUB_N, count1);
     }
 
     __syncthreads();
@@ -4817,13 +4825,13 @@ int ds_moe_prefill_mxfp4_forward(
     uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
     uint8_t* act_sf  = act_fp8 + static_cast<size_t>(m) * topk * inter_dim;
     dim3 g1((inter_dim + 127) / 128, max_tiles);
-    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 128, sizeof(Tcgen05W13Smem), st>>>(
+    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 256, sizeof(Tcgen05W13Smem), st>>>(
         a_fp8, a_sf, experts, nullptr, -1, -1, -1, -1, moe_weights, group_ws,
         act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
     cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
     dim3 g2((hidden_dim + 127) / 128, max_tiles);
-    moe_prefill_w2_tcgen05_kernel<<<g2, 128, sizeof(Tcgen05W2Smem), st>>>(
+    moe_prefill_w2_tcgen05_kernel<<<g2, 256, sizeof(Tcgen05W2Smem), st>>>(
         act_fp8, act_sf, experts, nullptr, -1, -1, -1, -1, group_ws, sub_out_f32,
         0, 0, topk, hidden_dim, inter_dim);
 
@@ -4877,7 +4885,7 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
     uint8_t* act_sf  = act_fp8 + static_cast<size_t>(m) * topk * inter_dim;
     dim3 g1((inter_dim + 127) / 128, max_tiles);
-    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 128, sizeof(Tcgen05W13Smem), st>>>(
+    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 256, sizeof(Tcgen05W13Smem), st>>>(
         a_fp8, a_sf, experts, nullptr, -1, -1, -1, -1, moe_weights, group_ws,
         act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
@@ -4885,7 +4893,7 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
         cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
     }
     dim3 g2((hidden_dim + 127) / 128, max_tiles);
-    moe_prefill_w2_tcgen05_kernel<<<g2, 128, sizeof(Tcgen05W2Smem), st>>>(
+    moe_prefill_w2_tcgen05_kernel<<<g2, 256, sizeof(Tcgen05W2Smem), st>>>(
         act_fp8, act_sf, experts, nullptr, -1, -1, -1, -1, group_ws, sub_out_f32,
         0, 0, topk, hidden_dim, inter_dim);
 
@@ -4929,12 +4937,12 @@ int ds_moe_prefill_mxfp4_cold_range(
     uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
     uint8_t* act_sf  = act_fp8 + static_cast<size_t>(m) * topk * inter_dim;
     dim3 g1((inter_dim + 127) / 128, n_tiles);
-    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 128, sizeof(Tcgen05W13Smem), st>>>(
+    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 256, sizeof(Tcgen05W13Smem), st>>>(
         a_fp8, a_sf, experts, stage_bank_base, se0, se1, se2, se3, moe_weights, group_ws,
         act_fp8, act_sf, tile_start, tile_end, topk, inter_dim, hidden_dim, swiglu_limit);
 
     dim3 g2((hidden_dim + 127) / 128, n_tiles);
-    moe_prefill_w2_tcgen05_kernel<<<g2, 128, sizeof(Tcgen05W2Smem), st>>>(
+    moe_prefill_w2_tcgen05_kernel<<<g2, 256, sizeof(Tcgen05W2Smem), st>>>(
         act_fp8, act_sf, experts, stage_bank_base, se0, se1, se2, se3, group_ws, sub_out_f32,
         tile_start, tile_end, topk, hidden_dim, inter_dim);
 
