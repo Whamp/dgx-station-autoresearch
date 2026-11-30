@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,8 +21,20 @@ use crate::lane::{self, Lane, SeqPhase, seq_phase};
 use crate::metrics::EngineMetrics;
 use crate::model::{
     DsparkBatchItem, GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS,
-    WINDOW_RING_CAP, prefill_block_has_dspark_seed,
+    WINDOW_RING_CAP, init_rng_state, prefill_block_has_dspark_seed,
 };
+
+static NEXT_UNSEEDED_RNG: AtomicU64 = AtomicU64::new(0xD1B5_4A32_D192_ED03u64);
+
+#[inline]
+fn seed_sequence_rng(seed: Option<u64>) -> u64 {
+    let mut fallback = if seed.is_none() {
+        NEXT_UNSEEDED_RNG.fetch_add(0x9E37_79B9_7F4A_7C15, AtomicOrdering::Relaxed)
+    } else {
+        0
+    };
+    init_rng_state(seed, &mut fallback)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineMode {
@@ -40,6 +53,7 @@ pub struct GenerationRequest {
     pub max_output_tokens: usize,
     pub temperature: f32,
     pub top_p: f32,
+    pub seed: Option<u64>,
     pub ignore_eos: bool,
     pub has_tools: bool,
     pub thinking_enabled: bool,
@@ -196,6 +210,7 @@ struct ActiveSeq {
     pos: usize,
     generated: usize,
     last_token: u32,
+    rng_state: u64,
     queued_at: Instant,
     started_at: Instant,
     first_token_at: Option<Instant>,
@@ -408,7 +423,6 @@ impl EngineHandle {
                 let mut free_slots: VecDeque<usize> = (0..max_batch).collect();
                 let mut reserved_decode_blocks: usize = 0;
                 let mut step_arena = BumpArena::new(4 * 1024 * 1024);
-                let mut rng_state: u64 = 0xD1B5_4A32_D192_ED03u64;
                 let mut slot_dspark_synced = [false; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_steps = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
@@ -624,6 +638,7 @@ impl EngineHandle {
                                 let trace_on = crate::trace_dump::is_trace_active();
                                 let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
                                 let trace_cached = seq.cached_tokens;
+                                let mut seq_rng = active[p_idx].rng_state;
                                 let res = r.forward_real_prefill_chunk(
                                     slot,
                                     cur,
@@ -634,8 +649,9 @@ impl EngineHandle {
                                     is_final,
                                     plen,
                                     target,
-                                    &mut rng_state,
+                                    &mut seq_rng,
                                 );
+                                active[p_idx].rng_state = seq_rng;
                                 if let Some(t0) = trace_t0 {
                                     let prefill_cnt = active
                                         .iter()
@@ -828,6 +844,7 @@ impl EngineHandle {
                                         let trace_plen = seq.req.prompt_tokens.len();
                                         let trace_cached = seq.cached_tokens;
                                         let trace_temp = seq.req.temperature;
+                                        let mut seq_rng = seq.rng_state;
                                         let res = r.forward_real_dspark_decode_b1(
                                             slot_u as i32,
                                             seq.pos,
@@ -837,8 +854,9 @@ impl EngineHandle {
                                             seq.req.ignore_eos,
                                             seq.req.temperature,
                                             seq.req.top_p,
-                                            &mut rng_state,
+                                            &mut seq_rng,
                                         );
+                                        active[d_idx].rng_state = seq_rng;
                                         match res {
                                             Ok((emitted, new_hist, n_acc, step_us)) => {
                                                 if let Some(t0) = trace_t0 {
@@ -921,7 +939,7 @@ impl EngineHandle {
                                             && s.pos + k_drafts + 1 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
                                     });
                                     if all_eligible {
-                                        let batch_items: Vec<DsparkBatchItem> = decode_indices
+                                        let mut batch_items: Vec<DsparkBatchItem> = decode_indices
                                             .iter()
                                             .map(|&idx| {
                                                 let s = &active[idx];
@@ -937,6 +955,7 @@ impl EngineHandle {
                                                     ignore_eos: s.req.ignore_eos,
                                                     temperature: s.req.temperature,
                                                     top_p: s.req.top_p,
+                                                    rng_state: s.rng_state,
                                                 }
                                             })
                                             .collect();
@@ -952,11 +971,11 @@ impl EngineHandle {
                                         };
                                         let trace_pos_max =
                                             batch_items.iter().map(|b| b.pos).max().unwrap_or(0);
-                                        match r.forward_real_dspark_decode_batch(
-                                            &batch_items,
-                                            &mut rng_state,
-                                        ) {
+                                        match r.forward_real_dspark_decode_batch(&mut batch_items) {
                                             Ok(batch_out) => {
+                                                for (bi, &d_idx) in decode_indices.iter().enumerate() {
+                                                    active[d_idx].rng_state = batch_items[bi].rng_state;
+                                                }
                                                 if let Some(t0) = trace_t0 {
                                                     let tot_emit: usize =
                                                         batch_out.iter().map(|r| r.0.len()).sum();
@@ -1068,6 +1087,7 @@ impl EngineHandle {
                                     step_arena.new_vec_with_capacity::<[i64; 3]>(nb);
                                 let mut batch_temps = step_arena.new_vec_with_capacity::<f32>(nb);
                                 let mut batch_top_ps = step_arena.new_vec_with_capacity::<f32>(nb);
+                                let mut batch_rngs = step_arena.new_vec_with_capacity::<u64>(nb);
                                 for &idx in &decode_indices {
                                     let seq = &active[idx];
                                     batch_tids.push(seq.last_token);
@@ -1076,19 +1096,20 @@ impl EngineHandle {
                                     batch_hist.push(seq.engram_hist);
                                     batch_temps.push(seq.req.temperature);
                                     batch_top_ps.push(seq.req.top_p);
+                                    batch_rngs.push(seq.rng_state);
                                     // overlap_dspark_seed runs for b in {1, 2, 3, 4, 6, 12, 15} behind LM head!
                                     if !r.has_dspark() || nb > 4 {
                                         slot_dspark_synced[seq.seq_slot] = false;
                                     }
                                 }
-                                let res = r.forward_real_step(
+                                let res = r.forward_real_step_per_seq_rng(
                                     &batch_tids,
                                     &batch_pos,
                                     &batch_slots,
                                     &batch_hist,
                                     &batch_temps,
                                     &batch_top_ps,
-                                    &mut rng_state,
+                                    &mut batch_rngs,
                                 );
                                 if let Some(t0) = trace_t0 {
                                     crate::trace_dump::record_engine_step(
@@ -1128,6 +1149,7 @@ impl EngineHandle {
                                             seq.engram_hist[1] = seq.engram_hist[2];
                                             seq.engram_hist[2] = cid;
                                             seq.pos += 1;
+                                            seq.rng_state = batch_rngs[bi];
                                         }
                                         drop(batch_tids);
                                         drop(batch_pos);
@@ -1135,6 +1157,7 @@ impl EngineHandle {
                                         drop(batch_hist);
                                         drop(batch_temps);
                                         drop(batch_top_ps);
+                                        drop(batch_rngs);
                                         step_arena.reset();
                                         // Emit & retire in reverse active index order so swap_remove is safe!
                                         for (bi, &idx) in decode_indices.iter().enumerate().rev() {
@@ -1169,6 +1192,7 @@ impl EngineHandle {
                                         drop(batch_hist);
                                         drop(batch_temps);
                                         drop(batch_top_ps);
+                                        drop(batch_rngs);
                                         step_arena.reset();
                                     }
                                 }
@@ -1184,6 +1208,7 @@ impl EngineHandle {
                     let mut batch_hist = step_arena.new_vec_with_capacity::<[i64; 3]>(active.len());
                     let mut batch_temps = step_arena.new_vec_with_capacity::<f32>(active.len());
                     let mut batch_top_ps = step_arena.new_vec_with_capacity::<f32>(active.len());
+                    let mut batch_rngs = step_arena.new_vec_with_capacity::<u64>(active.len());
                     for seq in &active {
                         let tok = if mode == EngineMode::Gb300Full
                             && seq_phase(seq.prefill_idx, seq.req.prompt_tokens.len())
@@ -1197,6 +1222,7 @@ impl EngineHandle {
                         batch_pos.push(seq.pos as i32);
                         batch_slots.push(seq.seq_slot as i32);
                         batch_hist.push(seq.engram_hist);
+                        batch_rngs.push(seq.rng_state);
                         if seq.prefill_idx + 1 >= seq.req.prompt_tokens.len() {
                             batch_temps.push(seq.req.temperature);
                             batch_top_ps.push(seq.req.top_p);
@@ -1209,14 +1235,14 @@ impl EngineHandle {
                     // Run real SM103 GPU step when runner is loaded!
                     let gpu_tokens = if let Some(ref mut r) = runner {
                         let res = if mode == EngineMode::Gb300Full {
-                            r.forward_real_step(
+                            r.forward_real_step_per_seq_rng(
                                 &batch_tids,
                                 &batch_pos,
                                 &batch_slots,
                                 &batch_hist,
                                 &batch_temps,
                                 &batch_top_ps,
-                                &mut rng_state,
+                                &mut batch_rngs,
                             )
                         } else {
                             r.forward_step(&batch_tids, &batch_pos)
@@ -1239,6 +1265,7 @@ impl EngineHandle {
                                 drop(batch_hist);
                                 drop(batch_temps);
                                 drop(batch_top_ps);
+                                drop(batch_rngs);
                                 step_arena.reset();
                                 continue;
                             }
@@ -1247,7 +1274,7 @@ impl EngineHandle {
                         None
                     };
 
-                    // Update Engram compressed lookback histories for tokens just consumed
+                    // Update Engram compressed lookback histories + per-seq RNG states
                     for (idx, seq) in active.iter_mut().enumerate() {
                         if mode == EngineMode::Gb300Full {
                             let consumed_tok = batch_tids[idx];
@@ -1258,6 +1285,7 @@ impl EngineHandle {
                             seq.engram_hist[0] = seq.engram_hist[1];
                             seq.engram_hist[1] = seq.engram_hist[2];
                             seq.engram_hist[2] = cid;
+                            seq.rng_state = batch_rngs[idx];
                         }
                     }
 
@@ -1267,6 +1295,7 @@ impl EngineHandle {
                     drop(batch_hist);
                     drop(batch_temps);
                     drop(batch_top_ps);
+                    drop(batch_rngs);
                     step_arena.reset();
 
                     // Emit tokens and retire finished sequences in reverse index order so
@@ -1549,12 +1578,14 @@ fn admit_waiting_sequences(
         } else {
             job.req.prompt_tokens.len()
         };
+        let seq_rng = seed_sequence_rng(job.req.seed);
         active.push(ActiveSeq {
             pos: init_pos,
             prefill_idx: 0,
             seq_slot,
             engram_hist: [pad_cid; 3],
             last_token: last_tok,
+            rng_state: seq_rng,
             req: job.req,
             tx: job.tx,
             kv_blocks: blocks,
@@ -2082,6 +2113,7 @@ mod tests {
                 max_output_tokens: 2,
                 temperature: 0.0,
                 top_p: 1.0,
+                seed: None,
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
@@ -2102,6 +2134,7 @@ mod tests {
                 max_output_tokens: 2,
                 temperature: 0.0,
                 top_p: 1.0,
+                seed: None,
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
@@ -2135,6 +2168,7 @@ mod tests {
                 max_output_tokens: 16,
                 temperature: 0.0,
                 top_p: 1.0,
+                seed: None,
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
@@ -2149,6 +2183,7 @@ mod tests {
             pos: 0,
             generated: 0,
             last_token: 1,
+            rng_state: 0,
             queued_at: Instant::now(),
             started_at: Instant::now(),
             first_token_at: None,
@@ -2167,6 +2202,7 @@ mod tests {
                 max_output_tokens: 8,
                 temperature: 0.0,
                 top_p: 1.0,
+                seed: None,
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
@@ -2181,6 +2217,7 @@ mod tests {
                 max_output_tokens: 8,
                 temperature: 0.0,
                 top_p: 1.0,
+                seed: None,
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
@@ -2226,6 +2263,7 @@ mod tests {
                     max_output_tokens: 1, // finishes on this step!
                     temperature: 0.0,
                     top_p: 1.0,
+                seed: None,
                     ignore_eos: false,
                     has_tools: false,
                     thinking_enabled: false,
@@ -2240,6 +2278,7 @@ mod tests {
                 pos: 0,
                 generated: 0,
                 last_token: 10,
+            rng_state: 0,
                 queued_at: Instant::now(),
                 started_at: Instant::now(),
                 first_token_at: None,
@@ -2254,6 +2293,7 @@ mod tests {
                     max_output_tokens: 2, // continues after this step
                     temperature: 0.0,
                     top_p: 1.0,
+                seed: None,
                     ignore_eos: false,
                     has_tools: false,
                     thinking_enabled: false,
@@ -2268,6 +2308,7 @@ mod tests {
                 pos: 0,
                 generated: 0,
                 last_token: 20,
+            rng_state: 0,
                 queued_at: Instant::now(),
                 started_at: Instant::now(),
                 first_token_at: None,
@@ -2353,6 +2394,7 @@ mod tests {
                         max_output_tokens: max_out,
                         temperature: 0.0,
                         top_p: 1.0,
+                seed: None,
                         ignore_eos: true,
                         has_tools: false,
                         thinking_enabled: false,
@@ -2486,6 +2528,7 @@ mod tests {
                 max_output_tokens: 4,
                 temperature: 0.0,
                 top_p: 1.0,
+                seed: None,
                 ignore_eos: true,
                 has_tools: false,
                 thinking_enabled: false,
@@ -2500,6 +2543,7 @@ mod tests {
             pos: 15,
             generated: 0,
             last_token: 5,
+            rng_state: 0,
             queued_at: Instant::now(),
             started_at: Instant::now(),
             first_token_at: None,
@@ -2543,6 +2587,7 @@ mod tests {
                 max_output_tokens: 0,
                 temperature: 0.0,
                 top_p: 1.0,
+                seed: None,
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
@@ -2557,6 +2602,7 @@ mod tests {
                 max_output_tokens: 4,
                 temperature: 0.0,
                 top_p: 1.0,
+                seed: None,
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
@@ -2609,6 +2655,7 @@ mod tests {
                         max_output_tokens: max_out,
                         temperature: 0.0,
                         top_p: 1.0,
+                seed: None,
                         ignore_eos: true,
                         has_tools: false,
                         thinking_enabled: false,
@@ -2664,6 +2711,7 @@ mod tests {
                 max_output_tokens: usize::MAX,
                 temperature: 0.0,
                 top_p: 1.0,
+                seed: None,
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,

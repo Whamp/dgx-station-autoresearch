@@ -129,6 +129,20 @@ pub fn format_deepseek_v41_prompt<'a>(
         }
         ResponsesInput::Items(items) => {
             let slice = &items[start_idx..];
+            // Match encoding.py drop_thinking semantics:
+            // - When tools are declared, preserve reasoning across all turns (drop_thinking=False).
+            // - Without tools, strip reasoning before the latest non-tool user/mid-system turn.
+            let drop_thinking = !has_tools;
+            let last_user_idx = slice
+                .iter()
+                .rposition(|it| {
+                    matches!(
+                        it,
+                        ResponseInputItem::Message { role, .. }
+                            if role == "user" || role == "system" || role == "developer"
+                    )
+                })
+                .unwrap_or(0);
             let mut i = 0usize;
             while i < slice.len() {
                 match &slice[i] {
@@ -217,7 +231,9 @@ pub fn format_deepseek_v41_prompt<'a>(
                             }
                         }
                         let turn = &slice[turn_start..i];
-                        if thinking_enabled && has_reasoning {
+                        let keep_turn_thinking =
+                            thinking_enabled && has_reasoning && (!drop_thinking || turn_start > last_user_idx);
+                        if keep_turn_thinking {
                             out.push_str(THINK_START);
                             for item in turn {
                                 if let ResponseInputItem::Reasoning { content, summary, .. } = item {
@@ -284,6 +300,45 @@ pub fn format_deepseek_v41_prompt<'a>(
     (out, thinking_enabled)
 }
 
+fn write_py_json_value(out: &mut ArenaString<'_>, v: &Value) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Value::String(_) => {
+            if let Ok(s) = serde_json::to_string(v) {
+                out.push_str(&s);
+            }
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_py_json_value(out, item);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (idx, (k, val)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                if let Ok(ks) = serde_json::to_string(k) {
+                    out.push_str(&ks);
+                }
+                out.push_str(": ");
+                write_py_json_value(out, val);
+            }
+            out.push('}');
+        }
+    }
+}
+
 fn write_v41_tools_block(out: &mut ArenaString<'_>, tools: &[ResponseTool]) {
     let _ = write!(
         out,
@@ -294,16 +349,24 @@ You have access to a set of tools to help answer the user's question. You can in
 <{DSML_TOKEN} parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</{DSML_TOKEN} parameter>\n\
 ...\n\
 </{DSML_TOKEN} invoke>\n\
+<{DSML_TOKEN} invoke name=\"$TOOL_NAME2\">\n\
+...\n\
+</{DSML_TOKEN} invoke>\n\
 </{DSML_TOKEN} calls>\n\n\
 String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n\
 If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n\
-### Available Tools\n"
+Otherwise, output directly after </think> with tool calls or final response.\n\n\
+### Available Tool Schemas\n\n"
     );
 
+    let mut wrote_any = false;
     for tool in tools {
         let Some(name) = tool.resolved_name() else {
             continue;
         };
+        if wrote_any {
+            out.push('\n');
+        }
         let mut obj = Map::new();
         obj.insert("name".into(), Value::String(name.to_string()));
         if let Some(desc) = tool.resolved_description() {
@@ -312,11 +375,13 @@ If thinking_mode is enabled (triggered by <think>), you MUST output your complet
         if let Some(params) = tool.resolved_parameters() {
             obj.insert("parameters".into(), params.clone());
         }
-        out.push_str("\n");
-        if let Ok(json) = serde_json::to_string(&Value::Object(obj)) {
-            out.push_str(&json);
-        }
+        write_py_json_value(out, &Value::Object(obj));
+        wrote_any = true;
     }
+
+    out.push_str(
+        "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
+    );
 }
 
 fn write_v41_dsml_invoke(out: &mut ArenaString<'_>, name: &str, arguments: &str) {

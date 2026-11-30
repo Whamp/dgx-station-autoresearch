@@ -1087,7 +1087,7 @@ fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) ->
                 },
                 "samplingParams": {
                     "temperature": 1.0,
-                    "top_p": 0.95,
+                    "top_p": 1.0,
                 },
                 "cost": {
                     "input": 0,
@@ -1733,7 +1733,7 @@ async fn run_turn_local(
         stream: Some(true),
         max_output_tokens: max_tokens,
         temperature: Some(temperature),
-        top_p: Some(0.95),
+        top_p: Some(1.0),
         seed: None,
         stop: None,
         metadata: None,
@@ -1754,7 +1754,8 @@ async fn run_turn_local(
         prompt_tokens,
         max_output_tokens: max_tokens,
         temperature,
-        top_p: req.top_p.unwrap_or(0.95),
+        top_p: req.top_p.unwrap_or(1.0),
+        seed: req.seed,
         ignore_eos: false,
         has_tools: false,
         thinking_enabled,

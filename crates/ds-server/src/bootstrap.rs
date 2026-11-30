@@ -68,7 +68,7 @@ fn configuration(state: &AppState, origin: &str) -> Value {
         "contextWindow": context,
         "maxTokens": context,
         "thinkingLevelMap": {"off": "none", "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
-        "samplingParams": {"temperature": 1.0, "top_p": 0.95},
+        "samplingParams": {"temperature": 1.0, "top_p": 1.0},
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
         "compat": {"supportsLongCacheRetention": false, "supportsStrictMode": false}
     })).collect();

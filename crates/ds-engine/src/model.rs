@@ -1071,6 +1071,7 @@ pub struct DsparkBatchItem {
     pub ignore_eos: bool,
     pub temperature: f32,
     pub top_p: f32,
+    pub rng_state: u64,
 }
 
 /// Complete DeepSeek-V4.1 DSpark-5 (3-layer MTP) native draft engine on GB300 SM103.
@@ -4659,6 +4660,40 @@ impl Gb300ModelRunner {
         top_ps: &[f32],
         rng_state: &mut u64,
     ) -> Result<Vec<u32>> {
+        let mut per_row = vec![0u64; token_ids.len()];
+        for r in &mut per_row {
+            *r = init_rng_state(None, rng_state);
+        }
+        self.forward_real_step_per_seq_rng(
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            temperatures,
+            top_ps,
+            &mut per_row,
+        )
+    }
+
+    /// Per-sequence-RNG variant of [`Self::forward_real_step`] so concurrent requests with
+    /// explicit `seed` values draw independent, deterministic RNG streams regardless of batching.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_real_step_per_seq_rng(
+        &mut self,
+        token_ids: &[u32],
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+        engram_histories: &[[i64; 3]],
+        temperatures: &[f32],
+        top_ps: &[f32],
+        rng_states: &mut [u64],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            rng_states.len() == token_ids.len(),
+            "rng_states len {} != token_ids len {}",
+            rng_states.len(),
+            token_ids.len()
+        );
         validate_forward_real_step_inputs(
             token_ids,
             pos_ids,
@@ -4796,7 +4831,7 @@ impl Gb300ModelRunner {
                 next_tokens.copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
                 self.validate_output_tokens("forward_real_step", &next_tokens)?;
             } else {
-                self.sample_logits_on_gpu(b, temperatures, top_ps, rng_state, &mut next_tokens)?;
+                self.sample_logits_on_gpu(b, temperatures, top_ps, rng_states, &mut next_tokens)?;
                 self.validate_output_tokens("forward_real_step_sample", &next_tokens)?;
             }
         }
@@ -5501,7 +5536,7 @@ impl Gb300ModelRunner {
         b: usize,
         temperatures: &[f32],
         top_ps: &[f32],
-        rng_state: &mut u64,
+        rng_states: &mut [u64],
         out_tokens: &mut [u32],
     ) -> Result<()> {
         let temps_uva = self.scratch.d_sample_temps.as_mut_slice();
@@ -5510,7 +5545,7 @@ impl Gb300ModelRunner {
         for i in 0..b {
             temps_uva[i] = temperatures[i];
             top_ps_uva[i] = top_ps[i];
-            rng_u_uva[i] = next_uniform_f32(rng_state);
+            rng_u_uva[i] = next_uniform_f32(&mut rng_states[i]);
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         check_cuda(
@@ -7274,7 +7309,13 @@ impl Gb300ModelRunner {
                     self.validate_output_tokens("forward_real_prefill_large", &[pred_tok])?;
                 } else {
                     let mut sampled = [0u32; 1];
-                    self.sample_logits_on_gpu(1, &[temperature], &[top_p], rng_state, &mut sampled)?;
+                    self.sample_logits_on_gpu(
+                        1,
+                        &[temperature],
+                        &[top_p],
+                        std::slice::from_mut(rng_state),
+                        &mut sampled,
+                    )?;
                     pred_tok = sampled[0];
                     self.validate_output_tokens("forward_real_prefill_large_sample", &[pred_tok])?;
                 }
@@ -7436,8 +7477,7 @@ impl Gb300ModelRunner {
     /// Preserves exact greedy (`T <= 1e-4`) and exact probabilistic rejection (`T > 1e-4`) per stream!
     pub fn forward_real_dspark_decode_batch(
         &mut self,
-        items: &[DsparkBatchItem],
-        rng_state: &mut u64,
+        items: &mut [DsparkBatchItem],
     ) -> Result<Vec<(Vec<u32>, [i64; 3], usize, [u64; 3])>> {
         let nb = items.len();
         ensure!((2..=4).contains(&nb), "dspark batch size {nb} must be in 2..=4");
@@ -7457,7 +7497,7 @@ impl Gb300ModelRunner {
         let t0 = Instant::now();
         let mut all_drafts: Vec<[u32; 5]> = Vec::with_capacity(nb);
         let vocab = ds41::VOCAB_SIZE;
-        for (s_idx, it) in items.iter().enumerate() {
+        for (s_idx, it) in items.iter_mut().enumerate() {
             ensure!(it.pos > 0 && it.pos + stride < self.scratch.max_seq_len);
             let draft = if it.temperature > 1e-4 {
                 let d = self.dspark_draft_5_prob(
@@ -7466,7 +7506,7 @@ impl Gb300ModelRunner {
                     it.tok_cur,
                     it.temperature,
                     it.top_p,
-                    rng_state,
+                    &mut it.rng_state,
                 )?;
                 // Stash k_drafts Markov-augmented draft logit rows in HBM (~0.5us D2D at 5 TB/s)
                 let dsp = self.dspark.as_mut().context("dspark not loaded")?;
@@ -7531,6 +7571,7 @@ impl Gb300ModelRunner {
         }
         let zero_temps = vec![0.0f32; total_toks];
         let one_top_ps = vec![1.0f32; total_toks];
+        let mut dummy_rng = 0u64;
         let target_preds = self.forward_real_step(
             &verify_tids,
             &verify_pos,
@@ -7538,11 +7579,11 @@ impl Gb300ModelRunner {
             &hists,
             &zero_temps,
             &one_top_ps,
-            rng_state,
+            &mut dummy_rng,
         )?;
 
         let mut results = Vec::with_capacity(nb);
-        for (s_idx, it) in items.iter().enumerate() {
+        for (s_idx, it) in items.iter_mut().enumerate() {
             let mut emitted = Vec::with_capacity(stride);
             let mut n_accepted = 0usize;
             if it.temperature > 1e-4 {
@@ -7552,9 +7593,9 @@ impl Gb300ModelRunner {
                     p[0] = it.temperature;
                     p[1] = it.top_p;
                     for i in 0..5 {
-                        p[2 + i] = next_uniform_f32(rng_state);
+                        p[2 + i] = next_uniform_f32(&mut it.rng_state);
                     }
-                    p[7] = next_uniform_f32(rng_state);
+                    p[7] = next_uniform_f32(&mut it.rng_state);
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                     check_cuda(
                         unsafe {
@@ -8734,6 +8775,23 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
         }
     }
     Ok(probs[keep - 1].1)
+}
+
+/// Initialize an independent per-sequence SplitMix64 RNG state from an optional explicit `seed`
+/// (deterministic across runs and batch orders) or advance `fallback_rng` when unseeded.
+#[inline]
+pub fn init_rng_state(seed: Option<u64>, fallback_rng: &mut u64) -> u64 {
+    let raw = match seed {
+        Some(s) => s.wrapping_add(0x9E37_79B9_7F4A_7C15),
+        None => {
+            *fallback_rng = fallback_rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            *fallback_rng
+        }
+    };
+    let mut z = raw;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 #[inline]

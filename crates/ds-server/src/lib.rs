@@ -127,7 +127,8 @@ pub(crate) fn prepare_generation(
     req: &ResponsesRequest,
     request_id: String,
 ) -> Result<(mpsc::UnboundedReceiver<StreamEvent>, usize, bool), Response> {
-    let temperature = req.temperature.unwrap_or(0.6);
+    // DeepSeek-V4.1-Flash-1017 model card recommended defaults: temperature=1.0, top_p=1.0.
+    let temperature = req.temperature.unwrap_or(1.0);
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -137,7 +138,7 @@ pub(crate) fn prepare_generation(
             "invalid_parameter",
         ));
     }
-    let top_p = req.top_p.unwrap_or(0.95);
+    let top_p = req.top_p.unwrap_or(1.0);
     if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -212,6 +213,7 @@ pub(crate) fn prepare_generation(
         max_output_tokens,
         temperature,
         top_p,
+        seed: req.seed,
         ignore_eos: req.ignore_eos.unwrap_or(false),
         has_tools: tools_allowed && !req.tools.is_empty(),
         thinking_enabled,
