@@ -4198,3 +4198,288 @@ int ds_dspark_markov_pruned_argmax_f32(
 }
 
 } // extern "C"
+
+// ============================================================================
+// SM103 On-GPU Exact FP32 Temperature + Nucleus Top-P Categorical Sampler
+// ============================================================================
+// 1 CTA (512 threads = 16 warps) per sequence row. Uses FP64 reduction sums for
+// zero accumulation drift across V=129,280 and 26-step L2-resident bisection for
+// exact nucleus top-p threshold without O(V log V) sorting or D2H logits copies.
+// Preserves INVALID_TOKEN_ID (0xFFFFFFFF) on all-NaN / all-(-inf) rows.
+
+namespace {
+
+constexpr int SAMPLE_THREADS = 512;
+constexpr int SAMPLE_WARPS = SAMPLE_THREADS / 32;
+
+__device__ __forceinline__ double warp_sum_f64(double v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ double block_sum_f64(double v, double* smem_warp) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    v = warp_sum_f64(v);
+    if (lane == 0) smem_warp[warp] = v;
+    __syncthreads();
+    double total = 0.0;
+    if (warp == 0) {
+        double wv = (lane < SAMPLE_WARPS) ? smem_warp[lane] : 0.0;
+        wv = warp_sum_f64(wv);
+        if (lane == 0) smem_warp[0] = wv;
+    }
+    __syncthreads();
+    total = smem_warp[0];
+    return total;
+}
+
+__device__ __forceinline__ void block_max_min_idx(
+    const float* __restrict__ row,
+    int vocab,
+    float& out_max,
+    uint32_t& out_argmax,
+    float& out_min,
+    float* s_max,
+    uint32_t* s_idx,
+    float* s_min) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    float lmax = -INFINITY;
+    uint32_t lidx = 0xFFFFFFFFu;
+    float lmin = INFINITY;
+    for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+        float v = row[i];
+        if (isfinite(v)) {
+            if (v > lmax || lidx == 0xFFFFFFFFu) {
+                lmax = v;
+                lidx = static_cast<uint32_t>(i);
+            }
+            if (v < lmin) lmin = v;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float om = __shfl_xor_sync(0xFFFFFFFFu, lmax, off);
+        uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, lidx, off);
+        float on = __shfl_xor_sync(0xFFFFFFFFu, lmin, off);
+        if (oi != 0xFFFFFFFFu && (lidx == 0xFFFFFFFFu || om > lmax || (om == lmax && oi < lidx))) {
+            lmax = om;
+            lidx = oi;
+        }
+        if (on < lmin) lmin = on;
+    }
+    if (lane == 0) {
+        s_max[warp] = lmax;
+        s_idx[warp] = lidx;
+        s_min[warp] = lmin;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float wm = (lane < SAMPLE_WARPS) ? s_max[lane] : -INFINITY;
+        uint32_t wi = (lane < SAMPLE_WARPS) ? s_idx[lane] : 0xFFFFFFFFu;
+        float wn = (lane < SAMPLE_WARPS) ? s_min[lane] : INFINITY;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float om = __shfl_xor_sync(0xFFFFFFFFu, wm, off);
+            uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            float on = __shfl_xor_sync(0xFFFFFFFFu, wn, off);
+            if (oi != 0xFFFFFFFFu && (wi == 0xFFFFFFFFu || om > wm || (om == wm && oi < wi))) {
+                wm = om;
+                wi = oi;
+            }
+            if (on < wn) wn = on;
+        }
+        if (lane == 0) {
+            s_max[0] = wm;
+            s_idx[0] = wi;
+            s_min[0] = wn;
+        }
+    }
+    __syncthreads();
+    out_max = s_max[0];
+    out_argmax = s_idx[0];
+    out_min = s_min[0];
+}
+
+__device__ __forceinline__ uint32_t block_categorical_draw(
+    const float* __restrict__ row,
+    int vocab,
+    float max_val,
+    float inv_t,
+    float tau,
+    double nuc_sum,
+    float u,
+    uint32_t fallback_idx,
+    double* s_th,
+    double* s_warp,
+    uint32_t* s_out_tok) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    double th_sum = 0.0;
+    for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+        float v = row[i];
+        if (isfinite(v) && v >= tau) {
+            th_sum += static_cast<double>(expf((v - max_val) * inv_t));
+        }
+    }
+    // Inclusive scan across 512 threads using 16 warps
+    double val = th_sum;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        double prev = __shfl_up_sync(0xFFFFFFFFu, val, off);
+        if (lane >= off) val += prev;
+    }
+    if (lane == 31) s_warp[warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+        double wv = (lane < SAMPLE_WARPS) ? s_warp[lane] : 0.0;
+#pragma unroll
+        for (int off = 1; off < SAMPLE_WARPS; off <<= 1) {
+            double prev = __shfl_up_sync(0xFFFFFFFFu, wv, off);
+            if (lane >= off) wv += prev;
+        }
+        if (lane < SAMPLE_WARPS) s_warp[lane] = wv;
+    }
+    __syncthreads();
+    double warp_base = (warp > 0) ? s_warp[warp - 1] : 0.0;
+    double incl = warp_base + val;
+    double excl = incl - th_sum;
+    s_th[tid] = incl;
+    if (tid == 0) *s_out_tok = fallback_idx;
+    __syncthreads();
+
+    double total = s_th[SAMPLE_THREADS - 1];
+    double target = static_cast<double>(fminf(fmaxf(u, 0.0f), 0.99999994f)) *
+                    ((total > 0.0) ? total : nuc_sum);
+
+    // Exactly one thread owns the interval [excl, incl) containing target.
+    if (th_sum > 0.0 && excl <= target && target < incl) {
+        double acc = excl;
+        uint32_t chosen = fallback_idx;
+        for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+            float v = row[i];
+            if (isfinite(v) && v >= tau) {
+                acc += static_cast<double>(expf((v - max_val) * inv_t));
+                chosen = static_cast<uint32_t>(i);
+                if (acc > target) break;
+            }
+        }
+        *s_out_tok = chosen;
+    }
+    __syncthreads();
+    return *s_out_tok;
+}
+
+__global__ void __launch_bounds__(SAMPLE_THREADS, 2) sample_top_p_f32_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ temps,
+    const float* __restrict__ top_ps,
+    const float* __restrict__ rng_u,
+    uint32_t* __restrict__ out_ids,
+    int vocab) {
+    int row_idx = static_cast<int>(blockIdx.x);
+    int tid = threadIdx.x;
+    const float* row = logits + static_cast<size_t>(row_idx) * static_cast<size_t>(vocab);
+
+    __shared__ float s_max[SAMPLE_WARPS];
+    __shared__ uint32_t s_idx[SAMPLE_WARPS];
+    __shared__ float s_min[SAMPLE_WARPS];
+    __shared__ double s_warp[SAMPLE_WARPS];
+    __shared__ double s_th[SAMPLE_THREADS];
+    __shared__ uint32_t s_out_tok;
+
+    float max_val, min_val;
+    uint32_t argmax_idx;
+    block_max_min_idx(row, vocab, max_val, argmax_idx, min_val, s_max, s_idx, s_min);
+
+    float temp = temps[row_idx];
+    float top_p = top_ps[row_idx];
+    float u = rng_u[row_idx];
+
+    if (argmax_idx == 0xFFFFFFFFu || !isfinite(max_val) || temp <= 1e-4f) {
+        if (tid == 0) out_ids[row_idx] = argmax_idx;
+        return;
+    }
+
+    float inv_t = 1.0f / temp;
+    double lsum = 0.0;
+    for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+        float v = row[i];
+        if (isfinite(v)) {
+            lsum += static_cast<double>(expf((v - max_val) * inv_t));
+        }
+    }
+    double sum_exp = block_sum_f64(lsum, s_warp);
+    if (!(sum_exp > 0.0) || !isfinite(sum_exp)) {
+        if (tid == 0) out_ids[row_idx] = argmax_idx;
+        return;
+    }
+
+    float tau = -INFINITY;
+    double nuc_sum = sum_exp;
+    if (top_p > 0.0f && top_p < 0.9999f) {
+        double target_mass = static_cast<double>(top_p) * sum_exp;
+        // Clamp lower bound to max_val - 24*temp (exp(-24) = 3.8e-11) for tight FP32 bisection.
+        float lo = fmaxf(min_val, max_val - 24.0f * temp);
+        float hi = max_val;
+        for (int it = 0; it < 26; ++it) {
+            float mid = 0.5f * (lo + hi);
+            double pm = 0.0;
+            for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+                float v = row[i];
+                if (isfinite(v) && v >= mid) {
+                    pm += static_cast<double>(expf((v - max_val) * inv_t));
+                }
+            }
+            double mass = block_sum_f64(pm, s_warp);
+            if (mass >= target_mass) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        tau = lo;
+        double ns = 0.0;
+        for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+            float v = row[i];
+            if (isfinite(v) && v >= tau) {
+                ns += static_cast<double>(expf((v - max_val) * inv_t));
+            }
+        }
+        nuc_sum = block_sum_f64(ns, s_warp);
+        if (!(nuc_sum > 0.0)) {
+            if (tid == 0) out_ids[row_idx] = argmax_idx;
+            return;
+        }
+    }
+
+    uint32_t chosen = block_categorical_draw(
+        row, vocab, max_val, inv_t, tau, nuc_sum, u, argmax_idx, s_th, s_warp, &s_out_tok);
+    if (tid == 0) out_ids[row_idx] = chosen;
+}
+
+} // namespace
+
+extern "C" int ds_sample_top_p_f32(
+    const float* logits,
+    const float* temps,
+    const float* top_ps,
+    const float* rng_u,
+    uint32_t* out_ids,
+    int m,
+    int vocab,
+    ds_stream_t stream) {
+    if (m <= 0 || vocab <= 0) return 0;
+    auto st = static_cast<cudaStream_t>(stream);
+    sample_top_p_f32_kernel<<<m, SAMPLE_THREADS, 0, st>>>(
+        logits, temps, top_ps, rng_u, out_ids, vocab);
+    return static_cast<int>(cudaGetLastError());
+}

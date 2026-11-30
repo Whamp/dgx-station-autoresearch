@@ -1078,6 +1078,16 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_sample_top_p_f32(
+            logits: *const f32,
+            temps: *const f32,
+            top_ps: *const f32,
+            rng_u: *const f32,
+            out_ids: *mut u32,
+            m: i32,
+            vocab: i32,
+            stream: DsStream,
+        ) -> i32;
     }
 }
 
@@ -3028,6 +3038,80 @@ mod tests {
         assert!(
             bound >= 6 * 1024 * 1024,
             "expected >= 6 MiB bound to Node 0, got {bound} bytes"
+        );
+    }
+
+    #[test]
+    fn test_sample_top_p_f32_exact_and_nan_safe() {
+        const INVALID_TOKEN_ID: u32 = u32::MAX;
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+        let vocab = 129_280usize;
+
+        // 4 rows:
+        //   row 0: greedy (temp=0.0) -> exact argmax (tok 77777)
+        //   row 1: narrow nucleus (temp=1.0, top_p=0.50) where tok 10 has prob ~0.64 -> ALWAYS tok 10
+        //   row 2: 3-token nucleus (tok 100=3.0, tok 200=2.0, tok 300=1.0, rest=-30.0) at temp=1.0, top_p=0.90
+        //          exact probs: e^3/(e^3+e^2+e^1)=0.66524, e^2/...=0.24473 (cum=0.90997 >= 0.90 -> nucleus={100,200}!)
+        //   row 3: all-NaN -> INVALID_TOKEN_ID (never silently token 0)
+        let mut h_logits = vec![-30.0f32; 4 * vocab];
+        h_logits[77_777] = 5.0;
+        h_logits[vocab + 10] = 4.0;
+        h_logits[vocab + 20] = 3.0;
+        h_logits[vocab + 30] = 2.5;
+        h_logits[2 * vocab + 100] = 3.0;
+        h_logits[2 * vocab + 200] = 2.0;
+        h_logits[2 * vocab + 300] = 1.0;
+        for v in 0..vocab {
+            h_logits[3 * vocab + v] = f32::NAN;
+        }
+        let d_logits = DeviceBuf::from_slice(&h_logits, &stream).unwrap();
+        let mut d_temps = UvaPinnedBuf::<f32>::alloc(4).unwrap();
+        let mut d_top_ps = UvaPinnedBuf::<f32>::alloc(4).unwrap();
+        let mut d_u = UvaPinnedBuf::<f32>::alloc(4).unwrap();
+        let mut d_out = UvaPinnedBuf::<u32>::alloc(4).unwrap();
+        d_temps.as_mut_slice().copy_from_slice(&[0.0, 1.0, 1.0, 0.8]);
+        d_top_ps.as_mut_slice().copy_from_slice(&[1.0, 0.50, 0.90, 0.95]);
+
+        let mut c100 = 0usize;
+        let mut c200 = 0usize;
+        let n_draws = 512usize;
+        for step in 0..n_draws {
+            let u = (step as f32 + 0.5) / n_draws as f32;
+            d_u.as_mut_slice().copy_from_slice(&[u, u, u, u]);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            check_cuda(
+                unsafe {
+                    ffi::ds_sample_top_p_f32(
+                        d_logits.as_ptr(),
+                        d_temps.as_ptr(),
+                        d_top_ps.as_ptr(),
+                        d_u.as_ptr(),
+                        d_out.as_mut_ptr(),
+                        4,
+                        vocab as i32,
+                        stream.raw(),
+                    )
+                },
+                "ds_sample_top_p_f32",
+            )
+            .unwrap();
+            stream.sync().unwrap();
+            let got = d_out.as_slice();
+            assert_eq!(got[0], 77_777, "row 0 greedy must pick argmax");
+            assert_eq!(got[1], 10, "row 1 narrow top_p=0.50 must pick top token");
+            assert_eq!(got[3], INVALID_TOKEN_ID, "row 3 all-NaN must return INVALID_TOKEN_ID");
+            match got[2] {
+                100 => c100 += 1,
+                200 => c200 += 1,
+                other => panic!("row 2 top_p=0.90 sampled outside exact nucleus {{100,200}}: got {other}"),
+            }
+        }
+        // Expected conditional probability of 100 in {100, 200}: e^3 / (e^3 + e^2) = 0.73106
+        let p100 = c100 as f64 / n_draws as f64;
+        assert!(
+            (p100 - 0.73106).abs() < 0.02,
+            "row 2 empirical p(100)={p100:.4} (c100={c100}, c200={c200}) deviated from 0.7311"
         );
     }
 }

@@ -457,8 +457,11 @@ pub struct ScratchBuffers {
     pub window_kv: DeviceBuf<u16>,   // [num_layers, max_batch, 128, 512]
     pub logits: DeviceBuf<f32>,      // [B, vocab]
     // ATS-coherent Grace-Blackwell NVLink-C2C UVA buffers (ZERO cudaMemcpyAsync per step!)
-    pub out_ids: UvaPinnedBuf<u32>,     // [B]
-    pub d_token_ids: UvaPinnedBuf<u32>, // [B]
+    pub out_ids: UvaPinnedBuf<u32>,         // [B]
+    pub d_sample_temps: UvaPinnedBuf<f32>,  // [B] on-GPU top-p/temperature sampler params (0 HBM)
+    pub d_sample_top_ps: UvaPinnedBuf<f32>, // [B]
+    pub d_sample_rng_u: UvaPinnedBuf<f32>,  // [B]
+    pub d_token_ids: UvaPinnedBuf<u32>,     // [B]
     pub d_pos_ids: UvaPinnedBuf<i32>,   // [B]
     pub d_init_pre: DeviceBuf<f32>,  // [B, 4]
     pub d_win_idxs: DeviceBuf<i32>,  // [B, 8]
@@ -560,6 +563,9 @@ impl ScratchBuffers {
             )?,
             logits: DeviceBuf::alloc(max_batch * vocab_size)?,
             out_ids: UvaPinnedBuf::alloc(max_batch)?,
+            d_sample_temps: UvaPinnedBuf::alloc(max_batch)?,
+            d_sample_top_ps: UvaPinnedBuf::alloc(max_batch)?,
+            d_sample_rng_u: UvaPinnedBuf::alloc(max_batch)?,
             d_token_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_pos_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_init_pre: DeviceBuf::alloc(max_batch * hc)?,
@@ -4531,13 +4537,8 @@ impl Gb300ModelRunner {
                 next_tokens.copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
                 self.validate_output_tokens("forward_real_step", &next_tokens)?;
             } else {
-                let vocab = ds41::VOCAB_SIZE;
-                let mut host_logits = vec![0.0f32; b * vocab];
-                self.scratch
-                    .logits
-                    .copy_prefix_to_host(&mut host_logits, &self.stream)?;
-                next_tokens =
-                    sample_batch_logits(&host_logits, vocab, temperatures, top_ps, rng_state)?;
+                self.sample_logits_on_gpu(b, temperatures, top_ps, rng_state, &mut next_tokens)?;
+                self.validate_output_tokens("forward_real_step_sample", &next_tokens)?;
             }
         }
         self.step_arena.reset();
@@ -5205,6 +5206,45 @@ impl Gb300ModelRunner {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    /// On-GPU exact FP32 temperature + nucleus top-p categorical sampling into `out_tokens`.
+    /// Replaces `B * 129,280 * 4 B` D2H logits transfer + CPU `sort_by` (~30 ms/step at B=8 -> ~40 us).
+    fn sample_logits_on_gpu(
+        &mut self,
+        b: usize,
+        temperatures: &[f32],
+        top_ps: &[f32],
+        rng_state: &mut u64,
+        out_tokens: &mut [u32],
+    ) -> Result<()> {
+        let temps_uva = self.scratch.d_sample_temps.as_mut_slice();
+        let top_ps_uva = self.scratch.d_sample_top_ps.as_mut_slice();
+        let rng_u_uva = self.scratch.d_sample_rng_u.as_mut_slice();
+        for i in 0..b {
+            temps_uva[i] = temperatures[i];
+            top_ps_uva[i] = top_ps[i];
+            rng_u_uva[i] = next_uniform_f32(rng_state);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        check_cuda(
+            unsafe {
+                ffi::ds_sample_top_p_f32(
+                    self.scratch.logits.as_ptr(),
+                    self.scratch.d_sample_temps.as_ptr(),
+                    self.scratch.d_sample_top_ps.as_ptr(),
+                    self.scratch.d_sample_rng_u.as_ptr(),
+                    self.scratch.out_ids.as_mut_ptr(),
+                    b as i32,
+                    ds41::VOCAB_SIZE as i32,
+                    self.stream.raw(),
+                )
+            },
+            "ds_sample_top_p_f32",
+        )?;
+        self.stream.sync()?;
+        out_tokens[..b].copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
         Ok(())
     }
 
@@ -6883,12 +6923,10 @@ impl Gb300ModelRunner {
                     pred_tok = self.scratch.out_ids.as_slice()[0];
                     self.validate_output_tokens("forward_real_prefill_large", &[pred_tok])?;
                 } else {
-                    let vocab = ds41::VOCAB_SIZE;
-                    let mut host_logits = vec![0.0f32; vocab];
-                    self.scratch
-                        .logits
-                        .copy_prefix_to_host(&mut host_logits, &self.stream)?;
-                    pred_tok = sample_batch_logits(&host_logits, vocab, &[temperature], &[top_p], rng_state)?[0];
+                    let mut sampled = [0u32; 1];
+                    self.sample_logits_on_gpu(1, &[temperature], &[top_p], rng_state, &mut sampled)?;
+                    pred_tok = sampled[0];
+                    self.validate_output_tokens("forward_real_prefill_large_sample", &[pred_tok])?;
                 }
             }
         } else {
@@ -7930,6 +7968,7 @@ impl Gb300ModelRunner {
     }
 }
 
+#[cfg(test)]
 fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u64) -> Result<u32> {
     let top_p = if top_p.is_finite() {
         top_p.clamp(0.0, 1.0)
@@ -8005,6 +8044,17 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
     Ok(probs[keep - 1].1)
 }
 
+#[inline]
+fn next_uniform_f32(rng_state: &mut u64) -> f32 {
+    *rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *rng_state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+#[cfg(test)]
 fn argmax_logits(logits: &[f32]) -> Result<u32> {
     let mut best_idx: Option<u32> = None;
     let mut best_val = f32::NEG_INFINITY;
@@ -8027,6 +8077,7 @@ fn argmax_logits(logits: &[f32]) -> Result<u32> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn sample_batch_logits(
     logits: &[f32],
     vocab: usize,

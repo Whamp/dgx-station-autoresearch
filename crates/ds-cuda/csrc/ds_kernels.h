@@ -1044,6 +1044,16 @@ int ds_argmax_f32(
     int vocab,
     ds_stream_t stream);
 
+int ds_sample_top_p_f32(
+    const float* logits, // [M, vocab]
+    const float* temps,  // [M]
+    const float* top_ps, // [M]
+    const float* rng_u,  // [M] uniform in [0, 1)
+    uint32_t* out_ids,   // [M]
+    int m,
+    int vocab,
+    ds_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -957,6 +957,7 @@ pub mod printer_fsm {
     }
 
     impl PrinterPhase {
+        #[cfg(test)]
         pub fn as_tla_str(self) -> &'static str {
             match self {
                 Self::Idle => "idle",
