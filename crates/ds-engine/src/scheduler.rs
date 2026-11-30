@@ -801,12 +801,15 @@ impl EngineHandle {
                                     }
                                 }
 
-                                // Batched multi-stream exact DSpark-5 speculative decode for `B == 2`
-                                // (`k = 5`, 12 verify tokens in `real_graphs[&12]`; measured win at C=2,
-                                // while B>=3 stays on AR=1 to avoid cold-expert amplification on prose).
-                                if decode_indices.len() == 2 && r.has_dspark() && max_batch >= 12 {
-                                    let nb = 2usize;
-                                    let k_drafts = 5usize;
+                                // Batched multi-stream exact DSpark speculative decode for `B in 2..=3`
+                                // (B=2 -> k=5 in real_graphs[&12]; B=3 -> k=4 in real_graphs[&15]) so
+                                // 3 concurrent coding-agent `pi` sessions stay inside DSpark-5!
+                                if (2..=3).contains(&decode_indices.len())
+                                    && r.has_dspark()
+                                    && max_batch >= 15
+                                {
+                                    let nb = decode_indices.len();
+                                    let k_drafts = if nb == 2 { 5usize } else { 4usize };
                                     let all_eligible = decode_indices.iter().all(|&idx| {
                                         let s = &active[idx];
                                         let me = s.req.max_output_tokens.saturating_sub(s.generated);
@@ -864,7 +867,11 @@ impl EngineHandle {
                                                     crate::trace_dump::record_engine_step(
                                                         crate::trace_dump::StepTraceEvent {
                                                             dur_us: t0.elapsed().as_micros() as u64,
-                                                            kind: "decode_dspark_b2",
+                                                            kind: if nb == 2 {
+                                                                "decode_dspark_b2"
+                                                            } else {
+                                                                "decode_dspark_b3"
+                                                            },
                                                             active: active.len(),
                                                             waiting: waiting.len(),
                                                             decode_ready: nb,
@@ -945,8 +952,8 @@ impl EngineHandle {
                                     None
                                 } else if !r.has_dspark() {
                                     Some("no_dspark")
-                                } else if nb > 2 {
-                                    Some("batch_gt_2")
+                                } else if nb > 3 {
+                                    Some("batch_gt_3")
                                 } else if trace_dspark_synced < nb {
                                     Some("not_synced")
                                 } else {
@@ -967,7 +974,10 @@ impl EngineHandle {
                                     batch_hist.push(seq.engram_hist);
                                     batch_temps.push(seq.req.temperature);
                                     batch_top_ps.push(seq.req.top_p);
-                                    slot_dspark_synced[seq.seq_slot] = false;
+                                    // overlap_dspark_seed runs for b in {1, 2, 3, 4, 6, 12, 15} behind LM head!
+                                    if !r.has_dspark() || nb > 4 {
+                                        slot_dspark_synced[seq.seq_slot] = false;
+                                    }
                                 }
                                 let res = r.forward_real_step(
                                     &batch_tids,
