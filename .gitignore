@@ -1,6 +1,7 @@
 /target
 Cargo.lock
 results/*.json
+results/traces/
 !results/.gitkeep
 *.ptx
 *.cubin

@@ -7,6 +7,7 @@ pub mod lane;
 pub mod metrics;
 pub mod model;
 pub mod scheduler;
+pub mod trace_dump;
 
 pub use kv_block::{Effect, Event, FreeList, Phase, State, perform, step};
 pub use kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
@@ -15,4 +16,8 @@ pub use model::{GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TO
 pub use scheduler::{
     EngineHandle, EngineMode, GenerationRequest, RequestStats, StreamEvent,
     actual_max_context_tokens, available_output_tokens, validate_admission_bounds,
+};
+pub use trace_dump::{
+    StepTraceEvent, TraceToggleResult, active_trace_dir, is_trace_active, record_engine_step,
+    record_http_request, toggle_trace_capture, trace_elapsed_ms,
 };

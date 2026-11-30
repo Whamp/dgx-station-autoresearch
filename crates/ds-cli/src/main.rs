@@ -83,6 +83,9 @@ enum Command {
         /// Reload an already-running `ds serve` on this port (or start fresh if none is running).
         #[arg(long, default_value_t = false)]
         reload: bool,
+        /// Toggle live SIGUSR1 trace capture (`requests.jsonl` + `steps.jsonl` + `summary.md`) on a running `ds serve`.
+        #[arg(long, default_value_t = false)]
+        trace: bool,
     },
 
     /// Run any command with `PORT` and `OPENAI_*` envs pointing at :8002 (or a private `--local`/`--self` server).
@@ -226,6 +229,7 @@ async fn main() -> Result<()> {
             engine,
             max_num_seqs,
             reload,
+            trace,
         } => {
             // Keep logs quiet during the startup UI unless RUST_LOG is explicitly set
             if std::env::var("RUST_LOG").is_ok() {
@@ -233,7 +237,7 @@ async fn main() -> Result<()> {
                     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
                     .init();
             }
-            cmd_serve(host, port, engine, max_num_seqs, reload).await
+            cmd_serve(host, port, engine, max_num_seqs, reload, trace).await
         }
         Command::Exec {
             host,
@@ -743,6 +747,7 @@ async fn cmd_serve(
     engine_arg: EngineArg,
     max_num_seqs: usize,
     reload: bool,
+    trace: bool,
 ) -> Result<()> {
     let mode: EngineMode = engine_arg.into();
     let connect_host = if host == "0.0.0.0" || host == "::" {
@@ -750,6 +755,49 @@ async fn cmd_serve(
     } else {
         host.as_str()
     };
+
+    if trace {
+        let Some(running) = find_running_ds_serve(connect_host, port).await else {
+            bail!("no running ds serve found on http://{connect_host}:{port} to toggle trace capture");
+        };
+        send_signal(running.pid, "USR1")?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Ok(resp) = reqwest::Client::new()
+            .get(format!("http://{connect_host}:{port}/health"))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
+            if let Ok(v) = resp.json::<Value>().await {
+                let active = v.get("trace_active").and_then(|x| x.as_bool()).unwrap_or(false);
+                if active {
+                    let dir = v
+                        .get("trace_dir")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("/tmp/ds-trace-latest");
+                    let _ = writeln!(
+                        io::stderr(),
+                        "Trace capture STARTED on pid {} -> {dir} (run `ds serve --trace` again or `kill -USR1 {}` to stop & summarize)",
+                        running.pid,
+                        running.pid
+                    );
+                } else {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "Trace capture STOPPED on pid {} -> /tmp/ds-trace-latest/summary.md (replay with `./scripts/replay_trace.py /tmp/ds-trace-latest`)",
+                        running.pid
+                    );
+                }
+                return Ok(());
+            }
+        }
+        let _ = writeln!(
+            io::stderr(),
+            "Sent SIGUSR1 to ds serve pid {} (/tmp/ds-trace-latest)",
+            running.pid
+        );
+        return Ok(());
+    }
 
     if !reload {
         // Validate the fixed `./models/deepseek-4.1-flash-1017` symlink before probing ports.
@@ -837,7 +885,7 @@ async fn cmd_serve(
         }
     }
 
-    let (listener, app, addr, total_s, mut stats_rx, metrics) = boot_local_server(
+    let (listener, app, addr, _boot_s, mut stats_rx, metrics) = boot_local_server(
         "ds serve · DeepSeek-V4.1-Flash-1017",
         &host,
         port,
@@ -873,7 +921,7 @@ async fn cmd_serve(
             ),
             (
                 "Engine".into(),
-                format!("{mode:?} · max_seqs={max_num_seqs} · boot={total_s:.1}s"),
+                format!("{mode:?} · max_seqs={max_num_seqs}"),
             ),
             (
                 "Quick try".into(),
@@ -901,6 +949,33 @@ async fn cmd_serve(
 
     let reload_requested = Arc::new(AtomicBool::new(false));
     let reload_flag = Arc::clone(&reload_requested);
+
+    // Background SIGUSR1 listener: toggles live request + engine-step trace capture cleanly
+    // without interrupting serving or restarting the server.
+    #[cfg(unix)]
+    let trace_sig_task = tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut sigusr1) = signal(SignalKind::user_defined1()) {
+            while sigusr1.recv().await.is_some() {
+                match ds_engine::toggle_trace_capture() {
+                    Ok(res) if res.active => {
+                        tracing::info!(dir = %res.dir.display(), "SIGUSR1: live trace capture STARTED");
+                    }
+                    Ok(res) => {
+                        tracing::info!(
+                            dir = %res.dir.display(),
+                            requests = res.requests_captured,
+                            steps = res.steps_captured,
+                            "SIGUSR1: live trace capture STOPPED (summary.md written)"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "SIGUSR1: failed to toggle trace capture");
+                    }
+                }
+            }
+        }
+    });
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -938,6 +1013,11 @@ async fn cmd_serve(
 
     stats_task.abort();
     let _ = stats_task.await;
+    #[cfg(unix)]
+    {
+        trace_sig_task.abort();
+        let _ = trace_sig_task.await;
+    }
     drop(pid_guard);
 
     #[cfg(unix)]

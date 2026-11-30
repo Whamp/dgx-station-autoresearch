@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -22,7 +23,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use uuid::Uuid;
 
-use crate::{AppState, error_response, prepare_generation, unix_ts};
+use crate::{AppState, error_response, maybe_tap_request_trace, prepare_generation, unix_ts};
 
 /// Streaming-safe stop sequence filter over visible assistant text.
 ///
@@ -104,9 +105,39 @@ impl StopSequenceMatcher {
     }
 }
 
+pub(crate) async fn create_chat_completion_route(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    let trace_body = ds_engine::trace_elapsed_ms()
+        .map(|ms| (ms, String::from_utf8_lossy(&body).into_owned()));
+    let chat_req: ChatCompletionRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("Failed to deserialize the JSON body into the target type: {e}"),
+                "invalid_request_error",
+                None,
+                "invalid_json",
+            );
+        }
+    };
+    create_chat_completion_inner(state, chat_req, trace_body).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn create_chat_completion(
     State(state): State<Arc<AppState>>,
     Json(chat_req): Json<ChatCompletionRequest>,
+) -> Response {
+    create_chat_completion_inner(state, chat_req, None).await
+}
+
+async fn create_chat_completion_inner(
+    state: Arc<AppState>,
+    chat_req: ChatCompletionRequest,
+    trace_body: Option<(u64, String)>,
 ) -> Response {
     let resp_req = match chat_req.to_responses_request() {
         Ok(r) => r,
@@ -145,6 +176,7 @@ pub(crate) async fn create_chat_completion(
             Ok(v) => v,
             Err(resp) => return resp,
         };
+    let rx = maybe_tap_request_trace("/v1/chat/completions", trace_body, prompt_tokens_len, rx);
 
     if stream_mode {
         stream_chat_completion_sse(

@@ -8,8 +8,9 @@ pub mod sse_fsm;
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
@@ -52,8 +53,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(prometheus_metrics))
         .route("/v1/models", get(list_models))
         .route("/v1/models/{*id}", get(get_model))
-        .route("/v1/responses", post(create_response))
-        .route("/v1/chat/completions", post(chat::create_chat_completion))
+        .route("/v1/responses", post(create_response_route))
+        .route("/v1/chat/completions", post(chat::create_chat_completion_route))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -236,6 +237,8 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "engine_mode": format!("{:?}", state.engine.mode()),
         "model": state.engine.model_name,
         "max_num_seqs": state.engine.max_num_seqs,
+        "trace_active": ds_engine::is_trace_active(),
+        "trace_dir": ds_engine::active_trace_dir(),
         "flight": {
             "phase": flight.phase.as_str(),
             "layer": flight.layer,
@@ -249,6 +252,73 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "node0_ram_free_gib": flight.node0_ram_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
         }
     }))
+}
+
+/// Zero-overhead stream tap for `SIGUSR1` live trace capture (`requests.jsonl`).
+/// Returns `rx` untouched when tracing is inactive.
+pub(crate) fn maybe_tap_request_trace(
+    endpoint: &'static str,
+    raw_body: Option<(u64, String)>,
+    fallback_prompt_tokens: usize,
+    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
+) -> mpsc::UnboundedReceiver<StreamEvent> {
+    let Some((arrival_ms, body_json)) = raw_body else {
+        return rx;
+    };
+    let (tx, out_rx) = mpsc::unbounded_channel();
+    let started_at = Instant::now();
+    tokio::spawn(async move {
+        let mut ttft_ms: Option<f64> = None;
+        let mut prompt_tokens = fallback_prompt_tokens;
+        let mut cached_tokens = 0usize;
+        let mut output_tokens = 0usize;
+        let mut status: u16 = 200;
+        while let Some(ev) = rx.recv().await {
+            match &ev {
+                StreamEvent::PromptStats {
+                    prompt_tokens: pt,
+                    cached_tokens: ct,
+                } => {
+                    prompt_tokens = *pt;
+                    cached_tokens = *ct;
+                }
+                StreamEvent::Token { .. } => {
+                    if ttft_ms.is_none() {
+                        ttft_ms = Some(started_at.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    output_tokens += 1;
+                }
+                StreamEvent::Finished {
+                    prompt_tokens: pt,
+                    cached_tokens: ct,
+                    output_tokens: ot,
+                    ..
+                } => {
+                    prompt_tokens = *pt;
+                    cached_tokens = *ct;
+                    output_tokens = *ot;
+                }
+                StreamEvent::Error(_) => {
+                    status = 500;
+                }
+            }
+            if tx.send(ev).is_err() {
+                break;
+            }
+        }
+        ds_engine::record_http_request(
+            endpoint,
+            arrival_ms,
+            &body_json,
+            status,
+            ttft_ms,
+            started_at.elapsed().as_secs_f64() * 1000.0,
+            prompt_tokens,
+            cached_tokens,
+            output_tokens,
+        );
+    });
+    out_rx
 }
 
 fn model_card(state: &AppState, id: &str, created: u64) -> Value {
@@ -301,9 +371,36 @@ async fn get_model(
     }
 }
 
+async fn create_response_route(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let trace_body = ds_engine::trace_elapsed_ms()
+        .map(|ms| (ms, String::from_utf8_lossy(&body).into_owned()));
+    let req: ResponsesRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("Failed to deserialize the JSON body into the target type: {e}"),
+                "invalid_request_error",
+                None,
+                "invalid_json",
+            );
+        }
+    };
+    create_response_inner(state, req, trace_body).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 async fn create_response(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ResponsesRequest>,
+) -> Response {
+    create_response_inner(state, req, None).await
+}
+
+async fn create_response_inner(
+    state: Arc<AppState>,
+    req: ResponsesRequest,
+    trace_body: Option<(u64, String)>,
 ) -> Response {
     let model = req
         .model
@@ -324,6 +421,7 @@ async fn create_response(
             Ok(v) => v,
             Err(resp) => return resp,
         };
+    let rx = maybe_tap_request_trace("/v1/responses", trace_body, prompt_tokens_len, rx);
 
     if stream_mode {
         stream_responses_sse(

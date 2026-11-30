@@ -548,6 +548,9 @@ impl EngineHandle {
                                 let top_p = if is_final { seq.req.top_p } else { 1.0 };
                                 let slot = seq.seq_slot as i32;
                                 let hist = seq.engram_hist;
+                                let trace_on = crate::trace_dump::is_trace_active();
+                                let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
+                                let trace_cached = seq.cached_tokens;
                                 let res = r.forward_real_prefill_chunk(
                                     slot,
                                     cur,
@@ -560,6 +563,39 @@ impl EngineHandle {
                                     target,
                                     &mut rng_state,
                                 );
+                                if let Some(t0) = trace_t0 {
+                                    let prefill_cnt = active
+                                        .iter()
+                                        .filter(|s| {
+                                            seq_phase(s.prefill_idx, s.req.prompt_tokens.len())
+                                                == SeqPhase::Prefilling
+                                        })
+                                        .count();
+                                    let decode_cnt = active.len().saturating_sub(prefill_cnt);
+                                    crate::trace_dump::record_engine_step(
+                                        crate::trace_dump::StepTraceEvent {
+                                            dur_us: t0.elapsed().as_micros() as u64,
+                                            kind: if k > 16 { "prefill_large" } else { "prefill_small" },
+                                            active: active.len(),
+                                            waiting: waiting.len(),
+                                            decode_ready: decode_cnt,
+                                            prefill_ready: prefill_cnt,
+                                            batch: k,
+                                            pos_max: cur + k,
+                                            prompt_tokens: plen,
+                                            cached_tokens: trace_cached,
+                                            temps: vec![temp],
+                                            dspark_synced: 0,
+                                            dspark_emitted: 0,
+                                            dspark_accepted: 0,
+                                            dspark_skip_reason: None,
+                                            draft_us: 0,
+                                            verify_us: 0,
+                                            node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
+                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                        },
+                                    );
+                                }
                                 match res {
                                     Ok((pred_tok_opt, new_hist)) => {
                                         let slot_u = active[p_idx].seq_slot;
@@ -681,6 +717,15 @@ impl EngineHandle {
                                         && seq.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
                                     {
                                         let slot_u = seq.seq_slot;
+                                        let trace_t0 = if crate::trace_dump::is_trace_active() {
+                                            Some(Instant::now())
+                                        } else {
+                                            None
+                                        };
+                                        let trace_pos = seq.pos;
+                                        let trace_plen = seq.req.prompt_tokens.len();
+                                        let trace_cached = seq.cached_tokens;
+                                        let trace_temp = seq.req.temperature;
                                         let res = r.forward_real_dspark_decode_b1(
                                             slot_u as i32,
                                             seq.pos,
@@ -694,6 +739,31 @@ impl EngineHandle {
                                         );
                                         match res {
                                             Ok((emitted, new_hist, n_acc, step_us)) => {
+                                                if let Some(t0) = trace_t0 {
+                                                    crate::trace_dump::record_engine_step(
+                                                        crate::trace_dump::StepTraceEvent {
+                                                            dur_us: t0.elapsed().as_micros() as u64,
+                                                            kind: "decode_dspark_b1",
+                                                            active: active.len(),
+                                                            waiting: waiting.len(),
+                                                            decode_ready: 1,
+                                                            prefill_ready: active.len().saturating_sub(1),
+                                                            batch: 1,
+                                                            pos_max: trace_pos,
+                                                            prompt_tokens: trace_plen,
+                                                            cached_tokens: trace_cached,
+                                                            temps: vec![trace_temp],
+                                                            dspark_synced: 1,
+                                                            dspark_emitted: emitted.len(),
+                                                            dspark_accepted: n_acc,
+                                                            dspark_skip_reason: None,
+                                                            draft_us: step_us[0],
+                                                            verify_us: step_us[1],
+                                                            node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
+                                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                                        },
+                                                    );
+                                                }
                                                 active[d_idx].pos += emitted.len();
                                                 active[d_idx].engram_hist = new_hist;
                                                 slot_dspark_steps[slot_u] += 1;
@@ -765,11 +835,56 @@ impl EngineHandle {
                                                 }
                                             })
                                             .collect();
+                                        let trace_t0 = if crate::trace_dump::is_trace_active() {
+                                            Some(Instant::now())
+                                        } else {
+                                            None
+                                        };
+                                        let trace_temps: Vec<f32> = if trace_t0.is_some() {
+                                            batch_items.iter().map(|b| b.temperature).collect()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let trace_pos_max =
+                                            batch_items.iter().map(|b| b.pos).max().unwrap_or(0);
                                         match r.forward_real_dspark_decode_batch(
                                             &batch_items,
                                             &mut rng_state,
                                         ) {
                                             Ok(batch_out) => {
+                                                if let Some(t0) = trace_t0 {
+                                                    let tot_emit: usize =
+                                                        batch_out.iter().map(|r| r.0.len()).sum();
+                                                    let tot_acc: usize =
+                                                        batch_out.iter().map(|r| r.2).sum();
+                                                    let (d_us, v_us) = batch_out
+                                                        .first()
+                                                        .map(|r| (r.3[0], r.3[1]))
+                                                        .unwrap_or((0, 0));
+                                                    crate::trace_dump::record_engine_step(
+                                                        crate::trace_dump::StepTraceEvent {
+                                                            dur_us: t0.elapsed().as_micros() as u64,
+                                                            kind: "decode_dspark_b2",
+                                                            active: active.len(),
+                                                            waiting: waiting.len(),
+                                                            decode_ready: nb,
+                                                            prefill_ready: active.len().saturating_sub(nb),
+                                                            batch: nb,
+                                                            pos_max: trace_pos_max,
+                                                            prompt_tokens: 0,
+                                                            cached_tokens: 0,
+                                                            temps: trace_temps,
+                                                            dspark_synced: nb,
+                                                            dspark_emitted: tot_emit,
+                                                            dspark_accepted: tot_acc,
+                                                            dspark_skip_reason: None,
+                                                            draft_us: d_us,
+                                                            verify_us: v_us,
+                                                            node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
+                                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                                        },
+                                                    );
+                                                }
                                                 // Retire in descending index order so removals never shift lower indices!
                                                 for bi in (0..nb).rev() {
                                                     let d_idx = decode_indices[bi];
@@ -820,6 +935,23 @@ impl EngineHandle {
 
                                 // Batched decode step for all ready decoding sequences
                                 let nb = decode_indices.len();
+                                let trace_on = crate::trace_dump::is_trace_active();
+                                let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
+                                let trace_dspark_synced = decode_indices
+                                    .iter()
+                                    .filter(|&&idx| slot_dspark_synced[active[idx].seq_slot])
+                                    .count();
+                                let trace_skip_reason: Option<&'static str> = if !trace_on {
+                                    None
+                                } else if !r.has_dspark() {
+                                    Some("no_dspark")
+                                } else if nb > 2 {
+                                    Some("batch_gt_2")
+                                } else if trace_dspark_synced < nb {
+                                    Some("not_synced")
+                                } else {
+                                    Some("max_emit_or_ctx_guard")
+                                };
                                 let mut batch_tids = step_arena.new_vec_with_capacity::<u32>(nb);
                                 let mut batch_pos = step_arena.new_vec_with_capacity::<i32>(nb);
                                 let mut batch_slots = step_arena.new_vec_with_capacity::<i32>(nb);
@@ -846,6 +978,31 @@ impl EngineHandle {
                                     &batch_top_ps,
                                     &mut rng_state,
                                 );
+                                if let Some(t0) = trace_t0 {
+                                    crate::trace_dump::record_engine_step(
+                                        crate::trace_dump::StepTraceEvent {
+                                            dur_us: t0.elapsed().as_micros() as u64,
+                                            kind: "decode_batched",
+                                            active: active.len(),
+                                            waiting: waiting.len(),
+                                            decode_ready: nb,
+                                            prefill_ready: active.len().saturating_sub(nb),
+                                            batch: nb,
+                                            pos_max: batch_pos.iter().copied().max().unwrap_or(0) as usize,
+                                            prompt_tokens: 0,
+                                            cached_tokens: 0,
+                                            temps: batch_temps.to_vec(),
+                                            dspark_synced: trace_dspark_synced,
+                                            dspark_emitted: 0,
+                                            dspark_accepted: 0,
+                                            dspark_skip_reason: trace_skip_reason,
+                                            draft_us: 0,
+                                            verify_us: 0,
+                                            node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
+                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                        },
+                                    );
+                                }
                                 match res {
                                     Ok(toks) => {
                                         for (bi, &idx) in decode_indices.iter().enumerate() {
