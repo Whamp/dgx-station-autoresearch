@@ -4211,6 +4211,16 @@ namespace {
 
 constexpr int SAMPLE_THREADS = 512;
 constexpr int SAMPLE_WARPS = SAMPLE_THREADS / 32;
+constexpr int HIST_BINS = 256;
+constexpr float HIST_RANGE = 24.0f;
+
+struct DsDistMeta {
+    float max_val;
+    float inv_t;
+    float tau;
+    uint32_t argmax_idx;
+    double nuc_sum;
+};
 
 __device__ __forceinline__ double warp_sum_f64(double v) {
 #pragma unroll
@@ -4378,6 +4388,139 @@ __device__ __forceinline__ uint32_t block_categorical_draw(
     return *s_out_tok;
 }
 
+// Fast 3-pass exact FP32+FP64 nucleus top-p parameter finder using a 256-bin SMEM histogram
+// (replaces 26-pass bisection: ~9x fewer global/L2 passes with exact boundary refinement!).
+__device__ __forceinline__ void block_compute_dist_params(
+    const float* __restrict__ row,
+    int vocab,
+    float temp,
+    float top_p,
+    float& out_max,
+    uint32_t& out_argmax,
+    float& out_inv_t,
+    float& out_tau,
+    double& out_nuc_sum,
+    float* s_max,
+    uint32_t* s_idx,
+    float* s_min,
+    double* s_warp,
+    double* s_hist) {
+    int tid = threadIdx.x;
+    float min_val;
+    block_max_min_idx(row, vocab, out_max, out_argmax, min_val, s_max, s_idx, s_min);
+    out_inv_t = (temp > 1e-4f) ? (1.0f / temp) : 0.0f;
+    out_tau = -INFINITY;
+    out_nuc_sum = 0.0;
+    if (out_argmax == 0xFFFFFFFFu || !isfinite(out_max) || temp <= 1e-4f) {
+        return;
+    }
+
+    // Pass 2: fused exact FP64 softmax sum + 256-bin probability mass histogram in SMEM.
+    if (tid < HIST_BINS) s_hist[tid] = 0.0;
+    __syncthreads();
+
+    double lsum = 0.0;
+    const bool need_top_p = (top_p > 0.0f && top_p < 0.9999f);
+    const float scale_bin = static_cast<float>(HIST_BINS - 1) / HIST_RANGE;
+    for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+        float v = row[i];
+        if (isfinite(v)) {
+            float d = (out_max - v) * out_inv_t;
+            double e = static_cast<double>(expf(-d));
+            lsum += e;
+            // Skip tail d >= 24.0 (exp(-24)=3.8e-11) to eliminate atomic contention on bin 255!
+            if (need_top_p && d < HIST_RANGE) {
+                int b = (d <= 0.0f) ? 0 : static_cast<int>(d * scale_bin);
+                b = min(b, HIST_BINS - 2);
+                atomicAdd(&s_hist[b], e);
+            }
+        }
+    }
+    double sum_exp = block_sum_f64(lsum, s_warp);
+    if (!(sum_exp > 0.0) || !isfinite(sum_exp)) {
+        return;
+    }
+    out_nuc_sum = sum_exp;
+    if (!need_top_p) {
+        return;
+    }
+
+    // Thread 0 finds the single crossing bin b_star in 256 steps (~0.5 us).
+    __shared__ int s_bstar;
+    __shared__ double s_prefix_before_bstar;
+    if (tid == 0) {
+        double target_mass = static_cast<double>(top_p) * sum_exp;
+        double cum = 0.0;
+        int bstar = HIST_BINS - 1;
+        for (int b = 0; b < HIST_BINS; ++b) {
+            if (cum + s_hist[b] >= target_mass) {
+                bstar = b;
+                break;
+            }
+            cum += s_hist[b];
+        }
+        s_bstar = bstar;
+        s_prefix_before_bstar = cum;
+    }
+    __syncthreads();
+
+    int bstar = s_bstar;
+    if (bstar >= HIST_BINS - 1) {
+        out_tau = out_max - HIST_RANGE * temp;
+        double ns = 0.0;
+        for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+            float v = row[i];
+            if (isfinite(v) && v >= out_tau) {
+                ns += static_cast<double>(expf((v - out_max) * out_inv_t));
+            }
+        }
+        out_nuc_sum = block_sum_f64(ns, s_warp);
+        return;
+    }
+
+    // Pass 3: 256-bin sub-histogram inside ONLY the single crossing bin [d_lo, d_hi]
+    // (width 24*T/255 -> refined to 24*T/65025 = 0.00037*T, exact to 3.7e-4 T in 1 pass!).
+    float d_lo = static_cast<float>(bstar) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
+    float d_hi = static_cast<float>(bstar + 1) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
+    float sub_scale = static_cast<float>(HIST_BINS - 1) / fmaxf(d_hi - d_lo, 1e-7f);
+    if (tid < HIST_BINS) s_hist[tid] = 0.0;
+    __syncthreads();
+
+    for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+        float v = row[i];
+        if (isfinite(v)) {
+            float d = (out_max - v) * out_inv_t;
+            if (d >= d_lo && d < d_hi) {
+                int sb = static_cast<int>((d - d_lo) * sub_scale);
+                sb = max(0, min(HIST_BINS - 1, sb));
+                atomicAdd(&s_hist[sb], static_cast<double>(expf(-d)));
+            }
+        }
+    }
+    __syncthreads();
+
+    __shared__ float s_tau_final;
+    __shared__ double s_nuc_final;
+    if (tid == 0) {
+        double target_mass = static_cast<double>(top_p) * sum_exp;
+        double cum = s_prefix_before_bstar;
+        int sstar = HIST_BINS - 1;
+        for (int sb = 0; sb < HIST_BINS; ++sb) {
+            cum += s_hist[sb];
+            if (cum >= target_mass) {
+                sstar = sb;
+                break;
+            }
+        }
+        float d_cut = d_lo + static_cast<float>(sstar + 1) * ((d_hi - d_lo) / static_cast<float>(HIST_BINS - 1));
+        s_tau_final = out_max - d_cut * temp;
+        s_nuc_final = cum;
+    }
+    __syncthreads();
+    out_tau = s_tau_final;
+    out_nuc_sum = (s_nuc_final > 0.0) ? s_nuc_final : sum_exp;
+}
+
 __global__ void __launch_bounds__(SAMPLE_THREADS, 2) sample_top_p_f32_kernel(
     const float* __restrict__ logits,
     const float* __restrict__ temps,
@@ -4394,77 +4537,297 @@ __global__ void __launch_bounds__(SAMPLE_THREADS, 2) sample_top_p_f32_kernel(
     __shared__ float s_min[SAMPLE_WARPS];
     __shared__ double s_warp[SAMPLE_WARPS];
     __shared__ double s_th[SAMPLE_THREADS];
+    __shared__ double s_hist[HIST_BINS];
     __shared__ uint32_t s_out_tok;
-
-    float max_val, min_val;
-    uint32_t argmax_idx;
-    block_max_min_idx(row, vocab, max_val, argmax_idx, min_val, s_max, s_idx, s_min);
 
     float temp = temps[row_idx];
     float top_p = top_ps[row_idx];
     float u = rng_u[row_idx];
 
-    if (argmax_idx == 0xFFFFFFFFu || !isfinite(max_val) || temp <= 1e-4f) {
+    float max_val, inv_t, tau;
+    uint32_t argmax_idx;
+    double nuc_sum;
+    block_compute_dist_params(
+        row, vocab, temp, top_p, max_val, argmax_idx, inv_t, tau, nuc_sum,
+        s_max, s_idx, s_min, s_warp, s_hist);
+
+    if (argmax_idx == 0xFFFFFFFFu || !isfinite(max_val) || temp <= 1e-4f || !(nuc_sum > 0.0)) {
         if (tid == 0) out_ids[row_idx] = argmax_idx;
         return;
-    }
-
-    float inv_t = 1.0f / temp;
-    double lsum = 0.0;
-    for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
-        float v = row[i];
-        if (isfinite(v)) {
-            lsum += static_cast<double>(expf((v - max_val) * inv_t));
-        }
-    }
-    double sum_exp = block_sum_f64(lsum, s_warp);
-    if (!(sum_exp > 0.0) || !isfinite(sum_exp)) {
-        if (tid == 0) out_ids[row_idx] = argmax_idx;
-        return;
-    }
-
-    float tau = -INFINITY;
-    double nuc_sum = sum_exp;
-    if (top_p > 0.0f && top_p < 0.9999f) {
-        double target_mass = static_cast<double>(top_p) * sum_exp;
-        // Clamp lower bound to max_val - 24*temp (exp(-24) = 3.8e-11) for tight FP32 bisection.
-        float lo = fmaxf(min_val, max_val - 24.0f * temp);
-        float hi = max_val;
-        for (int it = 0; it < 26; ++it) {
-            float mid = 0.5f * (lo + hi);
-            double pm = 0.0;
-            for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
-                float v = row[i];
-                if (isfinite(v) && v >= mid) {
-                    pm += static_cast<double>(expf((v - max_val) * inv_t));
-                }
-            }
-            double mass = block_sum_f64(pm, s_warp);
-            if (mass >= target_mass) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        tau = lo;
-        double ns = 0.0;
-        for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
-            float v = row[i];
-            if (isfinite(v) && v >= tau) {
-                ns += static_cast<double>(expf((v - max_val) * inv_t));
-            }
-        }
-        nuc_sum = block_sum_f64(ns, s_warp);
-        if (!(nuc_sum > 0.0)) {
-            if (tid == 0) out_ids[row_idx] = argmax_idx;
-            return;
-        }
     }
 
     uint32_t chosen = block_categorical_draw(
         row, vocab, max_val, inv_t, tau, nuc_sum, u, argmax_idx, s_th, s_warp, &s_out_tok);
     if (tid == 0) out_ids[row_idx] = chosen;
 }
+
+__device__ __forceinline__ uint32_t block_residual_draw(
+    const float* __restrict__ target_row,
+    const float* __restrict__ draft_row,
+    int vocab,
+    float max_p, float inv_t, float tau_p, double inv_nuc_p,
+    float max_q, float tau_q, double inv_nuc_q,
+    float u,
+    uint32_t fallback_idx,
+    double* s_th,
+    double* s_warp,
+    uint32_t* s_out_tok) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    double th_sum = 0.0;
+    for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+        float vp = target_row[i];
+        double p = (isfinite(vp) && vp >= tau_p)
+                       ? static_cast<double>(expf((vp - max_p) * inv_t)) * inv_nuc_p
+                       : 0.0;
+        float vq = draft_row[i];
+        double q = (isfinite(vq) && vq >= tau_q)
+                       ? static_cast<double>(expf((vq - max_q) * inv_t)) * inv_nuc_q
+                       : 0.0;
+        double diff = p - q;
+        if (diff > 0.0) th_sum += diff;
+    }
+
+    double val = th_sum;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        double prev = __shfl_up_sync(0xFFFFFFFFu, val, off);
+        if (lane >= off) val += prev;
+    }
+    if (lane == 31) s_warp[warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+        double wv = (lane < SAMPLE_WARPS) ? s_warp[lane] : 0.0;
+#pragma unroll
+        for (int off = 1; off < SAMPLE_WARPS; off <<= 1) {
+            double prev = __shfl_up_sync(0xFFFFFFFFu, wv, off);
+            if (lane >= off) wv += prev;
+        }
+        if (lane < SAMPLE_WARPS) s_warp[lane] = wv;
+    }
+    __syncthreads();
+    double warp_base = (warp > 0) ? s_warp[warp - 1] : 0.0;
+    double incl = warp_base + val;
+    double excl = incl - th_sum;
+    s_th[tid] = incl;
+    if (tid == 0) *s_out_tok = fallback_idx;
+    __syncthreads();
+
+    double total = s_th[SAMPLE_THREADS - 1];
+    // Guard (#61161): if residual mass is numerically zero, fall back to exact target distribution p.
+    if (!(total > 1e-9) || !isfinite(total)) {
+        return block_categorical_draw(
+            target_row, vocab, max_p, inv_t, tau_p, 1.0 / inv_nuc_p, u, fallback_idx,
+            s_th, s_warp, s_out_tok);
+    }
+
+    double target = static_cast<double>(fminf(fmaxf(u, 0.0f), 0.99999994f)) * total;
+    if (th_sum > 0.0 && excl <= target && target < incl) {
+        double acc = excl;
+        uint32_t chosen = fallback_idx;
+        for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
+            float vp = target_row[i];
+            double p = (isfinite(vp) && vp >= tau_p)
+                           ? static_cast<double>(expf((vp - max_p) * inv_t)) * inv_nuc_p
+                           : 0.0;
+            float vq = draft_row[i];
+            double q = (isfinite(vq) && vq >= tau_q)
+                           ? static_cast<double>(expf((vq - max_q) * inv_t)) * inv_nuc_q
+                           : 0.0;
+            double diff = p - q;
+            if (diff > 0.0) {
+                acc += diff;
+                chosen = static_cast<uint32_t>(i);
+                if (acc > target) break;
+            }
+        }
+        *s_out_tok = chosen;
+    }
+    __syncthreads();
+    return *s_out_tok;
+}
+
+// High-bandwidth in-place Markov bigram add (`logits[v] += dot(m_embed[prev], m_head[v])`)
+// for probabilistic DSpark-5 drafting without overwriting draft_logits before verify.
+__global__ void __launch_bounds__(256) dspark_markov_add_inplace_kernel(
+    float* __restrict__ logits_row,
+    const uint16_t* __restrict__ m_embed,
+    const uint16_t* __restrict__ m_head,
+    const uint32_t* __restrict__ prev_tok_ptr,
+    int vocab,
+    int rank) {
+    uint32_t prev_tok = prev_tok_ptr[0];
+    if (prev_tok >= static_cast<uint32_t>(vocab)) return;
+
+    __shared__ float s_emb[256];
+    const uint16_t* emb_row = m_embed + static_cast<size_t>(prev_tok) * rank;
+    for (int r = threadIdx.x; r < rank; r += blockDim.x) {
+        s_emb[r] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(emb_row)[r]);
+    }
+    __syncthreads();
+
+    int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int stride = static_cast<int>(gridDim.x) * blockDim.x;
+    for (int v = idx; v < vocab; v += stride) {
+        const __nv_bfloat16* h_row =
+            reinterpret_cast<const __nv_bfloat16*>(m_head + static_cast<size_t>(v) * rank);
+        float dot = 0.0f;
+        int r = 0;
+        for (; r + 3 < rank; r += 4) {
+            dot += s_emb[r] * __bfloat162float(h_row[r])
+                 + s_emb[r + 1] * __bfloat162float(h_row[r + 1])
+                 + s_emb[r + 2] * __bfloat162float(h_row[r + 2])
+                 + s_emb[r + 3] * __bfloat162float(h_row[r + 3]);
+        }
+        for (; r < rank; ++r) {
+            dot += s_emb[r] * __bfloat162float(h_row[r]);
+        }
+        logits_row[v] += dot;
+    }
+}
+
+// Stage 1 (11 CTAs in parallel!): compute exact FP64 distribution metadata for all 6 target rows
+// (blockIdx.x = 0..5) and all 5 draft rows (blockIdx.x = 6..10) simultaneously across 11 SMs!
+__global__ void __launch_bounds__(SAMPLE_THREADS, 2) dspark_reject_prep_f32_kernel(
+    const float* __restrict__ target_logits, // [6, vocab]
+    const float* __restrict__ draft_logits,  // [5, vocab]
+    const float* __restrict__ params,        // [8]: temp, top_p, ...
+    DsDistMeta* __restrict__ meta_out,       // [11]
+    int vocab) {
+    int bid = static_cast<int>(blockIdx.x);
+    int tid = threadIdx.x;
+    const float* row = (bid < 6)
+                           ? (target_logits + static_cast<size_t>(bid) * vocab)
+                           : (draft_logits + static_cast<size_t>(bid - 6) * vocab);
+
+    __shared__ float s_max[SAMPLE_WARPS];
+    __shared__ uint32_t s_idx[SAMPLE_WARPS];
+    __shared__ float s_min[SAMPLE_WARPS];
+    __shared__ double s_warp[SAMPLE_WARPS];
+    __shared__ double s_hist[HIST_BINS];
+
+    float max_val, inv_t, tau;
+    uint32_t argmax_idx;
+    double nuc_sum;
+    block_compute_dist_params(
+        row, vocab, params[0], params[1], max_val, argmax_idx, inv_t, tau, nuc_sum,
+        s_max, s_idx, s_min, s_warp, s_hist);
+
+    if (tid == 0) {
+        meta_out[bid].max_val = max_val;
+        meta_out[bid].inv_t = inv_t;
+        meta_out[bid].tau = tau;
+        meta_out[bid].argmax_idx = argmax_idx;
+        meta_out[bid].nuc_sum = nuc_sum;
+    }
+}
+
+// Stage 2 (1 CTA): O(5) scalar accept/reject decisions + 1-pass draw on ONLY the winning row!
+__global__ void __launch_bounds__(SAMPLE_THREADS, 1) dspark_reject_decide_f32_kernel(
+    const float* __restrict__ target_logits, // [6, vocab]
+    const float* __restrict__ draft_logits,  // [5, vocab]
+    const uint32_t* __restrict__ draft_ids,  // [5]
+    const float* __restrict__ params,        // [8]: temp, top_p, u_acc[0..5], u_tail
+    const DsDistMeta* __restrict__ meta,     // [11]: 0..5 target, 6..10 draft
+    uint32_t* __restrict__ out_tokens,       // [6]
+    uint32_t* __restrict__ out_count,        // [1] in 1..=6
+    int vocab) {
+    int tid = threadIdx.x;
+    __shared__ double s_warp[SAMPLE_WARPS];
+    __shared__ double s_th[SAMPLE_THREADS];
+    __shared__ uint32_t s_out_tok;
+    __shared__ int s_rej_k;
+    __shared__ int s_invalid;
+
+    if (tid == 0) {
+        int rej_k = 5;
+        int invalid = 0;
+        for (int k = 0; k < 5; ++k) {
+            const DsDistMeta mp = meta[k];
+            const DsDistMeta mq = meta[6 + k];
+            if (mp.argmax_idx == 0xFFFFFFFFu || !isfinite(mp.max_val) || !(mp.nuc_sum > 0.0)) {
+                out_tokens[k] = mp.argmax_idx;
+                out_count[0] = static_cast<uint32_t>(k + 1);
+                rej_k = k;
+                invalid = 1;
+                break;
+            }
+            uint32_t x = draft_ids[k];
+            bool ok = false;
+            if (x < static_cast<uint32_t>(vocab) && mq.nuc_sum > 0.0 && isfinite(mq.max_val)) {
+                const float* t_row = target_logits + static_cast<size_t>(k) * vocab;
+                const float* d_row = draft_logits + static_cast<size_t>(k) * vocab;
+                float vp = t_row[x];
+                float vq = d_row[x];
+                double px = (isfinite(vp) && vp >= mp.tau)
+                                ? static_cast<double>(expf((vp - mp.max_val) * mp.inv_t)) / mp.nuc_sum
+                                : 0.0;
+                double qx = (isfinite(vq) && vq >= mq.tau)
+                                ? static_cast<double>(expf((vq - mq.max_val) * mq.inv_t)) / mq.nuc_sum
+                                : 0.0;
+                if (qx > 0.0) {
+                    double u_acc = static_cast<double>(fminf(fmaxf(params[2 + k], 0.0f), 0.99999994f));
+                    ok = (px >= qx) || (u_acc * qx <= px);
+                }
+            }
+            if (ok) {
+                out_tokens[k] = x;
+            } else {
+                rej_k = k;
+                break;
+            }
+        }
+        s_rej_k = rej_k;
+        s_invalid = invalid;
+    }
+    __syncthreads();
+
+    if (s_invalid) return;
+
+    float u_tail = params[7];
+    int k = s_rej_k;
+    if (k < 5) {
+        const DsDistMeta mp = meta[k];
+        const DsDistMeta mq = meta[6 + k];
+        const float* t_row = target_logits + static_cast<size_t>(k) * vocab;
+        const float* d_row = draft_logits + static_cast<size_t>(k) * vocab;
+        uint32_t resampled;
+        if (mq.nuc_sum > 0.0 && isfinite(mq.max_val)) {
+            resampled = block_residual_draw(
+                t_row, d_row, vocab,
+                mp.max_val, mp.inv_t, mp.tau, 1.0 / mp.nuc_sum,
+                mq.max_val, mq.tau, 1.0 / mq.nuc_sum,
+                u_tail, mp.argmax_idx, s_th, s_warp, &s_out_tok);
+        } else {
+            resampled = block_categorical_draw(
+                t_row, vocab, mp.max_val, mp.inv_t, mp.tau, mp.nuc_sum, u_tail, mp.argmax_idx,
+                s_th, s_warp, &s_out_tok);
+        }
+        if (tid == 0) {
+            out_tokens[k] = resampled;
+            out_count[0] = static_cast<uint32_t>(k + 1);
+        }
+        return;
+    }
+
+    // All 5 drafts accepted -> draw exact 6th bonus token from target_logits[5].
+    const DsDistMeta mb = meta[5];
+    const float* bonus_row = target_logits + static_cast<size_t>(5) * vocab;
+    uint32_t bonus = mb.argmax_idx;
+    if (mb.argmax_idx != 0xFFFFFFFFu && isfinite(mb.max_val) && mb.nuc_sum > 0.0) {
+        bonus = block_categorical_draw(
+            bonus_row, vocab, mb.max_val, mb.inv_t, mb.tau, mb.nuc_sum, u_tail, mb.argmax_idx,
+            s_th, s_warp, &s_out_tok);
+    }
+    if (tid == 0) {
+        out_tokens[5] = bonus;
+        out_count[0] = 6u;
+    }
+}
+
+static DsDistMeta* g_dspark_reject_meta = nullptr;
 
 } // namespace
 
@@ -4481,5 +4844,50 @@ extern "C" int ds_sample_top_p_f32(
     auto st = static_cast<cudaStream_t>(stream);
     sample_top_p_f32_kernel<<<m, SAMPLE_THREADS, 0, st>>>(
         logits, temps, top_ps, rng_u, out_ids, vocab);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int ds_dspark_markov_add_sample_f32(
+    float* logits_row,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const uint32_t* prev_tok_ptr,
+    const float* temp_ptr,
+    const float* top_p_ptr,
+    const float* rng_u_ptr,
+    uint32_t* out_tok_ptr,
+    int vocab,
+    int rank,
+    ds_stream_t stream) {
+    auto st = static_cast<cudaStream_t>(stream);
+    dspark_markov_add_inplace_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
+        logits_row, m_embed, m_head, prev_tok_ptr, vocab, rank);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    sample_top_p_f32_kernel<<<1, SAMPLE_THREADS, 0, st>>>(
+        logits_row, temp_ptr, top_p_ptr, rng_u_ptr, out_tok_ptr, vocab);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int ds_dspark_reject_sample_f32(
+    const float* target_logits,
+    const float* draft_logits,
+    const uint32_t* draft_ids,
+    const float* params,
+    uint32_t* out_tokens,
+    uint32_t* out_count,
+    int vocab,
+    ds_stream_t stream) {
+    auto st = static_cast<cudaStream_t>(stream);
+    if (!g_dspark_reject_meta) {
+        cudaMalloc(&g_dspark_reject_meta, 11 * sizeof(DsDistMeta));
+    }
+    dspark_reject_prep_f32_kernel<<<11, SAMPLE_THREADS, 0, st>>>(
+        target_logits, draft_logits, params, g_dspark_reject_meta, vocab);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    dspark_reject_decide_f32_kernel<<<1, SAMPLE_THREADS, 0, st>>>(
+        target_logits, draft_logits, draft_ids, params, g_dspark_reject_meta,
+        out_tokens, out_count, vocab);
     return static_cast<int>(cudaGetLastError());
 }

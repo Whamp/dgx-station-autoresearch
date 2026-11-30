@@ -1088,6 +1088,29 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_dspark_markov_add_sample_f32(
+            logits_row: *mut f32,
+            m_embed: *const u16,
+            m_head: *const u16,
+            prev_tok_ptr: *const u32,
+            temp_ptr: *const f32,
+            top_p_ptr: *const f32,
+            rng_u_ptr: *const f32,
+            out_tok_ptr: *mut u32,
+            vocab: i32,
+            rank: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dspark_reject_sample_f32(
+            target_logits: *const f32,
+            draft_logits: *const f32,
+            draft_ids: *const u32,
+            params: *const f32,
+            out_tokens: *mut u32,
+            out_count: *mut u32,
+            vocab: i32,
+            stream: DsStream,
+        ) -> i32;
     }
 }
 
@@ -3113,5 +3136,101 @@ mod tests {
             (p100 - 0.73106).abs() < 0.02,
             "row 2 empirical p(100)={p100:.4} (c100={c100}, c200={c200}) deviated from 0.7311"
         );
+    }
+
+    #[test]
+    fn test_dspark_reject_sample_f32_preserves_target_distribution() {
+        // Verify exact Leviathan/Chen rejection sampling over a 3-token support where
+        // target p = [0.60, 0.30, 0.10] and skewed draft q = [0.20, 0.50, 0.30].
+        // Regardless of q's mismatch, the emitted token at position 0 MUST match target p!
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+        let vocab = 1024usize;
+        let p_true = [0.60f64, 0.30, 0.10];
+        let q_true = [0.20f64, 0.50, 0.30];
+
+        let mut h_target = vec![-40.0f32; 6 * vocab];
+        let mut h_draft = vec![-40.0f32; 5 * vocab];
+        for k in 0..6 {
+            for i in 0..3 {
+                h_target[k * vocab + i] = (p_true[i].ln()) as f32;
+            }
+        }
+        for k in 0..5 {
+            for i in 0..3 {
+                h_draft[k * vocab + i] = (q_true[i].ln()) as f32;
+            }
+        }
+        let d_target = DeviceBuf::from_slice(&h_target, &stream).unwrap();
+        let d_draft = DeviceBuf::from_slice(&h_draft, &stream).unwrap();
+        let mut d_ids = UvaPinnedBuf::<u32>::alloc(5).unwrap();
+        let mut d_params = UvaPinnedBuf::<f32>::alloc(8).unwrap();
+        let mut d_out_toks = UvaPinnedBuf::<u32>::alloc(6).unwrap();
+        let mut d_out_cnt = UvaPinnedBuf::<u32>::alloc(1).unwrap();
+
+        let mut rng: u64 = 0xCAFE_BABE_1234_5678u64;
+        let next_u = |s: &mut u64| -> f32 {
+            *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        let mut counts = [0usize; 3];
+        let n_trials = 1500usize;
+        for _ in 0..n_trials {
+            // Sample draft[0..5] from q_true
+            let ids = d_ids.as_mut_slice();
+            for k in 0..5 {
+                let u = next_u(&mut rng) as f64;
+                ids[k] = if u < q_true[0] {
+                    0
+                } else if u < q_true[0] + q_true[1] {
+                    1
+                } else {
+                    2
+                };
+            }
+            let p = d_params.as_mut_slice();
+            p[0] = 1.0; // temp
+            p[1] = 1.0; // top_p
+            for k in 0..5 {
+                p[2 + k] = next_u(&mut rng);
+            }
+            p[7] = next_u(&mut rng);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            check_cuda(
+                unsafe {
+                    ffi::ds_dspark_reject_sample_f32(
+                        d_target.as_ptr(),
+                        d_draft.as_ptr(),
+                        d_ids.as_ptr(),
+                        d_params.as_ptr(),
+                        d_out_toks.as_mut_ptr(),
+                        d_out_cnt.as_mut_ptr(),
+                        vocab as i32,
+                        stream.raw(),
+                    )
+                },
+                "ds_dspark_reject_sample_f32",
+            )
+            .unwrap();
+            stream.sync().unwrap();
+            let cnt = d_out_cnt.as_slice()[0] as usize;
+            assert!((1..=6).contains(&cnt));
+            let tok0 = d_out_toks.as_slice()[0] as usize;
+            assert!(tok0 < 3, "sampled out of support: {tok0}");
+            counts[tok0] += 1;
+        }
+        for i in 0..3 {
+            let emp = counts[i] as f64 / n_trials as f64;
+            assert!(
+                (emp - p_true[i]).abs() < 0.04,
+                "token {i} empirical freq {emp:.4} deviated from exact target {:.4} (counts={counts:?})",
+                p_true[i]
+            );
+        }
     }
 }

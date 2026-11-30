@@ -1079,9 +1079,18 @@ pub struct DsparkState {
     pub d_draft_pos: UvaPinnedBuf<i32>,  // [5]
     pub d_draft_slots: UvaPinnedBuf<i32>,// [5]
     pub d_start_pos: UvaPinnedBuf<i32>,  // [1]
-    pub d_topk_idxs: DeviceBuf<i32>,     // [5, 128 + 5]
-    pub d_out_ids: UvaPinnedBuf<u32>,    // [6]: [0]=first_tok, [1..6]=draft[0..5]
+    pub d_topk_idxs: DeviceBuf<i32>,       // [5, 128 + 5]
+    pub d_out_ids: UvaPinnedBuf<u32>,      // [6]: [0]=first_tok, [1..6]=draft[0..5]
+    /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM) for exact T>0 rejection sampling.
+    pub draft_logits: DeviceBuf<f32>,
+    pub d_prob_temp: UvaPinnedBuf<f32>,    // [1]
+    pub d_prob_top_p: UvaPinnedBuf<f32>,   // [1]
+    pub d_prob_rng_u: UvaPinnedBuf<f32>,   // [5]
+    pub d_reject_params: UvaPinnedBuf<f32>,// [8]: temp, top_p, u_acc[0..5], u_tail
+    pub d_reject_tokens: UvaPinnedBuf<u32>,// [6]
+    pub d_reject_count: UvaPinnedBuf<u32>, // [1]
     pub draft_graph: Option<CudaGraphExec>,
+    pub draft_prob_graph: Option<CudaGraphExec>,
     pub seed_graphs: HashMap<usize, CudaGraphExec>,
 }
 
@@ -2026,7 +2035,15 @@ impl DsparkState {
                 ds41::DSPARK_BLOCK_SIZE * (ds41::SLIDING_WINDOW + ds41::DSPARK_BLOCK_SIZE),
             )?,
             d_out_ids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
+            draft_logits: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
+            d_prob_temp: UvaPinnedBuf::alloc(1)?,
+            d_prob_top_p: UvaPinnedBuf::alloc(1)?,
+            d_prob_rng_u: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
+            d_reject_params: UvaPinnedBuf::alloc(8)?,
+            d_reject_tokens: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
+            d_reject_count: UvaPinnedBuf::alloc(1)?,
             draft_graph: None,
+            draft_prob_graph: None,
             seed_graphs: HashMap::new(),
         })
     }
@@ -4795,7 +4812,7 @@ impl Gb300ModelRunner {
     }
 
     /// Record the complete B=5 DSpark-5 draft graph (3 MTP layers + LM head + 5 Markov steps).
-    fn record_dspark_draft(&self, stream: &CudaStream) -> Result<()> {
+    fn record_dspark_draft(&self, probabilistic: bool, stream: &CudaStream) -> Result<()> {
         let Some(ref dsp) = self.dspark else {
             return Ok(());
         };
@@ -5174,12 +5191,17 @@ impl Gb300ModelRunner {
         }
 
         if let Some(ref head) = self.head_weight {
+            let logits_dst = if probabilistic {
+                dsp.draft_logits.as_ptr() as *mut f32
+            } else {
+                self.scratch.logits.as_ptr() as *mut f32
+            };
             check_cuda(
                 unsafe {
                     ffi::ds_cublaslt_bf16_gemm_f32(
                         self.scratch.h_norm.as_ptr(),
                         head.as_ptr(),
-                        self.scratch.logits.as_ptr() as *mut _,
+                        logits_dst,
                         b as i32,
                         ds41::VOCAB_SIZE as i32,
                         d,
@@ -5189,21 +5211,42 @@ impl Gb300ModelRunner {
                 "dspark_lm_head",
             )?;
             for i in 0..b {
-                check_cuda(
-                    unsafe {
-                        ffi::ds_dspark_markov_add_argmax_f32(
-                            (self.scratch.logits.as_ptr() as *mut f32).add(i * ds41::VOCAB_SIZE),
-                            dsp.markov_embed.as_ptr(),
-                            dsp.markov_head.as_ptr(),
-                            dsp.d_out_ids.as_ptr().add(i),
-                            (dsp.d_out_ids.as_ptr() as *mut u32).add(i + 1),
-                            ds41::VOCAB_SIZE as i32,
-                            ds41::DSPARK_MARKOV_RANK as i32,
-                            s,
-                        )
-                    },
-                    "dspark_markov_step",
-                )?;
+                if probabilistic {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_dspark_markov_add_sample_f32(
+                                logits_dst.add(i * ds41::VOCAB_SIZE),
+                                dsp.markov_embed.as_ptr(),
+                                dsp.markov_head.as_ptr(),
+                                dsp.d_out_ids.as_ptr().add(i),
+                                dsp.d_prob_temp.as_ptr(),
+                                dsp.d_prob_top_p.as_ptr(),
+                                dsp.d_prob_rng_u.as_ptr().add(i),
+                                (dsp.d_out_ids.as_ptr() as *mut u32).add(i + 1),
+                                ds41::VOCAB_SIZE as i32,
+                                ds41::DSPARK_MARKOV_RANK as i32,
+                                s,
+                            )
+                        },
+                        "dspark_markov_prob_step",
+                    )?;
+                } else {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_dspark_markov_add_argmax_f32(
+                                logits_dst.add(i * ds41::VOCAB_SIZE),
+                                dsp.markov_embed.as_ptr(),
+                                dsp.markov_head.as_ptr(),
+                                dsp.d_out_ids.as_ptr().add(i),
+                                (dsp.d_out_ids.as_ptr() as *mut u32).add(i + 1),
+                                ds41::VOCAB_SIZE as i32,
+                                ds41::DSPARK_MARKOV_RANK as i32,
+                                s,
+                            )
+                        },
+                        "dspark_markov_step",
+                    )?;
+                }
             }
         }
         Ok(())
@@ -5313,9 +5356,9 @@ impl Gb300ModelRunner {
         }
         let has_graph = self.dspark.as_ref().unwrap().draft_graph.is_some();
         if !has_graph {
-            self.record_dspark_draft(&self.stream)?;
+            self.record_dspark_draft(false, &self.stream)?;
             self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(st))?;
+            let graph = CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(false, st))?;
             self.dspark.as_mut().unwrap().draft_graph = Some(graph);
         } else {
             self.dspark
@@ -5332,6 +5375,71 @@ impl Gb300ModelRunner {
             [out[1], out[2], out[3], out[4], out[5]]
         };
         self.validate_output_tokens("dspark_draft_5", &draft)?;
+        Ok(draft)
+    }
+
+    /// Generate 5 probabilistic draft tokens (`J-M-Recipes` Card BR4) in ONE CUDA graph launch,
+    /// leaving Markov-augmented `[5, vocab]` F32 draft logits in `dsp.draft_logits` for exact
+    /// on-GPU speculative rejection sampling against the backbone target logits!
+    pub fn dspark_draft_5_prob(
+        &mut self,
+        seq_slot: i32,
+        start_pos: i32,
+        first_tok: u32,
+        temperature: f32,
+        top_p: f32,
+        rng_state: &mut u64,
+    ) -> Result<[u32; 5]> {
+        ensure!(
+            (first_tok as usize) < ds41::VOCAB_SIZE,
+            "dspark_draft_5_prob first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
+            ds41::VOCAB_SIZE
+        );
+        {
+            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+            let tids = dsp.d_draft_tids.as_mut_slice();
+            tids[0] = first_tok;
+            for i in 1..5 {
+                tids[i] = ds41::DSPARK_NOISE_TOKEN_ID;
+            }
+            let pos = dsp.d_draft_pos.as_mut_slice();
+            let slots = dsp.d_draft_slots.as_mut_slice();
+            for i in 0..5 {
+                pos[i] = start_pos + 1 + i as i32;
+                slots[i] = seq_slot;
+            }
+            dsp.d_start_pos.as_mut_slice()[0] = start_pos;
+            dsp.d_out_ids.as_mut_slice()[0] = first_tok;
+            dsp.d_prob_temp.as_mut_slice()[0] = temperature;
+            dsp.d_prob_top_p.as_mut_slice()[0] = top_p;
+            let rng_u = dsp.d_prob_rng_u.as_mut_slice();
+            for i in 0..5 {
+                rng_u[i] = next_uniform_f32(rng_state);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        let has_graph = self.dspark.as_ref().unwrap().draft_prob_graph.is_some();
+        if !has_graph {
+            self.record_dspark_draft(true, &self.stream)?;
+            self.stream.sync()?;
+            let graph =
+                CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(true, st))?;
+            self.dspark.as_mut().unwrap().draft_prob_graph = Some(graph);
+        } else {
+            self.dspark
+                .as_ref()
+                .unwrap()
+                .draft_prob_graph
+                .as_ref()
+                .unwrap()
+                .launch(&self.stream)?;
+            self.stream.sync()?;
+        }
+        let draft = {
+            let out = self.dspark.as_ref().unwrap().d_out_ids.as_slice();
+            [out[1], out[2], out[3], out[4], out[5]]
+        };
+        self.validate_output_tokens("dspark_draft_5_prob", &draft)?;
         Ok(draft)
     }
 
@@ -6940,10 +7048,11 @@ impl Gb300ModelRunner {
         Ok((pred_tok, cur_h))
     }
 
-    /// Exact lossless greedy DSpark-5 single-stream speculative decode step:
-    /// drafts 5 tokens via native 3-layer MTP head, verifies all 6 tokens causally against the exact
-    /// 40-layer backbone in one B=6 CUDA graph, and commits only accepted positions!
-    /// Returns `(emitted_tokens (1..=6), updated_engram_hist, n_accepted_drafts)`.
+    /// Exact distribution-preserving DSpark-5 single-stream speculative decode step:
+    /// - `temperature <= 1e-4`: greedy drafting + exact argmax verification (bit-identical).
+    /// - `temperature > 1e-4`: probabilistic drafting (`J-M-Recipes` Card BR4) + on-GPU exact
+    ///   FP64-guarded speculative rejection sampling (`vLLM #60945`/`#61161` guards).
+    /// Returns `(emitted_tokens (1..=6), updated_engram_hist, n_accepted_drafts, [draft_us, verify_us, 0])`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_real_dspark_decode_b1(
         &mut self,
@@ -6953,6 +7062,8 @@ impl Gb300ModelRunner {
         init_hist: [i64; 3],
         max_emit: usize,
         ignore_eos: bool,
+        temperature: f32,
+        top_p: f32,
         rng_state: &mut u64,
     ) -> Result<(Vec<u32>, [i64; 3], usize, [u64; 3])> {
         ensure!(pos > 0 && pos + 6 < self.scratch.max_seq_len);
@@ -6960,7 +7071,12 @@ impl Gb300ModelRunner {
         let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, 6);
         _flight.set_subop(FlightSubop::DsparkDraft);
         let t0 = Instant::now();
-        let draft = self.dspark_draft_5(seq_slot, (pos - 1) as i32, tok_cur)?;
+        let stochastic = temperature > 1e-4;
+        let draft = if stochastic {
+            self.dspark_draft_5_prob(seq_slot, (pos - 1) as i32, tok_cur, temperature, top_p, rng_state)?
+        } else {
+            self.dspark_draft_5(seq_slot, (pos - 1) as i32, tok_cur)?
+        };
         _flight.set_subop(FlightSubop::DsparkVerify);
         let draft_us = t0.elapsed().as_micros() as u64;
         let t1 = Instant::now();
@@ -6992,6 +7108,8 @@ impl Gb300ModelRunner {
             cur_h = [cur_h[1], cur_h[2], cid];
             after_hists[i] = cur_h;
         }
+        // Run B=6 verify graph (populates exact [6, vocab] F32 target logits in `self.scratch.logits`
+        // + seeds DSpark KV on aux_stream). Pass temp=0 so we don't pay redundant sampling before reject.
         let target_preds = self.forward_real_step(
             &verify_tids,
             &verify_pos,
@@ -7004,17 +7122,63 @@ impl Gb300ModelRunner {
 
         let mut emitted = Vec::with_capacity(6);
         let mut n_accepted = 0usize;
-        for k in 0..6 {
-            let pred = target_preds[k];
-            emitted.push(pred);
-            let is_eos = !ignore_eos && pred == ds41::EOS_TOKEN_ID;
-            if is_eos || emitted.len() >= max_emit {
-                break;
+        if stochastic {
+            let (raw_count, raw_tokens) = {
+                let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+                let p = dsp.d_reject_params.as_mut_slice();
+                p[0] = temperature;
+                p[1] = top_p;
+                for i in 0..5 {
+                    p[2 + i] = next_uniform_f32(rng_state);
+                }
+                p[7] = next_uniform_f32(rng_state);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                check_cuda(
+                    unsafe {
+                        ffi::ds_dspark_reject_sample_f32(
+                            self.scratch.logits.as_ptr(),
+                            dsp.draft_logits.as_ptr(),
+                            dsp.d_out_ids.as_ptr().add(1),
+                            dsp.d_reject_params.as_ptr(),
+                            dsp.d_reject_tokens.as_mut_ptr(),
+                            dsp.d_reject_count.as_mut_ptr(),
+                            ds41::VOCAB_SIZE as i32,
+                            self.stream.raw(),
+                        )
+                    },
+                    "ds_dspark_reject_sample_f32",
+                )?;
+                self.stream.sync()?;
+                let cnt = (dsp.d_reject_count.as_slice()[0] as usize).clamp(1, 6);
+                let mut toks = [0u32; 6];
+                toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
+                (cnt, toks)
+            };
+            self.validate_output_tokens("dspark_reject_sample", &raw_tokens[..raw_count])?;
+            for k in 0..raw_count {
+                let tok = raw_tokens[k];
+                emitted.push(tok);
+                let is_eos = !ignore_eos && tok == ds41::EOS_TOKEN_ID;
+                if is_eos || emitted.len() >= max_emit {
+                    break;
+                }
+                if k + 1 < raw_count {
+                    n_accepted += 1;
+                }
             }
-            if k < 5 && pred == draft[k] {
-                n_accepted += 1;
-            } else {
-                break;
+        } else {
+            for k in 0..6 {
+                let pred = target_preds[k];
+                emitted.push(pred);
+                let is_eos = !ignore_eos && pred == ds41::EOS_TOKEN_ID;
+                if is_eos || emitted.len() >= max_emit {
+                    break;
+                }
+                if k < 5 && pred == draft[k] {
+                    n_accepted += 1;
+                } else {
+                    break;
+                }
             }
         }
         let verify_us = t1.elapsed().as_micros() as u64;

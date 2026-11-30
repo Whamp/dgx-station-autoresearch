@@ -667,14 +667,15 @@ impl EngineHandle {
                                     .map(|(i, _)| i)
                                     .collect();
 
-                                // Lossless greedy DSpark-5 fast path for single decoding stream!
+                                // Exact distribution-preserving DSpark-5 fast path for single decoding stream
+                                // (greedy when temperature <= 1e-4; probabilistic drafting + exact rejection
+                                // sampling when temperature > 1e-4 per J-M-Recipes Card BR4!).
                                 if decode_indices.len() == 1 && r.has_dspark() && max_batch >= 6 {
                                     let d_idx = decode_indices[0];
                                     let seq = &active[d_idx];
                                     let max_emit =
                                         seq.req.max_output_tokens.saturating_sub(seq.generated);
-                                    if seq.req.temperature <= 1e-4
-                                        && slot_dspark_synced[seq.seq_slot]
+                                    if slot_dspark_synced[seq.seq_slot]
                                         && max_emit >= 2
                                         && seq.pos > 0
                                         && seq.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
@@ -687,6 +688,8 @@ impl EngineHandle {
                                             seq.engram_hist,
                                             max_emit,
                                             seq.req.ignore_eos,
+                                            seq.req.temperature,
+                                            seq.req.top_p,
                                             &mut rng_state,
                                         );
                                         match res {
