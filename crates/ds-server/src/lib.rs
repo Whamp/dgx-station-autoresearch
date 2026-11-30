@@ -224,11 +224,24 @@ pub(crate) fn prepare_generation(
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let flight = state.engine.metrics().flight_snapshot();
     Json(json!({
         "status": "ok",
         "engine_mode": format!("{:?}", state.engine.mode()),
         "model": state.engine.model_name,
         "max_num_seqs": state.engine.max_num_seqs,
+        "flight": {
+            "phase": flight.phase.as_str(),
+            "layer": flight.layer,
+            "subop": flight.subop.as_str(),
+            "batch": flight.batch,
+            "step_seq": flight.step_seq,
+            "inflight_ms": flight.inflight_ms,
+            "running": flight.running,
+            "waiting": flight.waiting,
+            "node1_hbm_free_mib": flight.node1_hbm_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0),
+            "node0_ram_free_gib": flight.node0_ram_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
+        }
     }))
 }
 

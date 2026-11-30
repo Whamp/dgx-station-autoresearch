@@ -4,8 +4,114 @@
 //! direct scraping by OpenTelemetry Collector's `prometheus` receiver (`GET /metrics`).
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Coarse engine step phase tracked in lock-free atomics for live `/health`, `/metrics`,
+/// and watchdog stall diagnostics even when `ds-engine-core` is blocked inside CUDA.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlightPhase {
+    Idle = 0,
+    PrefillLarge = 1,
+    PrefillSmall = 2,
+    DecodeBatched = 3,
+    DecodeDspark = 4,
+    PrefixSave = 5,
+    PrefixRestore = 6,
+    FlushAsyncPrefill = 7,
+}
+
+impl FlightPhase {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PrefillLarge,
+            2 => Self::PrefillSmall,
+            3 => Self::DecodeBatched,
+            4 => Self::DecodeDspark,
+            5 => Self::PrefixSave,
+            6 => Self::PrefixRestore,
+            7 => Self::FlushAsyncPrefill,
+            _ => Self::Idle,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::PrefillLarge => "prefill_large",
+            Self::PrefillSmall => "prefill_small",
+            Self::DecodeBatched => "decode_batched",
+            Self::DecodeDspark => "decode_dspark",
+            Self::PrefixSave => "prefix_save",
+            Self::PrefixRestore => "prefix_restore",
+            Self::FlushAsyncPrefill => "flush_async_prefill",
+        }
+    }
+}
+
+/// Fine-grained sub-operation within an active engine step.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlightSubop {
+    None = 0,
+    EngramGather = 1,
+    GpuExec = 2,
+    RoutesSync = 3,
+    ColdStage = 4,
+    StreamSync = 5,
+    DsparkDraft = 6,
+    DsparkVerify = 7,
+    HotSwap = 8,
+    WinBounceDrain = 9,
+}
+
+impl FlightSubop {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::EngramGather,
+            2 => Self::GpuExec,
+            3 => Self::RoutesSync,
+            4 => Self::ColdStage,
+            5 => Self::StreamSync,
+            6 => Self::DsparkDraft,
+            7 => Self::DsparkVerify,
+            8 => Self::HotSwap,
+            9 => Self::WinBounceDrain,
+            _ => Self::None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::EngramGather => "engram_gather",
+            Self::GpuExec => "gpu_exec",
+            Self::RoutesSync => "routes_sync",
+            Self::ColdStage => "cold_stage",
+            Self::StreamSync => "stream_sync",
+            Self::DsparkDraft => "dspark_draft",
+            Self::DsparkVerify => "dspark_verify",
+            Self::HotSwap => "hot_swap",
+            Self::WinBounceDrain => "win_bounce_drain",
+        }
+    }
+}
+
+/// Instantaneous, lock-free snapshot of what `ds-engine-core` is doing right now.
+#[derive(Debug, Clone)]
+pub struct FlightSnapshot {
+    pub phase: FlightPhase,
+    pub layer: Option<u8>,
+    pub subop: FlightSubop,
+    pub batch: usize,
+    pub step_seq: u64,
+    pub inflight_ms: u64,
+    pub running: usize,
+    pub waiting: usize,
+    pub node0_ram_free_bytes: Option<u64>,
+    pub node1_hbm_free_bytes: Option<u64>,
+}
 
 const TTFT_BUCKETS: &[f64] = &[
     0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
@@ -139,6 +245,15 @@ pub struct EngineMetrics {
     pub http_models_2xx: AtomicU64,
     pub http_health_2xx: AtomicU64,
     pub http_metrics_2xx: AtomicU64,
+
+    // Lock-free engine step flight recorder (zero CUDA calls; readable during GPU stalls)
+    pub flight_phase: AtomicU8,
+    pub flight_layer: AtomicU8,
+    pub flight_subop: AtomicU8,
+    pub flight_batch: AtomicUsize,
+    pub flight_step_seq: AtomicU64,
+    pub flight_started_ms: AtomicU64,
+    pub watchdog_stalls_total: AtomicU64,
 }
 
 impl EngineMetrics {
@@ -187,6 +302,82 @@ impl EngineMetrics {
             http_models_2xx: AtomicU64::new(0),
             http_health_2xx: AtomicU64::new(0),
             http_metrics_2xx: AtomicU64::new(0),
+            flight_phase: AtomicU8::new(FlightPhase::Idle as u8),
+            flight_layer: AtomicU8::new(u8::MAX),
+            flight_subop: AtomicU8::new(FlightSubop::None as u8),
+            flight_batch: AtomicUsize::new(0),
+            flight_step_seq: AtomicU64::new(0),
+            flight_started_ms: AtomicU64::new(0),
+            watchdog_stalls_total: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn elapsed_ms_nonzero(&self) -> u64 {
+        (self.started_at.elapsed().as_millis() as u64).max(1)
+    }
+
+    #[inline]
+    pub fn enter_flight(&self, phase: FlightPhase, batch: usize) {
+        self.flight_step_seq.fetch_add(1, Ordering::Relaxed);
+        self.flight_batch.store(batch, Ordering::Relaxed);
+        self.flight_layer.store(u8::MAX, Ordering::Relaxed);
+        self.flight_subop.store(FlightSubop::None as u8, Ordering::Relaxed);
+        self.flight_phase.store(phase as u8, Ordering::Relaxed);
+        self.flight_started_ms
+            .store(self.elapsed_ms_nonzero(), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_flight_layer(&self, layer: Option<u8>) {
+        self.flight_layer
+            .store(layer.unwrap_or(u8::MAX), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_flight_subop(&self, subop: FlightSubop) {
+        self.flight_subop.store(subop as u8, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn leave_flight(&self) {
+        self.flight_started_ms.store(0, Ordering::Release);
+        self.flight_phase
+            .store(FlightPhase::Idle as u8, Ordering::Relaxed);
+        self.flight_layer.store(u8::MAX, Ordering::Relaxed);
+        self.flight_subop
+            .store(FlightSubop::None as u8, Ordering::Relaxed);
+        self.flight_batch.store(0, Ordering::Relaxed);
+    }
+
+    pub fn flight_snapshot(&self) -> FlightSnapshot {
+        let started = self.flight_started_ms.load(Ordering::Acquire);
+        let phase = FlightPhase::from_u8(self.flight_phase.load(Ordering::Relaxed));
+        let raw_layer = self.flight_layer.load(Ordering::Relaxed);
+        let layer = if raw_layer == u8::MAX {
+            None
+        } else {
+            Some(raw_layer)
+        };
+        let subop = FlightSubop::from_u8(self.flight_subop.load(Ordering::Relaxed));
+        let batch = self.flight_batch.load(Ordering::Relaxed);
+        let step_seq = self.flight_step_seq.load(Ordering::Relaxed);
+        let inflight_ms = if started == 0 || phase == FlightPhase::Idle {
+            0
+        } else {
+            self.elapsed_ms_nonzero().saturating_sub(started)
+        };
+        FlightSnapshot {
+            phase,
+            layer,
+            subop,
+            batch,
+            step_seq,
+            inflight_ms,
+            running: self.requests_running.load(Ordering::Relaxed),
+            waiting: self.requests_waiting.load(Ordering::Relaxed),
+            node0_ram_free_bytes: read_numa_node_memfree_bytes(0),
+            node1_hbm_free_bytes: read_numa_node_memfree_bytes(1),
         }
     }
 
@@ -721,6 +912,87 @@ impl EngineMetrics {
             let _ = writeln!(out, "process_open_fds {open_fds}");
         }
 
+        // --- Engine flight recorder & NUMA memory telemetry (CUDA-free, live during stalls) ---
+        let snap = self.flight_snapshot();
+        let _ = writeln!(
+            out,
+            "# HELP ds_engine_step_inflight_seconds Duration of the currently executing GPU engine step in seconds (0 when idle)."
+        );
+        let _ = writeln!(out, "# TYPE ds_engine_step_inflight_seconds gauge");
+        let _ = writeln!(
+            out,
+            "ds_engine_step_inflight_seconds{{{labels}}} {:.3}",
+            snap.inflight_ms as f64 / 1000.0
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ds_engine_step_phase Active engine step phase enum (0=idle,1=prefill_large,2=prefill_small,3=decode_batched,4=decode_dspark,5=prefix_save,6=prefix_restore,7=flush_async_prefill)."
+        );
+        let _ = writeln!(out, "# TYPE ds_engine_step_phase gauge");
+        let _ = writeln!(
+            out,
+            "ds_engine_step_phase{{{labels}}} {}",
+            snap.phase as u8
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ds_engine_step_layer Active transformer layer index (-1 when outside layer loop)."
+        );
+        let _ = writeln!(out, "# TYPE ds_engine_step_layer gauge");
+        let _ = writeln!(
+            out,
+            "ds_engine_step_layer{{{labels}}} {}",
+            snap.layer.map(|l| l as i32).unwrap_or(-1)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ds_engine_step_subop Active engine sub-operation enum (0=none,1=engram_gather,2=gpu_exec,3=routes_sync,4=cold_stage,5=stream_sync,6=dspark_draft,7=dspark_verify,8=hot_swap,9=win_bounce_drain)."
+        );
+        let _ = writeln!(out, "# TYPE ds_engine_step_subop gauge");
+        let _ = writeln!(
+            out,
+            "ds_engine_step_subop{{{labels}}} {}",
+            snap.subop as u8
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ds_engine_step_batch Token or sequence batch size of the active engine step."
+        );
+        let _ = writeln!(out, "# TYPE ds_engine_step_batch gauge");
+        let _ = writeln!(out, "ds_engine_step_batch{{{labels}}} {}", snap.batch);
+        let _ = writeln!(
+            out,
+            "# HELP ds_engine_steps_total Total engine steps entered since startup."
+        );
+        let _ = writeln!(out, "# TYPE ds_engine_steps_total counter");
+        let _ = writeln!(out, "ds_engine_steps_total{{{labels}}} {}", snap.step_seq);
+        let _ = writeln!(
+            out,
+            "# HELP ds_watchdog_stalls_total Total watchdog stall alerts emitted (>60s single engine step)."
+        );
+        let _ = writeln!(out, "# TYPE ds_watchdog_stalls_total counter");
+        let _ = writeln!(
+            out,
+            "ds_watchdog_stalls_total{{{labels}}} {}",
+            self.watchdog_stalls_total.load(Ordering::Relaxed)
+        );
+        if let Some(hbm_free) = snap.node1_hbm_free_bytes {
+            let _ = writeln!(
+                out,
+                "# HELP ds_node1_hbm_free_bytes Free GB300 HBM3e bytes reported by Linux NUMA Node 1."
+            );
+            let _ = writeln!(out, "# TYPE ds_node1_hbm_free_bytes gauge");
+            let _ = writeln!(out, "ds_node1_hbm_free_bytes{{{labels}}} {hbm_free}");
+        }
+        if let Some(ram_free) = snap.node0_ram_free_bytes {
+            let _ = writeln!(
+                out,
+                "# HELP ds_node0_ram_free_bytes Free Grace LPDDR5x bytes reported by Linux NUMA Node 0."
+            );
+            let _ = writeln!(out, "# TYPE ds_node0_ram_free_bytes gauge");
+            let _ = writeln!(out, "ds_node0_ram_free_bytes{{{labels}}} {ram_free}");
+        }
+
         out
     }
 }
@@ -757,4 +1029,19 @@ fn read_proc_rss_bytes() -> Option<u64> {
 
 fn read_proc_open_fds() -> Option<usize> {
     std::fs::read_dir("/proc/self/fd").ok().map(|it| it.count())
+}
+
+/// Read `MemFree` (in bytes) for a Linux NUMA node directly from sysfs (`/sys/devices/system/node/nodeN/meminfo`).
+/// Requires zero CUDA API calls so it remains responsive even if the GPU stream is stalled.
+pub fn read_numa_node_memfree_bytes(node: usize) -> Option<u64> {
+    let path = format!("/sys/devices/system/node/node{node}/meminfo");
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(idx) = line.find("MemFree:") {
+            let rest = &line[idx + "MemFree:".len()..];
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
 }

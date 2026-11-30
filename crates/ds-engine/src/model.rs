@@ -6,8 +6,48 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
+
+use crate::metrics::{EngineMetrics, FlightPhase, FlightSubop};
+
+struct FlightGuard {
+    metrics: Option<Arc<EngineMetrics>>,
+}
+
+impl FlightGuard {
+    #[inline]
+    fn enter(metrics: Option<&Arc<EngineMetrics>>, phase: FlightPhase, batch: usize) -> Self {
+        let cloned = metrics.cloned();
+        if let Some(ref m) = cloned {
+            m.enter_flight(phase, batch);
+        }
+        Self { metrics: cloned }
+    }
+
+    #[inline]
+    fn set_layer(&self, layer: Option<u8>) {
+        if let Some(ref m) = self.metrics {
+            m.set_flight_layer(layer);
+        }
+    }
+
+    #[inline]
+    fn set_subop(&self, subop: FlightSubop) {
+        if let Some(ref m) = self.metrics {
+            m.set_flight_subop(subop);
+        }
+    }
+}
+
+impl Drop for FlightGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(ref m) = self.metrics {
+            m.leave_flight();
+        }
+    }
+}
 
 #[inline]
 unsafe fn uva_store_release(ptr: *mut u32, val: u32) {
@@ -650,6 +690,10 @@ pub struct PrefillScratch {
     pub ev_routes_ready: CudaEvent,
     pub ev_stage_dma_done: Vec<CudaEvent>,
     pub ev_stage_comp_done: Vec<CudaEvent>,
+    /// Monotonic cross-layer & cross-chunk cold-stage ring cursor + per-bank armed flags
+    /// (verified by `specs/Gb300Engine.tla`: prevents L+1 swap_stream overwriting L's bank).
+    pub stage_bank_cursor: AtomicUsize,
+    pub stage_bank_used: Vec<AtomicBool>,
     // Grace UVA pinned staging (0 HBM! 2-bank ping-pong removes inter-chunk stream.sync stalls!)
     pub d_cold_meta_uva: UvaPinnedBuf<i32>, // [1 + 3 * 384] ATS cold-expert tile metadata
     pub d_zero_slots: UvaPinnedBuf<i32>,    // [512] (all zeros)
@@ -843,6 +887,10 @@ impl PrefillScratch {
             ev_routes_ready: CudaEvent::new()?,
             ev_stage_dma_done,
             ev_stage_comp_done,
+            stage_bank_cursor: AtomicUsize::new(0),
+            stage_bank_used: (0..cold_stage_banks)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
             d_cold_meta_uva,
             d_zero_slots,
             input_banks: [PrefillInputBank::alloc(max_m)?, PrefillInputBank::alloc(max_m)?],
@@ -1298,6 +1346,12 @@ pub struct Gb300ModelRunner {
     slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
     /// Pre-allocated 2-bank pinned bounce pool for zero-cudaHostAlloc async WindowBlock capture (0 HBM).
     win_bounce: Option<WinBlockBouncePool>,
+    /// TRUE when an intermediate (`!is_final`) `forward_real_prefill_large` chunk is still executing
+    /// asynchronously on `main_stream`/`swap_stream`; must be flushed before switching lanes to
+    /// decode, hot-swap, or prefix snapshot (verified by `specs/Gb300Engine.tla`).
+    prefill_async_in_flight: bool,
+    /// Optional lock-free telemetry metrics handle for live flight-recorder & stall watchdog.
+    metrics: Option<Arc<EngineMetrics>>,
     pub is_probe_mode: bool,
     pub in_warmup: bool,
     pub swap_step_clock: u32,
@@ -2082,6 +2136,8 @@ impl Gb300ModelRunner {
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
             win_bounce: None,
+            prefill_async_in_flight: false,
+            metrics: None,
             is_probe_mode: true,
             in_warmup: false,
             swap_step_clock: 0,
@@ -2244,6 +2300,36 @@ impl Gb300ModelRunner {
                 "gpu_prefault_index_k",
             )?;
         }
+        // Bind overflow KV tail `[GPU_PREFAULT_TOKS .. max_seq_len)` of every slot strictly to
+        // Linux NUMA Node 0 (494 GiB Grace LPDDR5x) via `mbind(MPOL_BIND)` so ATS GPU first-touch
+        // on long contexts (>8k tokens) NEVER drains GB300 HBM3e (NUMA Node 1) to exhaustion!
+        // Verified by `specs/Gb300Engine.tla` (`NoHbmExhaustion`).
+        let mut bound_overflow_bytes = 0usize;
+        for src in 0..4 {
+            let ratio = if src < 3 { 2 } else { 1 };
+            let clen = scratch.compress_max_lens[src];
+            let pf_comp = (GPU_PREFAULT_TOKS / ratio).min(clen);
+            if pf_comp < clen {
+                let tail = clen - pf_comp;
+                for slot in 0..max_batch {
+                    let comp_off = (slot * clen + pf_comp) * ds41::HEAD_DIM;
+                    let idx_off = (slot * clen + pf_comp) * ds41::INDEX_HEAD_DIM;
+                    match scratch.compress_kv[src].bind_range_node0(comp_off, tail * ds41::HEAD_DIM) {
+                        Ok(b) => bound_overflow_bytes += b,
+                        Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) compress_kv overflow failed"),
+                    }
+                    match scratch.index_k[src].bind_range_node0(idx_off, tail * ds41::INDEX_HEAD_DIM) {
+                        Ok(b) => bound_overflow_bytes += b,
+                        Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) index_k overflow failed"),
+                    }
+                }
+            }
+        }
+        info!(
+            bound_overflow_gib = format_args!("{:.2}", bound_overflow_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+            gpu_prefault_toks = GPU_PREFAULT_TOKS,
+            "Bound ATS KV overflow tail [8k..1M) strictly to Grace NUMA Node 0 (HBM3e protected)"
+        );
         for buf in &mut scratch.comp_kv_state { buf.zero_async(&stream)?; }
         for buf in &mut scratch.comp_sc_state { buf.zero_async(&stream)?; }
 
@@ -2374,12 +2460,40 @@ impl Gb300ModelRunner {
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
             win_bounce,
+            prefill_async_in_flight: false,
+            metrics: None,
             is_probe_mode: false,
             in_warmup: false,
             swap_step_clock: 0,
             loaded_hbm_experts: hbm_total,
             loaded_uva_experts: uva_total,
         })
+    }
+
+    /// Attach shared lock-free `EngineMetrics` for live flight-recorder & stall watchdog telemetry.
+    pub fn set_metrics(&mut self, metrics: Arc<EngineMetrics>) {
+        self.metrics = Some(metrics);
+    }
+
+    /// Synchronize any in-flight asynchronous intermediate prefill chunk (`!is_final`) before
+    /// switching lanes to batched decode, DSpark-5, async hot-swap, or prefix snapshot operations.
+    /// No-op when consecutive large prefill chunks pipeline back-to-back or when already synced.
+    pub fn flush_async_prefill(&mut self) -> Result<()> {
+        if !self.prefill_async_in_flight {
+            return Ok(());
+        }
+        let fg = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::FlushAsyncPrefill, 0);
+        fg.set_subop(FlightSubop::StreamSync);
+        self.stream.sync()?;
+        if let Some(ref mut ps) = self.prefill_scratch {
+            for bank in &mut ps.input_banks {
+                bank.in_flight = false;
+            }
+        }
+        fg.set_subop(FlightSubop::WinBounceDrain);
+        self.flush_pending_win_blocks()?;
+        self.prefill_async_in_flight = false;
+        Ok(())
     }
 
     /// Record the pre-MoE portion of layer `lid` (static pointers -> 100% CUDA Graph capturable!).
@@ -4291,6 +4405,9 @@ impl Gb300ModelRunner {
             self.scratch.max_seq_len,
         )?;
         let b = token_ids.len();
+        self.flush_async_prefill()?;
+        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, b);
+        _flight.set_subop(FlightSubop::GpuExec);
 
         // 1. Write ATS-coherent UVA inputs & epoch BEFORE graph launch/capture!
         self.engram_epoch = self.engram_epoch.wrapping_add(1);
@@ -4368,6 +4485,7 @@ impl Gb300ModelRunner {
             self.real_graphs[&b].launch(&self.stream)?;
             // Flush graph pushbuffer doorbell immediately so GPU starts Layer 0 before CPU gathers Engram!
             let _ = self.stream.is_idle();
+            _flight.set_subop(FlightSubop::EngramGather);
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 let mut guard = EngramFlagGuard {
@@ -4387,9 +4505,11 @@ impl Gb300ModelRunner {
                 }
                 guard.done1 = true;
             }
+            _flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
         }
         if !self.pending_swaps.is_empty() || b <= 16 {
+            _flight.set_subop(FlightSubop::HotSwap);
             // 12 swaps * 18.8MB = 225MB / 275GB/s = 0.82ms -> finishes 100% inside 0.82ms draft_graph
             // with ZERO Copy-Engine spillover into verify_graph!
             let max_sw = if b == 6 {
@@ -4451,6 +4571,9 @@ impl Gb300ModelRunner {
             self.scratch.max_batch,
             self.scratch.max_seq_len,
         )?;
+        self.flush_async_prefill()?;
+        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefillSmall, b);
+        _flight.set_subop(FlightSubop::GpuExec);
 
         self.engram_epoch = self.engram_epoch.wrapping_add(1);
         if self.engram_epoch == 0 {
@@ -5312,6 +5435,8 @@ impl Gb300ModelRunner {
         if !self.pending_swaps.is_empty() {
             self.commit_completed_hot_swaps()?;
         }
+        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefillLarge, k);
+        _flight.set_subop(FlightSubop::EngramGather);
 
         let pad_cid = self
             .engram_hasher
@@ -5444,6 +5569,7 @@ impl Gb300ModelRunner {
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
         // 2. Execute all 40 layers: 512-token dense/attention/shared strips + full-chunk 4096-token MoE!
+        _flight.set_subop(FlightSubop::GpuExec);
         let prefill = self
             .prefill_scratch
             .as_ref()
@@ -5475,6 +5601,8 @@ impl Gb300ModelRunner {
         let eng_row = ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
 
         for lid in 0..n_layers {
+            _flight.set_layer(Some(lid as u8));
+            _flight.set_subop(FlightSubop::GpuExec);
             let layer = &self.layers[lid];
             let is_last = lid + 1 == n_layers;
             let rope_ptr = if layer.compress_ratio == 0 {
@@ -6343,10 +6471,12 @@ impl Gb300ModelRunner {
             )?;
             // Flush pushbuffer immediately so GPU executes HBM MoE while CPU wakes on ev_routes_ready!
             let _ = self.stream.is_idle();
+            _flight.set_subop(FlightSubop::RoutesSync);
             prefill.ev_routes_ready.sync()?;
 
             // Stage 2: Overlap Copy-Engine H2D DMA of active cold Grace-UVA experts into the
             // multi-bank HBM ring (`2..=12` banks x `4` experts) behind HBM MoE & prior cold batches!
+            _flight.set_subop(FlightSubop::ColdStage);
             let cold_meta = prefill.d_cold_meta_uva.as_slice();
             let n_uva = (cold_meta[0].max(0) as usize).min(ds41::N_ROUTED_EXPERTS);
             if n_uva > 0 {
@@ -6356,7 +6486,6 @@ impl Gb300ModelRunner {
                     let num_banks = prefill.cold_stage_banks;
                     let per_bank = prefill.cold_stage_per_bank.min(PREFILL_STAGE_MAX_PER_BANK);
                     let mut u_idx = 0usize;
-                    let mut bi = 0usize;
                     while u_idx < n_uva {
                         let b_end = (u_idx + per_bank).min(n_uva);
                         let b_len = b_end - u_idx;
@@ -6379,8 +6508,9 @@ impl Gb300ModelRunner {
                         let t_end = cold_meta[1 + 2 * ds41::N_ROUTED_EXPERTS + (b_end - 1)];
 
                         if all_backed && per_bank > 0 && num_banks >= 2 {
-                            let bank = bi % num_banks;
-                            if bi >= num_banks {
+                            let cursor = prefill.stage_bank_cursor.fetch_add(1, Ordering::Relaxed);
+                            let bank = cursor % num_banks;
+                            if prefill.stage_bank_used[bank].load(Ordering::Relaxed) {
                                 prefill.ev_stage_comp_done[bank].wait_on(&self.swap_stream)?;
                             }
                             let bank_base = unsafe {
@@ -6434,7 +6564,7 @@ impl Gb300ModelRunner {
                                 "prefill_moe_cold_staged",
                             )?;
                             prefill.ev_stage_comp_done[bank].record(&self.stream)?;
-                            bi += 1;
+                            prefill.stage_bank_used[bank].store(true, Ordering::Relaxed);
                         } else {
                             check_cuda(
                                 unsafe {
@@ -6739,11 +6869,15 @@ impl Gb300ModelRunner {
 
         let mut pred_tok = 0u32;
         if is_final {
+            _flight.set_layer(None);
+            _flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
             if let Some(ref mut ps) = self.prefill_scratch {
                 ps.input_banks[in_bank_idx].in_flight = false;
             }
+            _flight.set_subop(FlightSubop::WinBounceDrain);
             self.flush_pending_win_blocks()?;
+            self.prefill_async_in_flight = false;
             if self.head_weight.is_some() {
                 if temperature <= 1e-4 {
                     pred_tok = self.scratch.out_ids.as_slice()[0];
@@ -6760,6 +6894,7 @@ impl Gb300ModelRunner {
         } else {
             // Non-blocking intermediate chunk: flush pushbuffer doorbell so GPU finishes Layer 38/39
             // while Grace CPU advances to drain older bounce bank & prepare the next chunk!
+            self.prefill_async_in_flight = true;
             let _ = self.stream.is_idle();
         }
 
@@ -6783,8 +6918,12 @@ impl Gb300ModelRunner {
         rng_state: &mut u64,
     ) -> Result<(Vec<u32>, [i64; 3], usize, [u64; 3])> {
         ensure!(pos > 0 && pos + 6 < self.scratch.max_seq_len);
+        self.flush_async_prefill()?;
+        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, 6);
+        _flight.set_subop(FlightSubop::DsparkDraft);
         let t0 = Instant::now();
         let draft = self.dspark_draft_5(seq_slot, (pos - 1) as i32, tok_cur)?;
+        _flight.set_subop(FlightSubop::DsparkVerify);
         let draft_us = t0.elapsed().as_micros() as u64;
         let t1 = Instant::now();
         let verify_tids = [tok_cur, draft[0], draft[1], draft[2], draft[3], draft[4]];
@@ -6996,6 +7135,8 @@ impl Gb300ModelRunner {
         if len < 64 || self.is_probe_mode {
             return Ok(());
         }
+        self.flush_async_prefill()?;
+        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefixSave, len);
         if self.prefix_cache.iter().any(|s| s.prefix_tokens.as_slice() == prefix_tokens) {
             return Ok(());
         }
@@ -7197,6 +7338,12 @@ impl Gb300ModelRunner {
         if self.is_probe_mode || self.prefix_cache.is_empty() || prompt_tokens.len() <= 1 {
             return Ok(None);
         }
+        self.flush_async_prefill()?;
+        let _flight = FlightGuard::enter(
+            self.metrics.as_ref(),
+            FlightPhase::PrefixRestore,
+            prompt_tokens.len(),
+        );
         let max_strict = prompt_tokens.len() - 1;
         let mut best_idx: Option<usize> = None;
         let mut best_len = 0usize;

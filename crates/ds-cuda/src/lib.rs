@@ -1557,6 +1557,51 @@ impl<T: Copy> UvaAtsBuf<T> {
         })
     }
 
+    /// Bind an element sub-range `[elem_offset .. elem_offset + elem_count)` strictly to Linux
+    /// NUMA Node 0 (Grace LPDDR5x) via `mbind(MPOL_BIND)` so ATS GPU first-touch on long contexts
+    /// (`>= 8,192` tokens) demand-pages into 494 GiB Grace RAM instead of draining HBM3e (Node 1).
+    ///
+    /// Aligns the start UP and end DOWN to the OS page size so adjacent hot pages (e.g. `0..8192`
+    /// prefaulted in HBM3e) are never touched or remigrated. No physical pages are faulted.
+    pub fn bind_range_node0(&self, elem_offset: usize, elem_count: usize) -> Result<usize> {
+        if self.ptr.is_null() || elem_count == 0 || elem_offset >= self.len {
+            return Ok(0);
+        }
+        let clamped_count = elem_count.min(self.len - elem_offset);
+        let elem_sz = std::mem::size_of::<T>();
+        let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let base_addr = self.ptr as usize;
+        let raw_start = base_addr + elem_offset * elem_sz;
+        let raw_end = base_addr + (elem_offset + clamped_count) * elem_sz;
+        let aligned_start = raw_start.div_ceil(page_sz) * page_sz;
+        let aligned_end = (raw_end / page_sz) * page_sz;
+        if aligned_end <= aligned_start {
+            return Ok(0);
+        }
+        let bind_len = aligned_end - aligned_start;
+        // Linux MPOL_BIND = 2; nodemask bit 0 = NUMA Node 0 (Grace LPDDR5x).
+        const MPOL_BIND: libc::c_int = 2;
+        let nodemask: libc::c_ulong = 1u64 as libc::c_ulong;
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_mbind,
+                aligned_start as *mut libc::c_void,
+                bind_len,
+                MPOL_BIND,
+                &nodemask as *const libc::c_ulong,
+                (std::mem::size_of::<libc::c_ulong>() * 8) as libc::c_ulong,
+                0u32,
+            )
+        };
+        if ret != 0 {
+            bail!(
+                "UvaAtsBuf::bind_range_node0 mbind({bind_len} B) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(bind_len)
+    }
+
     #[inline]
     pub fn as_ptr(&self) -> *const T {
         self.ptr
@@ -2968,5 +3013,21 @@ mod tests {
                 "pinned partial last block position {t} missing from Layer 24 top-512"
             );
         }
+    }
+
+    #[test]
+    fn uva_ats_buf_bind_range_node0_works() {
+        // 8 MiB anonymous ATS mmap: leave first 1 MiB untouched (simulating hot 0..8192 HBM prefix),
+        // bind trailing 7 MiB strictly to NUMA Node 0 (Grace LPDDR5x) without faulting pages.
+        let n_elems = 4 * 1024 * 1024; // 8 MiB of u16
+        let buf = UvaAtsBuf::<u16>::alloc(n_elems).expect("UvaAtsBuf::alloc");
+        let hot_elems = 512 * 1024; // 1 MiB
+        let bound = buf
+            .bind_range_node0(hot_elems, n_elems - hot_elems)
+            .expect("mbind(MPOL_BIND, node0) must succeed on Grace Linux");
+        assert!(
+            bound >= 6 * 1024 * 1024,
+            "expected >= 6 MiB bound to Node 0, got {bound} bytes"
+        );
     }
 }

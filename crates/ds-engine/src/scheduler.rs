@@ -321,6 +321,79 @@ impl EngineHandle {
             }
         };
 
+        if let Some(ref mut r) = runner {
+            r.set_metrics(Arc::clone(&metrics_thread));
+        }
+
+        // Background 5-second stall & low-HBM watchdog (zero CUDA calls; exits via Weak drop).
+        if matches!(mode, EngineMode::Gb300Full | EngineMode::Gb300Probe) {
+            let weak_metrics = Arc::downgrade(&metrics);
+            let _ = thread::Builder::new()
+                .name("ds-watchdog".to_string())
+                .spawn(move || {
+                    let mut last_alert_seq = 0u64;
+                    let mut low_hbm_warned = false;
+                    while let Some(m) = weak_metrics.upgrade() {
+                        let snap = m.flight_snapshot();
+                        let hbm_mib = snap.node1_hbm_free_bytes.map(|b| b as f64 / (1024.0 * 1024.0));
+                        let ram_gib = snap.node0_ram_free_bytes.map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+                        if let Some(mib) = hbm_mib {
+                            if mib < 128.0 && !low_hbm_warned {
+                                low_hbm_warned = true;
+                                tracing::warn!(
+                                    node1_hbm_free_mib = format_args!("{mib:.1}"),
+                                    running = snap.running,
+                                    phase = snap.phase.as_str(),
+                                    "Low GB300 HBM3e free memory detected (<128 MiB)"
+                                );
+                            } else if mib >= 256.0 {
+                                low_hbm_warned = false;
+                            }
+                        }
+                        if snap.inflight_ms > 60_000 && snap.step_seq != last_alert_seq {
+                            last_alert_seq = snap.step_seq;
+                            m.watchdog_stalls_total
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            tracing::error!(
+                                phase = snap.phase.as_str(),
+                                layer = ?snap.layer,
+                                subop = snap.subop.as_str(),
+                                batch = snap.batch,
+                                step_seq = snap.step_seq,
+                                inflight_ms = snap.inflight_ms,
+                                running = snap.running,
+                                waiting = snap.waiting,
+                                node1_hbm_free_mib = ?hbm_mib,
+                                node0_ram_free_gib = ?ram_gib,
+                                "WATCHDOG: ds-engine-core step stalled >60s"
+                            );
+                            if let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open("/tmp/ds-watchdog-stall.jsonl")
+                            {
+                                use std::io::Write as _;
+                                let _ = writeln!(
+                                    f,
+                                    "{{\"phase\":\"{}\",\"layer\":{},\"subop\":\"{}\",\"batch\":{},\"step_seq\":{},\"inflight_ms\":{},\"running\":{},\"waiting\":{},\"node1_hbm_free_bytes\":{}}}",
+                                    snap.phase.as_str(),
+                                    snap.layer.map(|l| l.to_string()).unwrap_or_else(|| "null".into()),
+                                    snap.subop.as_str(),
+                                    snap.batch,
+                                    snap.step_seq,
+                                    snap.inflight_ms,
+                                    snap.running,
+                                    snap.waiting,
+                                    snap.node1_hbm_free_bytes.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
+                                );
+                            }
+                        }
+                        drop(m);
+                        thread::sleep(Duration::from_secs(5));
+                    }
+                });
+        }
+
         let engram_hasher_for_thread = runner.as_ref().and_then(|r| r.engram_hasher.clone());
         let tok_for_thread = tokenizer.map(Arc::new);
 
