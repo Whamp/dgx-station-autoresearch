@@ -4146,7 +4146,10 @@ impl Gb300ModelRunner {
         }
         self.swap_step_clock = self.swap_step_clock.wrapping_add(1);
         let now_step = self.swap_step_clock;
-        const STALE_AGE: u32 = 48;
+        // Per J-M-Recipes gracetier Card A5 & v26 Card AR6: ~500-step EWMA memory + 3.0x hysteresis
+        // eliminates swap-barrier ping-pong thrashing on mixed multi-stream traffic.
+        const STALE_AGE: u32 = 512;
+        const SWAP_HYSTERESIS_NUM: u16 = 3;
         self.commit_completed_hot_swaps()?;
         let n_layers = self.layers.len();
         let mut mask_dirty = [false; ds41::NUM_HIDDEN_LAYERS];
@@ -4251,7 +4254,7 @@ impl Gb300ModelRunner {
                     }
                     scan_slot = if scan_slot > floor { scan_slot - 1 } else { hbm_len - 1 };
                 }
-                if !found || (best_act > 0 && cold_act <= best_act) {
+                if !found || (best_act > 0 && cold_act < best_act.saturating_mul(SWAP_HYSTERESIS_NUM)) {
                     continue;
                 }
                 let hbm_slot = best_slot;

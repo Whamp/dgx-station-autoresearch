@@ -130,7 +130,7 @@ impl DeepSeekV41OutputParser {
                         self.mode = Mode::Done;
                         return;
                     }
-                    if let Some(inv_end) = self.buf.find(DSML_INVOKE_END) {
+                    if let Some(inv_end) = find_structural_invoke_end(&self.buf, eof) {
                         let block = self.buf[..inv_end].to_string();
                         self.buf.drain(..inv_end + DSML_INVOKE_END.len());
                         if let Some((name, arguments)) = parse_dsml_invoke(&block) {
@@ -172,6 +172,50 @@ fn longest_suffix_prefix(haystack: &str, needle: &str) -> usize {
     0
 }
 
+/// Structural `</｜DSML｜ invoke>` matcher (per J-M-Recipes 08650ec / TensorFold 0052):
+/// accepts an invoke closer only when followed by whitespace + `<｜DSML｜ invoke`,
+/// `</｜DSML｜ calls>`, or EOF. Literal closers inside tool arguments are preserved verbatim!
+fn find_structural_invoke_end(buf: &str, eof: bool) -> Option<usize> {
+    let mut search_from = 0usize;
+    while let Some(rel) = buf[search_from..].find(DSML_INVOKE_END) {
+        let pos = search_from + rel;
+        let after = buf[pos + DSML_INVOKE_END.len()..].trim_start();
+        if after.starts_with(DSML_INVOKE_START) || after.starts_with(DSML_CALLS_END) {
+            return Some(pos);
+        }
+        if eof && after.is_empty() {
+            return Some(pos);
+        }
+        if !eof
+            && (after.is_empty()
+                || DSML_INVOKE_START.starts_with(after)
+                || DSML_CALLS_END.starts_with(after))
+        {
+            // Wait for more bytes to disambiguate a structural closer from a literal closer.
+            return None;
+        }
+        search_from = pos + DSML_INVOKE_END.len();
+    }
+    None
+}
+
+/// Structural `</｜DSML｜ parameter>` matcher inside an already-delimited invoke block:
+/// accepts a parameter closer only when followed by whitespace + `<｜DSML｜ parameter` or
+/// end of invoke block. Falls back to end-of-block if the model omitted the final closer.
+fn find_structural_param_end(p_body: &str) -> (usize, usize) {
+    let mut search_from = 0usize;
+    while let Some(rel) = p_body[search_from..].find(DSML_PARAM_END) {
+        let pos = search_from + rel;
+        let after = p_body[pos + DSML_PARAM_END.len()..].trim_start();
+        if after.is_empty() || after.starts_with(DSML_PARAM_START) {
+            return (pos, pos + DSML_PARAM_END.len());
+        }
+        search_from = pos + DSML_PARAM_END.len();
+    }
+    // Model omitted closing parameter tag before `</｜DSML｜ invoke>`: preserve value cleanly.
+    (p_body.trim_end().len(), p_body.len())
+}
+
 fn parse_dsml_invoke(block: &str) -> Option<(String, String)> {
     let start = block.find(DSML_INVOKE_START)?;
     let rest = &block[start + DSML_INVOKE_START.len()..];
@@ -186,8 +230,8 @@ fn parse_dsml_invoke(block: &str) -> Option<(String, String)> {
         let p_gt = p_rest.find('>')?;
         let p_header = &p_rest[..p_gt];
         let p_body = &p_rest[p_gt + 1..];
-        let p_end = p_body.find(DSML_PARAM_END)?;
-        let raw_val = &p_body[..p_end];
+        let (val_end, next_off) = find_structural_param_end(p_body);
+        let raw_val = &p_body[..val_end];
         if let Some(p_name) = extract_attr(p_header, "name") {
             let is_str = extract_attr(p_header, "string")
                 .map(|s| s == "true")
@@ -200,7 +244,7 @@ fn parse_dsml_invoke(block: &str) -> Option<(String, String)> {
             };
             args.insert(p_name, value);
         }
-        body = &p_body[p_end + DSML_PARAM_END.len()..];
+        body = &p_body[next_off..];
     }
 
     let arguments = serde_json::to_string(&Value::Object(args)).ok()?;
@@ -267,5 +311,40 @@ mod tests {
         let parsed_args: Value = serde_json::from_str(calls[0].1).unwrap();
         assert_eq!(parsed_args["path"], "Cargo.toml");
         assert_eq!(parsed_args["limit"], 100);
+    }
+
+    #[test]
+    fn preserves_literal_dsml_closers_inside_tool_arguments() {
+        let doc = "Each parameter ends with </｜DSML｜ parameter>, each invoke with </｜DSML｜ invoke>, and calls with </｜DSML｜ calls>.";
+        let full = format!(
+            "Thinking.\n</think>Writing docs.\n\n\
+<｜DSML｜ calls>\n\
+<｜DSML｜ invoke name=\"write_file\">\n\
+<｜DSML｜ parameter name=\"path\" string=\"true\">dsml.md</｜DSML｜ parameter>\n\
+<｜DSML｜ parameter name=\"content\" string=\"true\">{doc}</｜DSML｜ parameter>\n\
+</｜DSML｜ invoke>\n\
+</｜DSML｜ calls>"
+        );
+
+        let mut parser = DeepSeekV41OutputParser::new(true);
+        let mut events = Vec::new();
+        for ch in full.chars() {
+            let mut tmp = [0u8; 4];
+            parser.push(ch.encode_utf8(&mut tmp), &mut events);
+        }
+        parser.finish(&mut events);
+
+        let calls: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEvent::ToolCall { name, arguments, .. } => Some((name.clone(), arguments.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "write_file");
+        let parsed: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(parsed["path"], "dsml.md");
+        assert_eq!(parsed["content"], doc);
     }
 }
