@@ -33,6 +33,18 @@ hidden grader tests passing):
 | **MMLU-Pro 200 (`C=4`)** | **83.0%** (`166/200`) | 84.5% (`169/200`) | Within 1σ (`p=0.18`) |
 | **MMLU-Pro 200 C=4 Throughput** | **131.9 tok/s/stream** | 81.2 tok/s/stream | **1.62× faster** |
 
+## Systems & Architecture Decisions
+
+- **Zero-config, single-machine specialization**: Hardcoded to this exact GB300 (`sm_103a`) + 72-core Grace Neoverse-V2 + ATS NVLink-C2C machine. No device selectors, portability layers, or user tuning configs; strict process-level GPU isolation (`CUDA_DEVICE_MODALITY=ATS` enforced before CUDA init, never mixing ATS and non-ATS GPUs in one process).
+- **5-second boot (vs ~250s for vLLM)**: Disk-ordered safetensors packing with async 2-layer NVMe lookahead, lazy on-demand shadow-slab packing for evicted experts, persistent `cuBLASLt` SM103 autotune (`cublaslt-sm103-v2.bin`) and hot-expert residency (`hot-experts-v1.bin`) caches, and a deferred post-boot `idle_warmup_queue` that pre-captures CUDA graphs during idle ticks and immediately preempts on incoming requests.
+- **Zero-allocation hot path**: `ds-arena::BumpArena` and `ds-cuda::PinnedArena` reset in O(1) per step for step metadata, gather staging, KV tables, and prompt formatting; direct native prompt token emission in Rust (no Jinja interpreter) + incremental streaming `<think>` and DSML tool-call parser.
+- **Monoio `io_uring` serving**: Thread-per-core `monoio` (`io_uring` × 4) OpenAI `/v1/responses` + `/v1/chat/completions` + vLLM-compatible `/metrics` server with clean client-disconnect cancellation and graceful `ds serve --reload`.
+- **O(1) prefix-cached KV pool & coherent Grace UVA tiering**: `IntrusiveFreeList` KV block allocator (45k-token warm admit `936 ms → 0.84 ms`); full 1M-token virtual KV pool in ATS-coherent Grace UVA with hot-prefix HBM3e first-touch and even-aligned partial-prefix reuse via `Arc<WindowBlock>` snapshots.
+- **Dynamic zero-stall expert hot-swapping & Grace CPU overlap**: Runtime `expert_ptr_table` indirection patched on the Compute Engine (~1.5 µs) so HBM3e and Grace UVA expert slots swap between steps without CUDA Graph recapture; 72-core Grace parallel Engram row gathers + non-blocking `mincore`-gated background page-cache warmer overlapped with GPU execution via UVA release/acquire flags.
+- **100% formal protocol verification (TLA+ via `everystate`)**: 14 TLA+ modules, 21 safety + liveness specs, 24 bug-catching broken mutations, and live Rust `everystate conform` trace tests covering every concurrent protocol (engine, hot-swap, scheduler lanes, idle warmup, KV pool, prefix-cache thinking boundary, HTTP API, SSE FSMs, DSML parser, stream printer, and sidecar mux; `just verify-specs` runs in `< 1s`).
+- **Symlink-only model contract**: Fixed relative symlinks (`./models/{name}`), no Hugging Face cache scanning, no startup downloads, no `--model-dir` or env-var overrides.
+- **RTX PRO 2000 Blackwell sidecars**: Isolated RTX-only OS processes (`sm_120a`, `LiquidAI/d1-3B` decision endpoint and `Qwen3-Embedding-8B` `/v1/embeddings` proxy, coordinated by a mutually-exclusive TLA+-verified `RtxSidecarMux`) that exist primarily to get productive value out of the extra 16 GiB RTX PRO 2000 display GPU without touching GB300 HBM or ATS state.
+
 ## Scope
 
 - **Rust + native CUDA**, specialized for Grace Neoverse-V2 and Blackwell Ultra
