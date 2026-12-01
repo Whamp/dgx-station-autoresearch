@@ -177,6 +177,25 @@ For real inference, once the GB300 has enough free memory:
 ./target/release/ds pi -- -p "Review this repository"
 ```
 
+### `Justfile` tasks
+
+Run `just --list` for all recipes. Benchmark and eval tasks target a running `ds serve`
+endpoint (`http://127.0.0.1:8002` by default; pass a custom URL as the first argument) and
+keep every individual cycle capped at `<= 300s` via `./scripts/run_test_cycle.sh`:
+
+| Command | Purpose |
+| --- | --- |
+| `just build` | Build the full workspace in release mode (`--locked`) |
+| `just install` | Build and install the release `ds` binary into `~/.cargo/bin` |
+| `just verify-specs` | Exhaustively model-check all 15 TLA+ specs (11 modules + 4 liveness) and 17 broken mutations (`< 1s`) |
+| `just test-conform` | Run all 10 live Rust `everystate conform` trace-conformance tests |
+| `just test` | Run `verify-specs` plus all workspace CPU & conform tests (safe alongside a live GB300 server) |
+| `just bench [url]` | Measure `C = 1` and `C = 4` max turn TPS, per-stream/aggregate TPS, TTFT, ITL, cache hit %, and DSpark acceptance on a 3-turn ~4k shared-prefix coding task (`results/bench-coding-<ts>.json`) |
+| `just bench-mmlu [url]` | Run ~10 minutes of stratified MMLU-Pro (`100` cases across 2× `<=300s` slices at `C = 4`, `temp = 1.0`) |
+| `just bench-mmlu-full [url]` | Run full `200/200` stratified MMLU-Pro across 4× `<=300s` slices at `C = 4` |
+| `just bench-terminal [url]` | Run ~10 minutes of Terminal-Bench (`12` trials = 3× `C = 4` bounded batches, auto-using the latest ARM64 `images.json` if present) |
+| `just bench-terminal-full [url]` | Run the full Terminal-Bench suite (all unique ready tasks at `C = 4` in `<=300s` batches) |
+
 `ds chat` shows each turn's backend-reported cache hit/miss, cached input tokens,
 and token reuse percentage. `/cache` displays session hit-turn and token-weighted
 reuse totals (also printed on exit). `/clear` resets history, not backend caches or
