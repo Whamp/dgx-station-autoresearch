@@ -16,6 +16,7 @@ fn main() {
         "csrc/ds_moe.cu",
         "csrc/ds_cublaslt.cu",
         "csrc/ds_megakernel.cu",
+        "csrc/ds_vision.cu",
     ];
 
     println!("cargo:rerun-if-changed=csrc/ds_kernels.h");

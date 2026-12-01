@@ -1161,6 +1161,90 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_cublaslt_bf16_gemm_bf16(
+            a_bf16: *const u16,
+            b_bf16: *const u16,
+            c_bf16: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_vision_add_bias_bf16(
+            x: *mut u16,
+            bias: *const u16,
+            n: i32,
+            d: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_vision_add_residual_bf16(
+            dst: *mut u16,
+            src: *const u16,
+            total: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_vision_rmsnorm_bf16(
+            x: *const u16,
+            w: *const u16,
+            out: *mut u16,
+            n: i32,
+            d: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_vision_rope_2d_split_qkv_bf16(
+            qkv: *const u16,
+            q_out: *mut u16,
+            k_out: *mut u16,
+            v_out: *mut u16,
+            n_h: i32,
+            n_w: i32,
+            n_heads: i32,
+            head_dim: i32,
+            theta: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_vision_sdpa_bidirectional_bf16(
+            q: *const u16,
+            k: *const u16,
+            v: *const u16,
+            out: *mut u16,
+            n: i32,
+            n_heads: i32,
+            scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_vision_swiglu_bf16(
+            inp: *const u16,
+            out: *mut u16,
+            n: i32,
+            inter: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_vision_gelu_bf16(x: *mut u16, total: i32, stream: DsStream) -> i32;
+        pub fn ds_vision_unfold_3x3_bf16(
+            x: *const u16,
+            out: *mut u16,
+            n_h: i32,
+            n_w: i32,
+            d: i32,
+            r: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_vision_inject_hc_bf16(
+            h_hc: *mut u16,
+            aligner: *const u16,
+            img_start: *const u16,
+            img_end: *const u16,
+            img_nl: *const u16,
+            types: *const u8,
+            img_idxs: *const i32,
+            chunk_offset: i32,
+            span_len: i32,
+            d: i32,
+            hc_mult: i32,
+            stream: DsStream,
+        ) -> i32;
     }
 }
 

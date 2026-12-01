@@ -145,7 +145,7 @@ pub(crate) fn prepare_generation(
     }
 
     // Direct hardcoded DeepSeek-V4.1 formatting inside a pooled BumpArena (zero global heap churn!)
-    let (prompt_tokens, thinking_enabled) = {
+    let (mut prompt_tokens, thinking_enabled) = {
         let arena = state.arenas.checkout();
         let (prompt, thinking) = format_deepseek_v41_prompt(req, &arena);
         match state.tokenizer.encode(prompt.as_str()) {
@@ -161,6 +161,46 @@ pub(crate) fn prepare_generation(
             }
         }
     };
+
+    let image_urls = req.collect_image_urls();
+    let mut prepared_images = Vec::with_capacity(image_urls.len());
+    if !image_urls.is_empty() {
+        for url in &image_urls {
+            let bytes = ds_frontend::decode_image_url(url).map_err(|e| {
+                error_response(
+                    400,
+                    format!("invalid image input: {e:#}"),
+                    "invalid_request_error",
+                    Some("input"),
+                    "invalid_image",
+                )
+            })?;
+            let img = ds_frontend::preprocess_image_bytes(&bytes).map_err(|e| {
+                error_response(
+                    400,
+                    format!("failed to decode/preprocess image: {e:#}"),
+                    "invalid_request_error",
+                    Some("input"),
+                    "invalid_image",
+                )
+            })?;
+            prepared_images.push(img);
+        }
+        let mut expanded = Vec::with_capacity(prompt_tokens.len() + prepared_images.len() * 256);
+        let mut img_cursor = 0usize;
+        for tok in prompt_tokens {
+            if tok == ds_frontend::vision::IMAGE_TOKEN_ID && img_cursor < prepared_images.len() {
+                let img = &mut prepared_images[img_cursor];
+                img.start = expanded.len();
+                let n = img.num_tokens();
+                expanded.resize(expanded.len() + n, ds_frontend::vision::IMAGE_TOKEN_ID);
+                img_cursor += 1;
+            } else {
+                expanded.push(tok);
+            }
+        }
+        prompt_tokens = expanded;
+    }
 
     let prompt_len = prompt_tokens.len();
     let available_output = ds_engine::available_output_tokens(state.engine.mode(), prompt_len);
@@ -209,6 +249,7 @@ pub(crate) fn prepare_generation(
         ignore_eos: req.ignore_eos.unwrap_or(false),
         has_tools: tools_allowed && !req.tools.is_empty(),
         thinking_enabled,
+        images: prepared_images,
     };
 
     let rx = state.engine.submit(gen_req).map_err(|e| {

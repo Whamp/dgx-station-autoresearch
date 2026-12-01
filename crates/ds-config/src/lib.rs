@@ -97,6 +97,22 @@ pub mod ds41 {
     pub const DSPARK_N_ROUTED_EXPERTS: usize = 128;
     pub const DSPARK_NUM_EXPERTS_PER_TOK: usize = 3;
 
+    // Native DeepSeek-V4.1 ViT + 3x3 Aligner vision encoder
+    pub const VISION_NUM_LAYERS: usize = 32;
+    pub const VISION_HIDDEN_SIZE: usize = 1024;
+    pub const VISION_NUM_HEADS: usize = 16;
+    pub const VISION_HEAD_DIM: usize = 64;
+    pub const VISION_INTERMEDIATE_SIZE: usize = 2816;
+    pub const VISION_PATCH_SIZE: usize = 14;
+    pub const VISION_PATCH_DIM: usize = 3 * VISION_PATCH_SIZE * VISION_PATCH_SIZE; // 588
+    pub const VISION_ROPE_THETA: f32 = 10_000.0;
+    pub const VISION_DOWNSAMPLE_RATIO: usize = 3;
+    pub const VISION_ALIGNER_IN_DIM: usize =
+        VISION_HIDDEN_SIZE * VISION_DOWNSAMPLE_RATIO * VISION_DOWNSAMPLE_RATIO; // 9216
+    pub const VISION_MAX_IMAGE_TOKENS: usize = 1024;
+    pub const VISION_MIN_PIXELS: usize = 295_936; // 544 * 544
+    pub const VISION_RMS_NORM_EPS: f32 = 1e-6;
+
     pub const BOS_TOKEN_ID: u32 = 0;
     pub const EOS_TOKEN_ID: u32 = 1;
     pub const PAD_TOKEN_ID: u32 = 2;

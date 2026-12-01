@@ -1710,6 +1710,7 @@ fn run_turn_local(
         ignore_eos: false,
         has_tools: false,
         thinking_enabled,
+        images: Vec::new(),
     };
 
     let rx = engine.submit(gen_req)?;

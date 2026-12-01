@@ -8,6 +8,7 @@ pub mod metrics;
 pub mod model;
 pub mod scheduler;
 pub mod trace_dump;
+pub mod vision;
 
 pub use kv_block::{Effect, Event, FreeList, Phase, State, perform, step};
 pub use kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
@@ -21,3 +22,4 @@ pub use trace_dump::{
     StepTraceEvent, TraceToggleResult, active_trace_dir, is_trace_active, record_engine_step,
     record_http_request, toggle_trace_capture, trace_elapsed_ms,
 };
+pub use vision::{EncodedImage, VisionState};

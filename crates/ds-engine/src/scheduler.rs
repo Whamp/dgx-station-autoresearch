@@ -78,6 +78,7 @@ pub struct GenerationRequest {
     pub ignore_eos: bool,
     pub has_tools: bool,
     pub thinking_enabled: bool,
+    pub images: Vec<ds_frontend::PreparedImage>,
 }
 
 /// Native checkpoint context window (`config.json` `max_position_embeddings`).
@@ -238,6 +239,7 @@ struct ActiveSeq {
     last_token_at: Option<Instant>,
     prompt_stats_sent: bool,
     scripted_chunks: Option<VecDeque<String>>,
+    encoded_images: Vec<crate::vision::EncodedImage>,
 }
 
 struct EngineCore {
@@ -635,6 +637,19 @@ impl EngineHandle {
                                     .map(|(i, _)| i)
                                     .unwrap();
                                 let target = compute_shared_prefix_target(p_idx, &active, &waiting);
+                                if active[p_idx].encoded_images.is_empty()
+                                    && !active[p_idx].req.images.is_empty()
+                                {
+                                    match r.encode_images(&active[p_idx].req.images) {
+                                        Ok(enc) => active[p_idx].encoded_images = enc,
+                                        Err(e) => {
+                                            let msg = format!("{e:#}");
+                                            let seq = active.remove(p_idx);
+                                            let _ = seq.tx.send(StreamEvent::Error(msg));
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let seq = &active[p_idx];
                                 let plen = seq.req.prompt_tokens.len();
                                 let cur = seq.prefill_idx;
@@ -671,6 +686,11 @@ impl EngineHandle {
                                 let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
                                 let trace_cached = seq.cached_tokens;
                                 let mut seq_rng = active[p_idx].rng_state;
+                                let enc_imgs = if seq.encoded_images.is_empty() {
+                                    None
+                                } else {
+                                    Some(seq.encoded_images.as_slice())
+                                };
                                 let res = r.forward_real_prefill_chunk(
                                     slot,
                                     cur,
@@ -682,6 +702,7 @@ impl EngineHandle {
                                     is_final,
                                     plen,
                                     target,
+                                    enc_imgs,
                                     &mut seq_rng,
                                 );
                                 active[p_idx].rng_state = seq_rng;
@@ -1637,6 +1658,7 @@ fn admit_waiting_sequences(
             last_token_at: None,
             prompt_stats_sent: false,
             scripted_chunks: scripted,
+            encoded_images: Vec::new(),
         });
     }
 
@@ -2156,6 +2178,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                images: Vec::new(),
             })
             .unwrap();
         let mut cached1 = None;
@@ -2177,6 +2200,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                images: Vec::new(),
             })
             .unwrap();
         let mut cached2 = None;
@@ -2211,6 +2235,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                images: Vec::new(),
             },
             tx: active_tx,
             kv_blocks: vec![b0, b1],
@@ -2229,6 +2254,7 @@ mod tests {
             last_token_at: None,
             prompt_stats_sent: false,
             scripted_chunks: None,
+            encoded_images: Vec::new(),
         }];
 
         // Queue two waiting requests while batch is saturated; drop the first waiting receiver.
@@ -2245,6 +2271,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                images: Vec::new(),
             },
             tx: wait_drop_tx,
             queued_at: Instant::now(),
@@ -2260,6 +2287,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                images: Vec::new(),
             },
             tx: wait_live_tx,
             queued_at: Instant::now(),
@@ -2306,6 +2334,7 @@ mod tests {
                     ignore_eos: false,
                     has_tools: false,
                     thinking_enabled: false,
+                images: Vec::new(),
                 },
                 tx: tx_a,
                 kv_blocks: vec![ba],
@@ -2324,6 +2353,7 @@ mod tests {
                 last_token_at: None,
                 prompt_stats_sent: false,
                 scripted_chunks: None,
+            encoded_images: Vec::new(),
             },
             ActiveSeq {
                 req: GenerationRequest {
@@ -2336,6 +2366,7 @@ mod tests {
                     ignore_eos: false,
                     has_tools: false,
                     thinking_enabled: false,
+                images: Vec::new(),
                 },
                 tx: tx_b,
                 kv_blocks: vec![bb],
@@ -2354,6 +2385,7 @@ mod tests {
                 last_token_at: None,
                 prompt_stats_sent: false,
                 scripted_chunks: None,
+            encoded_images: Vec::new(),
             },
         ];
 
@@ -2437,6 +2469,7 @@ mod tests {
                         ignore_eos: true,
                         has_tools: false,
                         thinking_enabled: false,
+                images: Vec::new(),
                     },
                     tx,
                     queued_at: Instant::now(),
@@ -2571,6 +2604,7 @@ mod tests {
                 ignore_eos: true,
                 has_tools: false,
                 thinking_enabled: false,
+                images: Vec::new(),
             },
             tx,
             kv_blocks: vec![b0],
@@ -2589,6 +2623,7 @@ mod tests {
             last_token_at: None,
             prompt_stats_sent: false,
             scripted_chunks: None,
+            encoded_images: Vec::new(),
         }];
 
         deliver_step_and_retire(
@@ -2630,6 +2665,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                images: Vec::new(),
             },
             tx: tx_zero,
             queued_at: Instant::now(),
@@ -2645,6 +2681,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                images: Vec::new(),
             },
             tx: tx_peer,
             queued_at: Instant::now(),
@@ -2698,6 +2735,7 @@ mod tests {
                         ignore_eos: true,
                         has_tools: false,
                         thinking_enabled: false,
+                images: Vec::new(),
                     },
                     tx,
                     queued_at: Instant::now(),
@@ -2754,6 +2792,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                images: Vec::new(),
             })
             .expect("mock submit must accept usize::MAX");
 

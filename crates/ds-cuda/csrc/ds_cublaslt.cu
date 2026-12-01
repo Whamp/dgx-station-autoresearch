@@ -1320,6 +1320,46 @@ int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
         a_bf16, k, norm_w, b_fp8, b_scale_swizzled, c_bf16, m, n, k, eps, stream);
 }
 
+int ds_cublaslt_bf16_gemm_bf16(
+    const uint16_t* a_bf16,
+    const uint16_t* b_bf16,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream) {
+    if (m <= 0 || n <= 0) return 0;
+    lt_ctx().ensure_init();
+    auto st = static_cast<cudaStream_t>(stream);
+    size_t ws_sz = (m <= 16) ? lt_ctx().ws_bytes : lt_ctx().ws_bytes_large_bf16;
+
+    uint64_t key = make_key(3, m, n, k, 1);
+    auto& plan = lt_ctx().plans[key];
+    if (!plan.valid) {
+        cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        cublasLtMatrixLayoutCreate(&plan.lA, CUDA_R_16BF, k, n, k);
+        cublasLtMatrixLayoutCreate(&plan.lB, CUDA_R_16BF, k, m, k);
+        cublasLtMatrixLayoutCreate(&plan.lC, CUDA_R_16BF, n, m, n);
+
+        bool ok = false;
+        plan.algo = select_best_lt_algo(
+            lt_ctx().handle, plan.desc, plan.lA, plan.lB, plan.lC,
+            b_bf16, a_bf16, c_bf16, lt_ctx().workspace[1], ws_sz, st, &ok);
+        if (!ok) return -102;
+        plan.valid = true;
+    }
+
+    float alpha = 1.0f, beta = 0.0f;
+    return static_cast<int>(cublasLtMatmul(
+        lt_ctx().handle, plan.desc, &alpha,
+        b_bf16, plan.lA, a_bf16, plan.lB, &beta,
+        c_bf16, plan.lC, c_bf16, plan.lC,
+        &plan.algo, lt_ctx().workspace[1], ws_sz, st));
+}
+
 int ds_cublaslt_bf16_gemm_f32(
     const uint16_t* a_bf16,
     const uint16_t* b_bf16,

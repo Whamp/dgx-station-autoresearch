@@ -1518,6 +1518,7 @@ pub struct Gb300ModelRunner {
     engram_epoch: u32,
     /// Native DeepSeek-V4.1 DSpark-5 (3-layer MTP) speculative draft state.
     pub dspark: Option<DsparkState>,
+    pub vision: Option<crate::vision::VisionState>,
     /// Bounded LRU Grace-UVA shared-prefix KV cache (0 HBM, ~35us NVLink-C2C restore!).
     prefix_cache: Vec<PrefixSnapshot>,
     prefix_cache_clock: u64,
@@ -2456,6 +2457,7 @@ impl Gb300ModelRunner {
             engram_table_ptrs: None,
             engram_epoch: 0,
             dspark: None,
+            vision: None,
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
@@ -2806,6 +2808,17 @@ impl Gb300ModelRunner {
             engram_table_ptrs,
             engram_epoch: 0,
             dspark,
+            vision: match crate::vision::VisionState::load(store) {
+                Ok(Some(v)) => {
+                    info!("Loaded native DeepSeek-V4.1 ViT + 3x3 Aligner vision encoder (Grace UVA, 0 HBM)");
+                    Some(v)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Vision encoder load skipped; running text-only");
+                    None
+                }
+            },
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
@@ -6147,6 +6160,29 @@ impl Gb300ModelRunner {
     /// path (capturing crossed 128-token `WindowBlock`s internally, skipping intermediate LM head,
     /// and seeding DSpark KV when needed).
     /// Returns `(last_predicted_token_if_final, final_engram_hist)`.
+    #[inline]
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    pub fn encode_images(
+        &self,
+        images: &[ds_frontend::PreparedImage],
+    ) -> Result<Vec<crate::vision::EncodedImage>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let vis = self
+            .vision
+            .as_ref()
+            .context("vision encoder not loaded in this engine")?;
+        let mut out = Vec::with_capacity(images.len());
+        for img in images {
+            out.push(vis.encode_image(img, &self.stream)?);
+        }
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_real_prefill_chunk(
         &mut self,
@@ -6160,14 +6196,16 @@ impl Gb300ModelRunner {
         is_final: bool,
         prompt_len: usize,
         shared_target: Option<usize>,
+        encoded_images: Option<&[crate::vision::EncodedImage]>,
         rng_state: &mut u64,
     ) -> Result<(Option<u32>, [i64; 3])> {
         let k = tokens.len();
         let max_k = self.max_prefill_chunk();
         ensure!(k > 0 && k <= max_k, "prefill chunk {k} must be in 1..={max_k}");
+        let has_img = encoded_images.is_some_and(|imgs| !imgs.is_empty());
         // Keep short prompts (k < 64) on the warm B<=16 CUDA-Graph path for lowest short-TTFT
-        // and hot-swap warmup; dispatch large chunks (k >= 64 up to 512) to PrefillScratch.
-        if k >= 64 && self.prefill_scratch.is_some() {
+        // and hot-swap warmup; dispatch large chunks (or any chunk with image spans) to PrefillScratch.
+        if (k >= 64 || has_img) && self.prefill_scratch.is_some() {
             let (tok, final_hist) = self.forward_real_prefill_large(
                 seq_slot,
                 start_pos,
@@ -6179,6 +6217,7 @@ impl Gb300ModelRunner {
                 is_final,
                 prompt_len,
                 shared_target,
+                encoded_images,
                 rng_state,
             )?;
             return Ok((if is_final { Some(tok) } else { None }, final_hist));
@@ -6256,6 +6295,7 @@ impl Gb300ModelRunner {
         is_final: bool,
         prompt_len: usize,
         shared_target: Option<usize>,
+        encoded_images: Option<&[crate::vision::EncodedImage]>,
         rng_state: &mut u64,
     ) -> Result<(u32, [i64; 3])> {
         let k = tokens.len();
@@ -6617,6 +6657,9 @@ impl Gb300ModelRunner {
                         },
                         "prefill_embed_expand_hc",
                     )?;
+                }
+                if let (Some(vis), Some(imgs)) = (self.vision.as_ref(), encoded_images) {
+                    vis.inject_into_chunk(imgs, start_pos, k, h_a, &self.stream)?;
                 }
             }
 
@@ -9028,6 +9071,7 @@ impl Gb300ModelRunner {
                     1.0,
                     true,
                     pm,
+                    None,
                     None,
                     &mut rng,
                 )

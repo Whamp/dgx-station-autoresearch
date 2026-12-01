@@ -48,6 +48,27 @@ fn default_true() -> bool {
     true
 }
 
+impl ResponsesRequest {
+    /// Collect all `input_image` / `image_url` strings in reading order across all message items.
+    pub fn collect_image_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        if let ResponsesInput::Items(items) = &self.input {
+            for item in items {
+                if let ResponseInputItem::Message { content, .. } = item {
+                    if let ResponseMessageContent::Parts(parts) = content {
+                        for p in parts {
+                            if let Some(u) = p.image_url_str() {
+                                urls.push(u.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        urls
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ResponsesInput {
     Text(String),
@@ -143,7 +164,10 @@ impl ResponseMessageContent {
             Self::Parts(parts) => {
                 let mut wrote = false;
                 for p in parts {
-                    if let Some(t) = p.text() {
+                    if p.image_url_str().is_some() {
+                        out.write_str("<｜deepseek_image｜>")?;
+                        wrote = true;
+                    } else if let Some(t) = p.text() {
                         if wrote {
                             out.write_str("\n")?;
                         }
@@ -163,11 +187,21 @@ pub struct ResponseContentPart {
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<serde_json::Value>,
 }
 
 impl ResponseContentPart {
     pub fn text(&self) -> Option<&str> {
         self.text.as_deref()
+    }
+
+    pub fn image_url_str(&self) -> Option<&str> {
+        let v = self.image_url.as_ref()?;
+        if let Some(s) = v.as_str() {
+            return Some(s);
+        }
+        v.get("url").and_then(|u| u.as_str())
     }
 }
 

@@ -1127,6 +1127,32 @@ int ds_dspark_reject_sample_b6_reuse_f32(
     int vocab,
     ds_stream_t stream);
 
+int ds_cublaslt_bf16_gemm_bf16(
+    const uint16_t* a_bf16,
+    const uint16_t* b_bf16,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream);
+
+int ds_vision_add_bias_bf16(uint16_t* x, const uint16_t* bias, int n, int d, ds_stream_t stream);
+int ds_vision_add_residual_bf16(uint16_t* dst, const uint16_t* src, int total, ds_stream_t stream);
+int ds_vision_rmsnorm_bf16(const uint16_t* x, const uint16_t* w, uint16_t* out, int n, int d, float eps, ds_stream_t stream);
+int ds_vision_rope_2d_split_qkv_bf16(
+    const uint16_t* qkv, uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
+    int n_h, int n_w, int n_heads, int head_dim, float theta, ds_stream_t stream);
+int ds_vision_sdpa_bidirectional_bf16(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+    int n, int n_heads, float scale, ds_stream_t stream);
+int ds_vision_swiglu_bf16(const uint16_t* inp, uint16_t* out, int n, int inter, ds_stream_t stream);
+int ds_vision_gelu_bf16(uint16_t* x, int total, ds_stream_t stream);
+int ds_vision_unfold_3x3_bf16(const uint16_t* x, uint16_t* out, int n_h, int n_w, int d, int r, ds_stream_t stream);
+int ds_vision_inject_hc_bf16(
+    uint16_t* h_hc, const uint16_t* aligner, const uint16_t* img_start, const uint16_t* img_end,
+    const uint16_t* img_nl, const uint8_t* types, const int32_t* img_idxs,
+    int chunk_offset, int span_len, int d, int hc_mult, ds_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif
