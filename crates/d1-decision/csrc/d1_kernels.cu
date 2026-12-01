@@ -518,8 +518,36 @@ __global__ void qk_norm_rope_qkv_bf16_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Tree-aware Flash GQA Attention reading directly from packed QKV [T, 3072]
+// SM 12.0 BF16 Tensor Core FlashAttention-2 (mma.sync.aligned.m16n8k16)
+// reading directly from packed QKV [T, (Hq + 2*Hkv)*64].
+// Grid: (ceil(T / 64), num_q_heads), Block: 128 threads (4 warps, 16 Q/warp).
+// Tile: BM=64 (4 warps x 16), BN=32, D=64. Zero O(T^2) VRAM.
 // ---------------------------------------------------------------------------
+static constexpr int TC_BM = 64;
+static constexpr int TC_BN = 32;
+static constexpr int TC_STRIDE = 72; // 64 + 8 BF16 padding (bank-conflict free)
+
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    uint32_t out;
+    memcpy(&out, &v, sizeof(out));
+    return out;
+}
+
 __global__ void tree_gqa_attn_qkv_bf16_kernel(
     const uint16_t* __restrict__ qkv_bf16,
     uint16_t* __restrict__ out_bf16,
@@ -529,12 +557,15 @@ __global__ void tree_gqa_attn_qkv_bf16_kernel(
     int num_q_heads,
     int num_kv_heads,
     float scale) {
-    __shared__ uint16_t sK[ATTN_BK][64];
-    __shared__ uint16_t sV[ATTN_BK][64];
+    // 2 * 32 * 72 * 2B = 9,216 B SMEM (high occupancy on SM 12.0)
+    __shared__ uint16_t sK[TC_BN][TC_STRIDE];
+    __shared__ uint16_t sV[TC_BN][TC_STRIDE];
 
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
+    int group_id = lane >> 2;      // 0..7 (row within 8-row half)
+    int tid_in_group = lane & 3;   // 0..3 (col pair within 8-col tile)
 
     int qh = blockIdx.y;
     int gqa_ratio = num_q_heads / num_kv_heads;
@@ -543,66 +574,191 @@ __global__ void tree_gqa_attn_qkv_bf16_kernel(
     int k_head_off = num_q_heads + kvh;
     int v_head_off = num_q_heads + num_kv_heads + kvh;
 
-    int block_q0 = blockIdx.x * ATTN_BM;
-    int tq = block_q0 + warp;
-    bool q_valid = (tq < t_total);
+    int block_q0 = blockIdx.x * TC_BM;
+    int warp_q0 = block_q0 + warp * 16;
+    int tq0 = warp_q0 + group_id;
+    int tq1 = warp_q0 + group_id + 8;
+    bool vq0 = (tq0 < t_total);
+    bool vq1 = (tq1 < t_total);
+    bool br0 = vq0 && (tq0 >= trunk_len);
+    bool br1 = vq1 && (tq1 >= trunk_len);
+    int bs0 = br0 ? branch_start[tq0] : 0;
+    int bs1 = br1 ? branch_start[tq1] : 0;
 
-    int my_bs = 0;
-    bool my_is_branch = false;
-    float q_lo = 0.0f, q_hi = 0.0f;
-    if (q_valid) {
-        my_is_branch = (tq >= trunk_len);
-        my_bs = my_is_branch ? branch_start[tq] : 0;
-        const uint16_t* qp = qkv_bf16 + (static_cast<size_t>(tq) * total_heads + qh) * 64;
-        q_lo = bf16_to_f32(qp[lane]);
-        q_hi = bf16_to_f32(qp[lane + 32]);
+    // Load Q[16, 64] for this warp directly into MMA A-operand registers:
+    // 4 k-blocks of 16 -> q_reg[kb][4]
+    uint32_t q_reg[4][4];
+#pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+        int c0 = kb * 16 + tid_in_group * 2;
+        int c1 = c0 + 8;
+        if (vq0) {
+            const uint16_t* qp0 = qkv_bf16 + (static_cast<size_t>(tq0) * total_heads + qh) * 64;
+            q_reg[kb][0] = *reinterpret_cast<const uint32_t*>(qp0 + c0);
+            q_reg[kb][2] = *reinterpret_cast<const uint32_t*>(qp0 + c1);
+        } else {
+            q_reg[kb][0] = 0u;
+            q_reg[kb][2] = 0u;
+        }
+        if (vq1) {
+            const uint16_t* qp1 = qkv_bf16 + (static_cast<size_t>(tq1) * total_heads + qh) * 64;
+            q_reg[kb][1] = *reinterpret_cast<const uint32_t*>(qp1 + c0);
+            q_reg[kb][3] = *reinterpret_cast<const uint32_t*>(qp1 + c1);
+        } else {
+            q_reg[kb][1] = 0u;
+            q_reg[kb][3] = 0u;
+        }
     }
 
-    int block_q_end = min(block_q0 + ATTN_BM - 1, t_total - 1);
-    float m_i = -INFINITY;
-    float l_i = 0.0f;
-    float acc_lo = 0.0f;
-    float acc_hi = 0.0f;
+    // Output accumulator O[16, 64] = 8 n8-tiles x 4 floats/thread = 32 floats
+    float o_acc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        o_acc[j][0] = 0.0f;
+        o_acc[j][1] = 0.0f;
+        o_acc[j][2] = 0.0f;
+        o_acc[j][3] = 0.0f;
+    }
+    float m0 = -INFINITY, m1 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f;
+
+    int block_q_end = min(block_q0 + TC_BM - 1, t_total - 1);
 
     auto run_range = [&](int k_begin, int k_end) {
-        for (int k0 = k_begin; k0 < k_end; k0 += ATTN_BK) {
-            int tile_len = min(ATTN_BK, k_end - k0);
-            int total_u4 = tile_len * 8;
+        for (int k0 = k_begin; k0 < k_end; k0 += TC_BN) {
+            int tile_len = min(TC_BN, k_end - k0);
+            // Cooperatively load K[tile_len, 64] and V[tile_len, 64] via uint4 (8 BF16)
+            int total_u4 = TC_BN * 8;
             for (int idx = tid; idx < total_u4; idx += 128) {
                 int r = idx >> 3;
                 int c8 = (idx & 7) << 3;
-                size_t k_off = (static_cast<size_t>(k0 + r) * total_heads + k_head_off) * 64 + c8;
-                size_t v_off = (static_cast<size_t>(k0 + r) * total_heads + v_head_off) * 64 + c8;
-                *reinterpret_cast<uint4*>(&sK[r][c8]) = __ldg(reinterpret_cast<const uint4*>(qkv_bf16 + k_off));
-                *reinterpret_cast<uint4*>(&sV[r][c8]) = __ldg(reinterpret_cast<const uint4*>(qkv_bf16 + v_off));
+                if (r < tile_len) {
+                    size_t k_off = (static_cast<size_t>(k0 + r) * total_heads + k_head_off) * 64 + c8;
+                    size_t v_off = (static_cast<size_t>(k0 + r) * total_heads + v_head_off) * 64 + c8;
+                    *reinterpret_cast<uint4*>(&sK[r][c8]) = __ldg(reinterpret_cast<const uint4*>(qkv_bf16 + k_off));
+                    *reinterpret_cast<uint4*>(&sV[r][c8]) = __ldg(reinterpret_cast<const uint4*>(qkv_bf16 + v_off));
+                } else {
+                    *reinterpret_cast<uint4*>(&sK[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(&sV[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
             __syncthreads();
 
-            if (q_valid) {
-                for (int r = 0; r < tile_len; ++r) {
-                    int tk = k0 + r;
-                    bool allowed = my_is_branch
-                        ? ((tk < trunk_len) || (tk >= my_bs && tk <= tq))
-                        : (tk <= tq);
-                    if (!allowed) continue;
-
-                    float k_lo = bf16_to_f32(sK[r][lane]);
-                    float k_hi = bf16_to_f32(sK[r][lane + 32]);
-                    float dot = q_lo * k_lo + q_hi * k_hi;
+            // 1. QK^T: S[16, 32] = Q[16, 64] @ sK[32, 64]^T using 4 n8-tiles x 4 k16-steps
+            float s_tile[4][4];
 #pragma unroll
-                    for (int off = 16; off > 0; off >>= 1) {
-                        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
-                    }
-                    float score = dot * scale;
-                    float m_new = fmaxf(m_i, score);
-                    float exp_old = isinf(m_i) ? 0.0f : expf(m_i - m_new);
-                    float exp_new = expf(score - m_new);
-                    float v_lo = bf16_to_f32(sV[r][lane]);
-                    float v_hi = bf16_to_f32(sV[r][lane + 32]);
-                    acc_lo = acc_lo * exp_old + exp_new * v_lo;
-                    acc_hi = acc_hi * exp_old + exp_new * v_hi;
-                    l_i = l_i * exp_old + exp_new;
-                    m_i = m_new;
+            for (int nb = 0; nb < 4; ++nb) {
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                int k_row = nb * 8 + group_id;
+#pragma unroll
+                for (int kb = 0; kb < 4; ++kb) {
+                    int col0 = kb * 16 + tid_in_group * 2;
+                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sK[k_row][col0]);
+                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[k_row][col0 + 8]);
+                    mma_m16n8k16_bf16(
+                        c0, c1, c2, c3,
+                        q_reg[kb][0], q_reg[kb][1], q_reg[kb][2], q_reg[kb][3],
+                        b0, b1, c0, c1, c2, c3);
+                }
+                s_tile[nb][0] = c0 * scale;
+                s_tile[nb][1] = c1 * scale;
+                s_tile[nb][2] = c2 * scale;
+                s_tile[nb][3] = c3 * scale;
+            }
+
+            // 2. Apply tree causal mask & find row max across 32 columns (4 threads/row)
+            float row_m0 = -INFINITY;
+            float row_m1 = -INFINITY;
+#pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+                int tk_a = k0 + nb * 8 + tid_in_group * 2;
+                int tk_b = tk_a + 1;
+                bool ok0a = vq0 && (tk_a < k0 + tile_len) && (br0 ? ((tk_a < trunk_len) || (tk_a >= bs0 && tk_a <= tq0)) : (tk_a <= tq0));
+                bool ok0b = vq0 && (tk_b < k0 + tile_len) && (br0 ? ((tk_b < trunk_len) || (tk_b >= bs0 && tk_b <= tq0)) : (tk_b <= tq0));
+                bool ok1a = vq1 && (tk_a < k0 + tile_len) && (br1 ? ((tk_a < trunk_len) || (tk_a >= bs1 && tk_a <= tq1)) : (tk_a <= tq1));
+                bool ok1b = vq1 && (tk_b < k0 + tile_len) && (br1 ? ((tk_b < trunk_len) || (tk_b >= bs1 && tk_b <= tq1)) : (tk_b <= tq1));
+
+                s_tile[nb][0] = ok0a ? s_tile[nb][0] : -INFINITY;
+                s_tile[nb][1] = ok0b ? s_tile[nb][1] : -INFINITY;
+                s_tile[nb][2] = ok1a ? s_tile[nb][2] : -INFINITY;
+                s_tile[nb][3] = ok1b ? s_tile[nb][3] : -INFINITY;
+
+                row_m0 = fmaxf(row_m0, fmaxf(s_tile[nb][0], s_tile[nb][1]));
+                row_m1 = fmaxf(row_m1, fmaxf(s_tile[nb][2], s_tile[nb][3]));
+            }
+            // Reduce max across 4 threads in the same row (tid_in_group 0..3)
+            row_m0 = fmaxf(row_m0, __shfl_xor_sync(0xFFFFFFFFu, row_m0, 1));
+            row_m0 = fmaxf(row_m0, __shfl_xor_sync(0xFFFFFFFFu, row_m0, 2));
+            row_m1 = fmaxf(row_m1, __shfl_xor_sync(0xFFFFFFFFu, row_m1, 1));
+            row_m1 = fmaxf(row_m1, __shfl_xor_sync(0xFFFFFFFFu, row_m1, 2));
+
+            // 3. Online softmax update & pack P[16, 32] into BF16 MMA A-operands
+            float m0_new = fmaxf(m0, row_m0);
+            float m1_new = fmaxf(m1, row_m1);
+            float alpha0 = (isinf(m0) || isinf(m0_new)) ? 0.0f : expf(m0 - m0_new);
+            float alpha1 = (isinf(m1) || isinf(m1_new)) ? 0.0f : expf(m1 - m1_new);
+
+            l0 *= alpha0;
+            l1 *= alpha1;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                o_acc[j][0] *= alpha0;
+                o_acc[j][1] *= alpha0;
+                o_acc[j][2] *= alpha1;
+                o_acc[j][3] *= alpha1;
+            }
+
+            float p_sum0 = 0.0f, p_sum1 = 0.0f;
+            uint32_t p_reg[2][4]; // 2 k16-blocks (32 cols total)
+#pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {
+                int nb0 = kb * 2;
+                int nb1 = nb0 + 1;
+                float p00 = isinf(s_tile[nb0][0]) ? 0.0f : expf(s_tile[nb0][0] - m0_new);
+                float p01 = isinf(s_tile[nb0][1]) ? 0.0f : expf(s_tile[nb0][1] - m0_new);
+                float p10 = isinf(s_tile[nb0][2]) ? 0.0f : expf(s_tile[nb0][2] - m1_new);
+                float p11 = isinf(s_tile[nb0][3]) ? 0.0f : expf(s_tile[nb0][3] - m1_new);
+
+                float q00 = isinf(s_tile[nb1][0]) ? 0.0f : expf(s_tile[nb1][0] - m0_new);
+                float q01 = isinf(s_tile[nb1][1]) ? 0.0f : expf(s_tile[nb1][1] - m0_new);
+                float q10 = isinf(s_tile[nb1][2]) ? 0.0f : expf(s_tile[nb1][2] - m1_new);
+                float q11 = isinf(s_tile[nb1][3]) ? 0.0f : expf(s_tile[nb1][3] - m1_new);
+
+                p_sum0 += p00 + p01 + q00 + q01;
+                p_sum1 += p10 + p11 + q10 + q11;
+
+                p_reg[kb][0] = pack_bf16x2(p00, p01);
+                p_reg[kb][1] = pack_bf16x2(p10, p11);
+                p_reg[kb][2] = pack_bf16x2(q00, q01);
+                p_reg[kb][3] = pack_bf16x2(q10, q11);
+            }
+            p_sum0 += __shfl_xor_sync(0xFFFFFFFFu, p_sum0, 1);
+            p_sum0 += __shfl_xor_sync(0xFFFFFFFFu, p_sum0, 2);
+            p_sum1 += __shfl_xor_sync(0xFFFFFFFFu, p_sum1, 1);
+            p_sum1 += __shfl_xor_sync(0xFFFFFFFFu, p_sum1, 2);
+
+            l0 += p_sum0;
+            l1 += p_sum1;
+            m0 = m0_new;
+            m1 = m1_new;
+
+            // 4. PV: O[16, 64] += P[16, 32] @ sV[32, 64] (8 n8-tiles x 2 k16-steps)
+            // Note: MMA B-operand is col-major [k=16, n=8], so b0 packs (sV[r0][col], sV[r0+1][col]).
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int v_col = j * 8 + group_id;
+#pragma unroll
+                for (int kb = 0; kb < 2; ++kb) {
+                    int r0 = kb * 16 + tid_in_group * 2;
+                    uint32_t b0 = static_cast<uint32_t>(sV[r0][v_col]) |
+                                  (static_cast<uint32_t>(sV[r0 + 1][v_col]) << 16);
+                    uint32_t b1 = static_cast<uint32_t>(sV[r0 + 8][v_col]) |
+                                  (static_cast<uint32_t>(sV[r0 + 9][v_col]) << 16);
+                    mma_m16n8k16_bf16(
+                        o_acc[j][0], o_acc[j][1], o_acc[j][2], o_acc[j][3],
+                        p_reg[kb][0], p_reg[kb][1], p_reg[kb][2], p_reg[kb][3],
+                        b0, b1,
+                        o_acc[j][0], o_acc[j][1], o_acc[j][2], o_acc[j][3]);
                 }
             }
             __syncthreads();
@@ -621,11 +777,24 @@ __global__ void tree_gqa_attn_qkv_bf16_kernel(
         run_range(min_bs, block_q_end + 1);
     }
 
-    if (q_valid) {
-        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        uint16_t* op = out_bf16 + (static_cast<size_t>(tq) * num_q_heads + qh) * 64;
-        op[lane] = f32_to_bf16(acc_lo * inv_l);
-        op[lane + 32] = f32_to_bf16(acc_hi * inv_l);
+    // Write normalized O[16, 64] in BF16
+    float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    if (vq0) {
+        uint16_t* op0 = out_bf16 + (static_cast<size_t>(tq0) * num_q_heads + qh) * 64;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int c = j * 8 + tid_in_group * 2;
+            *reinterpret_cast<uint32_t*>(op0 + c) = pack_bf16x2(o_acc[j][0] * inv_l0, o_acc[j][1] * inv_l0);
+        }
+    }
+    if (vq1) {
+        uint16_t* op1 = out_bf16 + (static_cast<size_t>(tq1) * num_q_heads + qh) * 64;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int c = j * 8 + tid_in_group * 2;
+            *reinterpret_cast<uint32_t*>(op1 + c) = pack_bf16x2(o_acc[j][2] * inv_l1, o_acc[j][3] * inv_l1);
+        }
     }
 }
 
@@ -983,7 +1152,7 @@ int d1_tree_gqa_attn_qkv_bf16(
     float scale,
     d1_stream_t stream) {
     if (t <= 0) return 0;
-    int blocks_x = (t + ATTN_BM - 1) / ATTN_BM;
+    int blocks_x = (t + TC_BM - 1) / TC_BM;
     dim3 grid(blocks_x, num_q_heads);
     tree_gqa_attn_qkv_bf16_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         qkv_bf16, out_bf16, branch_start, trunk_len, t,

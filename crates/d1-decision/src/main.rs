@@ -25,6 +25,9 @@ struct Args {
     port: u16,
     #[arg(long, default_value_t = DEFAULT_HTTP_WORKERS)]
     workers: usize,
+    /// Auto-exit after N seconds of inactivity to release RTX PRO 2000 VRAM (0 = never).
+    #[arg(long, default_value_t = 0)]
+    idle_timeout_secs: u64,
     /// Run with deterministic CPU mock backend (API development/testing only).
     #[arg(long, default_value_t = false)]
     mock: bool,
@@ -74,6 +77,9 @@ fn main() -> Result<()> {
 
     let state = AppState::new(service, MAX_CONCURRENT_DECISIONS);
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
-    info!("ds-d1 listening on http://{addr} (monoio io_uring, workers={})", args.workers);
-    serve(addr, state, args.workers)
+    info!(
+        "ds-d1 listening on http://{addr} (monoio io_uring, workers={}, idle_timeout_secs={})",
+        args.workers, args.idle_timeout_secs
+    );
+    serve(addr, state, args.workers, args.idle_timeout_secs)
 }

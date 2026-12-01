@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use indexmap::IndexMap;
@@ -62,7 +63,15 @@ pub struct AppState {
     pub metrics: DecisionMetrics,
     pub ready: AtomicBool,
     pub max_concurrent: usize,
+    pub last_activity_secs: AtomicU64,
     job_tx: flume::Sender<DecisionJob>,
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl AppState {
@@ -140,6 +149,7 @@ impl AppState {
             metrics: DecisionMetrics::default(),
             ready: AtomicBool::new(true),
             max_concurrent,
+            last_activity_secs: AtomicU64::new(now_epoch_secs()),
             job_tx,
         })
     }
@@ -348,6 +358,9 @@ async fn submit_jobs(
     state: &AppState,
     prepared: Vec<PreparedDecision>,
 ) -> Result<Vec<Value>, HttpResponse> {
+    state
+        .last_activity_secs
+        .store(now_epoch_secs(), Ordering::Relaxed);
     // Bounded admission: atomic in-flight cap + bounded flume channel.
     let prev = state.metrics.in_flight.fetch_add(1, Ordering::AcqRel);
     if prev as usize >= state.max_concurrent {
@@ -459,7 +472,31 @@ async fn handle_batch_decision(state: &AppState, body: &[u8]) -> HttpResponse {
 // Monoio io_uring HTTP/1.1 server
 // ---------------------------------------------------------------------------
 
-pub fn serve(addr: SocketAddr, state: Arc<AppState>, workers: usize) -> Result<()> {
+pub fn serve(
+    addr: SocketAddr,
+    state: Arc<AppState>,
+    workers: usize,
+    idle_timeout_secs: u64,
+) -> Result<()> {
+    if idle_timeout_secs > 0 {
+        let st = Arc::clone(&state);
+        thread::Builder::new()
+            .name("ds-d1-idle-watchdog".to_string())
+            .spawn(move || loop {
+                thread::sleep(Duration::from_secs(5));
+                let in_flight = st.metrics.in_flight.load(Ordering::Acquire);
+                let last = st.last_activity_secs.load(Ordering::Relaxed);
+                let now = now_epoch_secs();
+                if in_flight == 0 && now.saturating_sub(last) >= idle_timeout_secs {
+                    tracing::info!(
+                        idle_secs = now.saturating_sub(last),
+                        "ds-d1 idle timeout reached; exiting to unload RTX PRO 2000 VRAM"
+                    );
+                    std::process::exit(0);
+                }
+            })
+            .context("spawn idle watchdog")?;
+    }
     let n_workers = workers.max(1);
     let mut handles: Vec<JoinHandle<Result<()>>> = Vec::with_capacity(n_workers);
 
