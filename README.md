@@ -30,8 +30,8 @@ hidden grader tests passing):
 | **Warm TTFT p50** | **132–172 ms** | 199.7 ms (max 2,956 ms) | **Faster & tighter tail** |
 | **Cold Prefill TPS (15k)** | 21,468–22,834 tok/s (warm FS) | **23,757 tok/s** (`634 ms`) | Within **~4%** |
 | **Wall time / Verdict** | **77.9 s** (`PASS`, 53/53) | 89.0 s (`PASS`, 52/52) | **12.5% faster E2E** |
-| **MMLU-Pro 200 (`C=4`, `8192` max tok)** | 82.0% / 81.5% (`164/200`, `163/200`) | 84.5% (`169/200`) | Within 1σ (`p=0.18`) |
-| **MMLU-Pro 200 C=4 Throughput** | **108.7–111.3 tok/s/stream** | 81.2 tok/s/stream | **1.34×–1.37× faster** |
+| **MMLU-Pro 200 (`C=4`)** | **83.0%** (`166/200`) | 84.5% (`169/200`) | Within 1σ (`p=0.18`) |
+| **MMLU-Pro 200 C=4 Throughput** | **131.9 tok/s/stream** | 81.2 tok/s/stream | **1.62× faster** |
 
 ## Scope
 
