@@ -1135,6 +1135,7 @@ pub struct DsparkState {
     pub d_reject_count: UvaPinnedBuf<u32>, // [1]
     pub draft_graph: Option<CudaGraphExec>,
     pub draft_prob_graph: Option<CudaGraphExec>,
+    pub draft_prob_graph_k3: Option<CudaGraphExec>,
     /// Dedicated B=6 stochastic verify CUDA Graph: L0..L39 + lm_head + fused `ds_dspark_reject_sample_f32`
     /// overlapped with `aux_stream` DSpark KV seeding (skips dead `argmax` + eliminates 1 CPU sync + 9 ungraphed launches!).
     pub verify_prob_graph_b6: Option<CudaGraphExec>,
@@ -2331,11 +2332,12 @@ impl DsparkState {
             d_prob_temp: UvaPinnedBuf::alloc(1)?,
             d_prob_top_p: UvaPinnedBuf::alloc(1)?,
             d_prob_rng_u: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_reject_params: UvaPinnedBuf::alloc(8)?,
-            d_reject_tokens: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
-            d_reject_count: UvaPinnedBuf::alloc(1)?,
+            d_reject_params: UvaPinnedBuf::alloc(4 * 8)?,
+            d_reject_tokens: UvaPinnedBuf::alloc(4 * (ds41::DSPARK_BLOCK_SIZE + 1))?,
+            d_reject_count: UvaPinnedBuf::alloc(4)?,
             draft_graph: None,
             draft_prob_graph: None,
+            draft_prob_graph_k3: None,
             verify_prob_graph_b6: None,
             seed_graphs: HashMap::new(),
         })
@@ -5403,8 +5405,8 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Record the complete B=5 DSpark-5 draft graph (3 MTP layers + LM head + 5 Markov steps).
-    fn record_dspark_draft(&self, probabilistic: bool, stream: &CudaStream) -> Result<()> {
+    /// Record the complete B=5 DSpark-5 draft graph (3 MTP layers + LM head + `k_steps` Markov steps).
+    fn record_dspark_draft(&self, probabilistic: bool, k_steps: usize, stream: &CudaStream) -> Result<()> {
         let Some(ref dsp) = self.dspark else {
             return Ok(());
         };
@@ -5802,7 +5804,7 @@ impl Gb300ModelRunner {
                 },
                 "dspark_lm_head",
             )?;
-            for i in 0..b {
+            for i in 0..k_steps.min(b) {
                 if probabilistic {
                     check_cuda(
                         unsafe {
@@ -5949,9 +5951,9 @@ impl Gb300ModelRunner {
         }
         let has_graph = self.dspark.as_ref().unwrap().draft_graph.is_some();
         if !has_graph {
-            self.record_dspark_draft(false, &self.stream)?;
+            self.record_dspark_draft(false, 5, &self.stream)?;
             self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(false, st))?;
+            let graph = CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(false, 5, st))?;
             self.dspark.as_mut().unwrap().draft_graph = Some(graph);
         } else {
             self.dspark
@@ -5983,6 +5985,20 @@ impl Gb300ModelRunner {
         top_p: f32,
         rng_state: &mut u64,
     ) -> Result<[u32; 5]> {
+        self.dspark_draft_k_prob(seq_slot, start_pos, first_tok, temperature, top_p, rng_state, 5, None)
+    }
+
+    pub fn dspark_draft_k_prob(
+        &mut self,
+        seq_slot: i32,
+        start_pos: i32,
+        first_tok: u32,
+        temperature: f32,
+        top_p: f32,
+        rng_state: &mut u64,
+        k_steps: usize,
+        stash_batch_idx: Option<usize>,
+    ) -> Result<[u32; 5]> {
         ensure!(
             (first_tok as usize) < ds41::VOCAB_SIZE,
             "dspark_draft_5_prob first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
@@ -6011,28 +6027,94 @@ impl Gb300ModelRunner {
             }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        let has_graph = self.dspark.as_ref().unwrap().draft_prob_graph.is_some();
+        let use_k3 = k_steps == 3;
+        let has_graph = if use_k3 {
+            self.dspark.as_ref().unwrap().draft_prob_graph_k3.is_some()
+        } else {
+            self.dspark.as_ref().unwrap().draft_prob_graph.is_some()
+        };
         if !has_graph {
-            self.record_dspark_draft(true, &self.stream)?;
+            let ks = if use_k3 { 3 } else { 5 };
+            self.record_dspark_draft(true, ks, &self.stream)?;
             self.stream.sync()?;
             let graph =
-                CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(true, st))?;
-            self.dspark.as_mut().unwrap().draft_prob_graph = Some(graph);
+                CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(true, ks, st))?;
+            if use_k3 {
+                self.dspark.as_mut().unwrap().draft_prob_graph_k3 = Some(graph);
+            } else {
+                self.dspark.as_mut().unwrap().draft_prob_graph = Some(graph);
+            }
+            if let Some(s_idx) = stash_batch_idx {
+                let dsp = self.dspark.as_ref().unwrap();
+                let vocab = ds41::VOCAB_SIZE;
+                let dst = unsafe {
+                    (dsp.draft_logits_batch.as_ptr() as *mut f32).add(s_idx * k_steps * vocab)
+                };
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2d(
+                            dst.cast(),
+                            dsp.draft_logits.as_ptr().cast(),
+                            k_steps * vocab * std::mem::size_of::<f32>(),
+                            self.stream.raw(),
+                        )
+                    },
+                    "dspark_batch_save_draft_logits",
+                )?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_dspark_stash_draft_meta(
+                            (12 + s_idx * 5) as i32,
+                            k_steps as i32,
+                            self.stream.raw(),
+                        )
+                    },
+                    "dspark_stash_draft_meta",
+                )?;
+                self.stream.sync()?;
+            }
         } else {
-            self.dspark
-                .as_ref()
-                .unwrap()
-                .draft_prob_graph
-                .as_ref()
-                .unwrap()
-                .launch(&self.stream)?;
+            let dsp = self.dspark.as_ref().unwrap();
+            let g = if use_k3 {
+                dsp.draft_prob_graph_k3.as_ref().unwrap()
+            } else {
+                dsp.draft_prob_graph.as_ref().unwrap()
+            };
+            g.launch(&self.stream)?;
+            if let Some(s_idx) = stash_batch_idx {
+                let vocab = ds41::VOCAB_SIZE;
+                let dst = unsafe {
+                    (dsp.draft_logits_batch.as_ptr() as *mut f32).add(s_idx * k_steps * vocab)
+                };
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2d(
+                            dst.cast(),
+                            dsp.draft_logits.as_ptr().cast(),
+                            k_steps * vocab * std::mem::size_of::<f32>(),
+                            self.stream.raw(),
+                        )
+                    },
+                    "dspark_batch_save_draft_logits",
+                )?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_dspark_stash_draft_meta(
+                            (12 + s_idx * 5) as i32,
+                            k_steps as i32,
+                            self.stream.raw(),
+                        )
+                    },
+                    "dspark_stash_draft_meta",
+                )?;
+            }
             self.stream.sync()?;
         }
         let draft = {
             let out = self.dspark.as_ref().unwrap().d_out_ids.as_slice();
             [out[1], out[2], out[3], out[4], out[5]]
         };
-        self.validate_output_tokens("dspark_draft_5_prob", &draft)?;
+        self.validate_output_tokens("dspark_draft_5_prob", &draft[..k_steps.min(5)])?;
         Ok(draft)
     }
 
@@ -7958,30 +8040,17 @@ impl Gb300ModelRunner {
         for (s_idx, it) in items.iter_mut().enumerate() {
             ensure!(it.pos > 0 && it.pos + stride < self.scratch.max_seq_len);
             let draft = if it.temperature > 1e-4 {
-                let d = self.dspark_draft_5_prob(
+                let d = self.dspark_draft_k_prob(
                     it.seq_slot,
                     (it.pos - 1) as i32,
                     it.tok_cur,
                     it.temperature,
                     it.top_p,
                     &mut it.rng_state,
+                    k_drafts,
+                    Some(s_idx),
                 )?;
-                // Stash k_drafts Markov-augmented draft logit rows in HBM (~0.5us D2D at 5 TB/s)
                 let dsp = self.dspark.as_mut().context("dspark not loaded")?;
-                let dst = unsafe {
-                    (dsp.draft_logits_batch.as_ptr() as *mut f32).add(s_idx * k_drafts * vocab)
-                };
-                check_cuda(
-                    unsafe {
-                        ffi::ds_cuda_memcpy_d2d(
-                            dst.cast(),
-                            dsp.draft_logits.as_ptr().cast(),
-                            k_drafts * vocab * std::mem::size_of::<f32>(),
-                            self.stream.raw(),
-                        )
-                    },
-                    "dspark_batch_save_draft_logits",
-                )?;
                 let b_ids = dsp.d_batch_draft_ids.as_mut_slice();
                 b_ids[s_idx * k_drafts..(s_idx + 1) * k_drafts].copy_from_slice(&d[..k_drafts]);
                 d
@@ -8040,41 +8109,57 @@ impl Gb300ModelRunner {
             &mut dummy_rng,
         )?;
 
+        // Batch all stochastic rejection-sampling launches with ONE single CPU-GPU sync (was nb syncs!).
+        let any_stochastic = items.iter().any(|it| it.temperature > 1e-4);
+        if any_stochastic {
+            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+            let p = dsp.d_reject_params.as_mut_slice();
+            for (s_idx, it) in items.iter_mut().enumerate() {
+                if it.temperature > 1e-4 {
+                    let base = s_idx * 8;
+                    p[base] = it.temperature;
+                    p[base + 1] = it.top_p;
+                    for i in 0..5 {
+                        p[base + 2 + i] = next_uniform_f32(&mut it.rng_state);
+                    }
+                    p[base + 7] = next_uniform_f32(&mut it.rng_state);
+                }
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            for (s_idx, it) in items.iter().enumerate() {
+                if it.temperature > 1e-4 {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_dspark_reject_sample_k_reuse_f32(
+                                self.scratch.logits.as_ptr().add(s_idx * stride * vocab),
+                                dsp.draft_logits_batch.as_ptr().add(s_idx * k_drafts * vocab),
+                                dsp.d_batch_draft_ids.as_ptr().add(s_idx * k_drafts),
+                                dsp.d_reject_params.as_ptr().add(s_idx * 8),
+                                dsp.d_reject_tokens.as_mut_ptr().add(s_idx * 6),
+                                dsp.d_reject_count.as_mut_ptr().add(s_idx),
+                                k_drafts as i32,
+                                (12 + s_idx * 5) as i32,
+                                vocab as i32,
+                                self.stream.raw(),
+                            )
+                        },
+                        "ds_dspark_reject_sample_k_reuse_f32",
+                    )?;
+                }
+            }
+            self.stream.sync()?;
+        }
+
         let mut results = Vec::with_capacity(nb);
         for (s_idx, it) in items.iter_mut().enumerate() {
             let mut emitted = Vec::with_capacity(stride);
             let mut n_accepted = 0usize;
             if it.temperature > 1e-4 {
                 let (raw_count, raw_tokens) = {
-                    let dsp = self.dspark.as_mut().context("dspark not loaded")?;
-                    let p = dsp.d_reject_params.as_mut_slice();
-                    p[0] = it.temperature;
-                    p[1] = it.top_p;
-                    for i in 0..5 {
-                        p[2 + i] = next_uniform_f32(&mut it.rng_state);
-                    }
-                    p[7] = next_uniform_f32(&mut it.rng_state);
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_dspark_reject_sample_k_f32(
-                                self.scratch.logits.as_ptr().add(s_idx * stride * vocab),
-                                dsp.draft_logits_batch.as_ptr().add(s_idx * k_drafts * vocab),
-                                dsp.d_batch_draft_ids.as_ptr().add(s_idx * k_drafts),
-                                dsp.d_reject_params.as_ptr(),
-                                dsp.d_reject_tokens.as_mut_ptr(),
-                                dsp.d_reject_count.as_mut_ptr(),
-                                k_drafts as i32,
-                                vocab as i32,
-                                self.stream.raw(),
-                            )
-                        },
-                        "ds_dspark_reject_sample_k_f32",
-                    )?;
-                    self.stream.sync()?;
-                    let cnt = (dsp.d_reject_count.as_slice()[0] as usize).clamp(1, stride);
+                    let dsp = self.dspark.as_ref().context("dspark not loaded")?;
+                    let cnt = (dsp.d_reject_count.as_slice()[s_idx] as usize).clamp(1, stride);
                     let mut toks = [0u32; 6];
-                    toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
+                    toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[s_idx * 6..(s_idx + 1) * 6]);
                     (cnt, toks)
                 };
                 self.validate_output_tokens("dspark_batch_reject", &raw_tokens[..raw_count])?;

@@ -1090,6 +1090,23 @@ int ds_dspark_reject_sample_k_f32(
     int vocab,
     ds_stream_t stream);
 
+int ds_dspark_stash_draft_meta(
+    int dst_base,
+    int k_drafts,
+    ds_stream_t stream);
+
+int ds_dspark_reject_sample_k_reuse_f32(
+    const float* target_logits,  // [k_drafts + 1, vocab]
+    const float* draft_logits,   // [k_drafts, vocab]
+    const uint32_t* draft_ids,   // [k_drafts]
+    const float* params,         // [8]: temp, top_p, u_acc[0..5], u_tail
+    uint32_t* out_tokens,        // [k_drafts + 1]
+    uint32_t* out_count,         // [1] in 1..=(k_drafts + 1)
+    int k_drafts,                // 1..=5
+    int draft_meta_base,         // slot base in g_mb_ws->meta[12..31]
+    int vocab,
+    ds_stream_t stream);
+
 int ds_dspark_reject_sample_f32(
     const float* target_logits,  // [6, vocab]
     const float* draft_logits,   // [5, vocab]

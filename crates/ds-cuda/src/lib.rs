@@ -1124,6 +1124,23 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_dspark_stash_draft_meta(
+            dst_base: i32,
+            k_drafts: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dspark_reject_sample_k_reuse_f32(
+            target_logits: *const f32,
+            draft_logits: *const f32,
+            draft_ids: *const u32,
+            params: *const f32,
+            out_tokens: *mut u32,
+            out_count: *mut u32,
+            k_drafts: i32,
+            draft_meta_base: i32,
+            vocab: i32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_dspark_reject_sample_f32(
             target_logits: *const f32,
             draft_logits: *const f32,

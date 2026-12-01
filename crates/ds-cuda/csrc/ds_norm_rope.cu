@@ -6316,7 +6316,7 @@ static DsDistMeta* g_dspark_reject_meta = nullptr;
 // dspark_reject_sample at T>0) by spreading V=129,280 across 64 CTAs (16,384
 // threads -> only 8 expf() calls per thread!) while staying 100% CUDA-Graph safe.
 
-constexpr int MB_MAX_ROWS = 16;
+constexpr int MB_MAX_ROWS = 32;
 constexpr int MB_MAX_BLKS = 160;
 constexpr int MB_THREADS  = 256;
 constexpr int MB_WARPS    = MB_THREADS / 32;
@@ -7432,7 +7432,7 @@ extern "C" int ds_dspark_reject_sample_k_f32(
     if (vocab >= 4096) {
         ensure_mb_ws();
         int n_rows = 2 * k_drafts + 1;
-        int n_blks = 16; // 11 * 16 = 176 CTAs saturates all 160 SM103 SMs!
+        int n_blks = min(MB_MAX_BLKS, max(16, 160 / n_rows)); // Saturates all 160 SM103 SMs in 1 wave!
         dim3 g(n_blks, n_rows);
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, g_mb_ws, n_blks, vocab);
         mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, g_mb_ws, n_blks);
@@ -7442,7 +7442,7 @@ extern "C" int ds_dspark_reject_sample_k_f32(
         mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
             target_logits, draft_logits, draft_ids, params, g_mb_ws, out_tokens, out_count, k_drafts, vocab);
-        int tail_blks = 64;
+        int tail_blks = 160;
         mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
             target_logits, draft_logits, g_mb_ws, k_drafts, tail_blks, vocab);
         mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
@@ -7460,6 +7460,66 @@ extern "C" int ds_dspark_reject_sample_k_f32(
         target_logits, draft_logits, draft_ids, params, g_dspark_reject_meta,
         out_tokens, out_count, k_drafts, vocab);
     return static_cast<int>(cudaGetLastError());
+}
+
+// Copy saved batch draft DsDistMeta[draft_meta_base .. +k_drafts] into ws->meta[k_drafts+1 .. +k_drafts]
+__global__ void mb_copy_draft_meta_kernel(
+    MbSampleWorkspace* __restrict__ ws,
+    int dst_base,
+    int src_base,
+    int k_drafts) {
+    int i = threadIdx.x;
+    if (i < k_drafts) {
+        ws->meta[dst_base + i] = ws->meta[src_base + i];
+    }
+}
+
+extern "C" int ds_dspark_stash_draft_meta(
+    int dst_base,
+    int k_drafts,
+    ds_stream_t stream) {
+    ensure_mb_ws();
+    auto st = static_cast<cudaStream_t>(stream);
+    mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(g_mb_ws, dst_base, 6, k_drafts);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int ds_dspark_reject_sample_k_reuse_f32(
+    const float* target_logits,
+    const float* draft_logits,
+    const uint32_t* draft_ids,
+    const float* params,
+    uint32_t* out_tokens,
+    uint32_t* out_count,
+    int k_drafts,
+    int draft_meta_base,
+    int vocab,
+    ds_stream_t stream) {
+    if (k_drafts < 1 || k_drafts > 5) return 1;
+    auto st = static_cast<cudaStream_t>(stream);
+    if (vocab >= 4096) {
+        ensure_mb_ws();
+        int n_rows = k_drafts + 1; // target rows only; draft DsDistMeta reused from draft_meta_base!
+        int n_blks = min(MB_MAX_BLKS, max(16, 160 / n_rows)); // 4*40=160 CTAs at B=4!
+        dim3 g(n_blks, n_rows);
+        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, g_mb_ws, n_blks, vocab);
+        mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, g_mb_ws, n_blks);
+        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, params + 1, 1, g_mb_ws, n_blks, vocab);
+        mb_hist_find_bstar_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws);
+        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, g_mb_ws, n_blks, vocab);
+        mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws, -1);
+        mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(g_mb_ws, n_rows, draft_meta_base, k_drafts);
+        mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
+            target_logits, draft_logits, draft_ids, params, g_mb_ws, out_tokens, out_count, k_drafts, vocab);
+        int tail_blks = 160;
+        mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
+            target_logits, draft_logits, g_mb_ws, k_drafts, tail_blks, vocab);
+        mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
+            target_logits, draft_logits, params, g_mb_ws, out_tokens, out_count, k_drafts, tail_blks, vocab);
+        return static_cast<int>(cudaGetLastError());
+    }
+    return ds_dspark_reject_sample_k_f32(
+        target_logits, draft_logits, draft_ids, params, out_tokens, out_count, k_drafts, vocab, stream);
 }
 
 extern "C" int ds_dspark_reject_sample_f32(
