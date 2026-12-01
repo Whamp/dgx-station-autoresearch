@@ -1,11 +1,11 @@
 # deepseek-scratch Test & Benchmark Cycle Results
 
 - **Mode**: `Command` (`engine_mode=external`, `is_real_model=false`) | **Elapsed**: `74s` / `300s` cap (timed_out=`false`, exit=`0`)
-- **GB300 HBM3e**: `0.276367 GiB` free / `250.686523 GiB` total (nvidia-smi (passive, no CUDA init))
-- **Revision**: `e3ed118` (dirty=`true`, model_snapshot=`1bae0e1088993b9b82de08f59de5be5a34e42170`)
+- **GB300 HBM3e**: `0.304688 GiB` free / `250.686523 GiB` total (nvidia-smi (passive, no CUDA init))
+- **Revision**: `60e1301` (dirty=`true`, model_snapshot=`1bae0e1088993b9b82de08f59de5be5a34e42170`)
 - **Stages**: build=`not_run`, unit_tests=`not_run`, cuda_kernels=`not_run`, benchmark=`pass`
 - **Live Services**: `vllm-current.service=inactive` (modified=`false`)
-- **Receipt**: `results/cycle-20261201-055305.json`
+- **Receipt**: `results/cycle-20261201-060212.json`
 
 ## Validation, Precision, Context & KV Capacity
 
