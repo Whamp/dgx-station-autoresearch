@@ -1136,6 +1136,8 @@ pub struct DsparkState {
     pub draft_graph: Option<CudaGraphExec>,
     pub draft_prob_graph: Option<CudaGraphExec>,
     pub draft_prob_graph_k3: Option<CudaGraphExec>,
+    pub draft_prob_graph_k2: Option<CudaGraphExec>,
+    pub draft_prob_graph_k1: Option<CudaGraphExec>,
     /// Dedicated B=6 stochastic verify CUDA Graph: L0..L39 + lm_head + fused `ds_dspark_reject_sample_f32`
     /// overlapped with `aux_stream` DSpark KV seeding (skips dead `argmax` + eliminates 1 CPU sync + 9 ungraphed launches!).
     pub verify_prob_graph_b6: Option<CudaGraphExec>,
@@ -1459,6 +1461,8 @@ pub(crate) fn prefill_block_has_dspark_seed(
 #[derive(Debug, Clone, Copy)]
 enum IdleWarmupTask {
     DsparkSeed(usize),
+    DsparkProbDraft(usize),
+    DsparkVerifyProbB6,
     DecodeGraph(usize),
     PrefillSmallGraph(usize),
     PrefillLargeStrip(usize),
@@ -2332,12 +2336,14 @@ impl DsparkState {
             d_prob_temp: UvaPinnedBuf::alloc(1)?,
             d_prob_top_p: UvaPinnedBuf::alloc(1)?,
             d_prob_rng_u: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_reject_params: UvaPinnedBuf::alloc(4 * 8)?,
-            d_reject_tokens: UvaPinnedBuf::alloc(4 * (ds41::DSPARK_BLOCK_SIZE + 1))?,
-            d_reject_count: UvaPinnedBuf::alloc(4)?,
+            d_reject_params: UvaPinnedBuf::alloc(6 * 8)?,
+            d_reject_tokens: UvaPinnedBuf::alloc(6 * (ds41::DSPARK_BLOCK_SIZE + 1))?,
+            d_reject_count: UvaPinnedBuf::alloc(6)?,
             draft_graph: None,
             draft_prob_graph: None,
             draft_prob_graph_k3: None,
+            draft_prob_graph_k2: None,
+            draft_prob_graph_k1: None,
             verify_prob_graph_b6: None,
             seed_graphs: HashMap::new(),
         })
@@ -6027,22 +6033,32 @@ impl Gb300ModelRunner {
             }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        let use_k3 = k_steps == 3;
-        let has_graph = if use_k3 {
-            self.dspark.as_ref().unwrap().draft_prob_graph_k3.is_some()
-        } else {
-            self.dspark.as_ref().unwrap().draft_prob_graph.is_some()
+        let ks = match k_steps {
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            _ => 5,
+        };
+        let has_graph = {
+            let dsp = self.dspark.as_ref().unwrap();
+            match ks {
+                1 => dsp.draft_prob_graph_k1.is_some(),
+                2 => dsp.draft_prob_graph_k2.is_some(),
+                3 => dsp.draft_prob_graph_k3.is_some(),
+                _ => dsp.draft_prob_graph.is_some(),
+            }
         };
         if !has_graph {
-            let ks = if use_k3 { 3 } else { 5 };
             self.record_dspark_draft(true, ks, &self.stream)?;
             self.stream.sync()?;
             let graph =
                 CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(true, ks, st))?;
-            if use_k3 {
-                self.dspark.as_mut().unwrap().draft_prob_graph_k3 = Some(graph);
-            } else {
-                self.dspark.as_mut().unwrap().draft_prob_graph = Some(graph);
+            let dsp = self.dspark.as_mut().unwrap();
+            match ks {
+                1 => dsp.draft_prob_graph_k1 = Some(graph),
+                2 => dsp.draft_prob_graph_k2 = Some(graph),
+                3 => dsp.draft_prob_graph_k3 = Some(graph),
+                _ => dsp.draft_prob_graph = Some(graph),
             }
             if let Some(s_idx) = stash_batch_idx {
                 let dsp = self.dspark.as_ref().unwrap();
@@ -6064,7 +6080,7 @@ impl Gb300ModelRunner {
                 check_cuda(
                     unsafe {
                         ffi::ds_dspark_stash_draft_meta(
-                            (12 + s_idx * 5) as i32,
+                            (12 + s_idx * k_steps) as i32,
                             k_steps as i32,
                             self.stream.raw(),
                         )
@@ -6075,10 +6091,11 @@ impl Gb300ModelRunner {
             }
         } else {
             let dsp = self.dspark.as_ref().unwrap();
-            let g = if use_k3 {
-                dsp.draft_prob_graph_k3.as_ref().unwrap()
-            } else {
-                dsp.draft_prob_graph.as_ref().unwrap()
+            let g = match ks {
+                1 => dsp.draft_prob_graph_k1.as_ref().unwrap(),
+                2 => dsp.draft_prob_graph_k2.as_ref().unwrap(),
+                3 => dsp.draft_prob_graph_k3.as_ref().unwrap(),
+                _ => dsp.draft_prob_graph.as_ref().unwrap(),
             };
             g.launch(&self.stream)?;
             if let Some(s_idx) = stash_batch_idx {
@@ -6100,7 +6117,7 @@ impl Gb300ModelRunner {
                 check_cuda(
                     unsafe {
                         ffi::ds_dspark_stash_draft_meta(
-                            (12 + s_idx * 5) as i32,
+                            (12 + s_idx * k_steps) as i32,
                             k_steps as i32,
                             self.stream.raw(),
                         )
@@ -8010,21 +8027,25 @@ impl Gb300ModelRunner {
         Ok((emitted, after_hists[consumed - 1], n_accepted, [draft_us, verify_us, 0]))
     }
 
-    /// Batched multi-stream exact DSpark speculative decode for `B in 2..=4`:
+    /// Batched multi-stream exact DSpark speculative decode for `B in 2..=6`:
     ///   - `B = 2`: `k = 5` drafts/seq (`12` verify tokens in `real_graphs[&12]`)
     ///   - `B = 3`: `k = 4` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
     ///   - `B = 4`: `k = 3` drafts/seq (`16` verify tokens in `real_graphs[&16]`)
+    ///   - `B = 5`: `k = 2` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
+    ///   - `B = 6`: `k = 1` draft/seq  (`12` verify tokens in `real_graphs[&12]`)
     /// Preserves exact greedy (`T <= 1e-4`) and exact probabilistic rejection (`T > 1e-4`) per stream!
     pub fn forward_real_dspark_decode_batch(
         &mut self,
         items: &mut [DsparkBatchItem],
     ) -> Result<Vec<(Vec<u32>, [i64; 3], usize, [u64; 3])>> {
         let nb = items.len();
-        ensure!((2..=4).contains(&nb), "dspark batch size {nb} must be in 2..=4");
+        ensure!((2..=6).contains(&nb), "dspark batch size {nb} must be in 2..=6");
         let k_drafts: usize = match nb {
             2 => 5,
             3 => 4,
             4 => 3,
+            5 => 2,
+            6 => 1,
             _ => unreachable!(),
         };
         let stride = k_drafts + 1;
@@ -8138,7 +8159,7 @@ impl Gb300ModelRunner {
                                 dsp.d_reject_tokens.as_mut_ptr().add(s_idx * 6),
                                 dsp.d_reject_count.as_mut_ptr().add(s_idx),
                                 k_drafts as i32,
-                                (12 + s_idx * 5) as i32,
+                                (12 + s_idx * k_drafts) as i32,
                                 vocab as i32,
                                 self.stream.raw(),
                             )
@@ -8896,6 +8917,14 @@ impl Gb300ModelRunner {
         // Queue remaining CUDA graphs & prefill strip cuBLASLt shapes for post-boot idle warming!
         self.idle_warmup_queue.clear();
         if self.dspark.is_some() {
+            for &ks in &[5usize, 3, 2, 1] {
+                self.idle_warmup_queue
+                    .push_back(IdleWarmupTask::DsparkProbDraft(ks));
+            }
+            if max_b >= 6 {
+                self.idle_warmup_queue
+                    .push_back(IdleWarmupTask::DsparkVerifyProbB6);
+            }
             for &sb in &[2usize, 3, 4, 5, 8, 16] {
                 if sb <= max_b {
                     self.idle_warmup_queue
@@ -8903,7 +8932,7 @@ impl Gb300ModelRunner {
                 }
             }
         }
-        for &wb in &[2usize, 3, 4, 8, 12, 15, 16, 5, 7, 9, 10, 11, 13, 14] {
+        for &wb in &[12usize, 15, 16, 8, 2, 3, 4, 5, 7, 9, 10, 11, 13, 14] {
             if wb <= max_b && !self.real_graphs.contains_key(&wb) {
                 self.idle_warmup_queue
                     .push_back(IdleWarmupTask::DecodeGraph(wb));
@@ -8972,6 +9001,17 @@ impl Gb300ModelRunner {
         self.in_warmup = true;
         let res: Result<()> = match task {
             IdleWarmupTask::DsparkSeed(sb) => self.dspark_seed_kv(0, 0, sb),
+            IdleWarmupTask::DsparkProbDraft(ks) => self
+                .dspark_draft_k_prob(0, 0, ds41::BOS_TOKEN_ID, 0.6, 0.95, &mut rng, ks, None)
+                .map(|_| ()),
+            IdleWarmupTask::DsparkVerifyProbB6 => {
+                let tids = [ds41::BOS_TOKEN_ID; 6];
+                let pos = [0, 1, 2, 3, 4, 5];
+                let slots = [0i32; 6];
+                let hists = [[pad, pad, pad]; 6];
+                self.forward_real_verify_prob_b6(&tids, &pos, &slots, &hists, 0.6, 0.95, &mut rng)
+                    .map(|_| ())
+            }
             IdleWarmupTask::DecodeGraph(wb) => {
                 if self.real_graphs.contains_key(&wb) {
                     Ok(())

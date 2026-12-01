@@ -954,10 +954,10 @@ impl EngineHandle {
                                     }
                                 }
 
-                                // Batched multi-stream exact DSpark speculative decode for `B in 2..=4`
-                                // (B=2 -> k=5 in real_graphs[&12]; B=3 -> k=4 in real_graphs[&15];
-                                //  B=4 -> k=3 in real_graphs[&16]) so C=1..4 coding agents stay inside DSpark!
-                                if (2..=4).contains(&decode_indices.len())
+                                // Batched multi-stream exact DSpark speculative decode for `B in 2..=6`
+                                // (B=2 -> k=5 [12]; B=3 -> k=4 [15]; B=4 -> k=3 [16];
+                                //  B=5 -> k=2 [15]; B=6 -> k=1 [12]) so C=1..6 coding agents stay inside DSpark!
+                                if (2..=6).contains(&decode_indices.len())
                                     && r.has_dspark()
                                     && max_batch >= 16
                                 {
@@ -965,7 +965,9 @@ impl EngineHandle {
                                     let k_drafts = match nb {
                                         2 => 5usize,
                                         3 => 4,
-                                        _ => 3,
+                                        4 => 3,
+                                        5 => 2,
+                                        _ => 1,
                                     };
                                     let all_eligible = decode_indices.iter().all(|&idx| {
                                         let s = &active[idx];
