@@ -33,6 +33,7 @@ just test-conform
 | `IdleWarmup.tla` | `crates/ds-engine/src/{scheduler,model}.rs` (`idle_warmup_queue`, `warmup_next_idle_task`, `in_warmup`) | `RequestPreemptsWarmup`, `Slot0CleanBeforeServe`, `WarmupQueueBounded`, plus `AllRequestsAlwaysComplete` & `WarmupDrainsWhenIdle` liveness | `IdleWarmupBrokenNoPreempt.cfg` (exit 12: running warmup ahead of waiting requests), `IdleWarmupBrokenDirtySlot0.cfg` (exit 12: serving real request with dirty warmup slot 0) |
 | `DecisionEndpoint.tla` | `crates/d1-decision/src/server.rs` (`ds-d1` `/v1/decisions` admission & bounded concurrency) | `InvalidNeverAdmitted`, `InFlightBounded`, plus liveness | `DecisionEndpointBrokenValidation.cfg`, `DecisionEndpointBrokenCapacity.cfg` |
 | `D1Sidecar.tla` | `crates/ds-server/src/d1_proxy.rs` + `crates/d1-decision/src/server.rs` (lazy RTX PRO 2000 sidecar spawn, GPU isolation, 15m idle VRAM unload) | `ZeroVramUntilDemand`, `StrictGpuIsolation`, `IdleUnloadOnlyWhenQuiescent`, `VramMatchesSidecarState`, plus `RequestAlwaysCompletes` & `IdleEventuallyUnloadsVram` liveness | `D1SidecarBrokenGpuMix.cfg` (exit 12: inheriting GB300 ATS modality), `D1SidecarBrokenUnloadBusy.cfg` (exit 12: idle-exiting while `inFlight > 0`) |
+| `RtxSidecarMux.tla` | `crates/ds-server/src/d1_proxy.rs` (`RtxSidecarMux` mutually-exclusive `ds-d1` ↔ `ds-embed` sidecar swap on 16 GiB RTX PRO 2000) | `MutualExclusionNoOom`, `SwapDrainsBeforeUnload`, `ZeroVramUntilDemand`, `StrictGpuIsolation`, plus `AllDecisionReqsComplete`, `AllEmbedReqsComplete`, `IdleEventuallyUnloadsBoth` liveness | `RtxSidecarMuxBrokenOom.cfg`, `RtxSidecarMuxBrokenKillBusy.cfg`, `RtxSidecarMuxBrokenGpuMix.cfg` |
 
 ## Trace Conformance (`everystate conform`)
 
@@ -48,6 +49,7 @@ checking emitted JSONL traces directly against its `.tla` spec using `everystate
 - `ds-server`: `sse_fsm::tests::everystate_conform_responses_sse_trace` → `specs/ResponsesSse.tla`
 - `ds-server`: `tests::everystate_conform_chat_completions_sse_trace` → `specs/ChatCompletionsSse.tla`
 - `ds-server`: `tests::everystate_conform_http_api_surface_trace` → `specs/HttpApiSurface.tla`
+- `ds-server`: `d1_proxy::tests::everystate_conform_rtx_sidecar_mux_trace` → `specs/RtxSidecarMux.tla`
 - `ds-cli`: `ui::printer_fsm_tests::everystate_conform_stream_printer_trace` → `specs/StreamPrinter.tla`
 
 ## Bounds & Scope

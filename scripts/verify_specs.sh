@@ -84,6 +84,8 @@ check_pass "DecisionEndpoint"         specs/DecisionEndpoint.cfg       specs/Dec
 check_pass "DecisionEndpoint (live)"  specs/DecisionEndpointLiveness.cfg specs/DecisionEndpoint.tla  1
 check_pass "D1Sidecar"                specs/D1Sidecar.cfg              specs/D1Sidecar.tla           auto
 check_pass "D1Sidecar (liveness)"     specs/D1SidecarLiveness.cfg      specs/D1Sidecar.tla           1
+check_pass "RtxSidecarMux"            specs/RtxSidecarMux.cfg          specs/RtxSidecarMux.tla       auto
+check_pass "RtxSidecarMux (liveness)" specs/RtxSidecarMuxLiveness.cfg  specs/RtxSidecarMux.tla       1
 
 # 2. Broken-mutation configs must keep catching their exact real-world bugs.
 check_expected_fail "Gb300EngineDeadlock"            specs/Gb300EngineDeadlock.cfg            specs/Gb300Engine.tla         11 deadlock
@@ -107,5 +109,8 @@ check_expected_fail "DecisionEndpointBrokenVal"      specs/DecisionEndpointBroke
 check_expected_fail "DecisionEndpointBrokenCap"      specs/DecisionEndpointBrokenCapacity.cfg   specs/DecisionEndpoint.tla    12 invariant
 check_expected_fail "D1SidecarBrokenGpuMix"          specs/D1SidecarBrokenGpuMix.cfg            specs/D1Sidecar.tla           12 invariant
 check_expected_fail "D1SidecarBrokenUnloadBusy"      specs/D1SidecarBrokenUnloadBusy.cfg        specs/D1Sidecar.tla           12 invariant
+check_expected_fail "RtxSidecarMuxBrokenOom"         specs/RtxSidecarMuxBrokenOom.cfg           specs/RtxSidecarMux.tla       12 invariant
+check_expected_fail "RtxSidecarMuxBrokenKillBusy"    specs/RtxSidecarMuxBrokenKillBusy.cfg      specs/RtxSidecarMux.tla       12 invariant
+check_expected_fail "RtxSidecarMuxBrokenGpuMix"      specs/RtxSidecarMuxBrokenGpuMix.cfg        specs/RtxSidecarMux.tla       12 invariant
 
-echo "=== All 19 specs (13 modules + 6 liveness) + 21 mutation checks verified ==="
+echo "=== All 21 specs (14 modules + 7 liveness) + 24 mutation checks verified ==="

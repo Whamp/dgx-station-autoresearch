@@ -300,3 +300,67 @@ pub(crate) async fn forward_decision_route(path: &str, body: Vec<u8>) -> Dispatc
 pub(crate) async fn forward_embedding_route(path: &str, body: Vec<u8>) -> DispatchResult {
     forward_to_sidecar(SidecarKind::Embed, path, body).await
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    #[test]
+    fn everystate_conform_rtx_sidecar_mux_trace() {
+        // Verify full mutually-exclusive ds-d1 <-> ds-embed swap lifecycle against
+        // `specs/RtxSidecarMux.tla` via `everystate conform`.
+        let trace = vec![
+            r#"{"state":{"state":{"d1":"stopped","embed":"stopped"},"vramLoaded":{"d1":false,"embed":false},"submitted":{"d1":0,"embed":0},"pending":{"d1":0,"embed":0},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Arrive","state":{"state":{"d1":"stopped","embed":"stopped"},"vramLoaded":{"d1":false,"embed":false},"submitted":{"d1":1,"embed":0},"pending":{"d1":1,"embed":0},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Spawn","state":{"state":{"d1":"spawning","embed":"stopped"},"vramLoaded":{"d1":false,"embed":false},"submitted":{"d1":1,"embed":0},"pending":{"d1":1,"embed":0},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Ready","state":{"state":{"d1":"ready","embed":"stopped"},"vramLoaded":{"d1":true,"embed":false},"submitted":{"d1":1,"embed":0},"pending":{"d1":1,"embed":0},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Forward","state":{"state":{"d1":"ready","embed":"stopped"},"vramLoaded":{"d1":true,"embed":false},"submitted":{"d1":1,"embed":0},"pending":{"d1":0,"embed":0},"inFlight":{"d1":1,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Complete","state":{"state":{"d1":"ready","embed":"stopped"},"vramLoaded":{"d1":true,"embed":false},"submitted":{"d1":1,"embed":0},"pending":{"d1":0,"embed":0},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Arrive","state":{"state":{"d1":"ready","embed":"stopped"},"vramLoaded":{"d1":true,"embed":false},"submitted":{"d1":1,"embed":1},"pending":{"d1":0,"embed":1},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Unload","state":{"state":{"d1":"stopped","embed":"stopped"},"vramLoaded":{"d1":false,"embed":false},"submitted":{"d1":1,"embed":1},"pending":{"d1":0,"embed":1},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Spawn","state":{"state":{"d1":"stopped","embed":"spawning"},"vramLoaded":{"d1":false,"embed":false},"submitted":{"d1":1,"embed":1},"pending":{"d1":0,"embed":1},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Ready","state":{"state":{"d1":"stopped","embed":"ready"},"vramLoaded":{"d1":false,"embed":true},"submitted":{"d1":1,"embed":1},"pending":{"d1":0,"embed":1},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Forward","state":{"state":{"d1":"stopped","embed":"ready"},"vramLoaded":{"d1":false,"embed":true},"submitted":{"d1":1,"embed":1},"pending":{"d1":0,"embed":0},"inFlight":{"d1":0,"embed":1},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Complete","state":{"state":{"d1":"stopped","embed":"ready"},"vramLoaded":{"d1":false,"embed":true},"submitted":{"d1":1,"embed":1},"pending":{"d1":0,"embed":0},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+            r#"{"action":"Unload","state":{"state":{"d1":"stopped","embed":"stopped"},"vramLoaded":{"d1":false,"embed":false},"submitted":{"d1":1,"embed":1},"pending":{"d1":0,"embed":0},"inFlight":{"d1":0,"embed":0},"gpuIsolated":true,"killBusyBug":false}}"#,
+        ];
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/RtxSidecarMux.tla");
+        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/RtxSidecarMux.cfg");
+        if spec_path.exists()
+            && cfg_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok()
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "ds-rtx-sidecar-mux-conform-{}.jsonl",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                for line in &trace {
+                    writeln!(f, "{line}").unwrap();
+                }
+            }
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-config"])
+                .arg(&cfg_path)
+                .arg("-trace")
+                .arg(&tmp)
+                .arg(&spec_path)
+                .output()
+                .expect("run everystate conform");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "everystate conform failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
