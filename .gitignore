@@ -21,3 +21,5 @@ __pycache__/
 /evals/logs/
 /evals/lighteval-logs-*/
 *.eval
+/benchmarks/*/node_modules/
+/benchmarks/*/dist/

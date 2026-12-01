@@ -27,6 +27,11 @@ test: verify-specs
 bench url="http://127.0.0.1:8002":
     ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/bench_coding.py --url {{url}}
 
+# Run the Pi SDK + just-bash in-memory coding-agent benchmark (zero files left behind, <=300s).
+bench-pi url="http://127.0.0.1:8002":
+    cd benchmarks/pi-coding-bench && ([ -x dist/pi-coding-bench ] || bun run build)
+    ./scripts/run_test_cycle.sh --command benchmarks/pi-coding-bench/dist/pi-coding-bench --url {{url}} --thinking medium --greedy --emit-metrics
+
 # Benchmark live ds-d1 decision endpoint on RTX PRO 2000 Blackwell (C=1 & C=4, <=300s).
 bench-d1 url="http://127.0.0.1:8003/v1/decisions":
     ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/bench_d1.py --url {{url}}
