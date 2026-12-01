@@ -8917,7 +8917,7 @@ impl Gb300ModelRunner {
         // Queue remaining CUDA graphs & prefill strip cuBLASLt shapes for post-boot idle warming!
         self.idle_warmup_queue.clear();
         if self.dspark.is_some() {
-            for &ks in &[5usize, 3, 2, 1] {
+            for &ks in &[1usize, 2, 3, 5] {
                 self.idle_warmup_queue
                     .push_back(IdleWarmupTask::DsparkProbDraft(ks));
             }
