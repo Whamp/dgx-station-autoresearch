@@ -131,11 +131,47 @@ pub mod ffi {
             stream: D1Stream,
         ) -> i32;
 
-        pub fn d1_swiglu_bf16(
-            gate_bf16: *const u16,
-            up_bf16: *const u16,
+        pub fn d1_swiglu_split_bf16(
+            gate_up_bf16: *const u16,
             out_bf16: *mut u16,
-            n_elems: usize,
+            t: i32,
+            inter_size: i32,
+            stream: D1Stream,
+        ) -> i32;
+
+        pub fn d1_qk_norm_rope_qkv_bf16(
+            qkv_bf16: *mut u16,
+            q_norm_w: *const u16,
+            k_norm_w: *const u16,
+            positions: *const i32,
+            t: i32,
+            num_q_heads: i32,
+            num_kv_heads: i32,
+            eps: f32,
+            rope_theta: f32,
+            stream: D1Stream,
+        ) -> i32;
+
+        pub fn d1_tree_gqa_attn_qkv_bf16(
+            qkv_bf16: *const u16,
+            out_bf16: *mut u16,
+            branch_start: *const i32,
+            trunk_len: i32,
+            t: i32,
+            num_q_heads: i32,
+            num_kv_heads: i32,
+            scale: f32,
+            stream: D1Stream,
+        ) -> i32;
+
+        pub fn d1_readout_logits_f32(
+            leaves_norm_bf16: *const u16,
+            embed_table_bf16: *const u16,
+            target_tok_ids: *const i32,
+            out_logits_f32: *mut f32,
+            n_leaves: i32,
+            n_toks: i32,
+            d: i32,
             stream: D1Stream,
         ) -> i32;
     }

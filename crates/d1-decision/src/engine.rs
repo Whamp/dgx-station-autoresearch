@@ -126,7 +126,7 @@ impl SafetensorsFile {
         })
     }
 
-    fn upload_bf16(&self, name: &str, expected_shape: &[usize], stream: &CudaStream) -> Result<DeviceBuf<u16>> {
+    fn slice_bf16(&self, name: &str, expected_shape: &[usize]) -> Result<&[u8]> {
         let info = self
             .tensors
             .get(name)
@@ -145,8 +145,44 @@ impl SafetensorsFile {
         let bytes = &self.mmap[self.data_start + start..self.data_start + end];
         let elems: usize = expected_shape.iter().product();
         ensure!(bytes.len() == elems * 2, "byte length mismatch for {name}");
-        let mut buf = DeviceBuf::<u16>::alloc(elems)?;
+        Ok(bytes)
+    }
+
+    fn upload_bf16(&self, name: &str, expected_shape: &[usize], stream: &CudaStream) -> Result<DeviceBuf<u16>> {
+        let bytes = self.slice_bf16(name, expected_shape)?;
+        let mut buf = DeviceBuf::<u16>::alloc(bytes.len() / 2)?;
         buf.copy_from_bytes(bytes, stream)?;
+        Ok(buf)
+    }
+
+    fn upload_concat_bf16(
+        &self,
+        parts: &[(&str, &[usize])],
+        stream: &CudaStream,
+    ) -> Result<DeviceBuf<u16>> {
+        let mut slices = Vec::with_capacity(parts.len());
+        let mut total_bytes = 0usize;
+        for &(name, shape) in parts {
+            let b = self.slice_bf16(name, shape)?;
+            total_bytes += b.len();
+            slices.push(b);
+        }
+        let mut buf = DeviceBuf::<u16>::alloc(total_bytes / 2)?;
+        let mut byte_off = 0usize;
+        for b in slices {
+            check_cuda(
+                unsafe {
+                    ffi::d1_cuda_memcpy_h2d(
+                        (buf.as_mut_ptr() as *mut u8).add(byte_off) as *mut std::ffi::c_void,
+                        b.as_ptr() as *const std::ffi::c_void,
+                        b.len(),
+                        stream.raw(),
+                    )
+                },
+                "upload_concat_bf16",
+            )?;
+            byte_off += b.len();
+        }
         Ok(buf)
     }
 }
@@ -158,9 +194,7 @@ enum LayerOp {
         out_proj: DeviceBuf<u16>, // [2048, 2048]
     },
     Attn {
-        q_proj: DeviceBuf<u16>,      // [2048, 2048]
-        k_proj: DeviceBuf<u16>,      // [512, 2048]
-        v_proj: DeviceBuf<u16>,      // [512, 2048]
+        qkv_proj: DeviceBuf<u16>,    // [3072, 2048] = concat(q, k, v)
         out_proj: DeviceBuf<u16>,    // [2048, 2048]
         q_layernorm: DeviceBuf<u16>, // [64]
         k_layernorm: DeviceBuf<u16>, // [64]
@@ -171,59 +205,65 @@ struct DecoderLayerWeights {
     operator_norm: DeviceBuf<u16>, // [2048]
     op: LayerOp,
     ffn_norm: DeviceBuf<u16>, // [2048]
-    w1: DeviceBuf<u16>,       // [10752, 2048]
-    w3: DeviceBuf<u16>,       // [10752, 2048]
+    w13: DeviceBuf<u16>,      // [21504, 2048] = concat(w1, w3)
     w2: DeviceBuf<u16>,       // [2048, 10752]
 }
 
 struct Scratch {
     cap_tokens: usize,
     cap_leaves: usize,
+    cap_readout_toks: usize,
     token_ids: DeviceBuf<i32>,
     positions: DeviceBuf<i32>,
     prev1: DeviceBuf<i32>,
     prev2: DeviceBuf<i32>,
     branch_start: DeviceBuf<i32>,
     leaf_indices: DeviceBuf<i32>,
-    x: DeviceBuf<u16>,       // [T, 2048]
-    x_norm: DeviceBuf<u16>,  // [T, 2048]
-    tmp_big: DeviceBuf<u16>, // [T, 10752] (reused for w1, bcu[T, 6144], q[T, 2048])
-    tmp_up: DeviceBuf<u16>,  // [T, 10752] (reused for w3, conv_out[T, 2048], attn_out[T, 2048])
-    tmp_k: DeviceBuf<u16>,   // [T, 512]
-    tmp_v: DeviceBuf<u16>,   // [T, 512]
+    readout_tok_ids: DeviceBuf<i32>,
+    x: DeviceBuf<u16>,           // [T, 2048]
+    x_norm: DeviceBuf<u16>,      // [T, 2048]
+    tmp_big: DeviceBuf<u16>,     // [T, 21504] (reused for w13, bcu[T, 6144], qkv[T, 3072])
+    tmp_act: DeviceBuf<u16>,     // [T, 10752] (reused for swiglu out, conv_out, attn_out)
     leaves_norm: DeviceBuf<u16>, // [L, 2048]
-    logits_f32: DeviceBuf<f32>,  // [L, 128000]
+    readout_f32: DeviceBuf<f32>, // [L, cap_readout_toks]
 }
 
 impl Scratch {
-    fn alloc(cap_tokens: usize, cap_leaves: usize) -> Result<Self> {
+    fn alloc(cap_tokens: usize, cap_leaves: usize, cap_readout_toks: usize) -> Result<Self> {
         Ok(Self {
             cap_tokens,
             cap_leaves,
+            cap_readout_toks,
             token_ids: DeviceBuf::alloc(cap_tokens)?,
             positions: DeviceBuf::alloc(cap_tokens)?,
             prev1: DeviceBuf::alloc(cap_tokens)?,
             prev2: DeviceBuf::alloc(cap_tokens)?,
             branch_start: DeviceBuf::alloc(cap_tokens)?,
             leaf_indices: DeviceBuf::alloc(cap_leaves)?,
+            readout_tok_ids: DeviceBuf::alloc(cap_readout_toks)?,
             x: DeviceBuf::alloc(cap_tokens * arch::HIDDEN_SIZE)?,
             x_norm: DeviceBuf::alloc(cap_tokens * arch::HIDDEN_SIZE)?,
-            tmp_big: DeviceBuf::alloc(cap_tokens * arch::INTERMEDIATE_SIZE)?,
-            tmp_up: DeviceBuf::alloc(cap_tokens * arch::INTERMEDIATE_SIZE)?,
-            tmp_k: DeviceBuf::alloc(cap_tokens * arch::NUM_KV_HEADS * arch::HEAD_DIM)?,
-            tmp_v: DeviceBuf::alloc(cap_tokens * arch::NUM_KV_HEADS * arch::HEAD_DIM)?,
+            tmp_big: DeviceBuf::alloc(cap_tokens * 2 * arch::INTERMEDIATE_SIZE)?,
+            tmp_act: DeviceBuf::alloc(cap_tokens * arch::INTERMEDIATE_SIZE)?,
             leaves_norm: DeviceBuf::alloc(cap_leaves * arch::HIDDEN_SIZE)?,
-            logits_f32: DeviceBuf::alloc(cap_leaves * arch::VOCAB_SIZE)?,
+            readout_f32: DeviceBuf::alloc(cap_leaves * cap_readout_toks)?,
         })
     }
 
-    fn ensure_capacity(&mut self, tokens: usize, leaves: usize) -> Result<()> {
-        if tokens <= self.cap_tokens && leaves <= self.cap_leaves {
+    fn ensure_capacity(&mut self, tokens: usize, leaves: usize, readout_toks: usize) -> Result<()> {
+        if tokens <= self.cap_tokens
+            && leaves <= self.cap_leaves
+            && readout_toks <= self.cap_readout_toks
+        {
             return Ok(());
         }
         let new_t = tokens.next_power_of_two().clamp(512, MAX_CONTEXT_TOKENS);
         let new_l = leaves.max(self.cap_leaves).next_power_of_two().max(16);
-        *self = Self::alloc(new_t, new_l)?;
+        let new_r = readout_toks
+            .max(self.cap_readout_toks)
+            .next_power_of_two()
+            .max(64);
+        *self = Self::alloc(new_t, new_l, new_r)?;
         Ok(())
     }
 }
@@ -238,13 +278,14 @@ struct Rtx2000Inner {
 }
 
 impl Rtx2000Inner {
-    fn forward_leaves(&mut self, tree: &TreeSchedule) -> Result<Vec<f32>> {
+    fn forward_readout(&mut self, tree: &TreeSchedule, target_toks: &[i32]) -> Result<Vec<f32>> {
         let t = tree.total_tokens;
         let n_leaves = tree.leaf_indices.len();
+        let n_toks = target_toks.len();
         ensure!(t > 0 && t <= MAX_CONTEXT_TOKENS, "invalid token count {t}");
-        ensure!(n_leaves > 0, "no leaves in tree");
+        ensure!(n_leaves > 0 && n_toks > 0, "empty leaves or readout tokens");
 
-        self.scratch.ensure_capacity(t, n_leaves)?;
+        self.scratch.ensure_capacity(t, n_leaves, n_toks)?;
 
         let s = &self.stream;
         self.scratch.token_ids.copy_from_host(&tree.token_ids, s)?;
@@ -253,11 +294,12 @@ impl Rtx2000Inner {
         self.scratch.prev2.copy_from_host(&tree.prev2, s)?;
         self.scratch.branch_start.copy_from_host(&tree.branch_start, s)?;
         self.scratch.leaf_indices.copy_from_host(&tree.leaf_indices, s)?;
+        self.scratch.readout_tok_ids.copy_from_host(target_toks, s)?;
 
         let t_i32 = t as i32;
         let d_i32 = arch::HIDDEN_SIZE as i32;
         let inter_i32 = arch::INTERMEDIATE_SIZE as i32;
-        let kv_dim_i32 = (arch::NUM_KV_HEADS * arch::HEAD_DIM) as i32;
+        let qkv_dim_i32 = ((arch::NUM_Q_HEADS + 2 * arch::NUM_KV_HEADS) * arch::HEAD_DIM) as i32;
         let attn_scale = (arch::HEAD_DIM as f32).powf(-0.5);
 
         check_cuda(
@@ -318,7 +360,7 @@ impl Rtx2000Inner {
                             ffi::d1_shortconv_tree_bf16(
                                 self.scratch.tmp_big.as_ptr(),
                                 conv_w.as_ptr(),
-                                self.scratch.tmp_up.as_mut_ptr(),
+                                self.scratch.tmp_act.as_mut_ptr(),
                                 self.scratch.prev1.as_ptr(),
                                 self.scratch.prev2.as_ptr(),
                                 t_i32,
@@ -331,7 +373,7 @@ impl Rtx2000Inner {
                     check_cuda(
                         unsafe {
                             ffi::d1_cublaslt_bf16_gemm(
-                                self.scratch.tmp_up.as_ptr(),
+                                self.scratch.tmp_act.as_ptr(),
                                 out_proj.as_ptr(),
                                 self.scratch.x.as_mut_ptr(),
                                 t_i32,
@@ -345,9 +387,7 @@ impl Rtx2000Inner {
                     )?;
                 }
                 LayerOp::Attn {
-                    q_proj,
-                    k_proj,
-                    v_proj,
+                    qkv_proj,
                     out_proj,
                     q_layernorm,
                     k_layernorm,
@@ -356,52 +396,21 @@ impl Rtx2000Inner {
                         unsafe {
                             ffi::d1_cublaslt_bf16_gemm(
                                 self.scratch.x_norm.as_ptr(),
-                                q_proj.as_ptr(),
+                                qkv_proj.as_ptr(),
                                 self.scratch.tmp_big.as_mut_ptr(),
                                 t_i32,
-                                d_i32,
-                                d_i32,
-                                0.0,
-                                s.raw(),
-                            )
-                        },
-                        "attn.q_proj",
-                    )?;
-                    check_cuda(
-                        unsafe {
-                            ffi::d1_cublaslt_bf16_gemm(
-                                self.scratch.x_norm.as_ptr(),
-                                k_proj.as_ptr(),
-                                self.scratch.tmp_k.as_mut_ptr(),
-                                t_i32,
-                                kv_dim_i32,
+                                qkv_dim_i32,
                                 d_i32,
                                 0.0,
                                 s.raw(),
                             )
                         },
-                        "attn.k_proj",
+                        "attn.qkv_proj",
                     )?;
                     check_cuda(
                         unsafe {
-                            ffi::d1_cublaslt_bf16_gemm(
-                                self.scratch.x_norm.as_ptr(),
-                                v_proj.as_ptr(),
-                                self.scratch.tmp_v.as_mut_ptr(),
-                                t_i32,
-                                kv_dim_i32,
-                                d_i32,
-                                0.0,
-                                s.raw(),
-                            )
-                        },
-                        "attn.v_proj",
-                    )?;
-                    check_cuda(
-                        unsafe {
-                            ffi::d1_qk_norm_rope_bf16(
+                            ffi::d1_qk_norm_rope_qkv_bf16(
                                 self.scratch.tmp_big.as_mut_ptr(),
-                                self.scratch.tmp_k.as_mut_ptr(),
                                 q_layernorm.as_ptr(),
                                 k_layernorm.as_ptr(),
                                 self.scratch.positions.as_ptr(),
@@ -413,15 +422,13 @@ impl Rtx2000Inner {
                                 s.raw(),
                             )
                         },
-                        "qk_norm_rope",
+                        "qk_norm_rope_qkv",
                     )?;
                     check_cuda(
                         unsafe {
-                            ffi::d1_tree_gqa_attn_bf16(
+                            ffi::d1_tree_gqa_attn_qkv_bf16(
                                 self.scratch.tmp_big.as_ptr(),
-                                self.scratch.tmp_k.as_ptr(),
-                                self.scratch.tmp_v.as_ptr(),
-                                self.scratch.tmp_up.as_mut_ptr(),
+                                self.scratch.tmp_act.as_mut_ptr(),
                                 self.scratch.branch_start.as_ptr(),
                                 tree.trunk_len as i32,
                                 t_i32,
@@ -431,12 +438,12 @@ impl Rtx2000Inner {
                                 s.raw(),
                             )
                         },
-                        "tree_gqa_attn",
+                        "tree_gqa_attn_qkv",
                     )?;
                     check_cuda(
                         unsafe {
                             ffi::d1_cublaslt_bf16_gemm(
-                                self.scratch.tmp_up.as_ptr(),
+                                self.scratch.tmp_act.as_ptr(),
                                 out_proj.as_ptr(),
                                 self.scratch.x.as_mut_ptr(),
                                 t_i32,
@@ -467,53 +474,38 @@ impl Rtx2000Inner {
                 "ffn_norm",
             )?;
 
-            // 4. SwiGLU MLP + fused residual add (beta = 1.0)
+            // 4. Fused w13 SwiGLU MLP + fused residual add (beta = 1.0)
             check_cuda(
                 unsafe {
                     ffi::d1_cublaslt_bf16_gemm(
                         self.scratch.x_norm.as_ptr(),
-                        layer.w1.as_ptr(),
+                        layer.w13.as_ptr(),
                         self.scratch.tmp_big.as_mut_ptr(),
                         t_i32,
-                        inter_i32,
+                        2 * inter_i32,
                         d_i32,
                         0.0,
                         s.raw(),
                     )
                 },
-                "mlp.w1",
+                "mlp.w13",
             )?;
             check_cuda(
                 unsafe {
-                    ffi::d1_cublaslt_bf16_gemm(
-                        self.scratch.x_norm.as_ptr(),
-                        layer.w3.as_ptr(),
-                        self.scratch.tmp_up.as_mut_ptr(),
+                    ffi::d1_swiglu_split_bf16(
+                        self.scratch.tmp_big.as_ptr(),
+                        self.scratch.tmp_act.as_mut_ptr(),
                         t_i32,
                         inter_i32,
-                        d_i32,
-                        0.0,
                         s.raw(),
                     )
                 },
-                "mlp.w3",
-            )?;
-            check_cuda(
-                unsafe {
-                    ffi::d1_swiglu_bf16(
-                        self.scratch.tmp_big.as_ptr(),
-                        self.scratch.tmp_up.as_ptr(),
-                        self.scratch.tmp_big.as_mut_ptr(),
-                        t * arch::INTERMEDIATE_SIZE,
-                        s.raw(),
-                    )
-                },
-                "swiglu",
+                "swiglu_split",
             )?;
             check_cuda(
                 unsafe {
                     ffi::d1_cublaslt_bf16_gemm(
-                        self.scratch.tmp_big.as_ptr(),
+                        self.scratch.tmp_act.as_ptr(),
                         layer.w2.as_ptr(),
                         self.scratch.x.as_mut_ptr(),
                         t_i32,
@@ -527,7 +519,7 @@ impl Rtx2000Inner {
             )?;
         }
 
-        // 5. Leaves-only final RMSNorm + tied LM head -> FP32 logits
+        // 5. Leaves-only final RMSNorm + readout-tokens-only LM head (~13,000x less HBM traffic)
         check_cuda(
             unsafe {
                 ffi::d1_gather_rmsnorm_bf16(
@@ -546,21 +538,22 @@ impl Rtx2000Inner {
 
         check_cuda(
             unsafe {
-                ffi::d1_cublaslt_bf16_gemm_f32(
+                ffi::d1_readout_logits_f32(
                     self.scratch.leaves_norm.as_ptr(),
                     self.embed_tokens.as_ptr(),
-                    self.scratch.logits_f32.as_mut_ptr(),
+                    self.scratch.readout_tok_ids.as_ptr(),
+                    self.scratch.readout_f32.as_mut_ptr(),
                     n_leaves as i32,
-                    arch::VOCAB_SIZE as i32,
+                    n_toks as i32,
                     d_i32,
                     s.raw(),
                 )
             },
-            "lm_head_f32",
+            "readout_logits_f32",
         )?;
 
-        let mut host_logits = vec![0.0f32; n_leaves * arch::VOCAB_SIZE];
-        self.scratch.logits_f32.copy_to_host(&mut host_logits, s)?;
+        let mut host_logits = vec![0.0f32; n_leaves * n_toks];
+        self.scratch.readout_f32.copy_to_host(&mut host_logits, s)?;
         s.sync()?;
         Ok(host_logits)
     }
@@ -569,6 +562,10 @@ impl Rtx2000Inner {
 pub trait DecisionBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn eval_prepared(&self, prepared: &PreparedDecision) -> Result<Vec<Vec<f64>>>;
+    /// Pack multiple single-question requests into one zero-padding forward pass.
+    fn eval_packed_single(&self, items: &[&PreparedDecision]) -> Result<Vec<Vec<Vec<f64>>>> {
+        items.iter().map(|p| self.eval_prepared(p)).collect()
+    }
 }
 
 pub struct Rtx2000Engine {
@@ -647,19 +644,12 @@ impl Rtx2000Engine {
                     )?,
                 },
                 "full_attention" => LayerOp::Attn {
-                    q_proj: st.upload_bf16(
-                        &format!("{p}.self_attn.q_proj.weight"),
-                        &[arch::HIDDEN_SIZE, arch::HIDDEN_SIZE],
-                        &stream,
-                    )?,
-                    k_proj: st.upload_bf16(
-                        &format!("{p}.self_attn.k_proj.weight"),
-                        &[arch::NUM_KV_HEADS * arch::HEAD_DIM, arch::HIDDEN_SIZE],
-                        &stream,
-                    )?,
-                    v_proj: st.upload_bf16(
-                        &format!("{p}.self_attn.v_proj.weight"),
-                        &[arch::NUM_KV_HEADS * arch::HEAD_DIM, arch::HIDDEN_SIZE],
+                    qkv_proj: st.upload_concat_bf16(
+                        &[
+                            (&format!("{p}.self_attn.q_proj.weight"), &[arch::HIDDEN_SIZE, arch::HIDDEN_SIZE]),
+                            (&format!("{p}.self_attn.k_proj.weight"), &[arch::NUM_KV_HEADS * arch::HEAD_DIM, arch::HIDDEN_SIZE]),
+                            (&format!("{p}.self_attn.v_proj.weight"), &[arch::NUM_KV_HEADS * arch::HEAD_DIM, arch::HIDDEN_SIZE]),
+                        ],
                         &stream,
                     )?,
                     out_proj: st.upload_bf16(
@@ -682,14 +672,11 @@ impl Rtx2000Engine {
             };
             let ffn_norm =
                 st.upload_bf16(&format!("{p}.ffn_norm.weight"), &[arch::HIDDEN_SIZE], &stream)?;
-            let w1 = st.upload_bf16(
-                &format!("{p}.feed_forward.w1.weight"),
-                &[arch::INTERMEDIATE_SIZE, arch::HIDDEN_SIZE],
-                &stream,
-            )?;
-            let w3 = st.upload_bf16(
-                &format!("{p}.feed_forward.w3.weight"),
-                &[arch::INTERMEDIATE_SIZE, arch::HIDDEN_SIZE],
+            let w13 = st.upload_concat_bf16(
+                &[
+                    (&format!("{p}.feed_forward.w1.weight"), &[arch::INTERMEDIATE_SIZE, arch::HIDDEN_SIZE]),
+                    (&format!("{p}.feed_forward.w3.weight"), &[arch::INTERMEDIATE_SIZE, arch::HIDDEN_SIZE]),
+                ],
                 &stream,
             )?;
             let w2 = st.upload_bf16(
@@ -701,14 +688,13 @@ impl Rtx2000Engine {
                 operator_norm,
                 op,
                 ffn_norm,
-                w1,
-                w3,
+                w13,
                 w2,
             });
         }
 
-        // Initial scratch capacity: 512 tokens, 16 leaves (~26 MiB); grows on demand up to 32,768.
-        let scratch = Scratch::alloc(512, 16)?;
+        // Initial scratch capacity: 512 tokens, 16 leaves, 64 readout tokens (~36 MiB); grows on demand up to 32,768.
+        let scratch = Scratch::alloc(512, 16, 64)?;
         stream.sync()?;
 
         let (free_after, _) = Rtx2000Device::mem_info()?;
@@ -745,18 +731,50 @@ impl DecisionBackend for Rtx2000Engine {
         } else {
             TreeSchedule::from_trunk_and_branches(&prepared.trunk_ids, &prepared.branch_ids)
         };
-
+        let (target_toks, remapped) = build_readout_table(&prepared.readout_groups);
+        let n_toks = target_toks.len();
         let logits = {
             let mut guard = self.inner.lock();
-            guard.forward_leaves(&tree)?
+            guard.forward_readout(&tree, &target_toks)?
         };
-
-        let mut probs = Vec::with_capacity(prepared.readout_groups.len());
-        for (i, groups) in prepared.readout_groups.iter().enumerate() {
-            let row = &logits[i * arch::VOCAB_SIZE..(i + 1) * arch::VOCAB_SIZE];
+        let mut probs = Vec::with_capacity(remapped.len());
+        for (i, groups) in remapped.iter().enumerate() {
+            let row = &logits[i * n_toks..(i + 1) * n_toks];
             probs.push(readout_probs(row, groups));
         }
         Ok(probs)
+    }
+
+    fn eval_packed_single(&self, items: &[&PreparedDecision]) -> Result<Vec<Vec<Vec<f64>>>> {
+        if items.len() <= 1 {
+            return items.iter().map(|p| self.eval_prepared(p)).collect();
+        }
+        let rows: Vec<Vec<i32>> = items
+            .iter()
+            .map(|p| {
+                let mut r = p.trunk_ids.clone();
+                r.extend_from_slice(&p.branch_ids[0]);
+                r
+            })
+            .collect();
+        let all_groups: Vec<Vec<Vec<usize>>> =
+            items.iter().map(|p| p.readout_groups[0].clone()).collect();
+        let tree = TreeSchedule::from_packed_rows(&rows);
+        if tree.total_tokens > MAX_CONTEXT_TOKENS {
+            return items.iter().map(|p| self.eval_prepared(p)).collect();
+        }
+        let (target_toks, remapped) = build_readout_table(&all_groups);
+        let n_toks = target_toks.len();
+        let logits = {
+            let mut guard = self.inner.lock();
+            guard.forward_readout(&tree, &target_toks)?
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for (i, groups) in remapped.iter().enumerate() {
+            let row = &logits[i * n_toks..(i + 1) * n_toks];
+            out.push(vec![readout_probs(row, groups)]);
+        }
+        Ok(out)
     }
 }
 
@@ -795,6 +813,32 @@ pub fn build_decision_response(prepared: &PreparedDecision, probs: &[Vec<f64>]) 
             "output_tokens": 0
         }
     })
+}
+
+/// Deduplicate all readout token IDs across questions/leaves into a compact lookup table.
+fn build_readout_table(
+    groups_per_leaf: &[Vec<Vec<usize>>],
+) -> (Vec<i32>, Vec<Vec<Vec<usize>>>) {
+    let mut tok_to_idx: HashMap<usize, usize> = HashMap::new();
+    let mut target_toks: Vec<i32> = Vec::new();
+    let mut remapped = Vec::with_capacity(groups_per_leaf.len());
+    for leaf_groups in groups_per_leaf {
+        let mut r_leaf = Vec::with_capacity(leaf_groups.len());
+        for g in leaf_groups {
+            let mut r_g = Vec::with_capacity(g.len());
+            for &tid in g {
+                let idx = *tok_to_idx.entry(tid).or_insert_with(|| {
+                    let next = target_toks.len();
+                    target_toks.push(tid as i32);
+                    next
+                });
+                r_g.push(idx);
+            }
+            r_leaf.push(r_g);
+        }
+        remapped.push(r_leaf);
+    }
+    (target_toks, remapped)
 }
 
 pub struct DecisionService {

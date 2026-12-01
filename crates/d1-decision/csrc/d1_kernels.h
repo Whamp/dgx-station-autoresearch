@@ -110,12 +110,49 @@ int d1_tree_gqa_attn_bf16(
     float scale,
     d1_stream_t stream);
 
-// Fused SwiGLU: out[i] = bf16(silu(f32(gate[i])) * f32(up[i]))
-int d1_swiglu_bf16(
-    const uint16_t* gate_bf16,
-    const uint16_t* up_bf16,
+// Fused SwiGLU from concatenated [T, 2*I] (gate = [0..I], up = [I..2*I]) -> out [T, I]
+int d1_swiglu_split_bf16(
+    const uint16_t* gate_up_bf16,
     uint16_t* out_bf16,
-    size_t n_elems,
+    int t,
+    int inter_size,
+    d1_stream_t stream);
+
+// Fused per-head Q/K RMSNorm + half-split FP32 RoPE in-place on packed QKV [T, (Hq + 2*Hkv)*64]
+int d1_qk_norm_rope_qkv_bf16(
+    uint16_t* qkv_bf16,
+    const uint16_t* q_norm_w,
+    const uint16_t* k_norm_w,
+    const int32_t* positions,
+    int t,
+    int num_q_heads,
+    int num_kv_heads,
+    float eps,
+    float rope_theta,
+    d1_stream_t stream);
+
+// Tree-aware Flash GQA Attention reading directly from packed QKV [T, (Hq + 2*Hkv)*64]
+int d1_tree_gqa_attn_qkv_bf16(
+    const uint16_t* qkv_bf16,
+    uint16_t* out_bf16,
+    const int32_t* branch_start,
+    int trunk_len,
+    int t,
+    int num_q_heads,
+    int num_kv_heads,
+    float scale,
+    d1_stream_t stream);
+
+// Exact readout-tokens-only LM head: computes FP32 dot products only for `n_toks` target token IDs
+// instead of all 128,000 vocabulary rows (~13,000x less HBM bandwidth!).
+int d1_readout_logits_f32(
+    const uint16_t* leaves_norm_bf16,
+    const uint16_t* embed_table_bf16,
+    const int32_t* target_tok_ids,
+    float* out_logits_f32,
+    int n_leaves,
+    int n_toks,
+    int d,
     d1_stream_t stream);
 
 #ifdef __cplusplus

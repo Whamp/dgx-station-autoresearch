@@ -1,28 +1,32 @@
-//! HTTP server for `ds-d1`: `POST /v1/decisions`, `POST /v1/systemone`,
-//! `POST /v1/decisions/batch`, `GET /v1/models`, `GET /health`, `GET /metrics`.
+//! Pure Monoio (`io_uring`) + `flume` HTTP/1.1 decision server for `ds-d1`.
+//!
+//! Zero Tokio, zero Axum, zero Hyper, zero Tower:
+//! - `workers` thread-per-core Monoio `io_uring` HTTP workers (`SO_REUSEPORT`).
+//! - One dedicated GPU/inference worker thread draining a bounded `flume` channel
+//!   (capacity `max_concurrent`), returning `503 server_busy` immediately when full.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
 
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::{StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use anyhow::{Context, Result, anyhow};
 use indexmap::IndexMap;
+use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
+use monoio::net::{ListenerOpts, TcpListener, TcpStream};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
-use tower_http::cors::CorsLayer;
 
 use crate::engine::{DecisionService, build_decision_response};
 use crate::prompt::{MAX_CONTEXT_TOKENS, PreparedDecision, QuestionSpec};
 
 /// 16 MiB body cap (sufficient for 32,768-token text/JSON states).
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Bounded in-flight decision requests (matching `specs/DecisionEndpoint.tla`).
 pub const MAX_CONCURRENT_DECISIONS: usize = 8;
+/// Default thread-per-core Monoio HTTP workers.
+pub const DEFAULT_HTTP_WORKERS: usize = 2;
 
 pub struct DecisionMetrics {
     pub http_2xx: AtomicU64,
@@ -48,144 +52,148 @@ impl Default for DecisionMetrics {
     }
 }
 
+struct DecisionJob {
+    prepared: Vec<PreparedDecision>,
+    reply_tx: flume::Sender<anyhow::Result<Vec<Value>>>,
+}
+
 pub struct AppState {
     pub service: DecisionService,
     pub metrics: DecisionMetrics,
     pub ready: AtomicBool,
-    pub slots: Semaphore,
     pub max_concurrent: usize,
+    job_tx: flume::Sender<DecisionJob>,
 }
 
 impl AppState {
     pub fn new(service: DecisionService, max_concurrent: usize) -> Arc<Self> {
+        let (job_tx, job_rx) = flume::bounded::<DecisionJob>(max_concurrent);
+        let backend = Arc::clone(&service.backend);
+
+        // Dedicated inference worker thread with dynamic flume micro-batching:
+        // drains pending single-question jobs via try_recv() and packs them into
+        // one zero-padding TreeSchedule forward pass on RTX PRO 2000.
+        thread::Builder::new()
+            .name("ds-d1-worker".to_string())
+            .spawn(move || {
+                while let Ok(first) = job_rx.recv() {
+                    let mut batch = vec![first];
+                    while batch.len() < max_concurrent {
+                        match job_rx.try_recv() {
+                            Ok(j) => batch.push(j),
+                            Err(_) => break,
+                        }
+                    }
+
+                    // Separate packable single-question jobs from multi-question / batch jobs.
+                    let mut single_indices = Vec::new();
+                    for (i, j) in batch.iter().enumerate() {
+                        if j.prepared.len() == 1 && j.prepared[0].branch_ids.len() == 1 {
+                            single_indices.push(i);
+                        }
+                    }
+
+                    let mut replies: Vec<Option<anyhow::Result<Vec<Value>>>> =
+                        (0..batch.len()).map(|_| None).collect();
+
+                    if single_indices.len() > 1 {
+                        let refs: Vec<&PreparedDecision> = single_indices
+                            .iter()
+                            .map(|&i| &batch[i].prepared[0])
+                            .collect();
+                        match backend.eval_packed_single(&refs) {
+                            Ok(all_probs) => {
+                                for (&job_i, probs) in single_indices.iter().zip(all_probs.iter()) {
+                                    let resp = build_decision_response(&batch[job_i].prepared[0], probs);
+                                    replies[job_i] = Some(Ok(vec![resp]));
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                for &job_i in &single_indices {
+                                    replies[job_i] = Some(Err(anyhow!("{msg}")));
+                                }
+                            }
+                        }
+                    }
+
+                    for (i, job) in batch.into_iter().enumerate() {
+                        let res = match replies[i].take() {
+                            Some(r) => r,
+                            None => (|| -> anyhow::Result<Vec<Value>> {
+                                let mut out = Vec::with_capacity(job.prepared.len());
+                                for p in &job.prepared {
+                                    let probs = backend.eval_prepared(p)?;
+                                    out.push(build_decision_response(p, &probs));
+                                }
+                                Ok(out)
+                            })(),
+                        };
+                        let _ = job.reply_tx.send(res);
+                    }
+                }
+            })
+            .expect("spawn ds-d1-worker thread");
+
         Arc::new(Self {
             service,
             metrics: DecisionMetrics::default(),
             ready: AtomicBool::new(true),
-            slots: Semaphore::new(max_concurrent),
             max_concurrent,
+            job_tx,
         })
     }
 }
 
-pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/metrics", get(prometheus_metrics))
-        .route("/v1/models", get(list_models))
-        .route("/v1/models/{*id}", get(get_model))
-        .route("/v1/decisions", post(create_decision))
-        .route("/v1/systemone", post(create_decision))
-        .route("/v1/decisions/batch", post(create_decision_batch))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            record_http_metrics,
-        ))
-        .layer(CorsLayer::permissive())
-        .with_state(state)
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
 }
 
-async fn record_http_metrics(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let resp = next.run(req).await;
-    let code = resp.status().as_u16();
-    if (200..300).contains(&code) {
-        state.metrics.http_2xx.fetch_add(1, Ordering::Relaxed);
-    } else if (400..500).contains(&code) {
-        state.metrics.http_4xx.fetch_add(1, Ordering::Relaxed);
-    } else if code >= 500 {
-        state.metrics.http_5xx.fetch_add(1, Ordering::Relaxed);
+impl HttpResponse {
+    fn json(status: u16, value: &Value) -> Self {
+        let body = sonic_rs::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            status,
+            content_type: "application/json",
+            body,
+        }
     }
-    resp
-}
 
-fn error_response(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "code": code,
-                "message": message.into(),
-            }
-        })),
-    )
-        .into_response()
-}
-
-async fn health(State(state): State<Arc<AppState>>) -> Response {
-    if !state.ready.load(Ordering::Acquire) {
-        return error_response(StatusCode::SERVICE_UNAVAILABLE, "not_ready", "engine not ready");
+    fn text(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            content_type,
+            body: body.into(),
+        }
     }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "ok",
-            "model": state.service.model_id,
-            "backend": state.service.backend.backend_name(),
-            "max_context_tokens": MAX_CONTEXT_TOKENS,
-        })),
-    )
-        .into_response()
-}
 
-async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
-    let m = &state.metrics;
-    let body = format!(
-        "# TYPE d1_http_requests_total counter\n         d1_http_requests_total{{class=\"2xx\"}} {}\n         d1_http_requests_total{{class=\"4xx\"}} {}\n         d1_http_requests_total{{class=\"5xx\"}} {}\n         # TYPE d1_decisions_total counter\n         d1_decisions_total {}\n         # TYPE d1_input_tokens_total counter\n         d1_input_tokens_total {}\n         # TYPE d1_admission_rejects_total counter\n         d1_admission_rejects_total {}\n         # TYPE d1_in_flight gauge\n         d1_in_flight {}\n",
-        m.http_2xx.load(Ordering::Relaxed),
-        m.http_4xx.load(Ordering::Relaxed),
-        m.http_5xx.load(Ordering::Relaxed),
-        m.decisions_total.load(Ordering::Relaxed),
-        m.input_tokens_total.load(Ordering::Relaxed),
-        m.admission_rejects.load(Ordering::Relaxed),
-        m.in_flight.load(Ordering::Relaxed),
-    );
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        body,
-    )
-        .into_response()
-}
-
-async fn list_models(State(state): State<Arc<AppState>>) -> Response {
-    let data: Vec<Value> = state
-        .service
-        .served_models
-        .iter()
-        .map(|id| {
-            json!({
-                "id": id,
-                "object": "model",
-                "owned_by": "LiquidAI",
-                "max_context_tokens": MAX_CONTEXT_TOKENS,
-            })
-        })
-        .collect();
-    (StatusCode::OK, Json(json!({ "object": "list", "data": data }))).into_response()
-}
-
-async fn get_model(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    if state.service.served_models.iter().any(|m| m == &id) {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "id": id,
-                "object": "model",
-                "owned_by": "LiquidAI",
-                "max_context_tokens": MAX_CONTEXT_TOKENS,
-            })),
+    fn error(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        Self::json(
+            status,
+            &json!({
+                "error": {
+                    "code": code,
+                    "message": message.into(),
+                }
+            }),
         )
-            .into_response()
-    } else {
-        error_response(StatusCode::NOT_FOUND, "model_not_found", format!("unknown model '{id}'"))
+    }
+}
+
+fn status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
     }
 }
 
@@ -203,12 +211,15 @@ pub struct BatchDecisionRequest {
     pub requests: Vec<DecisionRequest>,
 }
 
-fn validate_and_prepare(state: &AppState, req: &DecisionRequest) -> Result<PreparedDecision, Response> {
+fn validate_and_prepare(
+    state: &AppState,
+    req: &DecisionRequest,
+) -> Result<PreparedDecision, HttpResponse> {
     if let Some(imgs) = &req.images {
         if !imgs.is_empty() {
             state.metrics.admission_rejects.fetch_add(1, Ordering::Relaxed);
-            return Err(error_response(
-                StatusCode::BAD_REQUEST,
+            return Err(HttpResponse::error(
+                400,
                 "images_not_supported",
                 "image inputs are not yet supported on ds-d1; send text/JSON state only",
             ));
@@ -224,7 +235,7 @@ fn validate_and_prepare(state: &AppState, req: &DecisionRequest) -> Result<Prepa
             } else {
                 "invalid_request"
             };
-            Err(error_response(StatusCode::BAD_REQUEST, code, msg))
+            Err(HttpResponse::error(400, code, msg))
         }
     }
 }
@@ -236,126 +247,373 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-async fn create_decision(
-    State(state): State<Arc<AppState>>,
-    body: Result<Json<DecisionRequest>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    if !state.ready.load(Ordering::Acquire) {
-        return error_response(StatusCode::SERVICE_UNAVAILABLE, "not_ready", "engine not ready");
+/// Dispatch one HTTP request against `AppState` (usable both from Monoio `io_uring`
+/// connections and directly in fast CPU unit tests).
+pub async fn handle_request(
+    state: &AppState,
+    method: &str,
+    raw_path: &str,
+    body: &[u8],
+) -> HttpResponse {
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let resp = dispatch_route(state, method, path, body).await;
+    if (200..300).contains(&resp.status) {
+        state.metrics.http_2xx.fetch_add(1, Ordering::Relaxed);
+    } else if (400..500).contains(&resp.status) {
+        state.metrics.http_4xx.fetch_add(1, Ordering::Relaxed);
+    } else if resp.status >= 500 {
+        state.metrics.http_5xx.fetch_add(1, Ordering::Relaxed);
     }
-    let Json(req) = match body {
-        Ok(j) => j,
+    resp
+}
+
+async fn dispatch_route(
+    state: &AppState,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> HttpResponse {
+    if method == "OPTIONS" {
+        return HttpResponse::text(204, "text/plain", Vec::new());
+    }
+
+    match (method, path) {
+        ("GET", "/health") => {
+            if !state.ready.load(Ordering::Acquire) {
+                return HttpResponse::error(503, "not_ready", "engine not ready");
+            }
+            HttpResponse::json(
+                200,
+                &json!({
+                    "status": "ok",
+                    "model": state.service.model_id,
+                    "backend": state.service.backend.backend_name(),
+                    "max_context_tokens": MAX_CONTEXT_TOKENS,
+                }),
+            )
+        }
+        ("GET", "/metrics") => {
+            let m = &state.metrics;
+            let text = format!(
+                "# TYPE d1_http_requests_total counter\n                 d1_http_requests_total{{class=\"2xx\"}} {}\n                 d1_http_requests_total{{class=\"4xx\"}} {}\n                 d1_http_requests_total{{class=\"5xx\"}} {}\n                 # TYPE d1_decisions_total counter\n                 d1_decisions_total {}\n                 # TYPE d1_input_tokens_total counter\n                 d1_input_tokens_total {}\n                 # TYPE d1_admission_rejects_total counter\n                 d1_admission_rejects_total {}\n                 # TYPE d1_in_flight gauge\n                 d1_in_flight {}\n",
+                m.http_2xx.load(Ordering::Relaxed),
+                m.http_4xx.load(Ordering::Relaxed),
+                m.http_5xx.load(Ordering::Relaxed),
+                m.decisions_total.load(Ordering::Relaxed),
+                m.input_tokens_total.load(Ordering::Relaxed),
+                m.admission_rejects.load(Ordering::Relaxed),
+                m.in_flight.load(Ordering::Relaxed),
+            );
+            HttpResponse::text(200, "text/plain; version=0.0.4; charset=utf-8", text)
+        }
+        ("GET", "/v1/models") => {
+            let data: Vec<Value> = state
+                .service
+                .served_models
+                .iter()
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "object": "model",
+                        "owned_by": "LiquidAI",
+                        "max_context_tokens": MAX_CONTEXT_TOKENS,
+                    })
+                })
+                .collect();
+            HttpResponse::json(200, &json!({ "object": "list", "data": data }))
+        }
+        ("GET", p) if p.starts_with("/v1/models/") => {
+            let id = &p["/v1/models/".len()..];
+            if state.service.served_models.iter().any(|m| m == id) {
+                HttpResponse::json(
+                    200,
+                    &json!({
+                        "id": id,
+                        "object": "model",
+                        "owned_by": "LiquidAI",
+                        "max_context_tokens": MAX_CONTEXT_TOKENS,
+                    }),
+                )
+            } else {
+                HttpResponse::error(404, "model_not_found", format!("unknown model '{id}'"))
+            }
+        }
+        ("POST", "/v1/decisions" | "/v1/systemone") => handle_single_decision(state, body).await,
+        ("POST", "/v1/decisions/batch") => handle_batch_decision(state, body).await,
+        _ => HttpResponse::error(404, "not_found", format!("unknown route {method} {path}")),
+    }
+}
+
+async fn submit_jobs(
+    state: &AppState,
+    prepared: Vec<PreparedDecision>,
+) -> Result<Vec<Value>, HttpResponse> {
+    // Bounded admission: atomic in-flight cap + bounded flume channel.
+    let prev = state.metrics.in_flight.fetch_add(1, Ordering::AcqRel);
+    if prev as usize >= state.max_concurrent {
+        state.metrics.in_flight.fetch_sub(1, Ordering::AcqRel);
+        state.metrics.admission_rejects.fetch_add(1, Ordering::Relaxed);
+        return Err(HttpResponse::error(
+            503,
+            "server_busy",
+            format!("max concurrent decisions ({}) reached", state.max_concurrent),
+        ));
+    }
+    let _guard = InFlightGuard(&state.metrics);
+
+    let (reply_tx, reply_rx) = flume::bounded(1);
+    if state
+        .job_tx
+        .try_send(DecisionJob { prepared, reply_tx })
+        .is_err()
+    {
+        state.metrics.admission_rejects.fetch_add(1, Ordering::Relaxed);
+        return Err(HttpResponse::error(
+            503,
+            "server_busy",
+            format!("max concurrent decisions ({}) reached", state.max_concurrent),
+        ));
+    }
+
+    match reply_rx.recv_async().await {
+        Ok(Ok(vals)) => Ok(vals),
+        Ok(Err(e)) => Err(HttpResponse::error(500, "inference_error", e.to_string())),
+        Err(_) => Err(HttpResponse::error(
+            500,
+            "worker_closed",
+            "decision worker exited",
+        )),
+    }
+}
+
+async fn handle_single_decision(state: &AppState, body: &[u8]) -> HttpResponse {
+    if !state.ready.load(Ordering::Acquire) {
+        return HttpResponse::error(503, "not_ready", "engine not ready");
+    }
+    let req: DecisionRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
         Err(e) => {
             state.metrics.admission_rejects.fetch_add(1, Ordering::Relaxed);
-            return error_response(StatusCode::BAD_REQUEST, "invalid_json", e.to_string());
+            return HttpResponse::error(400, "invalid_json", e.to_string());
         }
     };
-
-    let prepared = match validate_and_prepare(&state, &req) {
+    let prepared = match validate_and_prepare(state, &req) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    let input_tokens = prepared.input_tokens as u64;
 
-    let _permit = match state.slots.try_acquire() {
-        Ok(p) => p,
-        Err(_) => {
-            state.metrics.admission_rejects.fetch_add(1, Ordering::Relaxed);
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server_busy",
-                format!("max concurrent decisions ({}) reached", state.max_concurrent),
-            );
-        }
-    };
-    state.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
-    let _guard = InFlightGuard(&state.metrics);
-
-    let backend = Arc::clone(&state.service.backend);
-    let prep_clone = prepared.clone();
-    let res = tokio::task::spawn_blocking(move || backend.eval_prepared(&prep_clone)).await;
-
-    match res {
-        Ok(Ok(probs)) => {
+    match submit_jobs(state, vec![prepared]).await {
+        Ok(mut vals) => {
             state.metrics.decisions_total.fetch_add(1, Ordering::Relaxed);
             state
                 .metrics
                 .input_tokens_total
-                .fetch_add(prepared.input_tokens as u64, Ordering::Relaxed);
-            let out = build_decision_response(&prepared, &probs);
-            (StatusCode::OK, Json(out)).into_response()
+                .fetch_add(input_tokens, Ordering::Relaxed);
+            HttpResponse::json(200, &vals.pop().unwrap_or_else(|| json!({})))
         }
-        Ok(Err(e)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "inference_error", e.to_string()),
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "worker_join_error", e.to_string()),
+        Err(resp) => resp,
     }
 }
 
-async fn create_decision_batch(
-    State(state): State<Arc<AppState>>,
-    body: Result<Json<BatchDecisionRequest>, axum::extract::rejection::JsonRejection>,
-) -> Response {
+async fn handle_batch_decision(state: &AppState, body: &[u8]) -> HttpResponse {
     if !state.ready.load(Ordering::Acquire) {
-        return error_response(StatusCode::SERVICE_UNAVAILABLE, "not_ready", "engine not ready");
+        return HttpResponse::error(503, "not_ready", "engine not ready");
     }
-    let Json(batch) = match body {
-        Ok(j) => j,
+    let batch: BatchDecisionRequest = match serde_json::from_slice(body) {
+        Ok(b) => b,
         Err(e) => {
             state.metrics.admission_rejects.fetch_add(1, Ordering::Relaxed);
-            return error_response(StatusCode::BAD_REQUEST, "invalid_json", e.to_string());
+            return HttpResponse::error(400, "invalid_json", e.to_string());
         }
     };
     if batch.requests.is_empty() {
         state.metrics.admission_rejects.fetch_add(1, Ordering::Relaxed);
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request", "requests must be non-empty");
+        return HttpResponse::error(400, "invalid_request", "requests must be non-empty");
     }
 
     let mut prepared_list = Vec::with_capacity(batch.requests.len());
     for req in &batch.requests {
-        match validate_and_prepare(&state, req) {
+        match validate_and_prepare(state, req) {
             Ok(p) => prepared_list.push(p),
             Err(resp) => return resp,
         }
     }
+    let tok_sum: u64 = prepared_list.iter().map(|p| p.input_tokens as u64).sum();
+    let count = prepared_list.len() as u64;
 
-    let _permit = match state.slots.try_acquire() {
-        Ok(p) => p,
-        Err(_) => {
-            state.metrics.admission_rejects.fetch_add(1, Ordering::Relaxed);
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server_busy",
-                format!("max concurrent decisions ({}) reached", state.max_concurrent),
-            );
-        }
-    };
-    state.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
-    let _guard = InFlightGuard(&state.metrics);
-
-    let backend = Arc::clone(&state.service.backend);
-    let prep_clone = prepared_list.clone();
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
-        let mut results = Vec::with_capacity(prep_clone.len());
-        for p in &prep_clone {
-            let probs = backend.eval_prepared(p)?;
-            results.push(build_decision_response(p, &probs));
-        }
-        Ok(results)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(results)) => {
-            let tok_sum: u64 = prepared_list.iter().map(|p| p.input_tokens as u64).sum();
-            state
-                .metrics
-                .decisions_total
-                .fetch_add(results.len() as u64, Ordering::Relaxed);
+    match submit_jobs(state, prepared_list).await {
+        Ok(results) => {
+            state.metrics.decisions_total.fetch_add(count, Ordering::Relaxed);
             state
                 .metrics
                 .input_tokens_total
                 .fetch_add(tok_sum, Ordering::Relaxed);
-            (StatusCode::OK, Json(json!({ "results": results }))).into_response()
+            HttpResponse::json(200, &json!({ "results": results }))
         }
-        Ok(Err(e)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "inference_error", e.to_string()),
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "worker_join_error", e.to_string()),
+        Err(resp) => resp,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Monoio io_uring HTTP/1.1 server
+// ---------------------------------------------------------------------------
+
+pub fn serve(addr: SocketAddr, state: Arc<AppState>, workers: usize) -> Result<()> {
+    let n_workers = workers.max(1);
+    let mut handles: Vec<JoinHandle<Result<()>>> = Vec::with_capacity(n_workers);
+
+    for idx in 0..n_workers {
+        let st = Arc::clone(&state);
+        let h = thread::Builder::new()
+            .name(format!("ds-d1-http-{idx}"))
+            .spawn(move || {
+                let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+                    .enable_timer()
+                    .build()
+                    .context("build monoio runtime")?;
+                rt.block_on(run_worker(addr, st))
+            })
+            .context("spawn monoio worker")?;
+        handles.push(h);
+    }
+
+    for h in handles {
+        h.join()
+            .map_err(|_| anyhow!("monoio worker thread panicked"))??;
+    }
+    Ok(())
+}
+
+async fn run_worker(addr: SocketAddr, state: Arc<AppState>) -> Result<()> {
+    let opts = ListenerOpts::new().reuse_addr(true).reuse_port(true);
+    let listener = TcpListener::bind_with_config(addr, &opts)
+        .with_context(|| format!("bind {addr}"))?;
+
+    loop {
+        let (stream, _) = listener.accept().await.context("accept TCP connection")?;
+        let _ = stream.set_nodelay(true);
+        let st = Arc::clone(&state);
+        monoio::spawn(async move {
+            handle_connection(stream, st).await;
+        });
+    }
+}
+
+async fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
+    let mut read_buf = Vec::with_capacity(4096);
+    let mut chunk = Vec::with_capacity(4096);
+
+    loop {
+        let Some((method, path, body, keep_alive, consumed)) =
+            read_http_request(&mut stream, &mut read_buf, &mut chunk).await
+        else {
+            return;
+        };
+
+        let resp = if body.len() > MAX_BODY_BYTES {
+            state.metrics.http_4xx.fetch_add(1, Ordering::Relaxed);
+            HttpResponse::error(413, "payload_too_large", "request body exceeds 16 MiB")
+        } else {
+            handle_request(&state, &method, &path, &body).await
+        };
+
+        read_buf.drain(..consumed);
+
+        let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+        let header_str = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n\r\n",
+            resp.status,
+            status_reason(resp.status),
+            resp.content_type,
+            resp.body.len(),
+            conn_hdr,
+        );
+        let mut wire = Vec::with_capacity(header_str.len() + resp.body.len());
+        wire.extend_from_slice(header_str.as_bytes());
+        wire.extend_from_slice(&resp.body);
+
+        let (res, _) = stream.write_all(wire).await;
+        if res.is_err() || !keep_alive {
+            return;
+        }
+    }
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    chunk: &mut Vec<u8>,
+) -> Option<(String, String, Vec<u8>, bool, usize)> {
+    let header_end = loop {
+        if let Some(pos) = find_header_end(buf) {
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return None;
+        }
+        chunk.clear();
+        let tmp = std::mem::take(chunk);
+        let (res, returned) = stream.read(tmp).await;
+        *chunk = returned;
+        let n = res.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    match req.parse(&buf[..header_end]) {
+        Ok(httparse::Status::Complete(_)) => {}
+        _ => return None,
+    }
+
+    let method = req.method?.to_string();
+    let path = req.path?.to_string();
+    let mut content_length = 0usize;
+    let mut keep_alive = req.version.unwrap_or(1) == 1;
+
+    for h in req.headers.iter() {
+        if h.name.eq_ignore_ascii_case("content-length") {
+            if let Ok(s) = std::str::from_utf8(h.value) {
+                content_length = s.trim().parse().unwrap_or(0);
+            }
+        } else if h.name.eq_ignore_ascii_case("connection") {
+            if let Ok(s) = std::str::from_utf8(h.value) {
+                if s.eq_ignore_ascii_case("close") {
+                    keep_alive = false;
+                } else if s.eq_ignore_ascii_case("keep-alive") {
+                    keep_alive = true;
+                }
+            }
+        }
+    }
+
+    if content_length > MAX_BODY_BYTES {
+        return Some((method, path, vec![0u8; MAX_BODY_BYTES + 1], false, buf.len()));
+    }
+
+    let total_needed = header_end + content_length;
+    while buf.len() < total_needed {
+        chunk.clear();
+        let tmp = std::mem::take(chunk);
+        let (res, returned) = stream.read(tmp).await;
+        *chunk = returned;
+        let n = res.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let body = buf[header_end..total_needed].to_vec();
+    Some((method, path, body, keep_alive, total_needed))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
 }

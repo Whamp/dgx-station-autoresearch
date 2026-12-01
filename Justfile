@@ -26,6 +26,10 @@ test: verify-specs
 bench url="http://127.0.0.1:8002":
     ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/bench_coding.py --url {{url}}
 
+# Benchmark live ds-d1 decision endpoint on RTX PRO 2000 Blackwell (C=1 & C=4, <=300s).
+bench-d1 url="http://127.0.0.1:8003/v1/decisions":
+    ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/bench_d1.py --url {{url}}
+
 # Run ~10 minutes of stratified MMLU-Pro (100 cases across 2x <=300s bounded cycles at C=4).
 bench-mmlu url="http://127.0.0.1:8002/v1":
     #!/usr/bin/env bash

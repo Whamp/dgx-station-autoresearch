@@ -445,17 +445,22 @@ __global__ void tree_gqa_attn_bf16_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Fused SwiGLU: out = bf16(bf16(silu(f32(gate))) * f32(up))
+// Fused SwiGLU from packed [T, 2*I] -> [T, I]
 // ---------------------------------------------------------------------------
-__global__ void swiglu_bf16_kernel(
-    const uint16_t* __restrict__ gate_bf16,
-    const uint16_t* __restrict__ up_bf16,
+__global__ void swiglu_split_bf16_kernel(
+    const uint16_t* __restrict__ gate_up_bf16,
     uint16_t* __restrict__ out_bf16,
-    size_t n_vec8) {
-    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= n_vec8) return;
-    uint4 g4 = reinterpret_cast<const uint4*>(gate_bf16)[idx];
-    uint4 u4 = reinterpret_cast<const uint4*>(up_bf16)[idx];
+    int inter_vec8) {
+    int t = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= inter_vec8) return;
+    size_t row_in = static_cast<size_t>(t) * (2 * inter_vec8);
+    size_t row_out = static_cast<size_t>(t) * inter_vec8;
+    const uint4* in4 = reinterpret_cast<const uint4*>(gate_up_bf16);
+    uint4* out4 = reinterpret_cast<uint4*>(out_bf16);
+
+    uint4 g4 = in4[row_in + col];
+    uint4 u4 = in4[row_in + inter_vec8 + col];
     const __nv_bfloat162* pg = reinterpret_cast<const __nv_bfloat162*>(&g4);
     const __nv_bfloat162* pu = reinterpret_cast<const __nv_bfloat162*>(&u4);
     uint4 o4;
@@ -468,7 +473,216 @@ __global__ void swiglu_bf16_kernel(
         __nv_bfloat162 sb = __floats2bfloat162_rn(sx, sy);
         po[j] = __hmul2(sb, pu[j]);
     }
-    reinterpret_cast<uint4*>(out_bf16)[idx] = o4;
+    out4[row_out + col] = o4;
+}
+
+// ---------------------------------------------------------------------------
+// Fused per-head QK RMSNorm + RoPE in-place on packed QKV [T, (Hq + 2*Hkv)*64]
+// ---------------------------------------------------------------------------
+__global__ void qk_norm_rope_qkv_bf16_kernel(
+    uint16_t* __restrict__ qkv_bf16,
+    const uint16_t* __restrict__ q_norm_w,
+    const uint16_t* __restrict__ k_norm_w,
+    const int32_t* __restrict__ positions,
+    int num_q_heads,
+    int num_kv_heads,
+    float eps,
+    float rope_theta) {
+    int t = blockIdx.x;
+    int h = blockIdx.y;
+    int lane = threadIdx.x;
+    int total_heads = num_q_heads + 2 * num_kv_heads;
+    bool is_q = (h < num_q_heads);
+    uint16_t* ptr = qkv_bf16 + (static_cast<size_t>(t) * total_heads + h) * 64;
+    const uint16_t* nw = is_q ? q_norm_w : k_norm_w;
+
+    float a = bf16_to_f32(ptr[lane]);
+    float b = bf16_to_f32(ptr[lane + 32]);
+    float sq = a * a + b * b;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    }
+    float inv_rms = rsqrtf(sq * (1.0f / 64.0f) + eps);
+    float w_a = bf16_to_f32(__ldg(nw + lane));
+    float w_b = bf16_to_f32(__ldg(nw + lane + 32));
+    float na = bf16_round_f32(bf16_round_f32(a * inv_rms) * w_a);
+    float nb = bf16_round_f32(bf16_round_f32(b * inv_rms) * w_b);
+
+    float pos = static_cast<float>(positions[t]);
+    float inv_freq = powf(rope_theta, -static_cast<float>(2 * lane) / 64.0f);
+    float s, c;
+    sincosf(pos * inv_freq, &s, &c);
+    ptr[lane] = f32_to_bf16(na * c - nb * s);
+    ptr[lane + 32] = f32_to_bf16(nb * c + na * s);
+}
+
+// ---------------------------------------------------------------------------
+// Tree-aware Flash GQA Attention reading directly from packed QKV [T, 3072]
+// ---------------------------------------------------------------------------
+__global__ void tree_gqa_attn_qkv_bf16_kernel(
+    const uint16_t* __restrict__ qkv_bf16,
+    uint16_t* __restrict__ out_bf16,
+    const int32_t* __restrict__ branch_start,
+    int trunk_len,
+    int t_total,
+    int num_q_heads,
+    int num_kv_heads,
+    float scale) {
+    __shared__ uint16_t sK[ATTN_BK][64];
+    __shared__ uint16_t sV[ATTN_BK][64];
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    int qh = blockIdx.y;
+    int gqa_ratio = num_q_heads / num_kv_heads;
+    int kvh = qh / gqa_ratio;
+    int total_heads = num_q_heads + 2 * num_kv_heads;
+    int k_head_off = num_q_heads + kvh;
+    int v_head_off = num_q_heads + num_kv_heads + kvh;
+
+    int block_q0 = blockIdx.x * ATTN_BM;
+    int tq = block_q0 + warp;
+    bool q_valid = (tq < t_total);
+
+    int my_bs = 0;
+    bool my_is_branch = false;
+    float q_lo = 0.0f, q_hi = 0.0f;
+    if (q_valid) {
+        my_is_branch = (tq >= trunk_len);
+        my_bs = my_is_branch ? branch_start[tq] : 0;
+        const uint16_t* qp = qkv_bf16 + (static_cast<size_t>(tq) * total_heads + qh) * 64;
+        q_lo = bf16_to_f32(qp[lane]);
+        q_hi = bf16_to_f32(qp[lane + 32]);
+    }
+
+    int block_q_end = min(block_q0 + ATTN_BM - 1, t_total - 1);
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    float acc_lo = 0.0f;
+    float acc_hi = 0.0f;
+
+    auto run_range = [&](int k_begin, int k_end) {
+        for (int k0 = k_begin; k0 < k_end; k0 += ATTN_BK) {
+            int tile_len = min(ATTN_BK, k_end - k0);
+            int total_u4 = tile_len * 8;
+            for (int idx = tid; idx < total_u4; idx += 128) {
+                int r = idx >> 3;
+                int c8 = (idx & 7) << 3;
+                size_t k_off = (static_cast<size_t>(k0 + r) * total_heads + k_head_off) * 64 + c8;
+                size_t v_off = (static_cast<size_t>(k0 + r) * total_heads + v_head_off) * 64 + c8;
+                *reinterpret_cast<uint4*>(&sK[r][c8]) = __ldg(reinterpret_cast<const uint4*>(qkv_bf16 + k_off));
+                *reinterpret_cast<uint4*>(&sV[r][c8]) = __ldg(reinterpret_cast<const uint4*>(qkv_bf16 + v_off));
+            }
+            __syncthreads();
+
+            if (q_valid) {
+                for (int r = 0; r < tile_len; ++r) {
+                    int tk = k0 + r;
+                    bool allowed = my_is_branch
+                        ? ((tk < trunk_len) || (tk >= my_bs && tk <= tq))
+                        : (tk <= tq);
+                    if (!allowed) continue;
+
+                    float k_lo = bf16_to_f32(sK[r][lane]);
+                    float k_hi = bf16_to_f32(sK[r][lane + 32]);
+                    float dot = q_lo * k_lo + q_hi * k_hi;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+                    }
+                    float score = dot * scale;
+                    float m_new = fmaxf(m_i, score);
+                    float exp_old = isinf(m_i) ? 0.0f : expf(m_i - m_new);
+                    float exp_new = expf(score - m_new);
+                    float v_lo = bf16_to_f32(sV[r][lane]);
+                    float v_hi = bf16_to_f32(sV[r][lane + 32]);
+                    acc_lo = acc_lo * exp_old + exp_new * v_lo;
+                    acc_hi = acc_hi * exp_old + exp_new * v_hi;
+                    l_i = l_i * exp_old + exp_new;
+                    m_i = m_new;
+                }
+            }
+            __syncthreads();
+        }
+    };
+
+    int trunk_end = min(trunk_len, block_q_end + 1);
+    if (trunk_end > 0) run_range(0, trunk_end);
+    if (block_q_end >= trunk_len) {
+        int b_first_q = max(block_q0, trunk_len);
+        int min_bs = branch_start[b_first_q];
+        for (int q_idx = b_first_q + 1; q_idx <= block_q_end; ++q_idx) {
+            int bs = branch_start[q_idx];
+            if (bs < min_bs) min_bs = bs;
+        }
+        run_range(min_bs, block_q_end + 1);
+    }
+
+    if (q_valid) {
+        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        uint16_t* op = out_bf16 + (static_cast<size_t>(tq) * num_q_heads + qh) * 64;
+        op[lane] = f32_to_bf16(acc_lo * inv_l);
+        op[lane + 32] = f32_to_bf16(acc_hi * inv_l);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Readout-tokens-only LM head: Grid(n_toks, n_leaves), Block(256)
+// Computes exact FP32 dot product of leaves_norm[leaf] and embed_table[tok_id].
+// ---------------------------------------------------------------------------
+__global__ void readout_logits_f32_kernel(
+    const uint16_t* __restrict__ leaves_norm_bf16,
+    const uint16_t* __restrict__ embed_table_bf16,
+    const int32_t* __restrict__ target_tok_ids,
+    float* __restrict__ out_logits_f32,
+    int n_toks,
+    int d) {
+    __shared__ float smem[8];
+    int tok_idx = blockIdx.x;
+    int leaf_idx = blockIdx.y;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int vec_d = d >> 3;
+
+    int32_t vocab_id = target_tok_ids[tok_idx];
+    const uint4* h4 = reinterpret_cast<const uint4*>(
+        leaves_norm_bf16 + static_cast<size_t>(leaf_idx) * d);
+    const uint4* w4 = reinterpret_cast<const uint4*>(
+        embed_table_bf16 + static_cast<size_t>(vocab_id) * d);
+
+    float sum = 0.0f;
+    for (int i = tid; i < vec_d; i += blockDim.x) {
+        uint4 hv = h4[i];
+        uint4 wv = __ldg(w4 + i);
+        const __nv_bfloat162* ph = reinterpret_cast<const __nv_bfloat162*>(&hv);
+        const __nv_bfloat162* pw = reinterpret_cast<const __nv_bfloat162*>(&wv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fh = __bfloat1622float2(ph[j]);
+            float2 fw = __bfloat1622float2(pw[j]);
+            sum += fh.x * fw.x + fh.y * fw.y;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    }
+    if (lane == 0) smem[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float total = (lane < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            total += __shfl_xor_sync(0xFFFFFFFFu, total, off);
+        }
+        if (lane == 0) {
+            out_logits_f32[static_cast<size_t>(leaf_idx) * n_toks + tok_idx] = total;
+        }
+    }
 }
 
 } // namespace
@@ -725,18 +939,71 @@ int d1_tree_gqa_attn_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int d1_swiglu_bf16(
-    const uint16_t* gate_bf16,
-    const uint16_t* up_bf16,
+int d1_swiglu_split_bf16(
+    const uint16_t* gate_up_bf16,
     uint16_t* out_bf16,
-    size_t n_elems,
+    int t,
+    int inter_size,
     d1_stream_t stream) {
-    if (n_elems == 0) return 0;
-    size_t n_vec8 = n_elems >> 3;
+    if (t <= 0) return 0;
+    int inter_vec8 = inter_size >> 3;
     int threads = 256;
-    int blocks = static_cast<int>((n_vec8 + threads - 1) / threads);
-    swiglu_bf16_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
-        gate_bf16, up_bf16, out_bf16, n_vec8);
+    dim3 grid((inter_vec8 + threads - 1) / threads, t);
+    swiglu_split_bf16_kernel<<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        gate_up_bf16, out_bf16, inter_vec8);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int d1_qk_norm_rope_qkv_bf16(
+    uint16_t* qkv_bf16,
+    const uint16_t* q_norm_w,
+    const uint16_t* k_norm_w,
+    const int32_t* positions,
+    int t,
+    int num_q_heads,
+    int num_kv_heads,
+    float eps,
+    float rope_theta,
+    d1_stream_t stream) {
+    if (t <= 0) return 0;
+    dim3 grid(t, num_q_heads + num_kv_heads);
+    qk_norm_rope_qkv_bf16_kernel<<<grid, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        qkv_bf16, q_norm_w, k_norm_w, positions, num_q_heads, num_kv_heads, eps, rope_theta);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int d1_tree_gqa_attn_qkv_bf16(
+    const uint16_t* qkv_bf16,
+    uint16_t* out_bf16,
+    const int32_t* branch_start,
+    int trunk_len,
+    int t,
+    int num_q_heads,
+    int num_kv_heads,
+    float scale,
+    d1_stream_t stream) {
+    if (t <= 0) return 0;
+    int blocks_x = (t + ATTN_BM - 1) / ATTN_BM;
+    dim3 grid(blocks_x, num_q_heads);
+    tree_gqa_attn_qkv_bf16_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        qkv_bf16, out_bf16, branch_start, trunk_len, t,
+        num_q_heads, num_kv_heads, scale);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int d1_readout_logits_f32(
+    const uint16_t* leaves_norm_bf16,
+    const uint16_t* embed_table_bf16,
+    const int32_t* target_tok_ids,
+    float* out_logits_f32,
+    int n_leaves,
+    int n_toks,
+    int d,
+    d1_stream_t stream) {
+    if (n_leaves <= 0 || n_toks <= 0) return 0;
+    dim3 grid(n_toks, n_leaves);
+    readout_logits_f32_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        leaves_norm_bf16, embed_table_bf16, target_tok_ids, out_logits_f32, n_toks, d);
     return static_cast<int>(cudaGetLastError());
 }
 
