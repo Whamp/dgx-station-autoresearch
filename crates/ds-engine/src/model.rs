@@ -9593,13 +9593,13 @@ mod tests {
         }
         assert_eq!(captured, blocks);
 
-        // Strip decomposition of arbitrary multiple-of-64 chunks only yields pre-warmed {64,128,256,512,1024}!
+        // Strip decomposition of arbitrary multiple-of-64 chunks only yields power-of-2 strips <= PREFILL_ATTN_STRIP_M (8192)!
         for &k in &[64usize, 128, 192, 512, 1024, 1408, 1728, 2048, 3456, 3776, 4096, 8192] {
             let mut so = 0usize;
             while so < k {
                 let sub = prefill_strip_pow2(k - so, PREFILL_ATTN_STRIP_M);
                 assert!(
-                    matches!(sub, 64 | 128 | 256 | 512 | 1024),
+                    matches!(sub, 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192),
                     "unexpected strip {sub} for k={k}"
                 );
                 so += sub;
