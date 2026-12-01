@@ -942,15 +942,19 @@ impl EngineHandle {
                                     }
                                 }
 
-                                // Batched multi-stream exact DSpark speculative decode for `B in 2..=3`
-                                // (B=2 -> k=5 in real_graphs[&12]; B=3 -> k=4 in real_graphs[&15]) so
-                                // 3 concurrent coding-agent `pi` sessions stay inside DSpark-5!
-                                if (2..=3).contains(&decode_indices.len())
+                                // Batched multi-stream exact DSpark speculative decode for `B in 2..=4`
+                                // (B=2 -> k=5 in real_graphs[&12]; B=3 -> k=4 in real_graphs[&15];
+                                //  B=4 -> k=3 in real_graphs[&16]) so C=1..4 coding agents stay inside DSpark!
+                                if (2..=4).contains(&decode_indices.len())
                                     && r.has_dspark()
-                                    && max_batch >= 15
+                                    && max_batch >= 16
                                 {
                                     let nb = decode_indices.len();
-                                    let k_drafts = if nb == 2 { 5usize } else { 4usize };
+                                    let k_drafts = match nb {
+                                        2 => 5usize,
+                                        3 => 4,
+                                        _ => 3,
+                                    };
                                     let all_eligible = decode_indices.iter().all(|&idx| {
                                         let s = &active[idx];
                                         let me = s.req.max_output_tokens.saturating_sub(s.generated);
@@ -1009,10 +1013,10 @@ impl EngineHandle {
                                                     crate::trace_dump::record_engine_step(
                                                         crate::trace_dump::StepTraceEvent {
                                                             dur_us: t0.elapsed().as_micros() as u64,
-                                                            kind: if nb == 2 {
-                                                                "decode_dspark_b2"
-                                                            } else {
-                                                                "decode_dspark_b3"
+                                                            kind: match nb {
+                                                                2 => "decode_dspark_b2",
+                                                                3 => "decode_dspark_b3",
+                                                                _ => "decode_dspark_b4",
                                                             },
                                                             active: active.len(),
                                                             waiting: waiting.len(),

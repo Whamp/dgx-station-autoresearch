@@ -3899,10 +3899,10 @@ impl Gb300ModelRunner {
 
         if is_last {
             // Overlap DSpark-5 KV seeding on aux_stream completely behind Layer 39 lm_head (~207us)!
-            // Gated to b in {1, 2, 3, 6, 12, 15} (B=1..3 decode + B=1..3 DSpark verify) so C=8/16 pays
-            // zero extra HBM traffic while B=1..3 transitions NEVER lose DSpark sync (`not_synced=0`)!
+            // Gated to b in {1, 2, 3, 4, 6, 12, 15, 16} (B=1..4 decode + B=1..4 DSpark verify) so
+            // B=1..4 transitions NEVER lose DSpark sync (`not_synced=0`)!
             let overlap_dspark_seed =
-                real_kv && self.dspark.is_some() && matches!(b, 1 | 2 | 3 | 4 | 6 | 12 | 15);
+                real_kv && self.dspark.is_some() && matches!(b, 1 | 2 | 3 | 4 | 6 | 12 | 15 | 16);
             if overlap_dspark_seed {
                 let dsp = self.dspark.as_ref().unwrap();
                 let aux = self.aux_stream.raw();
