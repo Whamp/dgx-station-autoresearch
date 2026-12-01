@@ -80,6 +80,8 @@ check_pass "ExpertHotSwap (liveness)" specs/ExpertHotSwapLiveness.cfg  specs/Exp
 check_pass "DsmlParser"               specs/DsmlParser.cfg             specs/DsmlParser.tla          auto
 check_pass "IdleWarmup"               specs/IdleWarmup.cfg             specs/IdleWarmup.tla          auto
 check_pass "IdleWarmup (liveness)"    specs/IdleWarmupLiveness.cfg     specs/IdleWarmup.tla          1
+check_pass "DecisionEndpoint"         specs/DecisionEndpoint.cfg       specs/DecisionEndpoint.tla    auto
+check_pass "DecisionEndpoint (live)"  specs/DecisionEndpointLiveness.cfg specs/DecisionEndpoint.tla  1
 
 # 2. Broken-mutation configs must keep catching their exact real-world bugs.
 check_expected_fail "Gb300EngineDeadlock"            specs/Gb300EngineDeadlock.cfg            specs/Gb300Engine.tla         11 deadlock
@@ -99,5 +101,7 @@ check_expected_fail "ExpertHotSwapBrokenNoLazyBack"  specs/ExpertHotSwapBrokenNo
 check_expected_fail "DsmlParserBrokenEof"            specs/DsmlParserBrokenEof.cfg            specs/DsmlParser.tla          12 invariant
 check_expected_fail "IdleWarmupBrokenNoPreempt"      specs/IdleWarmupBrokenNoPreempt.cfg      specs/IdleWarmup.tla          12 invariant
 check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirtySlot0.cfg     specs/IdleWarmup.tla          12 invariant
+check_expected_fail "DecisionEndpointBrokenVal"      specs/DecisionEndpointBrokenValidation.cfg specs/DecisionEndpoint.tla    12 invariant
+check_expected_fail "DecisionEndpointBrokenCap"      specs/DecisionEndpointBrokenCapacity.cfg   specs/DecisionEndpoint.tla    12 invariant
 
-echo "=== All 15 specs (11 modules + 4 liveness) + 17 mutation checks verified ==="
+echo "=== All 17 specs (12 modules + 5 liveness) + 19 mutation checks verified ==="

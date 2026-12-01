@@ -44,15 +44,20 @@ are hard constraints on every autoresearch experiment, including megakernel work
   Native checkpoint MXFP4/FP8 is allowed; requantizing weights, lowering KV or
   activation precision, or using lossy cache compression as an optimization is
   not. Prefer Blackwell instructions only when they preserve this contract.
-- **At least 500,000 tokens of supported context per request.** Prefer the
-  model's complete native context (currently 1,048,576 tokens). The operator
-  permits a lower context limit only for a measured speed benefit, never below
-  500,000 tokens including the generation allowance. This is a per-request
-  floor, not aggregate KV capacity across streams. Preserve the intended
-  positional encoding, attention rules, and native cache semantics; never
-  silently truncate prompts/history, discard required KV state, or introduce
-  approximate attention. Report the actual supported limit and validation
-  coverage. Temporary safety guards below this floor are not goal compliance.
+- **At least 500,000 tokens of supported context per request** for generative
+  coding/chat providers (e.g., DeepSeek-V4.1-Flash-1017). Prefer the model's
+  complete native context (currently 1,048,576 tokens). The operator permits a
+  lower context limit only for a measured speed benefit, never below 500,000
+  tokens including the generation allowance. This is a per-request floor, not
+  aggregate KV capacity across streams. Preserve the intended positional
+  encoding, attention rules, and native cache semantics; never silently
+  truncate prompts/history, discard required KV state, or introduce approximate
+  attention. Report the actual supported limit and validation coverage.
+  Temporary safety guards below this floor are not goal compliance.
+  *Scoped exception (operator-approved in this worktree):* the single-pass,
+  zero-output-token decision provider `LiquidAI/d1-3B` operates at its full
+  native **32,768-token** context (never truncated; over-context requests are
+  explicitly rejected).
 - **Useful KV capacity is part of fitting the model.** Reserve an explicit memory
   budget for KV, prefix reuse, activations, scratch, runtime overhead, and safety
   headroom before deciding how many weights or experts to pin in HBM. Loading
@@ -89,19 +94,26 @@ Select kernels and memory policies in code using measured results on this box.
 | CPU | Grace Neoverse-V2, 72 ARM cores, SVE2/BF16/I8MM, 114 MiB L3 |
 | System RAM | Approximately 744 GiB total; roughly 488 GiB for the coherent Grace tier |
 | Interconnect | ATS-coherent NVLink-C2C; Grace memory accessible through UVA |
-| Display GPU | RTX PRO 2000 Blackwell, 16 GiB, NVML index 0; **not for inference** |
-| Display UUID | `GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00` |
+| Display / Auxiliary Decision GPU | RTX PRO 2000 Blackwell, SM 12.0 (`sm_120a`), 16 GiB, NVML index 0; **never for DeepSeek/GB300 providers — operator-approved exclusively for the isolated `LiquidAI/d1-3B` decision provider process** |
+| Display / Auxiliary UUID | `GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00` |
 | Toolchain | Rust 1.100.0 / edition 2024; CUDA 13.2; cuBLASLt 13.3 |
 | Profiling | Full GPU hardware performance counter access is enabled for the user (`ncu` at `/usr/local/cuda/bin/ncu` and `nsys` at `/usr/local/cuda/bin/nsys`) for stall, warp, roofline, memory, and Tensor Core profiling |
 
-- Providers/launchers must enforce the fixed GB300 UUID and ATS modality before
-  CUDA initialization. Internal launch guards may set `CUDA_VISIBLE_DEVICES` to
-  the compute UUID above and `CUDA_DEVICE_MODALITY=ATS`; these are fixed safety
-  invariants, not user configuration. Reject conflicting device state rather
-  than silently selecting another GPU.
-- Never mix the GB300 ATS device and the display GPU's HMM/non-ATS device in one
+- DeepSeek/GB300 providers and launchers must enforce the fixed GB300 UUID and
+  ATS modality before CUDA initialization. Internal launch guards may set
+  `CUDA_VISIBLE_DEVICES` to the GB300 UUID above and `CUDA_DEVICE_MODALITY=ATS`;
+  these are fixed safety invariants, not user configuration. Reject conflicting
+  device state rather than silently selecting another GPU.
+- The isolated `LiquidAI/d1-3B` decision provider (`crates/d1-decision`) is
+  operator-approved to run exclusively on the RTX PRO 2000 Blackwell
+  (`GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00`, SM 12.0, native `sm_120a` CUDA)
+  in a **separate RTX-only OS process** enforcing
+  `CUDA_VISIBLE_DEVICES=GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00` before CUDA
+  initialization and reserving display/safety VRAM headroom.
+- Never mix the GB300 ATS device and the RTX 2000 HMM/non-ATS device in one
   CUDA process. Use UUIDs rather than assuming CUDA ordinals match NVML indices.
-- Compile native kernels with `/usr/local/cuda/bin/nvcc -arch=sm_103a`.
+- Compile native GB300 kernels with `/usr/local/cuda/bin/nvcc -arch=sm_103a`
+  and native RTX 2000 decision kernels with `/usr/local/cuda/bin/nvcc -arch=sm_120a`.
 - **Do not stop, kill, restart, or reconfigure `vllm-current.service` or another
   live inference service without explicit operator approval.** Do not change MIG
   or device state to make an experiment fit.
@@ -117,8 +129,9 @@ Select kernels and memory policies in code using measured results on this box.
 - Every model must be linked at **`./models/{name}`**, relative to the repository
   root. The entry itself must be a symlink to an existing checkpoint directory
   containing weights, tokenizer files, and checkpoint metadata.
-- Each provider uses a fixed, documented name. The current provider's entry is
-  `./models/deepseek-4.1-flash-1017`.
+- Each provider uses a fixed, documented name. The DeepSeek provider's entry is
+  `./models/deepseek-4.1-flash-1017`, and the `LiquidAI/d1-3B` decision
+  provider's entry is `./models/d1-3b`.
 - Resolve all model files through that entry. Never bake a Hugging Face cache
   path or snapshot hash into inference code, scan caches, download on startup,
   or accept model-path flags, environment variables, or configuration files.
