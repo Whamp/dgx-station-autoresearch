@@ -21,8 +21,12 @@ use std::path::{Path, PathBuf};
 unsafe extern "C" {
     fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
     fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    fn pread(fd: i32, buf: *mut std::ffi::c_void, count: usize, offset: i64) -> isize;
+    fn sysconf(name: i32) -> isize;
+    fn mincore(addr: *mut std::ffi::c_void, length: usize, vec: *mut u8) -> i32;
 }
 const MADV_DONTNEED: i32 = 4;
+const _SC_PAGESIZE: i32 = 30;
 const POSIX_FADV_WILLNEED: i32 = 3;
 const POSIX_FADV_DONTNEED: i32 = 4;
 /// Only evict non-Engram shard page cache when Grace `MemAvailable` falls below 64 GiB.
@@ -229,6 +233,92 @@ impl SafetensorsStore {
                 let _ = mmap.advise(memmap2::Advice::Random);
             }
         }
+    }
+
+    /// Spawn a polite background thread to warm any non-resident pages of the 189 GiB Engram
+    /// shards (`layers.{1,14}.engram.embed.*`) into Grace LPDDR5x page cache without delaying
+    /// server boot. Uses `mincore` to skip already-resident 64 MiB chunks (zero I/O on warm
+    /// reloads) and stops immediately if `MemAvailable < 64 GiB` so Grace RAM is never pressured.
+    /// Eliminates multi-millisecond NVMe page-fault stalls inside `wait_uva_flag_u32_kernel`!
+    pub fn warm_engram_page_cache_bg(&self) {
+        let mut jobs: Vec<(File, usize)> = Vec::new();
+        for (idx, file) in self.shard_files.iter().enumerate() {
+            if !self.is_engram_shard[idx] {
+                continue;
+            }
+            if let Ok(cloned) = file.try_clone() {
+                jobs.push((cloned, self.shards[idx].len()));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("engram-page-warmer".to_string())
+            .spawn(move || {
+                let page_sz = unsafe { sysconf(_SC_PAGESIZE) }.max(4096) as usize;
+                const CHUNK_BYTES: usize = 64 * 1024 * 1024;
+                const READ_BUF_BYTES: usize = 4 * 1024 * 1024;
+                let mut buf = vec![0u8; READ_BUF_BYTES];
+                let mut vec_buf = vec![0u8; CHUNK_BYTES / page_sz + 2];
+
+                for (file, len) in jobs {
+                    let fd = file.as_raw_fd();
+                    let mut off = 0usize;
+                    while off < len {
+                        if let Some(avail) = host_mem_available_bytes() {
+                            if avail < PAGE_CACHE_DROP_THRESHOLD_BYTES {
+                                return;
+                            }
+                        }
+                        let chunk = (len - off).min(CHUNK_BYTES);
+                        let mut need_read = true;
+                        if let Ok(probe_mm) = unsafe {
+                            memmap2::MmapOptions::new()
+                                .offset(off as u64)
+                                .len(chunk)
+                                .map(&file)
+                        } {
+                            let npages = chunk.div_ceil(page_sz);
+                            if vec_buf.len() < npages {
+                                vec_buf.resize(npages, 0);
+                            }
+                            let rc = unsafe {
+                                mincore(
+                                    probe_mm.as_ptr() as *mut std::ffi::c_void,
+                                    chunk,
+                                    vec_buf.as_mut_ptr(),
+                                )
+                            };
+                            if rc == 0 && vec_buf[..npages].iter().all(|&b| (b & 1) != 0) {
+                                need_read = false;
+                            }
+                        }
+                        if need_read {
+                            unsafe {
+                                posix_fadvise(fd, off as i64, chunk as i64, POSIX_FADV_WILLNEED);
+                            }
+                            let mut sub = 0usize;
+                            while sub < chunk {
+                                let n = (chunk - sub).min(READ_BUF_BYTES);
+                                let got = unsafe {
+                                    pread(
+                                        fd,
+                                        buf.as_mut_ptr() as *mut std::ffi::c_void,
+                                        n,
+                                        (off + sub) as i64,
+                                    )
+                                };
+                                if got <= 0 {
+                                    break;
+                                }
+                                sub += got as usize;
+                            }
+                        }
+                        off += chunk;
+                    }
+                }
+            });
     }
 
     /// Two-stage eviction (MADV_DONTNEED unmaps PTEs, then posix_fadvise drops file page cache)

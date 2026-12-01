@@ -566,13 +566,35 @@ impl EngramHasher {
             return Ok(());
         }
 
-        if n_tokens < 32 {
+        if n_tokens == 1 {
             let mut h24 = [0u64; COLS];
+            self.hash_single(layer_idx, &engram_histories[0], token_ids[0], &mut h24);
+            self.gather_rows_prefetched(weight_bytes, scale_bytes, &h24, out_bf16);
+            return Ok(());
+        }
+
+        if n_tokens < 32 {
+            // Parallel per-row gather across Grace cores for B=2..31 (e.g. B=6 DSpark-5 verify = 144 rows):
+            // - Warm RAM hits finish in ~15us (10x faster than GPU Layer 0 -> 0us GPU stall!).
+            // - Cold NVMe mmap pages fault at parallel Queue Depth 36-72 instead of QD=1 serial 5.3ms stalls!
+            let mut all_hashes = [0u64; 31 * COLS];
+            let n_rows = n_tokens * COLS;
             for i in 0..n_tokens {
-                self.hash_single(layer_idx, &engram_histories[i], token_ids[i], &mut h24);
-                let dst = &mut out_bf16[i * TOK_ELEMS..(i + 1) * TOK_ELEMS];
-                self.gather_rows_prefetched(weight_bytes, scale_bytes, &h24, dst);
+                self.hash_single(
+                    layer_idx,
+                    &engram_histories[i],
+                    token_ids[i],
+                    (&mut all_hashes[i * COLS..(i + 1) * COLS]).try_into().unwrap(),
+                );
             }
+            let hashes = &all_hashes[..n_rows];
+            out_bf16
+                .par_chunks_exact_mut(HEAD_DIM)
+                .with_min_len(2)
+                .enumerate()
+                .for_each(|(r_idx, dst_row)| {
+                    self.dequant_row_fast(weight_bytes, scale_bytes, dst_row, hashes[r_idx]);
+                });
             return Ok(());
         }
 

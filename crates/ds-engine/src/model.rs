@@ -2575,6 +2575,7 @@ impl Gb300ModelRunner {
             }
         };
         store.drop_non_engram_page_cache();
+        store.warm_engram_page_cache_bg();
         stream.sync()?;
 
         // === All weights are now resident in HBM3e + Grace UVA. Now set up runtime memory! ===
