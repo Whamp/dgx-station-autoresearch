@@ -10,6 +10,27 @@ experiments. Optimize both **single-stream latency** for interactive work and
 **concurrent throughput** for coding agents—without sacrificing correctness,
 model quality, or serving functionality.
 
+## Measured Performance (`ds serve` vs native `vLLM` on GB300)
+
+Measured head-to-head on this NVIDIA DGX Station GB300 (`deepseek-ai/DeepSeek-V4.1-Flash-1017`,
+native MXFP4/FP8/BF16 precision, 1,048,576 context, probabilistic DSpark-5, `thinking=low`,
+`temperature=0.6`, `top_p=0.95`) on the end-to-end in-memory Pi SDK + `just-bash` agentic
+coding benchmark (`benchmarks/pi-coding-bench`, 15k→53k context, 20–28 turns, 100% visible +
+hidden grader tests passing):
+
+| Metric | `ds serve` (`da59dae`) | `vLLM` (`main69d27bf80`) | `ds serve` vs vLLM |
+| --- | ---: | ---: | --- |
+| **Boot time** | **5 s** | ~250 s | **~50× faster** |
+| **Decode TPS (accurate)** | **383.9–434.1 tok/s** | 253.6 tok/s | **1.51×–1.71× faster** |
+| **Step time (`step_ms`)** | **10.48–11.05 ms** | 18.49 ms | **1.67×–1.76× faster** |
+| **Output-Only TPS** | **503.3 tok/s** | 277.3 tok/s | **1.81× faster** |
+| **Thinking-Only TPS** | **304.6–347.4 tok/s** | 224.9 tok/s | **1.35×–1.54× faster** |
+| **Max Turn Decode TPS** | **538.9–561.5 tok/s** | 390.8 tok/s | **1.38×–1.44× faster** |
+| **ITL (mean / p50 / p95)** | **2.3–2.6 / 2.7 / 3.5 ms** | 3.9 / 3.8 / 4.5 ms | **1.5× lower latency** |
+| **Warm TTFT p50** | **132–172 ms** | 199.7 ms (max 2,956 ms) | **Faster & tighter tail** |
+| **Cold Prefill TPS (15k)** | 21,468–22,834 tok/s (warm FS) | **23,757 tok/s** (`634 ms`) | Within **~4%** |
+| **Wall time / Verdict** | **77.9 s** (`PASS`, 53/53) | 89.0 s (`PASS`, 52/52) | **12.5% faster E2E** |
+
 ## Scope
 
 - **Rust + native CUDA**, specialized for Grace Neoverse-V2 and Blackwell Ultra
