@@ -316,6 +316,27 @@ def ds_mmlu_pro_200(total: int = 200, seed: int = 42, start: int = 0, end: int |
     )
 
 
+@task
+def ds_mmlu_pro_full(start: int = 0, end: int | None = None) -> Task:
+    """Entire pinned test split, zero-shot with the existing Inspect choice protocol.
+
+    Slice the original dataset, never the subject-balanced 200-question sampler.
+    The complete campaign therefore retains every question in large categories.
+    """
+    ds = load_dataset(MMLU_PRO_REPO, "default", split="test", revision=MMLU_PRO_REV)
+    stop = len(ds) if end is None else min(end, len(ds))
+    if start < 0 or start >= stop:
+        raise ValueError("MMLU-Pro slice must be nonempty and within the test split")
+    return Task(
+        name="ds_mmlu_pro_full",
+        dataset=MemoryDataset([_mmlu_pro_record_to_sample(ds[i]) for i in range(start, stop)]),
+        solver=[multiple_choice(cache=False)], scorer=choice(),
+        metadata={"dataset": MMLU_PRO_REPO, "revision": MMLU_PRO_REV, "split": "test",
+                  "test_questions": len(ds), "slice": [start, stop], "fewshot": 0,
+                  "protocol": "Inspect multiple_choice / choice; same as existing 200-question evaluation"},
+    )
+
+
 # ---------------------------------------------------------------------------
 # LightEval LightevalTaskConfig table (for `lighteval endpoint litellm --custom-tasks`)
 # ---------------------------------------------------------------------------

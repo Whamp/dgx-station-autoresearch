@@ -90,6 +90,35 @@ hc run --bg --name terminal-bench \
 DS_BENCH_BASE_URL=http://127.0.0.1:<ds_port>/v1 ./scripts/run_terminal_bench.sh
 ```
 
+## Full MMLU-Pro test split
+
+`ds_mmlu_pro_full` includes **all 12,032 test questions / 14 subjects** at the
+pinned `MMLU_PRO_REV`, without stratified sampling. It uses the same **zero-shot
+Inspect `multiple_choice` / `choice` protocol** as `ds_mmlu_pro_200`, not a claim
+of the original paper's few-shot CoT protocol. `--slice START:END` indexes the
+original test split; increasing the balanced sampler's `--mmlu-samples` is **not**
+a substitute for full coverage because small categories would be exhausted.
+
+```bash
+# Each batch is separately wrapped in the mandatory <=300s cycle.
+hc run --bg --name mmlu-pro-full \
+  'uv --project evals run --no-sync python evals/mmlu_campaign.py'
+```
+
+The campaign freezes all question IDs, revision, category counts, and runner/task
+source hashes in `plan.json`. It runs four questions per batch, concurrency 4,
+low reasoning (the existing MMLU default), no explicit output-token cap, and a
+240s per-request timeout with no hidden retries. It preserves per-batch `.eval`
+logs and `result.json` receipts, plus a progressive `summary.json` with accuracy
+on **scored questions only**, coverage, errors, and per-subject scores. Wrong
+answers are retained. Endpoint loss, process failures, an entirely unscored batch,
+or source changes stop for review; the inference service is never restarted.
+
+Resume with `--run-dir evals/logs/mmlu-pro-full-<stamp>` only after reviewing the
+blocker. Existing recorded batches are not rerun; interrupted logs are never
+overwritten. A `pause.request` file pauses before the next batch. Full coverage
+requires the summary to show 12,032 scored questions, not just scheduled ones.
+
 ## Terminal-Bench details and 200-trial campaigns
 
 The integration uses [inspect-harbor](https://meridianlabs-ai.github.io/inspect_harbor/)

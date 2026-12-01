@@ -24,12 +24,13 @@ from inspect_ai.log import read_eval_log
 from lighteval.main_inspect import get_inspect_ai_task
 from lighteval.tasks.registry import Registry
 
-from custom_tasks import ds_mmlu_pro_200, ds_python_fib, ds_ruby_gol
+from custom_tasks import ds_mmlu_pro_200, ds_mmlu_pro_full, ds_python_fib, ds_ruby_gol
 
 LOCAL_TASKS = {
     "ds_python_fib": ds_python_fib,
     "ds_ruby_gol": ds_ruby_gol,
     "ds_mmlu_pro_200": ds_mmlu_pro_200,
+    "ds_mmlu_pro_full": ds_mmlu_pro_full,
 }
 
 
@@ -61,6 +62,8 @@ def resolve_tasks(
             from terminal_tasks import ds_terminal_bench
 
             resolved.append(ds_terminal_bench(**(terminal_kwargs or {})))
+        elif name == "ds_mmlu_pro_full":
+            resolved.append(ds_mmlu_pro_full(start=start, end=end))
         elif name == "ds_mmlu_pro_200":
             resolved.append(ds_mmlu_pro_200(total=mmlu_samples, start=start, end=end))
         elif name in LOCAL_TASKS:
@@ -85,17 +88,18 @@ def main() -> int:
     ap.add_argument(
         "--tasks",
         default="ds_python_fib,ds_ruby_gol",
-        help="Comma-separated tasks: ds_python_fib, ds_ruby_gol, ds_mmlu_pro_200, ds_terminal_bench, or any LightEval task (e.g. mmlu_pro)",
+        help="Comma-separated tasks: ds_python_fib, ds_ruby_gol, ds_mmlu_pro_200, ds_mmlu_pro_full, ds_terminal_bench, or any LightEval task (e.g. mmlu_pro)",
     )
     ap.add_argument("--base-url", default=None, help="OpenAI base URL (auto-detects live native ds server if omitted)")
     ap.add_argument("--model", default="current", help="Served model ID")
     ap.add_argument("--api", choices=("responses", "chat"), default="responses", help="Endpoint transport")
     ap.add_argument("--max-samples", type=int, default=None, help="Cap samples per task (for built-in tasks)")
     ap.add_argument("--mmlu-samples", type=int, default=200, help="Total stratified samples for ds_mmlu_pro_200")
-    ap.add_argument("--slice", default=None, help="Optional START:END slice of ds_mmlu_pro_200 (e.g. 0:100, 100:200)")
+    ap.add_argument("--slice", default=None, help="Optional START:END slice of a custom MMLU-Pro task (e.g. 0:100, 100:200)")
     ap.add_argument("--max-connections", type=int, default=4, help="Concurrent requests (default: 4)")
     ap.add_argument("--max-tokens", type=int, default=None, help="Optional output-token cap; omitted from requests by default")
     ap.add_argument("--timeout", type=int, default=90, help="Per-request timeout in seconds (default: 90)")
+    ap.add_argument("--max-retries", type=int, default=1, help="Provider retry attempts; set 0 for individually recorded campaign attempts")
     ap.add_argument("--temperature", type=float, default=0.6, help="Sampling temperature")
     ap.add_argument("--reasoning-effort", default="low", help="Reasoning effort (none/low/medium/high/max)")
     ap.add_argument("--log-dir", default=None, help="Directory for inspect-ai .eval logs")
@@ -173,7 +177,7 @@ def main() -> int:
             timeout=args.timeout,
             temperature=args.temperature,
             retry_on_error=0,
-            max_retries=1,
+            max_retries=args.max_retries,
             fail_on_error=False,
             limit=args.max_samples,
             log_dir=str(log_dir),
