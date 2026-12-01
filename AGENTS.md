@@ -315,75 +315,75 @@ Preserve these model-specific requirements:
 - `/v1/models` identifiers `current` and
   `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
 
+## Formal verification contract (100% TLA+ protocol coverage)
+
+Every concurrent GPU/CPU protocol, scheduler, KV pool, prompt/prefix-cache rule,
+HTTP API route, streaming SSE lifecycle, incremental parser, and CLI renderer in
+this repository has an executable TLA+ specification in `specs/` verified with
+`everystate` (`11` modules, `15` safety + liveness specs, `17` bug-catching
+broken mutations, and `10` live Rust `everystate conform` trace tests):
+
+- `Gb300Engine.tla` (+ liveness), `ExpertHotSwap.tla` (+ liveness),
+  `SchedulerLane.tla`, `IdleWarmup.tla` (+ liveness), `KvCachePool.tla`,
+  `PrefixCacheThinking.tla`, `HttpApiSurface.tla` (+ liveness),
+  `ResponsesSse.tla`, `ChatCompletionsSse.tla`, `DsmlParser.tla`, and
+  `StreamPrinter.tla`.
+- Run `just verify-specs` (`./scripts/verify_specs.sh`, `< 1s`) and `just test`
+  after any protocol, scheduler, KV, cache, parser, or API change. When adding
+  a new protocol or state machine, add or extend its `.tla` spec, broken
+  mutation config, and Rust `everystate conform` trace test so 100% protocol
+  coverage is preserved.
+- TLA+ proves design-level safety, deadlock-freedom, and liveness within finite
+  small-model bounds; numerical kernel parity and full-scale model quality are
+  still gated separately by reference numerical checks and `evals/`.
+
 ## Roadmap: making this a world-competitive agentic inference server
 
-The current GB300 SM103 engine (`main@ba0e021`) achieves strong single-stream
-greedy decode (`~425–434 tok/s` with DSpark-5 at 1M context), concurrent decode
-(`~572 tok/s` at C=16), **`7,228 tok/s` cold prefill** (`7.70×` over initial
-939 tok/s via `M=8192` + `M=1024` strips + native Blackwell `tcgen05` `UTCQMMA`/TMEM
-MXFP4 MoE + `WindowBlock` `99.85%` partial-prefix reuse), OpenAI `/v1/responses` +
-`/v1/chat/completions` + vLLM-compatible `/metrics`, and `ds exec`/`ds serve --reload`/
-`ds pi` ergonomics. Closing the remaining gap to a world-competitive coding-agent
-server requires work in seven concrete areas:
+The current GB300 SM103 engine achieves strong single-stream greedy decode
+(`~425–434 tok/s` with DSpark-5 at 1M context), concurrent decode (`~745 tok/s`
+at C=8), **`8,730 tok/s` cold prefill** (`tcgen05` v4 256-thread dual-warpgroup
++ conflict-free padded SMEM MXFP4 MoE + `M=8192` + `M=1024` strips), **`7.0s`
+warm boot** (gated page-cache drop, lazy shadow slab, `cuBLASLt` v2 disk cache,
+disk-ordered packing, and post-boot deferred idle graph warmup), non-greedy +
+batched `B=1..3` exact DSpark-5 speculation, O(1) `IntrusiveFreeList` KV cache,
+`100%` TLA+ protocol coverage (`11` modules), OpenAI `/v1/responses` +
+`/v1/chat/completions` + vLLM-compatible `/metrics`, and `ds exec`/`ds serve
+--reload`/`ds serve --trace`/`ds pi` ergonomics. Remaining high-leverage areas:
 
-1. **Push large-chunk Tensor Core prefill from `7.2k → 12k–20k+ tok/s`:**
-   - Campaign `#469` raised cold prefill `938.59 → 7,227.89 tok/s` (`63.2k` prompt
-     `68.2s → 8.62s`), proving Grace-C2C cold-expert transfer is now `>98%` hidden
-     at `M=8192`. `nsys` profiling on `0365ce4` identified the remaining GPU sinks:
-     `tcgen05` HBM MoE (`48.9%`), L2..39 `sparse_mla_tc_fused_kernel` (`14.8%`),
-     and cold 4-expert MoE launches (`13.6%`, 3,968 tiny launches).
-   - Next concrete wins: benchmark ready branches `exp/2045` (0-spill 32-key
-     3-stage FlashMLA + 2-pass Indexer radix) and `exp/2051` (fused `hc_post_ffn`
-     + next-layer `hc_pre_norm` + single-pass `MXFP8` quant, `-33.75 MiB` HBM),
-     batch 16–32 staged cold experts per `tcgen05` launch, and build a verified
-     warp-specialized 3–4 stage `tcgen05` v3 MoE kernel.
-2. **Non-greedy and batched DSpark-5 speculative decoding:**
-   - DSpark-5 currently activates only at `B = 1` with `temperature == 0.0`.
-     Interactive coding agents commonly sample at `temperature = 0.6–1.0`
-     (leaving `vllm:spec_decode_num_drafts_total == 0` in live traffic) and run
-     concurrently (`B = 2..16`).
-   - Implement exact distribution-preserving rejection sampling for
-     `temperature > 0` / `top_p < 1` and batched multi-stream DSpark
-     draft/verify (`B = 2..4+`) without regressing C=8–16 throughput.
+1. **Push large-chunk Tensor Core prefill from `8.7k → 15k–25k+ tok/s`:**
+   - Eliminate per-layer CPU `ev_routes_ready.sync()` stalls (40×/strip), fuse
+     `hc_post_ffn` + next-layer `hc_pre_norm` + single-pass `MXFP8` quant, and
+     push `tcgen05` HBM MoE + `sparse_mla_tc_fused_kernel` closer to SM103 peak.
+2. **Scale DSpark-5 speculative decoding beyond `B = 3`:**
+   - Exact non-greedy probabilistic drafting (`dspark_draft_5_prob`) and exact
+     FP64-guarded rejection sampling (`mb_dspark_reject_sample_k_f32`) are live
+     for `B ∈ {1, 2, 3}` (`k = 5/5/4`). Explore `B = 4..8` without regressing
+     C=8–16 aggregate throughput.
 3. **Zero-copy radix/paged prefix sharing, post-decode caching, and higher concurrency:**
    - Arbitrary even-aligned partial-prefix reuse (`128`-token `Arc<WindowBlock>`s,
-     64 snapshots / 16 GiB Grace UVA cap) is validated at **`99.85%` cached**
-     (`37.8×` TTFT speedup) in `scripts/bench_prefill.sh` and should be gated
-     via `evals/cache_eval.py --strict-gaps`.
-   - Add post-decode turn snapshotting for tool-call continuations (avoiding
-     re-prefill of the prior turn's assistant + tool-call tokens), radix-tree /
-     zero-copy page-table sharing of `compress_kv`/`index_k` across active
-     slots (eliminating D2H+H2D snapshot copies at 50k–1M contexts), and scale
-     `max_num_seqs` beyond 16 concurrent agents (lifting the `B <= 16` megakernel
-     cap and fixing the sole 8 B static spill in `ffn_router_hc_megakernel_16`).
+     64 snapshots / 16 GiB Grace UVA cap, `cache_eval.py --strict-gaps` 8/8 PASS)
+     and O(1) `IntrusiveFreeList` (`45k` warm admit `936 ms → 0.84 ms`) are live.
+   - Add post-decode turn snapshotting for tool-call continuations (preserving
+     the `plen - 1` pre-`<think>` snapshot as proven in `PrefixCacheThinking.tla`),
+     radix-tree / zero-copy page-table sharing of `compress_kv`/`index_k`, and
+     scale `max_num_seqs` beyond 16 concurrent agents.
 4. **True persistent SM103 megakernel and automated `ncu`/`nsys` profiling:**
    - Move beyond whole-step CUDA Graphs (`B=1..16`) toward warp-specialized,
      spill-free fused SM103 stages (`tcgen05`/TMEM, TMA async pipelines, fused
      norm/router/MoE epilogues), fix `scripts/sm103_static_audit.ts`'s `mma.sync`/
      `ldmatrix`/`BAR` blind spots, and automate `ncu`/`nsys` stall, register,
      spill, and HBM/C2C bandwidth counters into cycle receipts.
-5. **Fast restarts without sacrificing Engram RAM residency:**
-   - Gate `drop_non_engram_page_cache()` on Grace `MemAvailable` pressure so
-     warm restarts reuse the Linux page cache when RAM is plentiful without
-     inducing Engram NVMe faults, validate the load-time 330/384 hot-expert prior
-     against real agent frequencies, and cache selected `cuBLASLt` algorithms on
-     disk so `B=1..16` startup skips 32-iteration micro-autotuning (`~39s → ~8s`).
-6. **Explicit state machines, structured outputs, and production observability:**
-   - `crates/ds-engine/src/{kv_block,lane}.rs` are already explicit
-     `State`/`Event`/`Effect`/`step`/`perform` machines; finish refactoring
-     `stream_response_sse` (`crates/ds-server/src/lib.rs`) and `StreamPrinter`
-     (`crates/ds-cli/src/ui.rs`) to match.
+5. **Structured outputs, full `tool_choice`, and continuous observability:**
    - Add zero-overhead grammar/JSON-schema constrained decoding (`text.format` /
      `response_format`), full `tool_choice` (`"required"` and named-function
-     forcing), and wire `127.0.0.1:8002/metrics` into host `otel-collector`
-     scraping for continuous observability visibility.
-7. **Validated long-context (500k–1M) and agentic benchmark gates:**
+     forcing), and Prometheus / OpenTelemetry scraping of `127.0.0.1:8002/metrics`.
+6. **Validated long-context (500k–1M) and agentic benchmark gates:**
    - Gate releases on full `200/200` `ds_mmlu_pro_200` parity vs reference,
      `evals/cache_eval.py --strict-gaps`, multi-turn tool-use / Terminal-Bench
-     runs (re-run now that 63k prefill takes `8.6s` instead of `68.2s`), and
-     real-weight needle/reasoning retrieval validated across 500k–1,048,576
-     tokens (1M KV allocation, Layer-20 filtering at 24k, and 63k needles are
-     verified; end-to-end 500k–1M output quality remains unvalidated).
+     runs, and real-weight needle/reasoning retrieval validated across
+     500k–1,048,576 tokens (1M KV allocation, Layer-20 filtering at 24k, and
+     55k–63k needles are verified; end-to-end 500k–1M output quality remains
+     unvalidated).
 
 ## Workspace and commands
 
@@ -392,6 +392,9 @@ requirements close to a future provider when introducing one; keep this file
 focused on repository-wide rules and the current implementation.
 
 ```bash
+# Fast formal verification (all 15 TLA+ specs + 17 mutations, <1s) + CPU/conform tests.
+just test
+
 # Bounded build, tests, and benchmarks.
 ./scripts/run_test_cycle.sh
 
@@ -403,7 +406,7 @@ cargo build --release --workspace
 
 # Real full-model serving: only after checking capacity and obtaining any
 # required operator approval. The launcher must enforce the fixed GB300 guard.
-./target/release/ds serve --engine gb300 --port 8000
+./target/release/ds serve --engine gb300 --port 8002
 ```
 
 Documentation-only changes do not require loading weights or running GPU

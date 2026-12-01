@@ -1,7 +1,7 @@
 # Autoresearch history: 78 runs, and what they cost
 
-Source: `/home/user/src/deepseek-tps-autoresearch/.auto/{log.jsonl,ideas.md}`
-(branch `autoresearch/deepseek-tps-20261128`). This is the only place the best
+Source: prior autoresearch campaign logs (`log.jsonl`, `ideas.md`,
+branch `autoresearch/deepseek-tps-20261128`). This is the only place the best
 numbers live — see the `latest.md` provenance note in
 [benchmarking-and-receipts.md](benchmarking-and-receipts.md).
 

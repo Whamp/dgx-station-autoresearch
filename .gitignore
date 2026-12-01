@@ -1,8 +1,10 @@
 /target
 Cargo.lock
-results/*.json
-results/traces/
+results/*
 !results/.gitkeep
+!results/latest.md
+/.auto/
+benchmark_results.json*
 *.ptx
 *.cubin
 *.o

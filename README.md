@@ -282,6 +282,56 @@ The latter uses disposable homes to download the real Bun/Pi packages, verify th
 Pi model catalog, and exercise the terminal handoff with `--version`. It does not
 validate real inference or model quality.
 
+## Formal verification (100% protocol TLA+ coverage)
+
+Every concurrent GPU/CPU protocol, scheduler, KV pool, prompt/cache rule, HTTP
+route, streaming SSE wire protocol, parser, and CLI renderer in this repository
+is formally modeled in executable TLA+ under [specs/](specs/) and exhaustively
+model-checked with [`everystate`](https://github.com/mattzcarey/everystate) in
+**under 1 second** (`11` TLA+ modules, `15` safety + liveness specs, `17`
+bug-catching broken mutations, and `10` live Rust `everystate conform` trace
+tests):
+
+```bash
+# Exhaustively verify all 15 TLA+ specs + 17 broken-mutation checks (~0.8s):
+just verify-specs
+
+# Run all TLA+ specs + workspace CPU & `everystate conform` tests (safe alongside a live server):
+just test
+
+# Run only the 10 Rust trace-conformance tests against the TLA+ specs:
+just test-conform
+```
+
+| Spec | Subsystem verified |
+| --- | --- |
+| `specs/Gb300Engine.tla` | ATS HBM/Grace KV overflow `mbind(node0)`, cold-stage bank ring, async prefill/decode flush, Engram spin (+ liveness) |
+| `specs/ExpertHotSwap.tla` | Dynamic HBM ↔ Grace UVA expert residency, pointer-patch-before-DMA ordering, lazy spare UVA packing (+ liveness) |
+| `specs/SchedulerLane.tla` | Continuous-batching prefill/decode lane fairness, KV decode reservations, DSpark sync soundness |
+| `specs/IdleWarmup.tla` | Post-boot deferred CUDA Graph warmup queue, immediate incoming-request preemption, slot-0 reset (+ liveness) |
+| `specs/KvCachePool.tla` | `PagedKvAllocator`, O(1) `IntrusiveFreeList`, refcounted prefix sharing, LRU eviction & hash unindexing |
+| `specs/PrefixCacheThinking.tla` | DeepSeek-V4.1 `drop_thinking`, `plen - 1` pre-`<think>` snapshots, post-decode snapshots, even-aligned partial restore |
+| `specs/HttpApiSurface.tla` | All 9 HTTP routes, request validation (`400`/`413`/`503`), metrics accounting, graceful `SIGHUP` reload drain (+ liveness) |
+| `specs/ResponsesSse.tla` | `POST /v1/responses` streaming SSE lifecycle, single open item, exact `sequence_number` |
+| `specs/ChatCompletionsSse.tla` | `POST /v1/chat/completions` SSE chunks, `StopSequenceMatcher`, `include_usage`, contiguous tool-call indices |
+| `specs/DsmlParser.tla` | Streaming `<think>...</think>` + `<｜DSML｜ calls>` / `invoke` / `parameter` extraction + EOF invoke preservation |
+| `specs/StreamPrinter.tla` | CLI incremental `<think>` rail & answer rendering state machine |
+
+*Scope note: TLA+ covers 100% of finite-state protocol and concurrency invariants;
+GPU numerical precision and model output quality are gated separately by reference
+numerical tests and `evals/`.*
+
+## Study guide
+
+If you are reading this repository to study GB300 / Blackwell SM103 LLM inference
+engineering, start in this order:
+
+1. **Model & memory layout:** [docs/knowledge/deepseek-v41-architecture.md](docs/knowledge/deepseek-v41-architecture.md) and [docs/knowledge/memory-and-expert-residency.md](docs/knowledge/memory-and-expert-residency.md) — why 4 compressed MLA KV layers + 384 MXFP4 experts + 189 GiB Engram shape every placement decision.
+2. **SM103 Blackwell kernels:** [docs/knowledge/sm103-kernels-and-audit.md](docs/knowledge/sm103-kernels-and-audit.md), `crates/ds-cuda/csrc/ds_quant_gemm.cu` (`tcgen05` `UTCQMMA`/TMEM MXFP4 MoE), `crates/ds-cuda/csrc/ds_megakernel.cu` (fused router/HC/attention), `crates/ds-cuda/csrc/ds_norm_rope.cu` (exact FP64-accumulated GPU top-p & DSpark rejection samplers), and `crates/ds-cuda/csrc/ds_cublaslt.cu` (disk-cached SM103 cuBLASLt algorithms).
+3. **Engine, KV cache & speculative decoding:** `crates/ds-engine/src/{kv_block,kv_cache,lane,scheduler,model}.rs` — O(1) `IntrusiveFreeList`, ATS `mbind(node0)` 1M-token KV overflow, dynamic `expert_ptr_table` hot-swapping, and non-greedy + batched `B=1..3` DSpark-5 speculation.
+4. **Prompt encoding & API server:** `crates/ds-frontend/src/{template,parser}.rs` (zero-Jinja arena DeepSeek-V4.1 formatter & streaming DSML parser) and `crates/ds-server/src/{lib,chat,sse_fsm}.rs`.
+5. **Formal models & autoresearch receipts:** [specs/README.md](specs/README.md) and [docs/knowledge/autoresearch-history.md](docs/knowledge/autoresearch-history.md) (including measured negative results not to repeat).
+
 ## Autoresearch workflow
 
 1. Choose a model or bottleneck and state a testable hypothesis.
@@ -318,7 +368,8 @@ full-model inference results. Missing measurements are not passes or zeroes.
 | `crates/ds-cli` | `ds` query, chat, serve, and Pi commands |
 | `crates/ds-bench` | Benchmark and verification runner |
 | `models/{name}` | Required symlinks to local model checkpoints |
-| `scripts/` | Bounded test and benchmark entry points |
+| `specs/` | Executable TLA+ formal models (`11` modules, `15` specs, `17` broken mutations) verified by `everystate` |
+| `scripts/` | Bounded test, formal verification, and benchmark entry points |
 | `docs/knowledge/` | Notes on non-obvious engine facts (KV layout, expert residency, audit blind spots, receipt provenance) |
 | `results/` | Experiment receipts and summaries |
 
