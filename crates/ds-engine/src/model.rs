@@ -1461,8 +1461,6 @@ pub(crate) fn prefill_block_has_dspark_seed(
 #[derive(Debug, Clone, Copy)]
 enum IdleWarmupTask {
     DsparkSeed(usize),
-    DsparkProbDraft(usize),
-    DsparkVerifyProbB6,
     DecodeGraph(usize),
     PrefillSmallGraph(usize),
     PrefillLargeStrip(usize),
@@ -8917,14 +8915,6 @@ impl Gb300ModelRunner {
         // Queue remaining CUDA graphs & prefill strip cuBLASLt shapes for post-boot idle warming!
         self.idle_warmup_queue.clear();
         if self.dspark.is_some() {
-            for &ks in &[1usize, 2, 3, 5] {
-                self.idle_warmup_queue
-                    .push_back(IdleWarmupTask::DsparkProbDraft(ks));
-            }
-            if max_b >= 6 {
-                self.idle_warmup_queue
-                    .push_back(IdleWarmupTask::DsparkVerifyProbB6);
-            }
             for &sb in &[2usize, 3, 4, 5, 8, 16] {
                 if sb <= max_b {
                     self.idle_warmup_queue
@@ -9001,17 +8991,6 @@ impl Gb300ModelRunner {
         self.in_warmup = true;
         let res: Result<()> = match task {
             IdleWarmupTask::DsparkSeed(sb) => self.dspark_seed_kv(0, 0, sb),
-            IdleWarmupTask::DsparkProbDraft(ks) => self
-                .dspark_draft_k_prob(0, 0, ds41::BOS_TOKEN_ID, 0.6, 0.95, &mut rng, ks, None)
-                .map(|_| ()),
-            IdleWarmupTask::DsparkVerifyProbB6 => {
-                let tids = [ds41::BOS_TOKEN_ID; 6];
-                let pos = [0, 1, 2, 3, 4, 5];
-                let slots = [0i32; 6];
-                let hists = [[pad, pad, pad]; 6];
-                self.forward_real_verify_prob_b6(&tids, &pos, &slots, &hists, 0.6, 0.95, &mut rng)
-                    .map(|_| ())
-            }
             IdleWarmupTask::DecodeGraph(wb) => {
                 if self.real_graphs.contains_key(&wb) {
                     Ok(())
