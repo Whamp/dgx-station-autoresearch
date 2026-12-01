@@ -108,7 +108,7 @@ class Server:
     def generate(
         self,
         prompt: str,
-        max_output_tokens: int = 8,
+        max_output_tokens: int | None = None,
         temperature: float = 0.6,
         effort: str | None = "none",
         stream: bool = True,
@@ -117,10 +117,11 @@ class Server:
         body: dict = {
             "model": self.model,
             "input": prompt,
-            "max_output_tokens": max_output_tokens,
             "temperature": temperature,
             "stream": stream,
         }
+        if max_output_tokens is not None:
+            body["max_output_tokens"] = max_output_tokens
         if effort:
             body["reasoning"] = {"effort": effort}
 
@@ -235,8 +236,8 @@ def run(base_url: str, model: str, prefix_tokens: int, timeout: float, strict_ga
     # --- 1/2/3: cold miss, exact repeat hit, no false hit -------------------
     salt = datetime.now(timezone.utc).strftime("%H%M%S")
     prefix = _long_prefix(prefix_tokens, salt)
-    cold = srv.generate(prefix + "\n\nReply with exactly: ALPHA", max_output_tokens=32)
-    warm = srv.generate(prefix + "\n\nReply with exactly: ALPHA", max_output_tokens=32)
+    cold = srv.generate(prefix + "\n\nReply with exactly: ALPHA")
+    warm = srv.generate(prefix + "\n\nReply with exactly: ALPHA")
 
     promt = cold.get("input_tokens") or 0
     c_cold = cold.get("cached_tokens")
@@ -279,7 +280,7 @@ def run(base_url: str, model: str, prefix_tokens: int, timeout: float, strict_ga
     mutated = prefix.replace("You are", "We were", 1)
     if mutated == prefix:
         mutated = "We were" + prefix[7:]
-    false_hit = srv.generate(mutated + "\n\nReply with exactly: ALPHA", max_output_tokens=32)
+    false_hit = srv.generate(mutated + "\n\nReply with exactly: ALPHA")
     c_false = false_hit.get("cached_tokens")
     _chek(
         checks,
@@ -294,8 +295,8 @@ def run(base_url: str, model: str, prefix_tokens: int, timeout: float, strict_ga
     # --- 4: shared prefix, different tail (KNOWN GAP today) -----------------
     tail_a = prefix + "\n\nReply with exactly: ALPHA"
     tail_b = prefix + "\n\nReply with exactly: BETA"
-    ra = srv.generate(tail_a, max_output_tokens=32)
-    rb = srv.generate(tail_b, max_output_tokens=32)
+    ra = srv.generate(tail_a)
+    rb = srv.generate(tail_b)
     c_b = rb.get("cached_tokens") or 0
     # The shared prefix is the whole prompt minus the differing tail (a few tokens).
     expacted = max(0, (rb.get("input_tokens") or 0) - 16)
@@ -316,9 +317,9 @@ def run(base_url: str, model: str, prefix_tokens: int, timeout: float, strict_ga
     slots = health0.get("max_num_seqs") or 16
     fillers = []
     for i in range(slots + 4):
-        fillers.append(srv.generate(f"Filler request {i} ({salt}): say OK.", max_output_tokens=32))
+        fillers.append(srv.generate(f"Filler request {i} ({salt}): say OK."))
     fill_errs = [f for f in fillers if f.get("error") is not None]
-    reask = srv.generate(tail_a, max_output_tokens=32)
+    reask = srv.generate(tail_a)
     healt_ok = True
     try:
         healt_ok = srv.health().get("status") == "ok"
@@ -342,8 +343,8 @@ def run(base_url: str, model: str, prefix_tokens: int, timeout: float, strict_ga
     q = _embed_fact(prefix, fact) + (
         "\n\nThe comment above contains `// SECRET_CODE: <number>`. Reply with only that number."
     )
-    cold_ans = srv.generate(q, max_output_tokens=512, temperature=0.0, effort="none")
-    warm_ans = srv.generate(q, max_output_tokens=512, temperature=0.0, effort="none")
+    cold_ans = srv.generate(q, temperature=0.0, effort="none")
+    warm_ans = srv.generate(q, temperature=0.0, effort="none")
     m_cold = SECRET_RE.search(cold_ans.get("text") or "")
     m_warm = SECRET_RE.search(warm_ans.get("text") or "")
     cold_right = bool(m_cold) and int(m_cold.group(1)) == fact
@@ -368,8 +369,8 @@ def run(base_url: str, model: str, prefix_tokens: int, timeout: float, strict_ga
     q2 = _embed_fact(prefix, fact2) + (
         "\n\nThe comment above contains `// SECRET_CODE: <number>`. Reply with only that number."
     )
-    a1 = srv.generate(q, max_output_tokens=512, temperature=0.0, effort="none")
-    a2 = srv.generate(q2, max_output_tokens=512, temperature=0.0, effort="none")
+    a1 = srv.generate(q, temperature=0.0, effort="none")
+    a2 = srv.generate(q2, temperature=0.0, effort="none")
     g1 = SECRET_RE.search(a1.get("text") or "")
     g2 = SECRET_RE.search(a2.get("text") or "")
     stale_ok = (
