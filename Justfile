@@ -17,8 +17,67 @@ test-conform:
     cargo test --release -p ds-server everystate_conform_ -- --nocapture
     cargo test --release -p ds-cli --bin ds printer_fsm_tests -- --nocapture
 
-# Run full fast verification suite: all TLA+ specs + mutations + workspace CPU & conform tests
-# (safe to run alongside a live gb300 server; skips GPU-allocating `gb300_` tests).
+# Run all 15 TLA+ specs + 17 mutations + workspace CPU & conform tests (safe alongside live server).
 test: verify-specs
     cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -- --skip gb300_
     cargo test --release -p ds-cli --bin ds -- --skip gb300_
+
+# Measure max C=1 & C=4 TPS on a 3-turn shared-prefix coding task against live ds serve (<=300s).
+bench url="http://127.0.0.1:8002":
+    ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/bench_coding.py --url {{url}}
+
+# Run ~10 minutes of stratified MMLU-Pro (100 cases across 2x <=300s bounded cycles at C=4).
+bench-mmlu url="http://127.0.0.1:8002/v1":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    LOG_DIR="evals/logs/mmlu-pro-10m-$(date -u +%Y%m%d-%H%M%S)"
+    mkdir -p "$LOG_DIR"
+    for slice in 0:50 50:100; do
+      ./scripts/run_test_cycle.sh --command uv run --project evals python evals/run.py \
+        --tasks ds_mmlu_pro_200 --mmlu-samples 200 --slice "$slice" \
+        --base-url "{{url}}" --max-connections 4 --temperature 1.0 \
+        --reasoning-effort low --timeout 120 --log-dir "$LOG_DIR"
+    done
+    echo "MMLU-Pro (10m / 100 cases) logs: $LOG_DIR"
+
+# Run full 200/200 stratified MMLU-Pro across 4x <=300s bounded cycles at C=4.
+bench-mmlu-full url="http://127.0.0.1:8002/v1":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    LOG_DIR="evals/logs/mmlu-pro-full-$(date -u +%Y%m%d-%H%M%S)"
+    mkdir -p "$LOG_DIR"
+    for slice in 0:50 50:100 100:150 150:200; do
+      ./scripts/run_test_cycle.sh --command uv run --project evals python evals/run.py \
+        --tasks ds_mmlu_pro_200 --mmlu-samples 200 --slice "$slice" \
+        --base-url "{{url}}" --max-connections 4 --temperature 1.0 \
+        --reasoning-effort low --timeout 120 --log-dir "$LOG_DIR"
+    done
+    echo "MMLU-Pro (full 200/200) logs: $LOG_DIR"
+
+# Run ~10 minutes of Terminal-Bench (12 trials = 3x C=4 batches, each strictly <=300s).
+bench-terminal url="http://127.0.0.1:8002/v1":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    IMG_ARGS=()
+    MANIFEST="$(ls -1t evals/logs/terminal-arm64-*/images.json 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$MANIFEST" ]]; then
+      IMG_ARGS=(--terminal-images "$MANIFEST" --ready-images-only)
+    fi
+    uv run --project evals python evals/terminal_campaign.py \
+      --trials 12 --concurrency 4 --base-url "{{url}}" \
+      --continue-task-errors "${IMG_ARGS[@]}"
+
+# Run the full Terminal-Bench suite (all unique tasks at C=4, each batch strictly <=300s).
+bench-terminal-full url="http://127.0.0.1:8002/v1":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    IMG_ARGS=()
+    TRIALS=89
+    MANIFEST="$(ls -1t evals/logs/terminal-arm64-*/images.json 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$MANIFEST" ]]; then
+      IMG_ARGS=(--terminal-images "$MANIFEST" --ready-images-only)
+      TRIALS="$(uv run --quiet python -c 'import json,sys; d=json.load(open(sys.argv[1]))["tasks"]; print(sum(1 for v in d.values() if v.get("status")=="ready"))' "$MANIFEST")"
+    fi
+    uv run --project evals python evals/terminal_campaign.py \
+      --trials "$TRIALS" --concurrency 4 --base-url "{{url}}" \
+      --continue-task-errors "${IMG_ARGS[@]}"
