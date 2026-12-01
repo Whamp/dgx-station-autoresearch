@@ -534,7 +534,7 @@ pub struct ServeStatsPanel {
 
 impl ServeStatsPanel {
     const SPARK_SECS: usize = 60;
-    const PANEL_HEIGHT: u16 = 13;
+    const PANEL_HEIGHT: u16 = 14;
 
     pub fn new(metrics: Arc<EngineMetrics>) -> Self {
         let rust_log_set = std::env::var_os("RUST_LOG").is_some();
@@ -859,6 +859,7 @@ impl ServeStatsPanel {
             0.0
         };
         let snapshots = self.metrics.prefix_cache_snapshots.load(Ordering::Relaxed);
+        let diag_line = engine_diagnostics_line(&self.metrics);
         let uptime_s = self.started_at.elapsed().as_secs();
 
         let row_1m = self.window_row("1m", Some(Duration::from_secs(60)));
@@ -918,6 +919,7 @@ impl ServeStatsPanel {
 
             let rows = Layout::vertical([
                 Constraint::Length(1), // live status bar
+                Constraint::Length(1), // engine health / bottleneck diagnostics strip
                 Constraint::Length(1), // table header
                 Constraint::Length(4), // 1m / 5m / 15m / all
                 Constraint::Length(2), // top sparklines (reqs/s + out tok/s)
@@ -957,6 +959,7 @@ impl ServeStatsPanel {
                 Span::styled(format!("{snapshots}"), Style::default().fg(Color::Gray)),
             ];
             frame.render_widget(Paragraph::new(Line::from(status_spans)), rows[0]);
+            frame.render_widget(Paragraph::new(diag_line), rows[1]);
 
             // 2. Multi-horizon table header + rows (SPEC = avg speculative draft tokens accepted per step)
             let hdr = Line::from(vec![Span::styled(
@@ -968,10 +971,10 @@ impl ServeStatsPanel {
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::BOLD),
             )]);
-            frame.render_widget(Paragraph::new(hdr), rows[1]);
+            frame.render_widget(Paragraph::new(hdr), rows[2]);
             frame.render_widget(
                 Paragraph::new(vec![row_1m, row_5m, row_15m, row_all]),
-                rows[2],
+                rows[3],
             );
 
             // 3. 2x2 Sparkline histograms (last 60s)
@@ -980,13 +983,13 @@ impl ServeStatsPanel {
                 Constraint::Length(2),
                 Constraint::Percentage(50),
             ])
-            .split(rows[3]);
+            .split(rows[4]);
             let bot_cols = Layout::horizontal([
                 Constraint::Percentage(50),
                 Constraint::Length(2),
                 Constraint::Percentage(50),
             ])
-            .split(rows[4]);
+            .split(rows[5]);
 
             render_labeled_sparkline(
                 frame,
@@ -1036,6 +1039,103 @@ impl Drop for ServeStatsPanel {
             let _ = writeln!(io::stderr());
         }
     }
+}
+
+/// One-line live bottleneck diagnostics strip for `ServeStatsPanel`:
+///   `prefill X.Xk/s  ttft XXXms  dspark XX%  hbm XXXM  [stalls N]`
+/// Surfaces prefill throughput, TTFT, DSpark coverage (catches AR=1 fallback!), and HBM headroom.
+fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
+    let prompt_tot = metrics.prompt_tokens_total.load(Ordering::Relaxed);
+    let cache_hits = metrics.prefix_cache_hits_total.load(Ordering::Relaxed);
+    let uncached_prompt = prompt_tot.saturating_sub(cache_hits);
+    let (ttft_sum_s, ttft_cnt) = metrics.ttft_seconds.sum_and_count();
+
+    let (pf_str, pf_color) = if ttft_sum_s > 1e-4 && uncached_prompt > 0 {
+        let pf_tps = uncached_prompt as f64 / ttft_sum_s;
+        let c = if pf_tps >= 8_000.0 {
+            Color::LightGreen
+        } else if pf_tps >= 3_000.0 {
+            Color::LightCyan
+        } else {
+            Color::Yellow
+        };
+        let s = if pf_tps >= 1_000.0 {
+            format!("{:.1}k/s", pf_tps / 1_000.0)
+        } else {
+            format!("{pf_tps:.0}/s")
+        };
+        (s, c)
+    } else {
+        ("—".to_string(), Color::DarkGray)
+    };
+
+    let (ttft_str, ttft_color) = if ttft_cnt > 0 {
+        let avg_ms = (ttft_sum_s / ttft_cnt as f64) * 1000.0;
+        let c = if avg_ms <= 300.0 {
+            Color::LightGreen
+        } else if avg_ms <= 1000.0 {
+            Color::Yellow
+        } else {
+            Color::LightRed
+        };
+        (fmt_ms(avg_ms), c)
+    } else {
+        ("—".to_string(), Color::DarkGray)
+    };
+
+    let gen_tot = metrics.generation_tokens_total.load(Ordering::Relaxed);
+    let dspark_steps = metrics.spec_decode_num_drafts_total.load(Ordering::Relaxed);
+    let dspark_acc = metrics.spec_decode_num_accepted_tokens_total.load(Ordering::Relaxed);
+    let (dspark_str, dspark_color) = if gen_tot > 0 {
+        let dspark_toks = dspark_steps.saturating_add(dspark_acc).min(gen_tot);
+        let pct = 100.0 * dspark_toks as f64 / gen_tot as f64;
+        let c = if pct >= 80.0 {
+            Color::LightGreen
+        } else if pct >= 40.0 {
+            Color::Yellow
+        } else {
+            Color::LightRed
+        };
+        (format!("{pct:.0}%"), c)
+    } else {
+        ("—".to_string(), Color::DarkGray)
+    };
+
+    let flight = metrics.flight_snapshot();
+    let (hbm_str, hbm_color) = match flight.node1_hbm_free_bytes {
+        Some(b) => {
+            let mib = b as f64 / (1024.0 * 1024.0);
+            let c = if mib >= 256.0 {
+                Color::LightGreen
+            } else if mib >= 64.0 {
+                Color::Yellow
+            } else {
+                Color::LightRed
+            };
+            (format!("{mib:.0}M"), c)
+        }
+        None => ("—".to_string(), Color::DarkGray),
+    };
+
+    let stalls = metrics.watchdog_stalls_total.load(Ordering::Relaxed);
+    let mut spans = vec![
+        Span::styled("prefill ", Style::default().fg(Color::DarkGray)),
+        Span::styled(pf_str, Style::default().fg(pf_color)),
+        Span::styled("  ttft ", Style::default().fg(Color::DarkGray)),
+        Span::styled(ttft_str, Style::default().fg(ttft_color)),
+        Span::styled("  dspark ", Style::default().fg(Color::DarkGray)),
+        Span::styled(dspark_str, Style::default().fg(dspark_color)),
+        Span::styled("  hbm ", Style::default().fg(Color::DarkGray)),
+        Span::styled(hbm_str, Style::default().fg(hbm_color)),
+    ];
+    if stalls > 0 {
+        spans.push(Span::styled("  stalls ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            format!("{stalls}"),
+            Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn render_labeled_sparkline(

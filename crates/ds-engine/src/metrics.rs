@@ -159,6 +159,13 @@ impl AtomicHistogram {
         }
     }
 
+    /// Return cumulative `(sum, count)` for lock-free mean/throughput reporting.
+    pub fn sum_and_count(&self) -> (f64, u64) {
+        let count = self.count.load(Ordering::Relaxed);
+        let sum = self.sum_scaled.load(Ordering::Relaxed) as f64 / self.scale;
+        (sum, count)
+    }
+
     #[inline]
     pub fn observe(&self, value: f64) {
         if !value.is_finite() || value < 0.0 {
