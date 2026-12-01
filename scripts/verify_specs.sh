@@ -82,6 +82,8 @@ check_pass "IdleWarmup"               specs/IdleWarmup.cfg             specs/Idl
 check_pass "IdleWarmup (liveness)"    specs/IdleWarmupLiveness.cfg     specs/IdleWarmup.tla          1
 check_pass "DecisionEndpoint"         specs/DecisionEndpoint.cfg       specs/DecisionEndpoint.tla    auto
 check_pass "DecisionEndpoint (live)"  specs/DecisionEndpointLiveness.cfg specs/DecisionEndpoint.tla  1
+check_pass "D1Sidecar"                specs/D1Sidecar.cfg              specs/D1Sidecar.tla           auto
+check_pass "D1Sidecar (liveness)"     specs/D1SidecarLiveness.cfg      specs/D1Sidecar.tla           1
 
 # 2. Broken-mutation configs must keep catching their exact real-world bugs.
 check_expected_fail "Gb300EngineDeadlock"            specs/Gb300EngineDeadlock.cfg            specs/Gb300Engine.tla         11 deadlock
@@ -103,5 +105,7 @@ check_expected_fail "IdleWarmupBrokenNoPreempt"      specs/IdleWarmupBrokenNoPre
 check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirtySlot0.cfg     specs/IdleWarmup.tla          12 invariant
 check_expected_fail "DecisionEndpointBrokenVal"      specs/DecisionEndpointBrokenValidation.cfg specs/DecisionEndpoint.tla    12 invariant
 check_expected_fail "DecisionEndpointBrokenCap"      specs/DecisionEndpointBrokenCapacity.cfg   specs/DecisionEndpoint.tla    12 invariant
+check_expected_fail "D1SidecarBrokenGpuMix"          specs/D1SidecarBrokenGpuMix.cfg            specs/D1Sidecar.tla           12 invariant
+check_expected_fail "D1SidecarBrokenUnloadBusy"      specs/D1SidecarBrokenUnloadBusy.cfg        specs/D1Sidecar.tla           12 invariant
 
-echo "=== All 17 specs (12 modules + 5 liveness) + 19 mutation checks verified ==="
+echo "=== All 19 specs (13 modules + 6 liveness) + 21 mutation checks verified ==="
