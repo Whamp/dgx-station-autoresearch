@@ -328,7 +328,7 @@ impl EngineHandle {
                 on_phase("Opening 48 safetensors shards (475 GiB zero-copy mmap)");
                 let store = Arc::new(SafetensorsStore::open(
                     &model_dir,
-                    ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(5),
+                    ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8),
                 )?);
                 let engram_hasher = if let Some(ref tok) = tokenizer {
                     on_phase("Building Engram 99K compressed-vocab hasher (Grace CPU, 0 HBM)");

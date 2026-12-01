@@ -2531,7 +2531,7 @@ impl Gb300ModelRunner {
         store.advise_engram_random();
         // Reserve 2 expert slots/layer (1.40 GiB HBM3e) to quadruple per-slot HBM3e hot MLA KV
         // capacity from 8k -> 32k tokens across all 16 slots (524k HBM KV tokens; 32k..1M on Grace)!
-        let hot_per_layer = ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(5);
+        let hot_per_layer = ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8);
         // ONE reusable pinned staging buffer across all 40 layers -> 1 NVLink-C2C H2D memcpy/layer!
         let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
         if seed_cache.is_some() {
