@@ -546,9 +546,11 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
     int base_m = 0;
     while (base_m < count) {
         int rem = count - base_m;
-        if (rem >= 4 && k_blks == 160) {
+        if (rem >= 3 && k_blks == 160) {
+            int m_cnt = min(4, rem);
             if (threadIdx.x < 4) {
-                int p = pairs[base_m + threadIdx.x];
+                int idx_m = min(static_cast<int>(threadIdx.x), m_cnt - 1);
+                int p = pairs[base_m + idx_m];
                 int tok = p >> 8, sk = p & 0xFF;
                 s_tok[threadIdx.x] = tok;
                 s_sk[threadIdx.x] = sk;
@@ -664,9 +666,9 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
                 emit4(0, ag0, au0);
                 emit4(1, ag1, au1);
                 emit4(2, ag2, au2);
-                emit4(3, ag3, au3);
+                if (m_cnt == 4) emit4(3, ag3, au3);
             }
-            base_m += 4;
+            base_m += m_cnt;
             if (base_m < count) __syncthreads();
             continue;
         }
@@ -876,14 +878,15 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
     int base_m = 0;
     while (base_m < count) {
         int rem = count - base_m;
-        int m_cnt = (rem >= 4 && k_blks == 72) ? 4 : min(2, rem);
+        int m_cnt = (rem >= 3 && k_blks == 72) ? min(4, rem) : min(2, rem);
         if (threadIdx.x < m_cnt) {
             int p = pairs[base_m + threadIdx.x];
             int tok = p >> 8, sk = p & 0xFF;
             s_dst_row[threadIdx.x] = DIRECT_PARTIALS ? (tok * topk + sk) : tok;
         }
-        for (int m = 0; m < m_cnt; ++m) {
-            int p = pairs[base_m + m];
+        int load_m = (m_cnt >= 3) ? 4 : m_cnt;
+        for (int m = 0; m < load_m; ++m) {
+            int p = pairs[base_m + min(m, m_cnt - 1)];
             int tok = p >> 8, sk = p & 0xFF;
             const uint4* am = reinterpret_cast<const uint4*>(
                 act_f16 + (static_cast<size_t>(tok) * topk + sk) * inter_dim);
@@ -895,7 +898,7 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
         __syncthreads();
 
         if (r0 < hidden_dim) {
-            if (m_cnt == 4) {
+            if (m_cnt >= 3) {
                 int n_rows = (r1 < hidden_dim) ? 2 : 1;
 #pragma unroll 1
                 for (int ri = 0; ri < n_rows; ++ri) {
@@ -949,7 +952,7 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
                     store_m(0, a0);
                     store_m(1, a1);
                     store_m(2, a2);
-                    store_m(3, a3);
+                    if (m_cnt == 4) store_m(3, a3);
                 }
             } else if (m_cnt == 1) {
                 float a0 = 0.0f, a1 = 0.0f;

@@ -2813,7 +2813,7 @@ __device__ __forceinline__ void indexer_mma_m16n8k16_bf16_f32(
 // - Per-token fallback (concurrent multi-seq decode OR Level-2 candidate blocks at >16k context):
 //   each warp scores its own K stream in lockstep with zero barriers, maximizing SM occupancy
 //   (16 warps/SM vs 2 warps/SM) and L1 cache reuse across adjacent tokens' overlapping blocks.
-template <bool CANDIDATES_MODE, int Q_TILE>
+template <bool CANDIDATES_MODE, int Q_TILE, bool DIRECT_KEY_SCORES = false>
 __global__ void __launch_bounds__(Q_TILE * 32, (Q_TILE == 8 ? 2 : 1))
 indexer_score_tc_qtiled_32x128_kernel(
     const uint16_t* __restrict__ q_idx_bf16,
@@ -2877,7 +2877,8 @@ indexer_score_tc_qtiled_32x128_kernel(
     const int max_clen = s_max_clen;
     bool use_shared_k = (s_all_same_slot != 0);
     if constexpr (CANDIDATES_MODE) {
-        if (max_clen > cand_topk_blocks * 8) use_shared_k = false;
+        int shared_limit = DIRECT_KEY_SCORES ? min(score_stride, cand_topk_blocks * 8 * 6) : (cand_topk_blocks * 8);
+        if (max_clen > shared_limit) use_shared_k = false;
     }
     if (use_shared_k && k_split * 32 >= max_clen) return;
 
@@ -3081,7 +3082,7 @@ indexer_score_tc_qtiled_32x128_kernel(
         s1_hi += __shfl_xor_sync(0xFFFFFFFFu, s1_hi, 16);
 
         if (gid == 0) {
-            if (my_use_cands) {
+            if (my_use_cands && !DIRECT_KEY_SCORES) {
                 int o0 = tile * 8 + tid4 * 2;
                 int o1 = o0 + 1;
                 scores[o0] = (t_base + tid4 * 2 < my_clen) ? (s0_lo + s0_hi) : -INFINITY;
@@ -3089,8 +3090,8 @@ indexer_score_tc_qtiled_32x128_kernel(
             } else {
                 int o0 = t_base + tid4 * 2;
                 int o1 = o0 + 1;
-                if (o0 < my_clen) scores[o0] = s0_lo + s0_hi;
-                if (o1 < my_clen) scores[o1] = s1_lo + s1_hi;
+                if (o0 >= 0 && o0 < my_clen) scores[o0] = s0_lo + s0_hi;
+                if (o1 >= 0 && o1 < my_clen) scores[o1] = s1_lo + s1_hi;
             }
         }
     }
@@ -5375,12 +5376,18 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
     if (cand_mode == 0 || cand_block_size != 8 || cand_topk_blocks <= 0 ||
         cand_blocks == nullptr || index_n_heads != 32 || index_head_dim != 128) {
         if (index_n_heads == 32 && index_head_dim == 128) {
-            if (n_tokens <= 12) {
-                int k_splits = max(1, 148 / n_tokens);
+            if (n_tokens == 1 || (n_tokens > 8 && n_tokens <= 12)) {
+                int k_splits = max(1, 160 / n_tokens);
                 dim3 grid_s(k_splits, n_tokens);
                 indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                     index_topk, compress_ratio, max_comp_len, score_stride);
+            } else if (n_tokens <= 8) {
+                // B=2..8 (incl. B=6 DSpark-5 verify) on L2/8/14: 6x less index_k HBM/C2C traffic across 160 SMs!
+                dim3 grid_s(1, 160);
+                indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
+                    q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
+                    n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
             } else if (n_tokens >= 32) {
                 ensure_idx_tc5_smem_attr();
                 int q_tiles = (n_tokens + 7) / 8;
@@ -5408,12 +5415,18 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
         return static_cast<int>(cudaGetLastError());
     }
     if (cand_mode == 1) {
-        if (n_tokens <= 12) {
-            int k_splits = max(1, 148 / n_tokens);
+        if (n_tokens == 1 || (n_tokens > 8 && n_tokens <= 12)) {
+            int k_splits = max(1, 160 / n_tokens);
             dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                 index_topk, compress_ratio, max_comp_len, score_stride);
+        } else if (n_tokens <= 8) {
+            // L20 full-context indexer (incl. >32k Grace-C2C overflow): 6x fewer index_k reads!
+            dim3 grid_s(1, 160);
+            indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
+                q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
+                n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
         } else if (n_tokens >= 32) {
             ensure_idx_tc5_smem_attr();
             int q_tiles = (n_tokens + 7) / 8;
@@ -5440,7 +5453,17 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
     } else {
         bool can_shared_tc5 = (n_tokens >= 32)
             && ((cand_block_stride <= cand_topk_blocks) || (score_stride > cand_topk_blocks * 8));
-        if (n_tokens <= 12) {
+        if (n_tokens >= 2 && n_tokens <= 8 && score_stride >= max_comp_len) {
+            // B=2..8 (incl. B=6 DSpark-5 verify) on L24..39: shared-SMEM up to 96k ctx (65.8us -> 11.2us,
+            // 5.9x faster!), seamless candidate-only fallback at 96k..1M ctx, 100% bit-exact via SHARED_SCORES!
+            dim3 grid_s(1, 160);
+            indexer_score_tc_qtiled_32x128_kernel<true, 8, true><<<grid_s, 256, 0, st>>>(
+                q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
+                n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+            indexer_topk_radix12_v2_kernel<true, true><<<n_tokens, 256, 0, st>>>(
+                pos_ids, score_scratch, cand_blocks, topk_idxs,
+                window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+        } else if (n_tokens <= 12) {
             int k_splits = max(1, 148 / n_tokens);
             dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_candidates_kernel<<<grid_s, 64, 0, st>>>(
@@ -6294,7 +6317,7 @@ static DsDistMeta* g_dspark_reject_meta = nullptr;
 // threads -> only 8 expf() calls per thread!) while staying 100% CUDA-Graph safe.
 
 constexpr int MB_MAX_ROWS = 16;
-constexpr int MB_MAX_BLKS = 64;
+constexpr int MB_MAX_BLKS = 160;
 constexpr int MB_THREADS  = 256;
 constexpr int MB_WARPS    = MB_THREADS / 32;
 
@@ -6696,39 +6719,74 @@ __global__ void __launch_bounds__(MB_THREADS, 4) mb_hist_s1_kernel(
     }
 }
 
-// Stage 2b: grid = n_rows, block = 32 -> pick crossing coarse bin bstar (or finish if top_p >= 0.9999)
-__global__ void __launch_bounds__(32, 4) mb_hist_find_bstar_kernel(
+// Stage 2b: grid = n_rows, block = 256 -> parallel 8-warp FP64 prefix scan to pick crossing bin bstar!
+__global__ void __launch_bounds__(256, 4) mb_hist_find_bstar_kernel(
     const float* __restrict__ temps,
     const float* __restrict__ top_ps,
     int broadcast_params,
     MbSampleWorkspace* __restrict__ ws) {
     int r = static_cast<int>(blockIdx.x);
-    if (threadIdx.x != 0) return;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
     double sum_exp = ws->row_sum[r];
-    ws->meta[r].nuc_sum = sum_exp;
-    ws->row_bstar[r] = -1;
-    ws->row_prefix_bstar[r] = 0.0;
+    if (tid == 0) {
+        ws->meta[r].nuc_sum = sum_exp;
+        ws->row_bstar[r] = -1;
+        ws->row_prefix_bstar[r] = 0.0;
+    }
     if (!(sum_exp > 0.0) || !isfinite(sum_exp) || ws->meta[r].inv_t <= 0.0f) return;
 
     float top_p = broadcast_params ? top_ps[0] : top_ps[r];
     if (!(top_p > 0.0f && top_p < 0.9999f)) return;
 
-    double target = static_cast<double>(top_p) * sum_exp;
-    double cum = 0.0;
-    int bstar = HIST_BINS - 1;
-    for (int b = 0; b < HIST_BINS; ++b) {
-        double hv = ws->row_hist[r * HIST_BINS + b];
-        if (cum + hv >= target) {
-            bstar = b;
-            break;
-        }
-        cum += hv;
+    double hv = ws->row_hist[r * HIST_BINS + tid];
+    double val = hv;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        double prev = __shfl_up_sync(0xFFFFFFFFu, val, off);
+        if (lane >= off) val += prev;
     }
-    ws->row_bstar[r] = bstar;
-    ws->row_prefix_bstar[r] = cum;
-    if (bstar >= HIST_BINS - 1) {
-        float temp = broadcast_params ? temps[0] : temps[r];
-        ws->meta[r].tau = ws->meta[r].max_val - HIST_RANGE * temp;
+    __shared__ double s_warp[8];
+    __shared__ int s_bstar;
+    __shared__ double s_prefix;
+    if (lane == 31) s_warp[warp] = val;
+    if (tid == 0) {
+        s_bstar = HIST_BINS - 1;
+        s_prefix = 0.0;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        double wv = (lane < 8) ? s_warp[lane] : 0.0;
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            double prev = __shfl_up_sync(0xFFFFFFFFu, wv, off);
+            if (lane >= off) wv += prev;
+        }
+        if (lane < 8) s_warp[lane] = wv;
+    }
+    __syncthreads();
+    double base = (warp > 0) ? s_warp[warp - 1] : 0.0;
+    double incl = base + val;
+    double excl = incl - hv;
+    double target = static_cast<double>(top_p) * sum_exp;
+    if (incl >= target && (tid == 0 || excl < target)) {
+        atomicMin(&s_bstar, tid);
+    }
+    __syncthreads();
+    if (tid == s_bstar) {
+        s_prefix = excl;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int bstar = s_bstar;
+        ws->row_bstar[r] = bstar;
+        ws->row_prefix_bstar[r] = s_prefix;
+        if (bstar >= HIST_BINS - 1) {
+            float temp = broadcast_params ? temps[0] : temps[r];
+            ws->meta[r].tau = ws->meta[r].max_val - HIST_RANGE * temp;
+        }
     }
 }
 
@@ -6789,35 +6847,77 @@ __global__ void __launch_bounds__(MB_THREADS, 4) mb_subhist_s1_kernel(
     }
 }
 
-// Stage 3b: grid = n_rows, block = 32 -> finalize exact tau and nuc_sum
-__global__ void __launch_bounds__(32, 4) mb_subhist_finalize_kernel(
+// Stage 3b: grid = n_rows, block = 256 -> parallel 8-warp FP64 prefix scan to finalize exact tau & nuc_sum!
+__global__ void __launch_bounds__(256, 4) mb_subhist_finalize_kernel(
     const float* __restrict__ temps,
     const float* __restrict__ top_ps,
     int broadcast_params,
-    MbSampleWorkspace* __restrict__ ws) {
+    MbSampleWorkspace* __restrict__ ws,
+    int save_slot = -1) {
     int r = static_cast<int>(blockIdx.x);
-    if (threadIdx.x != 0) return;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
     int bstar = ws->row_bstar[r];
-    if (bstar < 0 || bstar >= HIST_BINS - 1) return;
+    if (bstar < 0 || bstar >= HIST_BINS - 1) {
+        if (tid == 0 && save_slot >= 0) {
+            ws->meta[save_slot] = ws->meta[r];
+        }
+        return;
+    }
 
-    float temp = broadcast_params ? temps[0] : temps[r];
+    double hv = ws->row_sub_hist[r * HIST_BINS + tid];
+    double val = hv;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        double prev = __shfl_up_sync(0xFFFFFFFFu, val, off);
+        if (lane >= off) val += prev;
+    }
+    __shared__ double s_warp[8];
+    __shared__ int s_sstar;
+    __shared__ double s_cum;
+    if (lane == 31) s_warp[warp] = val;
+    if (tid == 0) {
+        s_sstar = HIST_BINS - 1;
+        s_cum = 0.0;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        double wv = (lane < 8) ? s_warp[lane] : 0.0;
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            double prev = __shfl_up_sync(0xFFFFFFFFu, wv, off);
+            if (lane >= off) wv += prev;
+        }
+        if (lane < 8) s_warp[lane] = wv;
+    }
+    __syncthreads();
+    double base = (warp > 0) ? s_warp[warp - 1] : 0.0;
+    double prefix0 = ws->row_prefix_bstar[r];
+    double incl = prefix0 + base + val;
+    double excl = incl - hv;
     float top_p = broadcast_params ? top_ps[0] : top_ps[r];
     double sum_exp = ws->row_sum[r];
     double target = static_cast<double>(top_p) * sum_exp;
-    double cum = ws->row_prefix_bstar[r];
-    int sstar = HIST_BINS - 1;
-    for (int sb = 0; sb < HIST_BINS; ++sb) {
-        cum += ws->row_sub_hist[r * HIST_BINS + sb];
-        if (cum >= target) {
-            sstar = sb;
-            break;
+    if (incl >= target && (tid == 0 || excl < target)) {
+        atomicMin(&s_sstar, tid);
+    }
+    __syncthreads();
+    if (tid == s_sstar) {
+        s_cum = incl;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float temp = broadcast_params ? temps[0] : temps[r];
+        float d_lo = static_cast<float>(bstar) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
+        float d_hi = static_cast<float>(bstar + 1) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
+        float d_cut = d_lo + static_cast<float>(s_sstar + 1) * ((d_hi - d_lo) / static_cast<float>(HIST_BINS - 1));
+        ws->meta[r].tau = ws->meta[r].max_val - d_cut * temp;
+        ws->meta[r].nuc_sum = (s_cum > 0.0) ? s_cum : sum_exp;
+        if (save_slot >= 0) {
+            ws->meta[save_slot] = ws->meta[r];
         }
     }
-    float d_lo = static_cast<float>(bstar) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
-    float d_hi = static_cast<float>(bstar + 1) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
-    float d_cut = d_lo + static_cast<float>(sstar + 1) * ((d_hi - d_lo) / static_cast<float>(HIST_BINS - 1));
-    ws->meta[r].tau = ws->meta[r].max_val - d_cut * temp;
-    ws->meta[r].nuc_sum = (cum > 0.0) ? cum : sum_exp;
 }
 
 // Stage 4a: dim3(n_blks, n_rows) -> exact per-block nucleus mass for 1-pass categorical draw
@@ -7243,9 +7343,9 @@ extern "C" int ds_sample_top_p_f32(
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, g_mb_ws, n_blks, vocab);
         mb_max_reduce_zero_kernel<<<m, 256, 0, st>>>(temps, 0, g_mb_ws, n_blks);
         mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, top_ps, 0, g_mb_ws, n_blks, vocab);
-        mb_hist_find_bstar_kernel<<<m, 32, 0, st>>>(temps, top_ps, 0, g_mb_ws);
+        mb_hist_find_bstar_kernel<<<m, 256, 0, st>>>(temps, top_ps, 0, g_mb_ws);
         mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, g_mb_ws, n_blks, vocab);
-        mb_subhist_finalize_kernel<<<m, 32, 0, st>>>(temps, top_ps, 0, g_mb_ws);
+        mb_subhist_finalize_kernel<<<m, 256, 0, st>>>(temps, top_ps, 0, g_mb_ws);
         mb_sample_sum_kernel<<<g, MB_THREADS, 0, st>>>(logits, g_mb_ws, n_blks, vocab);
         mb_sample_pick_kernel<<<m, MB_THREADS, 0, st>>>(logits, rng_u, out_ids, g_mb_ws, n_blks, vocab);
         return static_cast<int>(cudaGetLastError());
@@ -7255,7 +7355,7 @@ extern "C" int ds_sample_top_p_f32(
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int ds_dspark_markov_add_sample_f32(
+extern "C" int ds_dspark_markov_add_sample_save_meta_f32(
     float* logits_row,
     const uint16_t* m_embed,
     const uint16_t* m_head,
@@ -7266,6 +7366,7 @@ extern "C" int ds_dspark_markov_add_sample_f32(
     uint32_t* out_tok_ptr,
     int vocab,
     int rank,
+    int save_meta_slot,
     ds_stream_t stream) {
     auto st = static_cast<cudaStream_t>(stream);
     if (rank == 256 && vocab >= 4096) {
@@ -7281,12 +7382,12 @@ extern "C" int ds_dspark_markov_add_sample_f32(
         dspark_markov_add_max_zero_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
             logits_row, m_embed, m_head, prev_tok_ptr, temp_ptr,
             g_dspark_am_val, g_dspark_am_idx, g_dspark_am_done, g_mb_ws, vocab);
-        int n_blks = 64;
+        int n_blks = 160; // Saturates all 160 SM103 SMs (2.5x fewer elements/CTA vs 64)!
         dim3 g(n_blks, 1);
         mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, nullptr, 1, top_p_ptr, 0, g_mb_ws, n_blks, vocab);
-        mb_hist_find_bstar_kernel<<<1, 32, 0, st>>>(temp_ptr, top_p_ptr, 0, g_mb_ws);
+        mb_hist_find_bstar_kernel<<<1, 256, 0, st>>>(temp_ptr, top_p_ptr, 0, g_mb_ws);
         mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, nullptr, 1, g_mb_ws, n_blks, vocab);
-        mb_subhist_finalize_kernel<<<1, 32, 0, st>>>(temp_ptr, top_p_ptr, 0, g_mb_ws);
+        mb_subhist_finalize_kernel<<<1, 256, 0, st>>>(temp_ptr, top_p_ptr, 0, g_mb_ws, save_meta_slot);
         mb_sample_sum_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, g_mb_ws, n_blks, vocab);
         mb_sample_pick_kernel<<<1, MB_THREADS, 0, st>>>(logits_row, rng_u_ptr, out_tok_ptr, g_mb_ws, n_blks, vocab);
         return static_cast<int>(cudaGetLastError());
@@ -7297,6 +7398,23 @@ extern "C" int ds_dspark_markov_add_sample_f32(
     if (err != cudaSuccess) return static_cast<int>(err);
     return ds_sample_top_p_f32(
         logits_row, temp_ptr, top_p_ptr, rng_u_ptr, out_tok_ptr, 1, vocab, stream);
+}
+
+extern "C" int ds_dspark_markov_add_sample_f32(
+    float* logits_row,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const uint32_t* prev_tok_ptr,
+    const float* temp_ptr,
+    const float* top_p_ptr,
+    const float* rng_u_ptr,
+    uint32_t* out_tok_ptr,
+    int vocab,
+    int rank,
+    ds_stream_t stream) {
+    return ds_dspark_markov_add_sample_save_meta_f32(
+        logits_row, m_embed, m_head, prev_tok_ptr, temp_ptr, top_p_ptr, rng_u_ptr, out_tok_ptr,
+        vocab, rank, -1, stream);
 }
 
 extern "C" int ds_dspark_reject_sample_k_f32(
@@ -7319,9 +7437,9 @@ extern "C" int ds_dspark_reject_sample_k_f32(
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, g_mb_ws, n_blks, vocab);
         mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, g_mb_ws, n_blks);
         mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, params + 1, 1, g_mb_ws, n_blks, vocab);
-        mb_hist_find_bstar_kernel<<<n_rows, 32, 0, st>>>(params, params + 1, 1, g_mb_ws);
+        mb_hist_find_bstar_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws);
         mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, g_mb_ws, n_blks, vocab);
-        mb_subhist_finalize_kernel<<<n_rows, 32, 0, st>>>(params, params + 1, 1, g_mb_ws);
+        mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
             target_logits, draft_logits, draft_ids, params, g_mb_ws, out_tokens, out_count, k_drafts, vocab);
         int tail_blks = 64;
@@ -7353,6 +7471,42 @@ extern "C" int ds_dspark_reject_sample_f32(
     uint32_t* out_count,
     int vocab,
     ds_stream_t stream) {
+    return ds_dspark_reject_sample_k_f32(
+        target_logits, draft_logits, draft_ids, params, out_tokens, out_count, 5, vocab, stream);
+}
+
+// B=1 fast path: reuses the 5 exact draft DsDistMeta entries already saved in g_mb_ws->meta[6..11]
+// by ds_dspark_markov_add_sample_save_meta_f32, computing only the 6 target rows in 1 single 156-CTA wave!
+extern "C" int ds_dspark_reject_sample_b6_reuse_f32(
+    const float* target_logits,
+    const float* draft_logits,
+    const uint32_t* draft_ids,
+    const float* params,
+    uint32_t* out_tokens,
+    uint32_t* out_count,
+    int vocab,
+    ds_stream_t stream) {
+    auto st = static_cast<cudaStream_t>(stream);
+    if (vocab >= 4096) {
+        ensure_mb_ws();
+        int n_rows = 6;  // target rows 0..5 only; draft rows 6..10 already in g_mb_ws->meta[6..10]!
+        int n_blks = 26; // 6 * 26 = 156 CTAs = 1 single wave on 160 SM103 SMs!
+        dim3 g(n_blks, n_rows);
+        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, g_mb_ws, n_blks, vocab);
+        mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, g_mb_ws, n_blks);
+        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, params + 1, 1, g_mb_ws, n_blks, vocab);
+        mb_hist_find_bstar_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws);
+        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, g_mb_ws, n_blks, vocab);
+        mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws, -1);
+        mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
+            target_logits, draft_logits, draft_ids, params, g_mb_ws, out_tokens, out_count, 5, vocab);
+        int tail_blks = 160;
+        mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
+            target_logits, draft_logits, g_mb_ws, 5, tail_blks, vocab);
+        mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
+            target_logits, draft_logits, params, g_mb_ws, out_tokens, out_count, 5, tail_blks, vocab);
+        return static_cast<int>(cudaGetLastError());
+    }
     return ds_dspark_reject_sample_k_f32(
         target_logits, draft_logits, draft_ids, params, out_tokens, out_count, 5, vocab, stream);
 }

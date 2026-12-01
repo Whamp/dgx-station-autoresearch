@@ -1086,6 +1086,20 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_dspark_markov_add_sample_save_meta_f32(
+            logits_row: *mut f32,
+            m_embed: *const u16,
+            m_head: *const u16,
+            prev_tok_ptr: *const u32,
+            temp_ptr: *const f32,
+            top_p_ptr: *const f32,
+            rng_u_ptr: *const f32,
+            out_tok_ptr: *mut u32,
+            vocab: i32,
+            rank: i32,
+            save_meta_slot: i32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_dspark_markov_add_sample_f32(
             logits_row: *mut f32,
             m_embed: *const u16,
@@ -1111,6 +1125,16 @@ pub mod ffi {
             stream: DsStream,
         ) -> i32;
         pub fn ds_dspark_reject_sample_f32(
+            target_logits: *const f32,
+            draft_logits: *const f32,
+            draft_ids: *const u32,
+            params: *const f32,
+            out_tokens: *mut u32,
+            out_count: *mut u32,
+            vocab: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dspark_reject_sample_b6_reuse_f32(
             target_logits: *const f32,
             draft_logits: *const f32,
             draft_ids: *const u32,

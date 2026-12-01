@@ -29,7 +29,8 @@ struct DsRouterHcSync {
 static constexpr int MEGA_MAX_LAYERS = 64;
 static constexpr int MEGA_MAX_GROUPS = 128;
 static constexpr int MEGA_MAX_TOKS_PER_GROUP = 16;
-static constexpr int MEGA_HC_SPLITS = 8;
+static constexpr int MEGA_HC_SPLITS = 5; // 25 x 5 = 125 CTAs (1 single wave on 160 SMs!) & CHUNK=512 = exact 2x256 (0 tail divergence!)
+static constexpr int MEGA_HC_CTAS = 25 * MEGA_HC_SPLITS;
 
 static DsRouterHcSync* g_router_hc_sync = nullptr;
 static float* g_mega_hc_partials = nullptr; // [16, 25, 8] (row 24 = sum_sq!)
@@ -375,28 +376,26 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
             int32_t* u_cnt = group_ws + 1 + MEGA_MAX_GROUPS;
             int32_t* u_pairs = group_ws + 1 + 2 * MEGA_MAX_GROUPS;
             int n_hbm = n_heavy + n_one;
-            int n_triples = min(n_uva, n_hbm >> 1);
-            int triple_len = n_triples * 3;
+            // All-UVA-in-Wave-0 ordering: g=0 is UVA#0, g=1 is HBM#0 (keeps 8 TB/s HBM busy at t=0),
+            // g=2..n_uva are remaining UVA#1..n_uva-1 (all C2C reads start in Wave 0!), then remaining HBM.
             for (int g = tid; g < num_u; g += 256) {
                 int e;
-                if (g < triple_len) {
-                    int t_idx = g / 3;
-                    int rem = g - t_idx * 3;
-                    if (rem == 0) {
-                        e = s_uva_e[t_idx];
+                if (n_uva > 0 && n_hbm > 0) {
+                    if (g == 0) {
+                        e = s_uva_e[0];
+                    } else if (g == 1) {
+                        e = (n_heavy > 0) ? s_hbm_heavy[0] : s_hbm_one[0];
+                    } else if (g <= n_uva) {
+                        e = s_uva_e[g - 1];
                     } else {
-                        int h = t_idx * 2 + (rem - 1);
+                        int h = g - n_uva; // >= 1
                         e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
                     }
+                } else if (g < n_uva) {
+                    e = s_uva_e[g];
                 } else {
-                    int tail = g - triple_len;
-                    int rem_uva = n_uva - n_triples;
-                    if (tail < rem_uva) {
-                        e = s_uva_e[n_triples + tail];
-                    } else {
-                        int h = n_triples * 2 + (tail - rem_uva);
-                        e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
-                    }
+                    int h = g - n_uva;
+                    e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
                 }
                 uint32_t mask = s_mask[e];
                 u_exp[g] = e;
@@ -411,9 +410,9 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
             }
         }
     } else {
-        int hc_bid = blockIdx.x - 384; // 0..199
-        int row = hc_bid >> 3;         // 0..24
-        int split = hc_bid & 7;
+        int hc_bid = blockIdx.x - 384; // 0..MEGA_HC_CTAS-1
+        int row = hc_bid / MEGA_HC_SPLITS; // 0..24
+        int split = hc_bid - row * MEGA_HC_SPLITS;
         constexpr int HC_DIM = 20480;
         constexpr int HC_DIM8 = HC_DIM >> 3;
         constexpr int CHUNK = HC_DIM8 / MEGA_HC_SPLITS;
@@ -479,7 +478,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
         __syncthreads();
         if (tid == 0) {
             uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
-            if (old == 199u) {
+            if (old == static_cast<uint32_t>(MEGA_HC_CTAS - 1)) {
                 mega_st_u32_cg(&sync->hc_done, 0u);
                 s_is_last = 1;
             } else {
@@ -760,9 +759,9 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
             }
         }
     } else {
-        int hc_bid = blockIdx.x - 384; // 0..199
-        int row = hc_bid >> 3;         // 0..24
-        int split = hc_bid & 7;
+        int hc_bid = blockIdx.x - 384; // 0..MEGA_HC_CTAS-1
+        int row = hc_bid / MEGA_HC_SPLITS; // 0..24
+        int split = hc_bid - row * MEGA_HC_SPLITS;
         constexpr int HC_DIM = 20480;
         constexpr int HC_DIM8 = HC_DIM >> 3;
         constexpr int CHUNK = HC_DIM8 / MEGA_HC_SPLITS;
@@ -834,7 +833,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
         }
         if (tid == 0) {
             uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
-            if (old == 199u) {
+            if (old == static_cast<uint32_t>(MEGA_HC_CTAS - 1)) {
                 mega_st_u32_cg(&sync->hc_done, 0u);
                 s_is_last = 1;
             } else {
@@ -873,9 +872,9 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_kernel(
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
-    int hc_bid = blockIdx.x; // 0..199
-    int row = hc_bid >> 3;   // 0..24
-    int split = hc_bid & 7;
+    int hc_bid = blockIdx.x; // 0..MEGA_HC_CTAS-1
+    int row = hc_bid / MEGA_HC_SPLITS; // 0..24
+    int split = hc_bid - row * MEGA_HC_SPLITS;
     constexpr int HC_DIM = 20480;
     constexpr int HC_DIM8 = HC_DIM >> 3;
     constexpr int CHUNK = HC_DIM8 / MEGA_HC_SPLITS;
@@ -942,7 +941,7 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_kernel(
     __syncthreads();
     if (tid == 0) {
         uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
-        if (old == 199u) {
+        if (old == static_cast<uint32_t>(MEGA_HC_CTAS - 1)) {
             mega_st_u32_cg(&sync->hc_done, 0u);
             s_is_last = 1;
         } else {
@@ -977,9 +976,9 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_16_kernel(
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
-    int hc_bid = blockIdx.x; // 0..199
-    int row = hc_bid >> 3;   // 0..24
-    int split = hc_bid & 7;
+    int hc_bid = blockIdx.x; // 0..MEGA_HC_CTAS-1
+    int row = hc_bid / MEGA_HC_SPLITS; // 0..24
+    int split = hc_bid - row * MEGA_HC_SPLITS;
     constexpr int HC_DIM = 20480;
     constexpr int HC_DIM8 = HC_DIM >> 3;
     constexpr int CHUNK = HC_DIM8 / MEGA_HC_SPLITS;
@@ -1052,7 +1051,7 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_16_kernel(
     }
     if (tid == 0) {
         uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
-        if (old == 199u) {
+        if (old == static_cast<uint32_t>(MEGA_HC_CTAS - 1)) {
             mega_st_u32_cg(&sync->hc_done, 0u);
             s_is_last = 1;
         } else {
@@ -1332,7 +1331,7 @@ int ds_ffn_router_hc_megakernel(
     auto st = static_cast<cudaStream_t>(stream);
     DsRouterHcSync* sync = get_router_hc_sync(layer_id);
     float* partials = get_mega_hc_partials();
-    const int n_ctas = (h_b_hc != nullptr) ? (384 + 200) : 384;
+    const int n_ctas = (h_b_hc != nullptr) ? (384 + MEGA_HC_CTAS) : 384;
     switch (m) {
         case 1: ffn_router_hc_megakernel<1><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
         case 2: ffn_router_hc_megakernel<2><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
@@ -1374,15 +1373,15 @@ int ds_hc_mixes_sinkhorn_fused_bf16(
     auto st = static_cast<cudaStream_t>(stream);
     DsRouterHcSync* sync = g_attn_hc_sync + (layer_id % MEGA_MAX_LAYERS);
     switch (m) {
-        case 1: hc_mixes_sinkhorn_fused_kernel<1><<<200, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 2: hc_mixes_sinkhorn_fused_kernel<2><<<200, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 3: hc_mixes_sinkhorn_fused_kernel<3><<<200, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 4: hc_mixes_sinkhorn_fused_kernel<4><<<200, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 5: hc_mixes_sinkhorn_fused_kernel<5><<<200, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 6: hc_mixes_sinkhorn_fused_kernel<6><<<200, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 7: hc_mixes_sinkhorn_fused_kernel<7><<<200, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 8: hc_mixes_sinkhorn_fused_kernel<8><<<200, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        default: hc_mixes_sinkhorn_fused_16_kernel<<<200, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, m, norm_eps, hc_eps); break;
+        case 1: hc_mixes_sinkhorn_fused_kernel<1><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 2: hc_mixes_sinkhorn_fused_kernel<2><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 3: hc_mixes_sinkhorn_fused_kernel<3><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 4: hc_mixes_sinkhorn_fused_kernel<4><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 5: hc_mixes_sinkhorn_fused_kernel<5><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 6: hc_mixes_sinkhorn_fused_kernel<6><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 7: hc_mixes_sinkhorn_fused_kernel<7><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 8: hc_mixes_sinkhorn_fused_kernel<8><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        default: hc_mixes_sinkhorn_fused_16_kernel<<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, m, norm_eps, hc_eps); break;
     }
     return static_cast<int>(cudaGetLastError());
 }

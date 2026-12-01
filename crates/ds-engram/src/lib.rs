@@ -590,7 +590,7 @@ impl EngramHasher {
             let hashes = &all_hashes[..n_rows];
             out_bf16
                 .par_chunks_exact_mut(HEAD_DIM)
-                .with_min_len(2)
+                .with_min_len(1)
                 .enumerate()
                 .for_each(|(r_idx, dst_row)| {
                     self.dequant_row_fast(weight_bytes, scale_bytes, dst_row, hashes[r_idx]);

@@ -1052,6 +1052,20 @@ int ds_sample_top_p_f32(
     int vocab,
     ds_stream_t stream);
 
+int ds_dspark_markov_add_sample_save_meta_f32(
+    float* logits_row,           // [vocab] updated in-place with Markov bigram
+    const uint16_t* m_embed,     // [vocab, rank] BF16
+    const uint16_t* m_head,      // [vocab, rank] BF16
+    const uint32_t* prev_tok_ptr,// [1]
+    const float* temp_ptr,       // [1]
+    const float* top_p_ptr,      // [1]
+    const float* rng_u_ptr,      // [1]
+    uint32_t* out_tok_ptr,       // [1]
+    int vocab,
+    int rank,
+    int save_meta_slot,          // >= 0 saves DsDistMeta to g_mb_ws->meta[save_meta_slot]
+    ds_stream_t stream);
+
 int ds_dspark_markov_add_sample_f32(
     float* logits_row,           // [vocab] updated in-place with Markov bigram
     const uint16_t* m_embed,     // [vocab, rank] BF16
@@ -1077,6 +1091,16 @@ int ds_dspark_reject_sample_k_f32(
     ds_stream_t stream);
 
 int ds_dspark_reject_sample_f32(
+    const float* target_logits,  // [6, vocab]
+    const float* draft_logits,   // [5, vocab]
+    const uint32_t* draft_ids,   // [5]
+    const float* params,         // [8]: temp, top_p, u_acc[0..5], u_tail
+    uint32_t* out_tokens,        // [6]
+    uint32_t* out_count,         // [1] in 1..=6
+    int vocab,
+    ds_stream_t stream);
+
+int ds_dspark_reject_sample_b6_reuse_f32(
     const float* target_logits,  // [6, vocab]
     const float* draft_logits,   // [5, vocab]
     const uint32_t* draft_ids,   // [5]

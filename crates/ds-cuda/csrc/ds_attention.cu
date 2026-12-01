@@ -4,7 +4,7 @@
 
 extern "C" void ds_cublaslt_get_main_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
 
-static constexpr int MLA_MAX_TOTAL_SPLITS = 64;
+static constexpr int MLA_MAX_TOTAL_SPLITS = 128;
 static float* g_mla_split_o = nullptr;    // [MLA_MAX_TOTAL_SPLITS, 64, 512]
 static float2* g_mla_split_ml = nullptr;  // [MLA_MAX_TOTAL_SPLITS, 64]
 
@@ -4103,14 +4103,33 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
         ensure_mla_split_ws();
         for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
             int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
-            int sp = choose_mla_splits(sub_m, n_heads, topk);
-            dim3 g1(sp, n_heads >> 4, sub_m);
-            sparse_mla_tc_splitkv_stage1_kernel<true, true><<<g1, 128, 0, st>>>(
-                q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
-                win_kv_base, comp_kv_base, seq_slots + m0,
-                topk_idxs + static_cast<size_t>(m0) * topk,
-                cos_sin, pos_ids + m0,
-                g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+            int n_tiles = (topk + 15) >> 4;
+            int sp;
+            if (n_heads == 64 && sub_m <= 8 && comp_kv_base != nullptr && n_tiles >= 8) {
+                // 64-head shared-KV Stage 1: loads each KV tile ONCE across all 64 heads (4x less KV
+                // HBM + >32k Grace-C2C traffic!) with 120 CTAs (sp=20, 2 tiles/CTA) at B=6!
+                int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
+                sp = max(1, min(n_tiles, min(max_sp, (160 + sub_m - 1) / sub_m)));
+                if (sub_m == 6 && n_tiles == 40) sp = 20;
+                auto k64 = sparse_mla_tc_splitkv_64h_stage1_kernel<true, true>;
+                ensure_mla_smem_attr(reinterpret_cast<const void*>(k64), sizeof(MlaWgSmem<4>));
+                dim3 g1(sp, sub_m);
+                k64<<<g1, 512, sizeof(MlaWgSmem<4>), st>>>(
+                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                    win_kv_base, comp_kv_base, seq_slots + m0,
+                    topk_idxs + static_cast<size_t>(m0) * topk,
+                    cos_sin, pos_ids + m0,
+                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+            } else {
+                sp = choose_mla_splits(sub_m, n_heads, topk);
+                dim3 g1(sp, n_heads >> 4, sub_m);
+                sparse_mla_tc_splitkv_stage1_kernel<true, true><<<g1, 128, 0, st>>>(
+                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                    win_kv_base, comp_kv_base, seq_slots + m0,
+                    topk_idxs + static_cast<size_t>(m0) * topk,
+                    cos_sin, pos_ids + m0,
+                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+            }
             dim3 g2(sub_m, n_heads, 2);
             sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
                 g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,

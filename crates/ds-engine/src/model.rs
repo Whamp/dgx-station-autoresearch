@@ -4139,7 +4139,7 @@ impl Gb300ModelRunner {
                     if let Some(ref dsp) = self.dspark {
                         check_cuda(
                             unsafe {
-                                ffi::ds_dspark_reject_sample_f32(
+                                ffi::ds_dspark_reject_sample_b6_reuse_f32(
                                     self.scratch.logits.as_ptr(),
                                     dsp.draft_logits.as_ptr(),
                                     dsp.d_out_ids.as_ptr().add(1),
@@ -4150,7 +4150,7 @@ impl Gb300ModelRunner {
                                     s,
                                 )
                             },
-                            "ds_dspark_reject_sample_f32_fused",
+                            "ds_dspark_reject_sample_b6_reuse_fused",
                         )?;
                     }
                 } else {
@@ -5806,7 +5806,7 @@ impl Gb300ModelRunner {
                 if probabilistic {
                     check_cuda(
                         unsafe {
-                            ffi::ds_dspark_markov_add_sample_f32(
+                            ffi::ds_dspark_markov_add_sample_save_meta_f32(
                                 logits_dst.add(i * ds41::VOCAB_SIZE),
                                 dsp.markov_embed.as_ptr(),
                                 dsp.markov_head.as_ptr(),
@@ -5817,6 +5817,7 @@ impl Gb300ModelRunner {
                                 (dsp.d_out_ids.as_ptr() as *mut u32).add(i + 1),
                                 ds41::VOCAB_SIZE as i32,
                                 ds41::DSPARK_MARKOV_RANK as i32,
+                                (6 + i) as i32,
                                 s,
                             )
                         },
