@@ -844,10 +844,8 @@ int ds_moe_prefill_mxfp4_cold_range(
     const uint16_t* a_f16_ws,            // [M, hidden_dim] FP16 (from Stage 1)
     const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table (fallback if stage_bank_base==NULL)
     const uint8_t* stage_bank_base,      // HBM staging bank base (or NULL for direct UVA)
-    int se0,
-    int se1,
-    int se2,
-    int se3,
+    const int32_t* se_list,
+    int n_se,
     const float* moe_weights,            // [M, topk]
     uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch
     float* sub_out_f32,                  // [M, hidden_dim] FP32 output (accumulated!)

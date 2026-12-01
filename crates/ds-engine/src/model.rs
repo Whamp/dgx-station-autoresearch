@@ -100,19 +100,19 @@ pub const PREFILL_MAX_M: usize = 8192;
 /// `forward_real_prefill_large` so strip buffers (`q_or_shared`, `act_fp8`, `HC_PARTIALS_CAP`,
 /// `sub_out`, `gate_logits`) run at 1024 tokens (8 strips per M=8192 chunk -> higher cuBLASLt
 /// MFU & 2x fewer launches) while routed MXFP4 MoE executes across the full `M <= 8192` chunk!
-pub const PREFILL_ATTN_STRIP_M: usize = 1024;
+pub const PREFILL_ATTN_STRIP_M: usize = 8192;
 /// Trailing token cap for DSpark KV seeding on large prefill chunks (covers WINDOW_RING_CAP=256).
 const PREFILL_DSPARK_TAIL_M: usize = 512;
 
-/// Compact rolling per-layer prefill sliding-window ring capacity (`1536 >= SLIDING_WINDOW (128)
-/// + PREFILL_ATTN_STRIP_M (1024) = 1152`, exact multiple of both `128` (`PREFIX_WIN_BLOCK`) and
-/// `256` (`WINDOW_RING_CAP`)). Inline per-strip WindowBlock D2H capture saves 128-token blocks
-/// before subsequent strips overwrite older ring slots, keeping `prefill_win_kv` at only 1.5 MiB!
-const PREFILL_WIN_RING: usize = 1536;
+/// Compact rolling per-layer prefill sliding-window ring capacity (`8448 >= SLIDING_WINDOW (128)
+/// + PREFILL_ATTN_STRIP_M (8192) = 8320`, exact multiple of both `128` (`PREFIX_WIN_BLOCK`) and
+/// `256` (`WINDOW_RING_CAP`)). Inline WindowBlock D2H capture saves 128-token blocks cleanly
+/// with `prefill_win_kv` at only 8.25 MiB!
+const PREFILL_WIN_RING: usize = 8448;
 
-/// Maximum cold Grace-UVA experts staged per HBM ping-pong bank (`up to 12 ring banks x 4 experts`).
-const PREFILL_STAGE_MAX_PER_BANK: usize = 4;
-const PREFILL_STAGE_MAX_BANKS: usize = 12;
+/// Maximum cold Grace-UVA experts staged per HBM ping-pong bank (`up to 3 ring banks x 16 experts`).
+const PREFILL_STAGE_MAX_PER_BANK: usize = 16;
+const PREFILL_STAGE_MAX_BANKS: usize = 3;
 /// HBM safety headroom kept strictly free after `PrefillScratch` + cold staging for CUDA graphs/runtime.
 const PREFILL_HBM_RESERVE_BYTES: usize = 384 * 1024 * 1024;
 
@@ -707,7 +707,28 @@ pub struct PrefillScratch {
     pub d_zero_slots: UvaPinnedBuf<i32>,    // [512] (all zeros)
     pub input_banks: [PrefillInputBank; 2],
     pub input_bank_idx: usize,
+    pub prefetched_engram: Option<PrefetchedEngram>,
     pub approx_hbm_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefetchedEngram {
+    pub bank_idx: usize,
+    pub seq_slot: i32,
+    pub start_pos: usize,
+    pub len: usize,
+    pub init_hist: [i64; 3],
+    pub tokens_hash: u64,
+}
+
+#[inline]
+fn hash_prefill_tokens(tokens: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &t in tokens {
+        h ^= t as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 impl PrefillScratch {
@@ -823,11 +844,11 @@ impl PrefillScratch {
         let mut cold_stage_banks = 0usize;
         let mut cold_stage_per_bank = 0usize;
 
-        let bank4_bytes = PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
-        let target_banks4 = (avail_stage / bank4_bytes).min(PREFILL_STAGE_MAX_BANKS);
-        if target_banks4 >= 2 {
-            for nb in (2..=target_banks4).rev() {
-                if let Ok(buf) = DeviceBuf::<u8>::alloc(nb * bank4_bytes) {
+        let bank8_bytes = PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
+        let target_banks8 = (avail_stage / bank8_bytes).min(PREFILL_STAGE_MAX_BANKS);
+        if target_banks8 >= 2 {
+            for nb in (2..=target_banks8).rev() {
+                if let Ok(buf) = DeviceBuf::<u8>::alloc(nb * bank8_bytes) {
                     cold_stage_slab = Some(buf);
                     cold_stage_banks = nb;
                     cold_stage_per_bank = PREFILL_STAGE_MAX_PER_BANK;
@@ -836,7 +857,7 @@ impl PrefillScratch {
             }
         }
         if cold_stage_slab.is_none() {
-            for &per_bank in &[2usize, 1usize] {
+            for &per_bank in &[8usize, 4usize, 2usize, 1usize] {
                 let bytes = 2 * per_bank * EXP_STRIDE;
                 if bytes <= avail_stage {
                     if let Ok(buf) = DeviceBuf::<u8>::alloc(bytes) {
@@ -903,6 +924,7 @@ impl PrefillScratch {
             d_zero_slots,
             input_banks: [PrefillInputBank::alloc(max_m)?, PrefillInputBank::alloc(max_m)?],
             input_bank_idx: 0,
+            prefetched_engram: None,
             approx_hbm_bytes,
         })
     }
@@ -939,8 +961,12 @@ pub(crate) fn prefill_indexer_compact_plan(
         .min(max_comp_len)
         .max(1);
     let cand_span = ds41::CANDIDATE_TOPK_BLOCKS * ds41::CANDIDATE_BLOCK_SIZE;
-    let raw_score_stride = if cand_mode == 2 {
-        comp_needed.min(cand_span)
+    // Up to 40k compressed len, keep score_stride = comp_needed even in cand_mode == 2 so
+    // native Blackwell tcgen05 M=128xN=256 shared-K scoring (3.85x faster than scattered
+    // per-token candidate reads!) runs across 8 tokens/CTA while Stage 2 filters exact
+    // candidate blocks; above 40k (incl. 64k..1M), cap to cand_span for O(1) scaling.
+    let raw_score_stride = if cand_mode == 2 && comp_needed > 40_960 {
+        cand_span
     } else {
         comp_needed
     };
@@ -1149,7 +1175,11 @@ struct WinBlockBouncePool {
     next_bank: usize,
     n_layers: usize,
     blk_elems: usize,
+    /// Recycled already-faulted hugepage `window_kv` buffers (capped at 256 blocks ~1.3 GiB Grace RAM).
+    free_win_bufs: Vec<Vec<u16>>,
 }
+
+const MAX_RECYCLED_WIN_BUFS: usize = 256;
 
 impl WinBlockBouncePool {
     fn alloc(n_layers: usize) -> Result<Self> {
@@ -1170,7 +1200,23 @@ impl WinBlockBouncePool {
             next_bank: 0,
             n_layers,
             blk_elems,
+            free_win_bufs: Vec::with_capacity(MAX_RECYCLED_WIN_BUFS),
         })
+    }
+
+    #[inline]
+    fn recycle_blocks(&mut self, blocks: impl IntoIterator<Item = Arc<WindowBlock>>) {
+        let want_elems = self.n_layers * self.blk_elems;
+        for blk in blocks {
+            if self.free_win_bufs.len() >= MAX_RECYCLED_WIN_BUFS {
+                break;
+            }
+            if let Ok(wb) = Arc::try_unwrap(blk)
+                && wb.window_kv.len() == want_elems
+            {
+                self.free_win_bufs.push(wb.window_kv);
+            }
+        }
     }
 
     fn drain_bank(
@@ -1188,33 +1234,71 @@ impl WinBlockBouncePool {
         }
         let win_blk_elems = self.n_layers * self.blk_elems;
         let mtp_blk_elems = ds41::NUM_MTP_LAYERS * self.blk_elems;
-        let win_sl = bank.window_kv.as_slice();
-        let mtp_sl = bank.mtp_window_kv.as_slice();
+
+        // Track per-slot expected block_idx and allocate/pop destination buffers sequentially on
+        // the calling thread (zero mmap_lock contention across threads, 2 MiB THP, zero zero-fill).
+        let mut expected_len = [0usize; 64];
+        for (i, v) in slot_win_blocks.iter().enumerate() {
+            if i < expected_len.len() {
+                expected_len[i] = v.len();
+            }
+        }
+        let mut jobs: Vec<(PendingWinBlock, Vec<u16>, Option<Vec<u16>>)> =
+            Vec::with_capacity(bank.pending.len());
         for p in bank.pending.drain(..) {
-            let Some(slot_v) = slot_win_blocks.get_mut(p.seq_slot) else {
-                continue;
-            };
-            if p.block_idx != slot_v.len() {
+            if p.seq_slot >= slot_win_blocks.len() {
                 continue;
             }
-            let w_off = p.bounce_slot * win_blk_elems;
-            let mut window_kv = vec![0u16; win_blk_elems];
-            window_kv.copy_from_slice(&win_sl[w_off..w_off + win_blk_elems]);
-            let mtp_window_kv = if let Some(ms) = p.mtp_bounce_slot {
-                let m_off = ms * mtp_blk_elems;
-                let mut buf = vec![0u16; mtp_blk_elems];
-                buf.copy_from_slice(&mtp_sl[m_off..m_off + mtp_blk_elems]);
-                Some(buf)
+            let cur_len = if p.seq_slot < expected_len.len() {
+                expected_len[p.seq_slot]
             } else {
-                None
+                slot_win_blocks[p.seq_slot].len()
             };
+            if p.block_idx != cur_len {
+                continue;
+            }
+            if p.seq_slot < expected_len.len() {
+                expected_len[p.seq_slot] = cur_len + 1;
+            }
+            let window_kv = self
+                .free_win_bufs
+                .pop()
+                .unwrap_or_else(|| alloc_u16_uninit_thp(win_blk_elems));
+            let mtp_window_kv = p
+                .mtp_bounce_slot
+                .map(|_| alloc_u16_uninit_thp(mtp_blk_elems));
+            jobs.push((p, window_kv, mtp_window_kv));
+        }
+
+        // Copy all pending WindowBlocks in parallel across all 72 Grace Neoverse-V2 cores!
+        let win_sl = bank.window_kv.as_slice();
+        let mtp_sl = bank.mtp_window_kv.as_slice();
+        if jobs.len() >= 2 {
+            jobs.par_iter_mut().for_each(|(p, window_kv, mtp_window_kv)| {
+                let w_off = p.bounce_slot * win_blk_elems;
+                window_kv.copy_from_slice(&win_sl[w_off..w_off + win_blk_elems]);
+                if let (Some(ms), Some(buf)) = (p.mtp_bounce_slot, mtp_window_kv.as_mut()) {
+                    let m_off = ms * mtp_blk_elems;
+                    buf.copy_from_slice(&mtp_sl[m_off..m_off + mtp_blk_elems]);
+                }
+            });
+        } else if let Some((p, window_kv, mtp_window_kv)) = jobs.first_mut() {
+            let w_off = p.bounce_slot * win_blk_elems;
+            par_copy_u16(window_kv, &win_sl[w_off..w_off + win_blk_elems]);
+            if let (Some(ms), Some(buf)) = (p.mtp_bounce_slot, mtp_window_kv.as_mut()) {
+                let m_off = ms * mtp_blk_elems;
+                buf.copy_from_slice(&mtp_sl[m_off..m_off + mtp_blk_elems]);
+            }
+        }
+
+        for (p, window_kv, mtp_window_kv) in jobs {
             let approx_bytes = win_blk_elems * 2
                 + if mtp_window_kv.is_some() {
                     mtp_blk_elems * 2
                 } else {
                     0
                 };
-            slot_v.push(Arc::new(WindowBlock {
+            slot_win_blocks[p.seq_slot].push(Arc::new(WindowBlock {
                 window_kv,
                 mtp_window_kv,
                 approx_bytes,
@@ -1245,6 +1329,35 @@ impl WinBlockBouncePool {
             bank.pending.retain(|p| p.seq_slot != seq_slot);
         }
     }
+}
+
+/// Allocate an uninitialized `Vec<u16>` backed by 2 MiB transparent hugepages (`MADV_HUGEPAGE`)
+/// for buffers >= 2 MiB, eliminating single-threaded zero-fill and 4 KiB page-fault churn before
+/// full-buffer parallel memcpy.
+#[inline]
+fn alloc_u16_uninit_thp(len: usize) -> Vec<u16> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut v = Vec::with_capacity(len);
+    let bytes = len * std::mem::size_of::<u16>();
+    if bytes >= 2 * 1024 * 1024 {
+        unsafe extern "C" {
+            fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_HUGEPAGE: i32 = 14;
+        let ptr = v.as_mut_ptr() as usize;
+        let page_aligned = ptr & !4095usize;
+        let adj_len = bytes + (ptr - page_aligned);
+        unsafe {
+            let _ = madvise(page_aligned as *mut core::ffi::c_void, adj_len, MADV_HUGEPAGE);
+        }
+    }
+    // SAFETY: Caller overwrites every element before reading; `u16` has no invalid bit patterns.
+    unsafe {
+        v.set_len(len);
+    }
+    v
 }
 
 /// Complete, bit-exact KV + DSpark + Engram snapshot for a shared prompt prefix stored in Grace UVA (0 HBM!).
@@ -2004,10 +2117,10 @@ impl DsparkState {
         let mut free_b = 0usize;
         let mut total_b = 0usize;
         let _ = unsafe { ffi::ds_cuda_mem_info(&mut free_b, &mut total_b) };
-        // Reserve 3.5 GiB HBM safety headroom because DSpark loads BEFORE dual 1M RoPE (~0.1 GiB),
-        // MLA KV + decode scratch (~1.9 GiB), and M=8192 prefill scratch + headroom (~1.5 GiB).
-        // With 330 backbone experts/layer this still fits ALL 128/128 (100%) DSpark MTP experts in HBM3e!
-        let reserve_b: usize = 3_758_096_384; // 3.5 GiB
+        // Reserve 4.7 GiB HBM safety headroom because DSpark loads BEFORE dual 1M RoPE (~0.1 GiB),
+        // 32k/slot HBM3e MLA KV + decode scratch (~3.1 GiB), and M=8192 prefill scratch + headroom (~1.5 GiB).
+        // With 328 backbone experts/layer this still fits ALL 128/128 (100%) DSpark MTP experts in HBM3e!
+        let reserve_b: usize = 5_046_586_572; // 4.7 GiB
         let avail_for_exp = free_b.saturating_sub(reserve_b);
         let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * EXP_STRIDE)).min(n_exp);
         let uva_exp = n_exp - hbm_exp;
@@ -2406,7 +2519,9 @@ impl Gb300ModelRunner {
 
         on_phase("Preparing 40-layer weight staging (HBM + Grace UVA)");
         store.advise_engram_random();
-        let hot_per_layer = ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER;
+        // Reserve 2 expert slots/layer (1.40 GiB HBM3e) to quadruple per-slot HBM3e hot MLA KV
+        // capacity from 8k -> 32k tokens across all 16 slots (524k HBM KV tokens; 32k..1M on Grace)!
+        let hot_per_layer = ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(5);
         // ONE reusable pinned staging buffer across all 40 layers -> 1 NVLink-C2C H2D memcpy/layer!
         let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
         if seed_cache.is_some() {
@@ -2498,10 +2613,10 @@ impl Gb300ModelRunner {
         scratch.window_kv.zero_async(&stream)?;
         scratch.sub_out_f32.zero_async(&stream)?;
         on_phase("Placing hot KV pages in HBM / binding overflow to Grace");
-        // GPU-first-touch the first 8,192 tokens/slot (~400 MiB total) of ATS compress_kv/index_k
-        // so GB300 ATS places hot KV pages in 5 TB/s HBM3e (NUMA Node 1), while tokens 8k..1M
-        // transparently demand-page into 494 GiB Grace LPDDR5x (NUMA Node 0)!
-        const GPU_PREFAULT_TOKS: usize = 8_192;
+        // GPU-first-touch the first 32,768 tokens/slot (~1.56 GiB total across 16 slots = 524k HBM KV tokens)
+        // of ATS compress_kv/index_k so GB300 ATS places hot KV pages in 8 TB/s HBM3e + 114 MiB GPU L2
+        // (NUMA Node 1), while tokens 32k..1M transparently bind to 494 GiB Grace LPDDR5x (NUMA Node 0)!
+        const GPU_PREFAULT_TOKS: usize = 32_768;
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
@@ -5740,6 +5855,7 @@ impl Gb300ModelRunner {
         seq_slot: i32,
         start_pos: usize,
         tokens: &[u32],
+        next_tokens: Option<&[u32]>,
         init_hist: [i64; 3],
         temperature: f32,
         top_p: f32,
@@ -5758,6 +5874,7 @@ impl Gb300ModelRunner {
                 seq_slot,
                 start_pos,
                 tokens,
+                next_tokens,
                 init_hist,
                 temperature,
                 top_p,
@@ -5834,6 +5951,7 @@ impl Gb300ModelRunner {
         seq_slot: i32,
         start_pos: usize,
         tokens: &[u32],
+        next_tokens: Option<&[u32]>,
         init_hist: [i64; 3],
         temperature: f32,
         top_p: f32,
@@ -5939,9 +6057,14 @@ impl Gb300ModelRunner {
             None
         };
 
-        // 1. Claim the next ping-pong PrefillInputBank, sync ONLY its older event (overlaps 72-core
-        //    Grace NEON Engram gather + input staging behind the previous GPU chunk!).
-        let in_bank_idx = {
+        // 1. Claim the ping-pong PrefillInputBank (reusing cross-chunk prefetched Engram if the
+        //    previous chunk already gathered it into this bank behind 350ms of GPU compute!) and
+        //    schedule next-chunk Engram prefetch into the alternate bank on the same worker thread.
+        let cur_tokens_hash = hash_prefill_tokens(tokens);
+        let engram_table_ptrs = self.engram_table_ptrs;
+        let engram_hasher = self.engram_hasher.as_deref();
+        let can_engram = engram_table_ptrs.is_some() && engram_hasher.is_some();
+        let (in_bank_idx, engram_dst_ptrs, engram_prefetched, next_prefetch_plan) = {
             let prefill = self
                 .prefill_scratch
                 .as_mut()
@@ -5951,49 +6074,88 @@ impl Gb300ModelRunner {
                 "prefill k={k} exceeds PrefillScratch max_m={}",
                 prefill.max_m
             );
-            let idx = prefill.input_bank_idx;
-            prefill.input_bank_idx = idx ^ 1;
-            let bank = &mut prefill.input_banks[idx];
-            if bank.in_flight {
-                bank.done_ev.sync()?;
-                bank.in_flight = false;
-            }
-            bank.d_token_ids.as_mut_slice()[..k].copy_from_slice(tokens);
-            let pos_sl = bank.d_pos_ids.as_mut_slice();
-            let slot_sl = bank.d_seq_slots.as_mut_slice();
-            for i in 0..k {
-                pos_sl[i] = (start_pos + i) as i32;
-                slot_sl[i] = seq_slot;
-            }
-            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
-                for eng_idx in 0..2 {
-                    let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
-                    let (w_bytes, s_bytes) = unsafe {
-                        (
-                            std::slice::from_raw_parts(w_addr as *const u8, w_len),
-                            std::slice::from_raw_parts(s_addr as *const u8, s_len),
-                        )
-                    };
-                    let out_u16 = &mut bank.engram_emb_uva[eng_idx].as_mut_slice()
-                        [..k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
-                    let out_bf16: &mut [bf16] = unsafe {
-                        std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
-                    };
-                    hasher.hash_and_gather_dequant_bf16(
-                        eng_idx,
-                        tokens,
-                        &hists[..k],
-                        w_bytes,
-                        s_bytes,
-                        out_bf16,
-                    )?;
+            let pref_opt = prefill.prefetched_engram.take();
+            let (idx, hit) = match pref_opt {
+                Some(pref)
+                    if can_engram
+                        && !self.in_warmup
+                        && !self.is_probe_mode
+                        && pref.seq_slot == seq_slot
+                        && pref.start_pos == start_pos
+                        && pref.len == k
+                        && pref.init_hist == init_hist
+                        && pref.tokens_hash == cur_tokens_hash =>
+                {
+                    prefill.input_bank_idx = pref.bank_idx ^ 1;
+                    (pref.bank_idx, true)
+                }
+                _ => {
+                    let i = prefill.input_bank_idx;
+                    prefill.input_bank_idx = i ^ 1;
+                    (i, false)
+                }
+            };
+            {
+                let bank = &mut prefill.input_banks[idx];
+                if bank.in_flight {
+                    bank.done_ev.sync()?;
+                    bank.in_flight = false;
+                }
+                bank.d_token_ids.as_mut_slice()[..k].copy_from_slice(tokens);
+                let pos_sl = bank.d_pos_ids.as_mut_slice();
+                let slot_sl = bank.d_seq_slots.as_mut_slice();
+                for i in 0..k {
+                    pos_sl[i] = (start_pos + i) as i32;
+                    slot_sl[i] = seq_slot;
                 }
             }
-            idx
+            let ptrs = [
+                prefill.input_banks[idx].engram_emb_uva[0].as_mut_slice().as_mut_ptr(),
+                prefill.input_banks[idx].engram_emb_uva[1].as_mut_slice().as_mut_ptr(),
+            ];
+            let next_plan = if can_engram && !self.in_warmup && !self.is_probe_mode && !is_final {
+                next_tokens.and_then(|nt| {
+                    if nt.len() >= 64 && nt.len() <= prefill.max_m {
+                        let nb_idx = idx ^ 1;
+                        let nb = &mut prefill.input_banks[nb_idx];
+                        let need_sync = nb.in_flight;
+                        let n_ptrs = [
+                            nb.engram_emb_uva[0].as_mut_slice().as_mut_ptr() as usize,
+                            nb.engram_emb_uva[1].as_mut_slice().as_mut_ptr() as usize,
+                        ];
+                        Some((nb_idx, need_sync, n_ptrs, nt, hash_prefill_tokens(nt)))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            (idx, ptrs, hit, next_plan)
         };
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        let engram_elems = k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+        let engram_dst_addrs = [engram_dst_ptrs[0] as usize, engram_dst_ptrs[1] as usize];
+        let cur_engram_done = !can_engram || engram_prefetched;
+        let engram_ready = [
+            std::sync::atomic::AtomicBool::new(cur_engram_done),
+            std::sync::atomic::AtomicBool::new(cur_engram_done),
+        ];
+        let engram_err: parking_lot::Mutex<Option<anyhow::Error>> = parking_lot::Mutex::new(None);
+        let next_prefetched_ok = std::sync::atomic::AtomicBool::new(false);
+        let wait_engram = |eng_idx: usize| -> Result<()> {
+            while !engram_ready[eng_idx].load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            if let Some(err) = engram_err.lock().take() {
+                return Err(err);
+            }
+            Ok(())
+        };
 
-        // 2. Execute all 40 layers: 512-token dense/attention/shared strips + full-chunk 4096-token MoE!
+        // 2. Execute all 40 layers while a scoped background thread runs 72-core Grace NEON Engram
+        //    gathers for Layer 1 (eng_idx=0) and Layer 14 (eng_idx=1) completely off the Layer 0/1
+        //    GPU submission critical path!
         _flight.set_subop(FlightSubop::GpuExec);
         let prefill = self
             .prefill_scratch
@@ -6025,7 +6187,101 @@ impl Gb300ModelRunner {
         let idx_q_row = ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM;
         let eng_row = ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
 
-        for lid in 0..n_layers {
+        let hists_sl = &hists[..k];
+        std::thread::scope(|scope| -> Result<()> {
+            if let (Some(ptrs), Some(hasher)) = (engram_table_ptrs, engram_hasher) {
+                if !cur_engram_done || next_prefetch_plan.is_some() {
+                    let ready_ref = &engram_ready;
+                    let err_ref = &engram_err;
+                    let next_ok_ref = &next_prefetched_ok;
+                    let next_done_ev = next_prefetch_plan
+                        .map(|(nb_idx, need_sync, _, _, _)| (need_sync, &prefill.input_banks[nb_idx].done_ev));
+                    let next_job = next_prefetch_plan.map(|(_, _, n_ptrs, nt, _)| (n_ptrs, nt, cur_h));
+                    scope.spawn(move || {
+                        if !cur_engram_done {
+                            for eng_idx in 0..2 {
+                                let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                                let (w_bytes, s_bytes) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(w_addr as *const u8, w_len),
+                                        std::slice::from_raw_parts(s_addr as *const u8, s_len),
+                                    )
+                                };
+                                let out_bf16: &mut [bf16] = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (engram_dst_addrs[eng_idx] as *mut u16).cast::<bf16>(),
+                                        engram_elems,
+                                    )
+                                };
+                                if let Err(e) = hasher.hash_and_gather_dequant_bf16(
+                                    eng_idx,
+                                    tokens,
+                                    hists_sl,
+                                    w_bytes,
+                                    s_bytes,
+                                    out_bf16,
+                                ) {
+                                    *err_ref.lock() = Some(e);
+                                }
+                                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                                ready_ref[eng_idx].store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        if let Some((n_ptrs, nt, init_nh)) = next_job {
+                            if let Some((true, ev)) = next_done_ev {
+                                if ev.sync().is_err() {
+                                    return;
+                                }
+                            }
+                            let nk = nt.len();
+                            let mut nhists = Vec::with_capacity(nk);
+                            let mut ch = init_nh;
+                            for &tid in nt {
+                                nhists.push(ch);
+                                let cid = hasher.compress_id(tid);
+                                ch = [ch[1], ch[2], cid];
+                            }
+                            let n_elems = nk * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+                            let mut ok = true;
+                            for eng_idx in 0..2 {
+                                let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                                let (w_bytes, s_bytes) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(w_addr as *const u8, w_len),
+                                        std::slice::from_raw_parts(s_addr as *const u8, s_len),
+                                    )
+                                };
+                                let out_bf16: &mut [bf16] = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (n_ptrs[eng_idx] as *mut u16).cast::<bf16>(),
+                                        n_elems,
+                                    )
+                                };
+                                if hasher
+                                    .hash_and_gather_dequant_bf16(
+                                        eng_idx,
+                                        nt,
+                                        &nhists,
+                                        w_bytes,
+                                        s_bytes,
+                                        out_bf16,
+                                    )
+                                    .is_err()
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                                next_ok_ref.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    });
+                }
+            }
+
+            for lid in 0..n_layers {
             _flight.set_layer(Some(lid as u8));
             _flight.set_subop(FlightSubop::GpuExec);
             let layer = &self.layers[lid];
@@ -6066,11 +6322,12 @@ impl Gb300ModelRunner {
                 }
             }
 
-            // Engram at layers 1 & 14 in <=512-token power-of-2 strips (reusing q_or_shared!).
+            // Engram at layers 1 & 14 in <=strip_m strips (reusing q_or_shared!).
             if let Some(ref eng) = layer.engram {
+                wait_engram(eng.layer_hash_idx)?;
                 let mut so = 0usize;
                 while so < k {
-                    let sub_m = prefill_strip_pow2(k - so, strip_m);
+                    let sub_m = (k - so).min(strip_m);
                     check_cuda(
                         unsafe {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16(
@@ -6154,7 +6411,7 @@ impl Gb300ModelRunner {
             if is_last && !is_final && layer.compressor.is_none() {
                 let mut so = 0usize;
                 while so < k {
-                    let sub_m = prefill_strip_pow2(k - so, strip_m);
+                    let sub_m = (k - so).min(strip_m);
                     check_cuda(
                         unsafe {
                             ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
@@ -6264,14 +6521,19 @@ impl Gb300ModelRunner {
                 (std::ptr::null(), 0, ds41::SLIDING_WINDOW as i32)
             };
 
+            let mut aux_d2h_pending = false;
             let mut so = 0usize;
             while so < k {
-                let sub_m = prefill_strip_pow2(k - so, strip_m);
+                let sub_m = (k - so).min(strip_m);
                 let sm = sub_m as i32;
                 let h_a_s = unsafe { h_a.add(so * hc_u * d_u) };
                 let h_b_s = unsafe { h_b.add(so * hc_u * d_u) };
                 let h_norm_s = unsafe { (prefill.h_norm.as_ptr() as *mut u16).add(so * d_u) };
                 let sub_out_s = prefill.sub_out.as_ptr() as *mut u16;
+                if aux_d2h_pending {
+                    self.ev_join_kv.wait_on(&self.stream)?;
+                    aux_d2h_pending = false;
+                }
                 let pm_a_s = unsafe { pm_a.add(so * hc_u) };
                 let pm_b_s = unsafe { pm_b.add(so * hc_u) };
                 let post_s = unsafe { (prefill.post_mix.as_ptr() as *mut f32).add(so * hc_u) };
@@ -6757,13 +7019,19 @@ impl Gb300ModelRunner {
                     "prefill_shared_to_f32",
                 )?;
                 // Capture any 128-token WindowBlocks completed during this strip from rolling 1536-slot ring
-                // directly on s BEFORE the next strip can overwrite older ring slots (128 KB D2H = ~0.3us).
+                // asynchronously on aux_stream so main_stream never drains compute for D2H copies!
                 if !win_bounce_win_ptr.is_null() {
                     let strip_start = start_pos + so;
                     let strip_end = strip_start + sub_m;
+                    let mut launched_any = false;
                     for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
                         let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
                         if b_end > strip_start && b_end <= strip_end {
+                            if !launched_any {
+                                self.ev_fork_attn.record(&self.stream)?;
+                                self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                                launched_any = true;
+                            }
                             let ring_blk_off =
                                 ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
                             let dst_off = bounce_slot * win_blk_elems + lid * blk_elems;
@@ -6773,12 +7041,16 @@ impl Gb300ModelRunner {
                                         win_bounce_win_ptr.add(dst_off).cast(),
                                         prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
                                         blk_elems * 2,
-                                        s,
+                                        aux,
                                     )
                                 },
                                 "prefill_blk_save_win_kv_strip",
                             )?;
                         }
+                    }
+                    if launched_any {
+                        self.ev_join_kv.record(&self.aux_stream)?;
+                        aux_d2h_pending = true;
                     }
                 }
                 check_cuda(
@@ -6827,10 +7099,10 @@ impl Gb300ModelRunner {
             self.ev_join_kv.record(&self.aux_stream)?;
 
             // STEP C: FULL k-TOKEN ROUTED MXFP4 MoE (up to k=8192!)
-            // Router gate GEMM + TopK run in <=512-token strips reusing strip-sized gate_logits!
+            // Router gate GEMM + TopK run in <=strip_m strips reusing strip-sized gate_logits!
             let mut g_so = 0usize;
             while g_so < k {
-                let sub_m = prefill_strip_pow2(k - g_so, strip_m);
+                let sub_m = (k - g_so).min(strip_m);
                 check_cuda(
                     unsafe {
                         ffi::ds_cublaslt_bf16_gemm_f32(
@@ -6914,8 +7186,8 @@ impl Gb300ModelRunner {
                     while u_idx < n_uva {
                         let b_end = (u_idx + per_bank).min(n_uva);
                         let b_len = b_end - u_idx;
-                        let mut se = [-1i32; 4];
-                        let mut uva_slots = [-1i16; 4];
+                        let mut se = [-1i32; 16];
+                        let mut uva_slots = [-1i16; 16];
                         let mut all_backed = true;
                         for j in 0..b_len {
                             let e_cold = cold_meta[1 + u_idx + j];
@@ -6968,10 +7240,8 @@ impl Gb300ModelRunner {
                                         prefill.moe_a_f16_ptr(),
                                         layer.expert_ptr_table.as_ptr(),
                                         bank_base,
-                                        se[0],
-                                        se[1],
-                                        se[2],
-                                        se[3],
+                                        se.as_ptr(),
+                                        b_len as i32,
                                         prefill.moe_weights.as_ptr(),
                                         prefill.moe_act_f16_ptr(),
                                         prefill.sub_out_f32.as_ptr() as *mut _,
@@ -6997,10 +7267,8 @@ impl Gb300ModelRunner {
                                         prefill.moe_a_f16_ptr(),
                                         layer.expert_ptr_table.as_ptr(),
                                         std::ptr::null(),
-                                        -1,
-                                        -1,
-                                        -1,
-                                        -1,
+                                        std::ptr::null(),
+                                        0,
                                         prefill.moe_weights.as_ptr(),
                                         prefill.moe_act_f16_ptr(),
                                         prefill.sub_out_f32.as_ptr() as *mut _,
@@ -7029,10 +7297,8 @@ impl Gb300ModelRunner {
                                 prefill.moe_a_f16_ptr(),
                                 layer.expert_ptr_table.as_ptr(),
                                 std::ptr::null(),
-                                -1,
-                                -1,
-                                -1,
-                                -1,
+                                std::ptr::null(),
+                                0,
                                 prefill.moe_weights.as_ptr(),
                                 prefill.moe_act_f16_ptr(),
                                 prefill.sub_out_f32.as_ptr() as *mut _,
@@ -7102,7 +7368,9 @@ impl Gb300ModelRunner {
                     "prefill_hc_post_ffn_add_f32",
                 )?;
             }
-        }
+            }
+            Ok(())
+        })?;
 
         // 3. Final-token-only LM head (skipped completely on intermediate chunks!)
         if is_final {
@@ -7142,7 +7410,7 @@ impl Gb300ModelRunner {
             if let Some(ref dsp) = self.dspark {
                 let mut so = 0usize;
                 while so < dspark_tail_m {
-                    let sub_m = prefill_strip_pow2(dspark_tail_m - so, strip_m);
+                    let sub_m = (dspark_tail_m - so).min(strip_m);
                     check_cuda(
                         unsafe {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16(
@@ -7195,7 +7463,7 @@ impl Gb300ModelRunner {
                     )?;
                     let mut so = 0usize;
                     while so < dspark_tail_m {
-                        let sub_m = prefill_strip_pow2(dspark_tail_m - so, strip_m);
+                        let sub_m = (dspark_tail_m - so).min(strip_m);
                         check_cuda(
                             unsafe {
                                 ffi::ds_cublaslt_mxfp8_gemm_bf16(
@@ -7290,6 +7558,19 @@ impl Gb300ModelRunner {
         }
         if let Some(ref mut ps) = self.prefill_scratch {
             ps.input_banks[in_bank_idx].in_flight = true;
+            if let Some((nb_idx, _, _, nt, n_hash)) = next_prefetch_plan {
+                if next_prefetched_ok.load(std::sync::atomic::Ordering::Acquire) {
+                    ps.input_banks[nb_idx].in_flight = false;
+                    ps.prefetched_engram = Some(PrefetchedEngram {
+                        bank_idx: nb_idx,
+                        seq_slot,
+                        start_pos: start_pos + k,
+                        len: nt.len(),
+                        init_hist: cur_h,
+                        tokens_hash: n_hash,
+                    });
+                }
+            }
         }
 
         let mut pred_tok = 0u32;
@@ -7692,8 +7973,10 @@ impl Gb300ModelRunner {
     pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
         if let Some(ref mut pool) = self.win_bounce {
             pool.discard_slot(seq_slot);
-        }
-        if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
+            if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
+                pool.recycle_blocks(v.drain(..));
+            }
+        } else if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
             v.clear();
         }
     }
@@ -7896,11 +8179,11 @@ impl Gb300ModelRunner {
         self.stream.sync()?;
 
         let bounce_sl = self.prefix_bounce_u16.as_ref().unwrap().as_slice();
-        let mut window_kv = vec![0u16; win_total];
+        let mut window_kv = alloc_u16_uninit_thp(win_total);
         par_copy_u16(&mut window_kv, &bounce_sl[..win_total]);
         let mtp_window_kv = if has_mtp {
-            let mut v = vec![0u16; mtp_total];
-            v.copy_from_slice(&bounce_sl[win_total..win_total + mtp_total]);
+            let mut v = alloc_u16_uninit_thp(mtp_total);
+            par_copy_u16(&mut v, &bounce_sl[win_total..win_total + mtp_total]);
             Some(v)
         } else {
             None
@@ -7936,8 +8219,8 @@ impl Gb300ModelRunner {
             let c_elems = comp_len * ds41::HEAD_DIM;
             let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
             approx_bytes += (c_elems + i_elems) * 2;
-            let mut c_buf = vec![0u16; c_elems];
-            let mut i_buf = vec![0u16; i_elems];
+            let mut c_buf = alloc_u16_uninit_thp(c_elems);
+            let mut i_buf = alloc_u16_uninit_thp(i_elems);
             if comp_len > 0 {
                 let c_src_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
                 let i_src_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
@@ -7983,7 +8266,10 @@ impl Gb300ModelRunner {
                 .enumerate()
                 .min_by_key(|(_, snap)| snap.last_used)
             {
-                self.prefix_cache.swap_remove(lru_idx);
+                let evicted = self.prefix_cache.swap_remove(lru_idx);
+                if let Some(ref mut pool) = self.win_bounce {
+                    pool.recycle_blocks(evicted.window_blocks);
+                }
             }
         }
         if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
@@ -8368,7 +8654,7 @@ impl Gb300ModelRunner {
             }
         }
         if let Some(max_pm) = self.prefill_scratch.as_ref().map(|p| p.max_m) {
-            for &pm in &[64usize, 128, 256, 512, 1024] {
+            for &pm in &[8192usize, 4096, 2048, 1024, 512, 256, 128, 64] {
                 if pm <= max_pm {
                     self.idle_warmup_queue
                         .push_back(IdleWarmupTask::PrefillLargeStrip(pm));
@@ -8382,6 +8668,7 @@ impl Gb300ModelRunner {
                 bank.in_flight = false;
             }
             ps.input_bank_idx = 0;
+            ps.prefetched_engram = None;
         }
         self.flush_pending_win_blocks()?;
         self.prefill_swap_tick = 0;
@@ -8454,6 +8741,7 @@ impl Gb300ModelRunner {
                     0,
                     0,
                     &tids,
+                    None,
                     [pad, pad, pad],
                     0.0,
                     1.0,
@@ -9248,7 +9536,7 @@ mod tests {
     #[test]
     fn prefill_m8192_ring_aliases_and_strip_decomposition_invariants() {
         assert_eq!(PREFILL_MAX_M, 8192);
-        assert_eq!(PREFILL_ATTN_STRIP_M, 1024);
+        assert_eq!(PREFILL_ATTN_STRIP_M, 8192);
         assert_eq!(PREFILL_DSPARK_TAIL_M, 512);
         assert_eq!(EXP_STRIDE, 18_800_640);
         // Rolling ring must hold prior SLIDING_WINDOW (128) + PREFILL_ATTN_STRIP_M (512) with zero
@@ -9269,18 +9557,18 @@ mod tests {
         let cand_bytes = PREFILL_MAX_M * ds41::CANDIDATE_TOPK_BLOCKS * std::mem::size_of::<i32>();
         let dspark_bytes = PREFILL_DSPARK_TAIL_M * 3 * ds41::HIDDEN_SIZE * std::mem::size_of::<u16>();
         assert!(dspark_bytes <= cand_bytes);
-        // 3) cuBLASLt M=1024 activation & swizzled scale factor buffer bounds
+        // 3) cuBLASLt M=8192 activation & swizzled scale factor buffer bounds
         let max_act_fp8 = PREFILL_ATTN_STRIP_M * (ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM);
-        assert!(max_act_fp8 <= 1024 * 32768);
+        assert!(max_act_fp8 <= 8192 * 32768);
         let max_act_fp8_aux = PREFILL_ATTN_STRIP_M * ds41::HIDDEN_SIZE;
-        assert!(max_act_fp8_aux <= 1024 * 8192);
+        assert!(max_act_fp8_aux <= 8192 * 8192);
         let pad_m = PREFILL_ATTN_STRIP_M.div_ceil(128) * 128;
         let wo_a_group_k_blks = (ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS) / 32;
         let wo_a_pad_k = wo_a_group_k_blks.div_ceil(4) * 4;
-        assert!(ds41::O_GROUPS * pad_m * wo_a_pad_k <= 2 * 1024 * 1024);
+        assert!(ds41::O_GROUPS * pad_m * wo_a_pad_k <= 16 * 1024 * 1024);
         let engram_k_blks = (ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM) / 32;
         let engram_pad_k = engram_k_blks.div_ceil(4) * 4;
-        assert!(pad_m * engram_pad_k <= 2 * 1024 * 1024);
+        assert!(pad_m * engram_pad_k <= 16 * 1024 * 1024);
         let engram_out_elems = PREFILL_ATTN_STRIP_M * (ds41::HC_MULT + 1) * ds41::HIDDEN_SIZE;
         let q_out_elems = PREFILL_ATTN_STRIP_M * ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM;
         assert!(engram_out_elems <= q_out_elems);

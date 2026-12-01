@@ -112,16 +112,13 @@ __global__ void act_quant_mxfp8_swizzled_kernel(
     uint8_t ue8m0 = static_cast<uint8_t>(ue8m0_i);
 
     float inv_scale = __uint_as_float(static_cast<uint32_t>(254 - ue8m0) << 23);
-    auto cvt = [&](float v) -> uint8_t {
-        float q = fminf(fmaxf(v * inv_scale, -448.0f), 448.0f);
-        return __nv_fp8_e4m3(q).__x;
-    };
-    alignas(8) uint8_t qb[8] = {
-        cvt(f0.x), cvt(f0.y), cvt(f1.x), cvt(f1.y),
-        cvt(f2.x), cvt(f2.y), cvt(f3.x), cvt(f3.y),
-    };
-    *reinterpret_cast<uint2*>(a_fp8 + static_cast<size_t>(row) * k + col8) =
-        *reinterpret_cast<const uint2*>(qb);
+    uint2 packed;
+    uint16_t* ph = reinterpret_cast<uint16_t*>(&packed);
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(ph[0]) : "f"(f0.y * inv_scale), "f"(f0.x * inv_scale));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(ph[1]) : "f"(f1.y * inv_scale), "f"(f1.x * inv_scale));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(ph[2]) : "f"(f2.y * inv_scale), "f"(f2.x * inv_scale));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(ph[3]) : "f"(f3.y * inv_scale), "f"(f3.x * inv_scale));
+    *reinterpret_cast<uint2*>(a_fp8 + static_cast<size_t>(row) * k + col8) = packed;
     if (slane == 0) {
         s_swizzled[swizzle_sf_idx(row, blk, pad_k)] = ue8m0;
     }
@@ -278,8 +275,8 @@ __global__ void swiglu_stacked_w13_mxfp8_swizzled_kernel(
             uf.x = fminf(fmaxf(uf.x, -swiglu_limit), swiglu_limit);
             uf.y = fminf(fmaxf(uf.y, -swiglu_limit), swiglu_limit);
         }
-        float vx = bf16_to_f32(f32_to_bf16((gf.x / (1.0f + expf(-gf.x))) * uf.x));
-        float vy = bf16_to_f32(f32_to_bf16((gf.y / (1.0f + expf(-gf.y))) * uf.y));
+        float vx = bf16_to_f32(f32_to_bf16((gf.x * __frcp_rn(1.0f + __expf(-gf.x))) * uf.x));
+        float vy = bf16_to_f32(f32_to_bf16((gf.y * __frcp_rn(1.0f + __expf(-gf.y))) * uf.y));
         vals[i * 2 + 0] = vx;
         vals[i * 2 + 1] = vy;
         amax = fmaxf(amax, fmaxf(fabsf(vx), fabsf(vy)));
@@ -298,14 +295,17 @@ __global__ void swiglu_stacked_w13_mxfp8_swizzled_kernel(
     uint8_t ue8m0 = static_cast<uint8_t>(ue8m0_i);
 
     float inv_scale = __uint_as_float(static_cast<uint32_t>(254 - ue8m0) << 23);
-    alignas(8) uint8_t qb[8];
+    uint2 packed;
+    uint16_t* ph = reinterpret_cast<uint16_t*>(&packed);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        float q = fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f);
-        qb[i] = __nv_fp8_e4m3(q).__x;
+    for (int i = 0; i < 4; ++i) {
+        uint16_t h;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+            : "=h"(h)
+            : "f"(vals[i * 2 + 1] * inv_scale), "f"(vals[i * 2 + 0] * inv_scale));
+        ph[i] = h;
     }
-    *reinterpret_cast<uint2*>(a_fp8 + static_cast<size_t>(row) * inter_dim + col8) =
-        *reinterpret_cast<const uint2*>(qb);
+    *reinterpret_cast<uint2*>(a_fp8 + static_cast<size_t>(row) * inter_dim + col8) = packed;
     if (slane == 0) {
         s_swizzled[swizzle_sf_idx(row, blk, pad_k)] = ue8m0;
     }
@@ -348,12 +348,12 @@ struct CublasLtCtx {
     void ensure_init() {
         if (handle) return;
         cublasLtCreate(&handle);
-        // Sized for up to M=1024 across all dense FP8 GEMMs (grouped wo_a K=32768 -> 32 MiB,
-        // aux shared_w13 K=5120 -> 5 MiB <= 8 MiB, swizzled scale max 1 MiB <= 2 MiB).
-        cudaMalloc(&act_fp8, 1024ULL * 32768ULL);
-        cudaMalloc(&act_sf, 2ULL * 1024ULL * 1024ULL);
-        cudaMalloc(&act_fp8_aux, 1024ULL * 8192ULL);
-        cudaMalloc(&act_sf_aux, 2ULL * 1024ULL * 1024ULL);
+        // Sized for up to M=8192 across all dense FP8 GEMMs (grouped wo_a K=32768 -> 256 MiB,
+        // aux shared_w13 K=5120 -> 40 MiB <= 64 MiB, swizzled scale max 8 MiB <= 16 MiB).
+        cudaMalloc(&act_fp8, 8192ULL * 32768ULL);
+        cudaMalloc(&act_sf, 16ULL * 1024ULL * 1024ULL);
+        cudaMalloc(&act_fp8_aux, 8192ULL * 8192ULL);
+        cudaMalloc(&act_sf_aux, 16ULL * 1024ULL * 1024ULL);
         cudaMalloc(&workspace[0], ws_bytes_large_fp8);
         cudaMalloc(&workspace[1], ws_bytes_large_bf16);
         cudaMalloc(&workspace[2], ws_bytes_large_fp8);
@@ -825,6 +825,25 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
     size_t c_cols_sz = sizeof(c_cols);
     cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_COLS, &c_cols, c_cols_sz, &c_cols_sz);
     const bool large_m = (c_cols > 16);
+    const bool is_pow2 = (c_cols > 0) && ((c_cols & (c_cols - 1)) == 0);
+    if (large_m && !is_pow2) {
+        // Arbitrary non-pow2 prefill tail strip (e.g. M=725 or M=885): pick the top valid SM103
+        // heuristic directly with zero micro-autotune latency and zero disk-cache bloat.
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+        float a1 = 1.0f, b0 = 0.0f;
+        for (int i = 0; i < ret; ++i) {
+            if (heurs[i].state != CUBLAS_STATUS_SUCCESS || heurs[i].workspaceSize > ws_bytes) continue;
+            if (cublasLtMatmul(
+                    handle, desc, &a1, A, lA, B, lB, &b0, C, lC, C, lC,
+                    &heurs[i].algo, ws, ws_bytes, st) == CUBLAS_STATUS_SUCCESS) {
+                return heurs[i].algo;
+            }
+            cudaGetLastError();
+        }
+        *ok = false;
+        return heurs[0].algo;
+    }
     const float hyst = (c_cols <= 6) ? 0.95f : 0.985f;
     const int n_warmup = large_m ? 2 : 5;
     const int n_iters = large_m ? 6 : 32;
@@ -1015,6 +1034,85 @@ int ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
 
 // Specialized 1-pass register-resident RMSNorm + MXFP8 swizzled quant for K=1280 (q_norm -> wq_b)!
 // 640 threads (20 warps): each thread reads ONLY 2 BF16 values ONCE into registers -> ~1.5us vs 5.2us!
+// Blackwell 160-thread (5 warps, 6 CTAs/SM = 30 warps/SM, 0 spills) vectorized uint4 + cvt.e4m3x2
+// fused RMSNorm + MXFP8 block-32 swizzled quantizer for K=1280 (Q LoRA rank).
+__global__ void __launch_bounds__(160, 6) rmsnorm_act_quant_mxfp8_1280_v160_kernel(
+    const uint16_t* __restrict__ a_bf16,   // [M, in_stride] (in_stride % 8 == 0)
+    int in_stride,
+    const uint16_t* __restrict__ norm_w,   // [1280]
+    uint8_t* __restrict__ out_fp8,         // [M, 1280]
+    uint8_t* __restrict__ out_sf,          // [pad_M * pad_K]
+    int pad_k,
+    float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x; // 0..159 -> 160 * 8 = 1280
+    const int lane = tid & 31;
+    const int warp = tid >> 5;   // 0..4
+    const int slane = tid & 3;   // 4 threads = 32 elements = 1 MXFP8 block
+    const int blk = tid >> 2;    // 0..39
+
+    const uint4 av = __ldg(reinterpret_cast<const uint4*>(a_bf16 + static_cast<size_t>(row) * in_stride) + tid);
+    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_w) + tid);
+    const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+
+    float2 f0 = __bfloat1622float2(a2[0]);
+    float2 f1 = __bfloat1622float2(a2[1]);
+    float2 f2 = __bfloat1622float2(a2[2]);
+    float2 f3 = __bfloat1622float2(a2[3]);
+
+    float sq = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y,
+               fmaf(f1.x, f1.x, fmaf(f1.y, f1.y,
+               fmaf(f2.x, f2.x, fmaf(f2.y, f2.y,
+               fmaf(f3.x, f3.x, f3.y * f3.y)))))));
+    sq = warp_reduce_sum(sq);
+    __shared__ float s_warp[5];
+    if (lane == 0) s_warp[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 5) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum(tot);
+        if (lane == 0) s_warp[0] = rsqrtf(tot * (1.0f / 1280.0f) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+
+    float2 wf0 = __bfloat1622float2(w2[0]);
+    float2 wf1 = __bfloat1622float2(w2[1]);
+    float2 wf2 = __bfloat1622float2(w2[2]);
+    float2 wf3 = __bfloat1622float2(w2[3]);
+    f0.x *= inv_rms * wf0.x; f0.y *= inv_rms * wf0.y;
+    f1.x *= inv_rms * wf1.x; f1.y *= inv_rms * wf1.y;
+    f2.x *= inv_rms * wf2.x; f2.y *= inv_rms * wf2.y;
+    f3.x *= inv_rms * wf3.x; f3.y *= inv_rms * wf3.y;
+
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+        fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    uint8_t e8m0 = 127;
+    float inv_s = 1.0f;
+    if (amax > 0.0f) {
+        float raw = amax * (1.0f / 448.0f);
+        uint32_t bits = __float_as_uint(raw);
+        int exp = static_cast<int>((bits >> 23) & 0xFFu);
+        if ((bits & 0x7FFFFFu) != 0) exp += 1;
+        e8m0 = static_cast<uint8_t>(min(254, max(1, exp)));
+        inv_s = __uint_as_float(static_cast<uint32_t>(254 - e8m0) << 23);
+    }
+    uint2 packed;
+    uint16_t* ph = reinterpret_cast<uint16_t*>(&packed);
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(ph[0]) : "f"(f0.y * inv_s), "f"(f0.x * inv_s));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(ph[1]) : "f"(f1.y * inv_s), "f"(f1.x * inv_s));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(ph[2]) : "f"(f2.y * inv_s), "f"(f2.x * inv_s));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(ph[3]) : "f"(f3.y * inv_s), "f"(f3.x * inv_s));
+    reinterpret_cast<uint2*>(out_fp8 + static_cast<size_t>(row) * 1280)[tid] = packed;
+    if (slane == 0) {
+        out_sf[swizzle_sf_idx(row, blk, pad_k)] = e8m0;
+    }
+}
+
 __global__ void rmsnorm_act_quant_mxfp8_1280_kernel(
     const uint16_t* __restrict__ a_bf16,   // [M, in_stride]
     int in_stride,
@@ -1158,7 +1256,10 @@ int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
 
     int k_blks = k >> 5;
     int pad_k = ((k_blks + 3) / 4) * 4;
-    if (k == 1280) {
+    if (k == 1280 && (in_stride & 7) == 0) {
+        rmsnorm_act_quant_mxfp8_1280_v160_kernel<<<m, 160, 0, st>>>(
+            a_bf16, in_stride, norm_w, lt_ctx().act_fp8, lt_ctx().act_sf, pad_k, eps);
+    } else if (k == 1280) {
         rmsnorm_act_quant_mxfp8_1280_kernel<<<m, 640, 0, st>>>(
             a_bf16, in_stride, norm_w, lt_ctx().act_fp8, lt_ctx().act_sf, pad_k, eps);
     } else {

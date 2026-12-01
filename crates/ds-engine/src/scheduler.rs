@@ -328,7 +328,7 @@ impl EngineHandle {
                 on_phase("Opening 48 safetensors shards (475 GiB zero-copy mmap)");
                 let store = Arc::new(SafetensorsStore::open(
                     &model_dir,
-                    ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER,
+                    ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(5),
                 )?);
                 let engram_hasher = if let Some(ref tok) = tokenizer {
                     on_phase("Building Engram 99K compressed-vocab hasher (Grace CPU, 0 HBM)");
@@ -652,6 +652,17 @@ impl EngineHandle {
                                 }
                                 let k = choose_prefill_chunk(stop_at - cur, max_prefill_chunk);
                                 let is_final = cur + k >= plen;
+                                let next_tokens = if !is_final {
+                                    let rem_after = stop_at.saturating_sub(cur + k);
+                                    if rem_after >= 64 && max_prefill_chunk >= 64 {
+                                        let next_k = choose_prefill_chunk(rem_after, max_prefill_chunk);
+                                        Some(&seq.req.prompt_tokens[cur + k..cur + k + next_k])
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
                                 let temp = if is_final { seq.req.temperature } else { 0.0 };
                                 let top_p = if is_final { seq.req.top_p } else { 1.0 };
                                 let slot = seq.seq_slot as i32;
@@ -664,6 +675,7 @@ impl EngineHandle {
                                     slot,
                                     cur,
                                     &seq.req.prompt_tokens[cur..cur + k],
+                                    next_tokens,
                                     hist,
                                     temp,
                                     top_p,
@@ -1881,7 +1893,7 @@ fn highest_pow2_chunk(rem: usize, max_chunk: usize) -> usize {
 /// - For `rem < 64` (short prompts / final tails), stay on the warm `B <= 16` CUDA-Graph path!
 fn choose_prefill_chunk(rem: usize, max_prefill_chunk: usize) -> usize {
     if rem >= 64 && max_prefill_chunk >= 64 {
-        rem.min(max_prefill_chunk) & !63
+        rem.min(max_prefill_chunk)
     } else {
         highest_pow2_chunk(rem, max_prefill_chunk.min(16))
     }
@@ -2775,10 +2787,10 @@ mod tests {
         assert_eq!(choose_prefill_chunk(58, 2048), 16);
         assert_eq!(choose_prefill_chunk(63, 2048), 16);
         assert_eq!(choose_prefill_chunk(64, 2048), 64);
-        assert_eq!(choose_prefill_chunk(1751, 2048), 1728);
+        assert_eq!(choose_prefill_chunk(1751, 2048), 1751);
         assert_eq!(choose_prefill_chunk(3799, 2048), 2048);
         assert_eq!(choose_prefill_chunk(63200, 2048), 2048);
-        assert_eq!(choose_prefill_chunk(3799, 4096), 3776);
+        assert_eq!(choose_prefill_chunk(3799, 4096), 3799);
         assert_eq!(choose_prefill_chunk(63200, 4096), 4096);
         assert_eq!(choose_prefill_chunk(63200, 8192), 8192);
         assert_eq!(choose_prefill_chunk(15667, 8192), 8192);
