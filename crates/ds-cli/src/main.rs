@@ -10,12 +10,12 @@
 mod cache;
 mod ui;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -30,13 +30,58 @@ use ds_frontend::{
     ResponseMessageContent, ResponsesInput, ResponsesReasoning, ResponsesRequest,
     format_deepseek_v41_prompt,
 };
-use ds_server::{AppState, build_router};
-use futures::StreamExt;
+use ds_server::{
+    AppState, DEFAULT_MONOIO_WORKERS, MonoioServerHandle, preflight_bind_addr, spawn_monoio_server,
+};
 use ratatui::style::Color;
 use serde_json::{Value, json};
 use ui::{
     ServeStatsPanel, StartupSequence, StreamPrinter, print_chat_prompt, print_inline_banner,
 };
+
+#[cfg(unix)]
+mod unix_signals {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+    pub static RELOAD: AtomicBool = AtomicBool::new(false);
+    pub static TRACE_TOGGLE: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_shutdown(_sig: libc::c_int) {
+        SHUTDOWN.store(true, Ordering::SeqCst);
+    }
+    extern "C" fn handle_reload(_sig: libc::c_int) {
+        RELOAD.store(true, Ordering::SeqCst);
+        SHUTDOWN.store(true, Ordering::SeqCst);
+    }
+    extern "C" fn handle_trace(_sig: libc::c_int) {
+        TRACE_TOGGLE.store(true, Ordering::SeqCst);
+    }
+
+    pub fn install_serve_handlers() {
+        SHUTDOWN.store(false, Ordering::SeqCst);
+        RELOAD.store(false, Ordering::SeqCst);
+        TRACE_TOGGLE.store(false, Ordering::SeqCst);
+        unsafe {
+            libc::signal(libc::SIGINT, handle_shutdown as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, handle_shutdown as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGHUP, handle_reload as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGUSR1, handle_trace as *const () as libc::sighandler_t);
+        }
+    }
+
+    pub fn ignore_sigint_for_child() {
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+        }
+    }
+
+    pub fn restore_default_sigint() {
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
+    }
+}
 
 const DEFAULT_PORT: u16 = 8002;
 
@@ -198,7 +243,7 @@ enum Command {
 enum Backend {
     Remote {
         base_url: String,
-        client: reqwest::Client,
+        agent: ureq::Agent,
     },
     Local {
         engine: EngineHandle,
@@ -218,8 +263,7 @@ struct TurnResult {
     cache: Option<CacheUsage>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -237,7 +281,7 @@ async fn main() -> Result<()> {
                     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
                     .init();
             }
-            cmd_serve(host, port, engine, max_num_seqs, reload, trace).await
+            cmd_serve(host, port, engine, max_num_seqs, reload, trace)
         }
         Command::Exec {
             host,
@@ -262,7 +306,6 @@ async fn main() -> Result<()> {
                 model,
                 command,
             )
-            .await
         }
         Command::Pi {
             host,
@@ -289,7 +332,6 @@ async fn main() -> Result<()> {
                 pi_bin,
                 pi_args,
             )
-            .await
         }
         Command::Query {
             text,
@@ -304,7 +346,7 @@ async fn main() -> Result<()> {
             system,
         } => {
             let prompt = text.join(" ");
-            let mut backend = connect_or_boot(url, port, local, engine.into()).await?;
+            let mut backend = connect_or_boot(url, port, local, engine.into())?;
             let turns = vec![ChatTurn {
                 role: "user",
                 text: prompt,
@@ -317,8 +359,7 @@ async fn main() -> Result<()> {
                 temperature,
                 !no_think,
                 !hide_think && !no_think,
-            )
-            .await?;
+            )?;
             Ok(())
         }
         Command::Chat {
@@ -333,7 +374,7 @@ async fn main() -> Result<()> {
             hide_think,
             system,
         } => {
-            let mut backend = connect_or_boot(url, port, local, engine.into()).await?;
+            let mut backend = connect_or_boot(url, port, local, engine.into())?;
             let target = match &backend {
                 Backend::Remote { base_url, .. } => format!("remote · {base_url}"),
                 Backend::Local { engine, .. } => format!("in-process · {:?}", engine.mode()),
@@ -369,8 +410,7 @@ async fn main() -> Result<()> {
                     temperature,
                     thinking,
                     show_think,
-                )
-                .await?;
+                )?;
                 cache_tracker.record(reply.cache);
                 if !reply.answer.is_empty() {
                     history.push(ChatTurn {
@@ -425,9 +465,7 @@ async fn main() -> Result<()> {
                     temperature,
                     thinking,
                     show_think,
-                )
-                .await
-                {
+                ) {
                     Ok(reply) => {
                         cache_tracker.record(reply.cache);
                         if !reply.answer.is_empty() {
@@ -449,32 +487,32 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn boot_local_server(
+fn boot_local_server(
     title: &str,
     host: &str,
     port: u16,
     mode: EngineMode,
     max_num_seqs: usize,
+    monoio_workers: usize,
 ) -> Result<(
-    tokio::net::TcpListener,
-    axum::Router,
+    MonoioServerHandle,
     SocketAddr,
     f64,
-    tokio::sync::broadcast::Receiver<RequestStats>,
+    flume::Receiver<RequestStats>,
     Arc<EngineMetrics>,
 )> {
     let model_dir = ds_config::require_model_dir()?;
-    // Bind the listening socket BEFORE loading 475 GiB of model weights so port conflicts
-    // (e.g., Address already in use) fail in <1ms instead of after 30+ seconds.
+    // Pre-bind the listening port BEFORE loading 475 GiB of model weights so port conflicts
+    // (e.g., Address already in use) fail in <1ms instead of after boot.
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind {addr}"))?;
-    let bound_addr = listener.local_addr()?;
+    let (preflight_listener, bound_addr) = preflight_bind_addr(addr)?;
 
     let startup = StartupSequence::start(
         title,
-        format!("DGX Station GB300 SM103 · mode={mode:?} · port={}", bound_addr.port()),
+        format!(
+            "DGX Station GB300 SM103 · mode={mode:?} · port={}",
+            bound_addr.port()
+        ),
     );
 
     startup.phase("Loading DeepSeek-V4.1 tokenizer (129,280 vocab)");
@@ -503,7 +541,7 @@ async fn boot_local_server(
     let metrics = engine.metrics();
 
     startup.phase(format!(
-        "Starting OpenAI API router on http://{bound_addr}"
+        "Starting OpenAI API router (Monoio io_uring ×{monoio_workers}) on http://{bound_addr}"
     ));
     let arenas = ArenaPool::new(4 * 1024 * 1024, max_num_seqs.min(32), 64);
     let state = Arc::new(AppState {
@@ -515,10 +553,18 @@ async fn boot_local_server(
             "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
         ],
     });
-    let app = build_router(state);
-
-    let total_s = startup.finish(Some(&format!("Ready on http://{bound_addr}/v1")));
-    Ok((listener, app, bound_addr, total_s, stats_rx, metrics))
+    // Release preflight probe socket and bind Monoio `SO_REUSEPORT` `io_uring` listeners.
+    drop(preflight_listener);
+    let server = match spawn_monoio_server(bound_addr, state, monoio_workers) {
+        Ok(s) => s,
+        Err(e) => {
+            startup.fail(&e.to_string());
+            return Err(e);
+        }
+    };
+    let final_addr = server.local_addr();
+    let total_s = startup.finish(Some(&format!("Ready on http://{final_addr}/v1")));
+    Ok((server, final_addr, total_s, stats_rx, metrics))
 }
 
 #[derive(Debug, Clone)]
@@ -654,39 +700,32 @@ fn is_live_ds_serve_pid(pid: u32, expected_port: Option<u16>) -> bool {
     parsed_port == want_port
 }
 
-async fn is_ds_serve_healthy(connect_host: &str, port: u16) -> bool {
-    let Ok(client) = reqwest::Client::builder()
+fn is_ds_serve_healthy(connect_host: &str, port: u16) -> bool {
+    let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_millis(500))
-        .build()
+        .build();
+    let Ok(resp) = agent
+        .get(&format!("http://{connect_host}:{port}/health"))
+        .call()
     else {
         return false;
     };
-    let Ok(resp) = client
-        .get(format!("http://{connect_host}:{port}/health"))
-        .send()
-        .await
-    else {
-        return false;
-    };
-    if !resp.status().is_success() {
+    if resp.status() != 200 {
         return false;
     }
-    resp.json::<Value>()
-        .await
+    resp.into_json::<Value>()
         .map(|v| v.get("engine_mode").is_some() && v.get("model").is_some())
         .unwrap_or(false)
 }
 
-async fn find_running_ds_serve(connect_host: &str, port: u16) -> Option<RunningServeInfo> {
+fn find_running_ds_serve(connect_host: &str, port: u16) -> Option<RunningServeInfo> {
     if port == 0 {
         return None;
     }
     if let Some(info) = read_pid_file_info(port) {
         return Some(info);
     }
-    // Fallback for a `ds serve` started before PID files were written: verify /health first,
-    // then locate the live `ds serve` process targeting this port via /proc.
-    if !is_ds_serve_healthy(connect_host, port).await {
+    if !is_ds_serve_healthy(connect_host, port) {
         return None;
     }
     let self_pid = std::process::id();
@@ -741,7 +780,7 @@ fn engine_arg_str(a: EngineArg) -> &'static str {
     }
 }
 
-async fn cmd_serve(
+fn cmd_serve(
     host: String,
     port: u16,
     engine_arg: EngineArg,
@@ -757,19 +796,23 @@ async fn cmd_serve(
     };
 
     if trace {
-        let Some(running) = find_running_ds_serve(connect_host, port).await else {
+        let Some(running) = find_running_ds_serve(connect_host, port) else {
             bail!("no running ds serve found on http://{connect_host}:{port} to toggle trace capture");
         };
         send_signal(running.pid, "USR1")?;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        if let Ok(resp) = reqwest::Client::new()
-            .get(format!("http://{connect_host}:{port}/health"))
+        std::thread::sleep(Duration::from_millis(150));
+        let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(3))
-            .send()
-            .await
+            .build();
+        if let Ok(resp) = agent
+            .get(&format!("http://{connect_host}:{port}/health"))
+            .call()
         {
-            if let Ok(v) = resp.json::<Value>().await {
-                let active = v.get("trace_active").and_then(|x| x.as_bool()).unwrap_or(false);
+            if let Ok(v) = resp.into_json::<Value>() {
+                let active = v
+                    .get("trace_active")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
                 if active {
                     let dir = v
                         .get("trace_dir")
@@ -800,12 +843,11 @@ async fn cmd_serve(
     }
 
     if !reload {
-        // Validate the fixed `./models/deepseek-4.1-flash-1017` symlink before probing ports.
         let _ = ds_config::require_model_dir()?;
     }
 
     if port != 0 {
-        if let Some(running) = find_running_ds_serve(connect_host, port).await {
+        if let Some(running) = find_running_ds_serve(connect_host, port) {
             if !reload {
                 let _ = writeln!(
                     io::stderr(),
@@ -833,11 +875,12 @@ async fn cmd_serve(
                 send_signal(running.pid, "HUP")?;
                 let deadline = Instant::now() + Duration::from_secs(120);
                 loop {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    let reloaded_pid = read_pid_file_info(port)
-                        .filter(|info| info.started_ns != running.started_ns && info.started_ns > 0);
+                    std::thread::sleep(Duration::from_millis(200));
+                    let reloaded_pid = read_pid_file_info(port).filter(|info| {
+                        info.started_ns != running.started_ns && info.started_ns > 0
+                    });
                     if let Some(info) = reloaded_pid {
-                        if is_ds_serve_healthy(connect_host, port).await {
+                        if is_ds_serve_healthy(connect_host, port) {
                             let _ = writeln!(
                                 io::stderr(),
                                 "Reloaded ds serve (pid {}) on http://{connect_host}:{port} in {:.1}s",
@@ -869,7 +912,7 @@ async fn cmd_serve(
                             running.pid
                         );
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    std::thread::sleep(Duration::from_millis(100));
                 }
                 let _ = writeln!(
                     io::stderr(),
@@ -885,14 +928,14 @@ async fn cmd_serve(
         }
     }
 
-    let (listener, app, addr, _boot_s, mut stats_rx, metrics) = boot_local_server(
+    let (server, addr, _boot_s, stats_rx, metrics) = boot_local_server(
         "ds serve · DeepSeek-V4.1-Flash-1017",
         &host,
         port,
         mode,
         max_num_seqs,
-    )
-    .await?;
+        DEFAULT_MONOIO_WORKERS,
+    )?;
 
     let pid_guard = PidFileGuard::write(&host, addr.port());
     let reload_hint = if addr.port() == DEFAULT_PORT {
@@ -921,7 +964,10 @@ async fn cmd_serve(
             ),
             (
                 "Engine".into(),
-                format!("{mode:?} · max_seqs={max_num_seqs}"),
+                format!(
+                    "{mode:?} · max_seqs={max_num_seqs} · monoio io_uring ×{}",
+                    server.workers()
+                ),
             ),
             (
                 "Quick try".into(),
@@ -931,32 +977,15 @@ async fn cmd_serve(
         Color::LightGreen,
     );
 
-    let mut stats_panel = ServeStatsPanel::new(metrics);
-    let stats_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => stats_panel.tick(),
-                ev = stats_rx.recv() => match ev {
-                    Ok(stats) => stats_panel.record(stats),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }
-    });
-
-    let reload_requested = Arc::new(AtomicBool::new(false));
-    let reload_flag = Arc::clone(&reload_requested);
-
-    // Background SIGUSR1 listener: toggles live request + engine-step trace capture cleanly
-    // without interrupting serving or restarting the server.
     #[cfg(unix)]
-    let trace_sig_task = tokio::spawn(async move {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut sigusr1) = signal(SignalKind::user_defined1()) {
-            while sigusr1.recv().await.is_some() {
+    unix_signals::install_serve_handlers();
+
+    let mut stats_panel = ServeStatsPanel::new(metrics);
+    let mut last_tick = Instant::now();
+    loop {
+        #[cfg(unix)]
+        {
+            if unix_signals::TRACE_TOGGLE.swap(false, Ordering::SeqCst) {
                 match ds_engine::toggle_trace_capture() {
                     Ok(res) if res.active => {
                         tracing::info!(dir = %res.dir.display(), "SIGUSR1: live trace capture STARTED");
@@ -974,54 +1003,28 @@ async fn cmd_serve(
                     }
                 }
             }
+            if unix_signals::SHUTDOWN.load(Ordering::SeqCst) {
+                break;
+            }
         }
-    });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            #[cfg(unix)]
-            {
-                use tokio::signal::unix::{SignalKind, signal};
-                let mut sigterm = signal(SignalKind::terminate()).ok();
-                let mut sighup = signal(SignalKind::hangup()).ok();
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = async {
-                        if let Some(ref mut s) = sigterm {
-                            s.recv().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {}
-                    _ = async {
-                        if let Some(ref mut s) = sighup {
-                            s.recv().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
-                        reload_flag.store(true, Ordering::SeqCst);
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        })
-        .await?;
-
-    stats_task.abort();
-    let _ = stats_task.await;
-    #[cfg(unix)]
-    {
-        trace_sig_task.abort();
-        let _ = trace_sig_task.await;
+        match stats_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(stats) => stats_panel.record(stats),
+            Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => break,
+        }
+        if last_tick.elapsed() >= Duration::from_secs(1) {
+            stats_panel.tick();
+            last_tick = Instant::now();
+        }
     }
+
+    server.shutdown_and_join();
+    drop(stats_panel);
     drop(pid_guard);
 
     #[cfg(unix)]
-    if reload_requested.load(Ordering::SeqCst) {
+    if unix_signals::RELOAD.load(Ordering::SeqCst) {
         use std::os::unix::process::CommandExt;
         let exe = resolve_fresh_exe_path();
         let _ = writeln!(
@@ -1107,15 +1110,6 @@ fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) ->
     )
 }
 
-// Abort the private transport on every exit path, including setup/wait failures.
-struct SessionBridgeTask(tokio::task::JoinHandle<()>);
-
-impl Drop for SessionBridgeTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 struct SessionEndpoint {
     connect_host: String,
     port: u16,
@@ -1123,12 +1117,12 @@ struct SessionEndpoint {
     base_v1: String,
     model_ids: Vec<String>,
     remote: bool,
-    local_bridge: Option<(tokio::net::TcpListener, axum::Router)>,
+    local_bridge: Option<MonoioServerHandle>,
 }
 
 impl SessionEndpoint {
     #[allow(clippy::too_many_arguments)]
-    async fn resolve_or_boot(
+    fn resolve_or_boot(
         caller_label: &str,
         host: &str,
         port: u16,
@@ -1144,17 +1138,14 @@ impl SessionEndpoint {
             host.to_string()
         };
         let remote_base = format!("http://{connect_host}:{port}");
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()?;
-        // --local / --self must not even probe the remote endpoint.
+        let probe_agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(350))
+            .build();
         let remote = if !force_local && port != 0 {
-            client
-                .get(format!("{remote_base}/health"))
-                .timeout(Duration::from_millis(350))
-                .send()
-                .await
-                .map(|response| response.status().is_success())
+            probe_agent
+                .get(&format!("{remote_base}/health"))
+                .call()
+                .map(|r| r.status() == 200)
                 .unwrap_or(false)
         } else {
             false
@@ -1174,19 +1165,18 @@ impl SessionEndpoint {
                     Color::Cyan,
                 );
             }
-            let catalog: Value = client
-                .get(format!("{base_v1}/models"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let cat_agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(5))
+                .build();
+            let catalog: Value = cat_agent
+                .get(&format!("{base_v1}/models"))
+                .call()
+                .with_context(|| format!("GET {base_v1}/models failed"))?
+                .into_json()?;
             if let Some(models) = catalog.get("data").and_then(Value::as_array) {
                 model_ids = models
                     .iter()
-                    .filter_map(|entry| {
-                        entry.get("id").and_then(Value::as_str).map(str::to_owned)
-                    })
+                    .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
                     .collect();
             }
             (connect_host, port, remote_base, base_v1, None)
@@ -1202,9 +1192,8 @@ impl SessionEndpoint {
             } else {
                 format!("ds {caller_label} · no healthy remote server; loading in-process")
             };
-            // Bind an ephemeral loopback port so private sessions never collide with :8000.
-            let (listener, app, bound_addr, _boot_s, _stats_rx, _metrics) =
-                boot_local_server(&title, "127.0.0.1", 0, mode, max_num_seqs).await?;
+            let (server, bound_addr, _boot_s, _stats_rx, _metrics) =
+                boot_local_server(&title, "127.0.0.1", 0, mode, max_num_seqs, 1)?;
             let bound_port = bound_addr.port();
             let base = format!("http://127.0.0.1:{bound_port}");
             let base_v1 = format!("{base}/v1");
@@ -1213,7 +1202,7 @@ impl SessionEndpoint {
                 bound_port,
                 base,
                 base_v1,
-                Some((listener, app)),
+                Some(server),
             )
         };
 
@@ -1245,10 +1234,7 @@ impl SessionEndpoint {
     }
 
     /// Execute `program` with `args` and `PORT` + `OPENAI_*` environment variables injected.
-    ///
-    /// When `use_unix_exec_when_remote` is true and no private local bridge is owned, replaces the
-    /// current process via `execvp` on Unix for zero wrapper overhead.
-    async fn run_child(
+    fn run_child(
         mut self,
         program: &str,
         args: &[String],
@@ -1269,53 +1255,36 @@ impl SessionEndpoint {
             return Err(err).with_context(|| format!("failed to exec `{program}`"));
         }
 
-        let mut cmd = tokio::process::Command::new(program);
+        let mut cmd = std::process::Command::new(program);
         cmd.args(args)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true);
+            .stderr(Stdio::inherit());
         for (k, v) in &envs {
             cmd.env(k, v);
         }
 
-        let mut bridge_task = self.local_bridge.take().map(|(listener, app)| {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-            let task = SessionBridgeTask(tokio::spawn(async move {
-                if let Err(error) = axum::serve(listener, app)
-                    .with_graceful_shutdown(async move {
-                        let _ = shutdown_rx.await;
-                    })
-                    .await
-                {
-                    tracing::error!(%error, "private session bridge failed");
-                }
-            }));
-            (shutdown_tx, task)
-        });
-
+        let bridge = self.local_bridge.take();
+        #[cfg(unix)]
+        unix_signals::ignore_sigint_for_child();
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to launch `{program}`"))?;
+        let status = child
+            .wait()
+            .with_context(|| format!("failed waiting for `{program}`"));
+        #[cfg(unix)]
+        unix_signals::restore_default_sigint();
 
-        // Swallow Ctrl-C in the wrapper so the child process handles SIGINT and restores TTY state cleanly.
-        let status = loop {
-            tokio::select! {
-                res = child.wait() => break res.with_context(|| format!("failed waiting for `{program}`"))?,
-                _ = tokio::signal::ctrl_c() => {}
-            }
-        };
-
-        if let Some((shutdown_tx, mut task)) = bridge_task.take() {
-            let _ = shutdown_tx.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut task.0).await;
+        if let Some(srv) = bridge {
+            srv.shutdown_and_join();
         }
-        Ok(status)
+        status
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn cmd_exec(
+fn cmd_exec(
     host: String,
     port: u16,
     force_local: bool,
@@ -1337,10 +1306,9 @@ async fn cmd_exec(
         max_num_seqs,
         &model,
         false,
-    )
-    .await?;
+    )?;
 
-    let status = ep.run_child(program, args, &model, true).await?;
+    let status = ep.run_child(program, args, &model, true)?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
@@ -1348,7 +1316,7 @@ async fn cmd_exec(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn cmd_pi(
+fn cmd_pi(
     host: String,
     port: u16,
     force_local: bool,
@@ -1367,8 +1335,7 @@ async fn cmd_pi(
         max_num_seqs,
         &model,
         true,
-    )
-    .await?;
+    )?;
 
     let ext_path = std::env::temp_dir().join(format!(
         "ds-pi-provider-{}-{}.mjs",
@@ -1428,7 +1395,6 @@ async fn cmd_pi(
 
     let status = ep
         .run_child(&pi_bin, &full_args, &model, false)
-        .await
         .with_context(|| {
             format!("failed to launch `{pi_bin}` (override with --pi-bin or DS_PI_BIN)")
         })?;
@@ -1440,7 +1406,7 @@ async fn cmd_pi(
     Ok(())
 }
 
-async fn connect_or_boot(
+fn connect_or_boot(
     url: Option<String>,
     port: u16,
     force_local: bool,
@@ -1452,30 +1418,30 @@ async fn connect_or_boot(
             .unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
             .trim_end_matches('/')
             .to_string();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(600))
-            .build()?;
-        let health_ok = client
-            .get(format!("{base_url}/health"))
+        let probe = ureq::AgentBuilder::new()
             .timeout(Duration::from_millis(350))
-            .send()
-            .await
-            .map(|r| r.status().is_success())
+            .build();
+        let health_ok = probe
+            .get(&format!("{base_url}/health"))
+            .call()
+            .map(|r| r.status() == 200)
             .unwrap_or(false);
         if health_ok || url.is_some() {
             if !health_ok {
                 bail!("server at {base_url} did not respond to /health");
             }
+            let agent = ureq::AgentBuilder::new()
+                .timeout_read(Duration::from_secs(600))
+                .build();
             print_inline_banner(
                 "Remote inference · no model loaded in this process",
                 vec![("Endpoint".into(), base_url.clone())],
                 Color::Cyan,
             );
-            return Ok(Backend::Remote { base_url, client });
+            return Ok(Backend::Remote { base_url, agent });
         }
     }
 
-    // Boot local in-process engine with live ticking-seconds startup sequence!
     let model_dir = ds_config::require_model_dir()?;
     let startup = StartupSequence::start(
         "ds · DeepSeek-V4.1-Flash-1017",
@@ -1517,7 +1483,7 @@ async fn connect_or_boot(
     })
 }
 
-async fn run_turn(
+fn run_turn(
     backend: &mut Backend,
     history: &[ChatTurn],
     system: Option<&str>,
@@ -1527,43 +1493,37 @@ async fn run_turn(
     show_thinking: bool,
 ) -> Result<TurnResult> {
     match backend {
-        Backend::Remote { base_url, client } => {
-            run_turn_remote(
-                client,
-                base_url,
-                history,
-                system,
-                max_tokens,
-                temperature,
-                thinking,
-                show_thinking,
-            )
-            .await
-        }
+        Backend::Remote { base_url, agent } => run_turn_remote(
+            agent,
+            base_url,
+            history,
+            system,
+            max_tokens,
+            temperature,
+            thinking,
+            show_thinking,
+        ),
         Backend::Local {
             engine,
             tokenizer,
             arena,
-        } => {
-            run_turn_local(
-                engine,
-                tokenizer,
-                arena,
-                history,
-                system,
-                max_tokens,
-                temperature,
-                thinking,
-                show_thinking,
-            )
-            .await
-        }
+        } => run_turn_local(
+            engine,
+            tokenizer,
+            arena,
+            history,
+            system,
+            max_tokens,
+            temperature,
+            thinking,
+            show_thinking,
+        ),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_turn_remote(
-    client: &reqwest::Client,
+fn run_turn_remote(
+    agent: &ureq::Agent,
     base_url: &str,
     history: &[ChatTurn],
     system: Option<&str>,
@@ -1590,7 +1550,6 @@ async fn run_turn_remote(
         "temperature": temperature,
         "reasoning": { "effort": if thinking { "medium" } else { "none" } }
     });
-    // No output cap by default: the server fills the request's remaining KV window.
     if let Some(n) = max_tokens {
         body["max_output_tokens"] = json!(n);
     }
@@ -1598,18 +1557,19 @@ async fn run_turn_remote(
         body["instructions"] = json!(sys);
     }
 
-    let resp = client
-        .post(format!("{base_url}/v1/responses"))
-        .json(&body)
-        .send()
-        .await
-        .with_context(|| format!("POST {base_url}/v1/responses failed"))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        bail!("HTTP {status}: {text}");
-    }
+    let resp = match agent
+        .post(&format!("{base_url}/v1/responses"))
+        .send_json(&body)
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            bail!("HTTP {code}: {text}");
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("POST {base_url}/v1/responses failed"));
+        }
+    };
 
     let mut printer = StreamPrinter::new(show_thinking);
     printer.print_header(base_url);
@@ -1618,75 +1578,67 @@ async fn run_turn_remote(
     let mut prompt_tokens = 0usize;
     let mut output_tokens = 0usize;
     let mut cache_usage = None;
-
-    let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
     let mut cur_event = String::new();
 
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim_end_matches('\r').to_string();
-            buf.drain(..=nl);
-            if line.is_empty() {
-                cur_event.clear();
+    let reader = BufReader::new(resp.into_reader());
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            cur_event.clear();
+            continue;
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            cur_event = ev.trim().to_string();
+            continue;
+        }
+        if let Some(data) = line.strip_prefix("data:") {
+            let data = data.trim();
+            if data == "[DONE]" {
                 continue;
             }
-            if let Some(ev) = line.strip_prefix("event:") {
-                cur_event = ev.trim().to_string();
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
                 continue;
-            }
-            if let Some(data) = line.strip_prefix("data:") {
-                let data = data.trim();
-                if data == "[DONE]" {
-                    continue;
+            };
+            let ev_type = if !cur_event.is_empty() {
+                cur_event.as_str()
+            } else {
+                v.get("type").and_then(|t| t.as_str()).unwrap_or("")
+            };
+            match ev_type {
+                "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+                    if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
+                        printer.output_tokens += 1;
+                        printer.push_reasoning(d);
+                    }
                 }
-                let Ok(v) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                let ev_type = if !cur_event.is_empty() {
-                    cur_event.as_str()
-                } else {
-                    v.get("type").and_then(|t| t.as_str()).unwrap_or("")
-                };
-                match ev_type {
-                    "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
-                        if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
-                            printer.output_tokens += 1;
-                            printer.push_reasoning(d);
-                        }
-                    }
-                    "response.reasoning_text.done" | "response.reasoning_summary_text.done" => {
-                        printer.finish_reasoning();
-                    }
-                    "response.output_text.delta" => {
-                        if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
-                            printer.output_tokens += 1;
-                            printer.push_text(d);
-                            answer_acc.push_str(d);
-                        }
-                    }
-                    "response.completed" | "response.incomplete" => {
-                        if let Some(u) = v.pointer("/response/usage") {
-                            prompt_tokens =
-                                u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0)
-                                    as usize;
-                            output_tokens =
-                                u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0)
-                                    as usize;
-                            cache_usage = CacheUsage::from_response_usage(u);
-                        }
-                    }
-                    "response.failed" => {
-                        let msg = v
-                            .pointer("/error/message")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("unknown server error");
-                        bail!("{msg}");
-                    }
-                    _ => {}
+                "response.reasoning_text.done" | "response.reasoning_summary_text.done" => {
+                    printer.finish_reasoning();
                 }
+                "response.output_text.delta" => {
+                    if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
+                        printer.output_tokens += 1;
+                        printer.push_text(d);
+                        answer_acc.push_str(d);
+                    }
+                }
+                "response.completed" | "response.incomplete" => {
+                    if let Some(u) = v.pointer("/response/usage") {
+                        prompt_tokens =
+                            u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        output_tokens =
+                            u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        cache_usage = CacheUsage::from_response_usage(u);
+                    }
+                }
+                "response.failed" => {
+                    let msg = v
+                        .pointer("/error/message")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("unknown server error");
+                    bail!("{msg}");
+                }
+                _ => {}
             }
         }
     }
@@ -1699,7 +1651,7 @@ async fn run_turn_remote(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_turn_local(
+fn run_turn_local(
     engine: &EngineHandle,
     tokenizer: &DeepSeekTokenizer,
     arena: &mut BumpArena,
@@ -1745,7 +1697,6 @@ async fn run_turn_local(
     let (prompt_str, thinking_enabled) = format_deepseek_v41_prompt(&req, arena);
     let prompt_tokens = tokenizer.encode(prompt_str.as_str())?;
     let prompt_len = prompt_tokens.len();
-    // No CLI-level output cap: default to everything the KV window leaves after the prompt.
     let max_tokens =
         max_tokens.unwrap_or(ds_engine::available_output_tokens(engine.mode(), prompt_len));
 
@@ -1761,7 +1712,7 @@ async fn run_turn_local(
         thinking_enabled,
     };
 
-    let mut rx = engine.submit(gen_req)?;
+    let rx = engine.submit(gen_req)?;
     let mut decoder = tokenizer.incremental_decoder();
     let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
     let mut printer = StreamPrinter::new(show_thinking);
@@ -1772,7 +1723,7 @@ async fn run_turn_local(
     let mut cache_usage = None;
     let mut parsed_events: Vec<ParsedEvent> = Vec::with_capacity(8);
 
-    while let Some(ev) = rx.recv().await {
+    while let Ok(ev) = rx.recv() {
         match ev {
             StreamEvent::PromptStats { .. } => {}
             StreamEvent::Token {

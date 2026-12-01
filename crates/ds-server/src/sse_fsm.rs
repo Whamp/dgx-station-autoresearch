@@ -123,12 +123,12 @@ pub enum SseEffect {
 }
 
 #[derive(Serialize)]
-struct SequencedSsePayload<'a> {
+pub struct SequencedSsePayload<'a> {
     #[serde(rename = "type")]
-    event_type: &'static str,
-    sequence_number: u64,
+    pub event_type: &'static str,
+    pub sequence_number: u64,
     #[serde(flatten)]
-    body: &'a Value,
+    pub body: &'a Value,
 }
 
 impl SseEffect {
@@ -136,8 +136,8 @@ impl SseEffect {
         event_type: &'static str,
         sequence_number: u64,
         body: &Value,
-    ) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&SequencedSsePayload {
+    ) -> Result<String, sonic_rs::Error> {
+        sonic_rs::to_string(&SequencedSsePayload {
             event_type,
             sequence_number,
             body,

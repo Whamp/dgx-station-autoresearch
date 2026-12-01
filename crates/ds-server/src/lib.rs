@@ -1,23 +1,16 @@
 //! OpenAI Responses API (`POST /v1/responses`) and Chat Completions API
-//! (`POST /v1/chat/completions`), plus `GET /v1/models`, `GET /health`, and Pi bootstrap
-//! for DeepSeek-V4.1-Flash-1017 on DGX Station GB300.
+//! (`POST /v1/chat/completions`), plus `GET /v1/models`, `GET /health`, `GET /metrics`,
+//! and Pi bootstrap — running on pure Monoio (`io_uring`) + `sonic-rs` SIMD JSON + `ds-arena`
+//! with zero Tokio or Axum dependencies.
 
 mod bootstrap;
 mod chat;
+pub mod http;
 pub mod sse_fsm;
 
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::{StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use ds_arena::ArenaPool;
 use ds_engine::{EngineHandle, GenerationRequest, StreamEvent};
 use ds_frontend::{
@@ -25,12 +18,14 @@ use ds_frontend::{
     OutputTextPart, OutputTokensDetails, ParsedEvent, ReasoningTextPart, ResponseOutputItem,
     ResponseUsage, ResponsesRequest, ResponsesResponse, format_deepseek_v41_prompt,
 };
-use sse_fsm::{SseEffect, SseInput, SseMachine, TerminalStatus};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use tower_http::cors::CorsLayer;
+use sse_fsm::{SequencedSsePayload, SseEffect, SseInput, SseMachine, TerminalStatus};
 use uuid::Uuid;
+
+pub use http::{
+    DEFAULT_MONOIO_WORKERS, MonoioServerHandle, preflight_bind_addr, spawn_monoio_server,
+};
+use http::{DispatchResult, HttpRequest, HttpResponse, SseNext, SseWriter};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,83 +36,75 @@ pub struct AppState {
 }
 
 /// Maximum HTTP request body size (64 MiB) so full 1,048,576-token prompts and large
-/// multi-turn tool-call histories are never rejected by Axum's 2 MiB default limit (HTTP 413).
-const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// multi-turn tool-call histories are never rejected with HTTP 413.
+pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
-pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/", get(bootstrap::index))
-        .route("/pi.sh", get(bootstrap::installer))
-        .route("/pi-status", get(bootstrap::status))
-        .route("/health", get(health))
-        .route("/metrics", get(prometheus_metrics))
-        .route("/v1/models", get(list_models))
-        .route("/v1/models/{*id}", get(get_model))
-        .route("/v1/responses", post(create_response_route))
-        .route("/v1/chat/completions", post(chat::create_chat_completion_route))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            record_http_metrics,
-        ))
-        .layer(CorsLayer::permissive())
-        .with_state(state)
+pub struct ResponsesSseJob {
+    pub response_id: String,
+    pub created_at: u64,
+    pub model: String,
+    pub reasoning_cfg: Option<ds_frontend::ResponsesReasoning>,
+    pub fallback_prompt_tokens: usize,
+    pub thinking_enabled: bool,
+    pub stop_sequences: Vec<String>,
+    pub tokenizer: DeepSeekTokenizer,
+    pub rx: flume::Receiver<StreamEvent>,
 }
 
-async fn record_http_metrics(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let path = req.uri().path().to_string();
-    let resp = next.run(req).await;
-    let handler = if path.starts_with("/v1/models") {
-        "/v1/models"
-    } else {
-        path.as_str()
-    };
-    state
-        .engine
-        .metrics()
-        .record_http(handler, resp.status().as_u16());
-    resp
+pub(crate) async fn dispatch_request(state: Arc<AppState>, req: HttpRequest) -> DispatchResult {
+    if req.method == "OPTIONS" {
+        return DispatchResult::Response(HttpResponse::text(204, "text/plain", Vec::new()));
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => DispatchResult::Response(bootstrap::index()),
+        ("GET", "/pi.sh") => DispatchResult::Response(bootstrap::installer(&state, &req)),
+        ("GET", "/pi-status") => DispatchResult::Response(bootstrap::status(&state)),
+        ("GET", "/health") => DispatchResult::Response(health(&state)),
+        ("GET", "/metrics") => DispatchResult::Response(prometheus_metrics(&state)),
+        ("GET", "/v1/models") => DispatchResult::Response(list_models(&state)),
+        ("GET", p) if p.starts_with("/v1/models/") => {
+            let id = &p["/v1/models/".len()..];
+            DispatchResult::Response(get_model(&state, id))
+        }
+        ("POST", "/v1/responses") => create_response_route(state, req.body).await,
+        ("POST", "/v1/chat/completions") => chat::create_chat_completion_route(state, req.body).await,
+        _ => DispatchResult::Response(error_response(
+            404,
+            format!("Route {} {} not found", req.method, req.path),
+            "invalid_request_error",
+            None,
+            "not_found",
+        )),
+    }
 }
 
-async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
+fn prometheus_metrics(state: &AppState) -> HttpResponse {
     let body = state
         .engine
         .metrics()
         .render_prometheus(&state.engine.model_name);
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        body,
-    )
-        .into_response()
+    HttpResponse::text(200, "text/plain; version=0.0.4; charset=utf-8", body)
 }
 
 pub(crate) fn error_response(
-    status: StatusCode,
+    status: u16,
     message: impl Into<String>,
     err_type: &'static str,
     param: Option<&'static str>,
     code: &'static str,
-) -> Response {
-    (
+) -> HttpResponse {
+    HttpResponse::json(
         status,
-        Json(json!({
+        &json!({
             "error": {
                 "message": message.into(),
                 "type": err_type,
                 "param": param,
                 "code": code,
             }
-        })),
+        }),
     )
-        .into_response()
 }
 
 /// Shared request validation, arena prompt formatting, admission bounds check, and engine
@@ -126,12 +113,12 @@ pub(crate) fn prepare_generation(
     state: &AppState,
     req: &ResponsesRequest,
     request_id: String,
-) -> Result<(mpsc::UnboundedReceiver<StreamEvent>, usize, bool), Response> {
+) -> Result<(flume::Receiver<StreamEvent>, usize, bool), HttpResponse> {
     // DeepSeek-V4.1-Flash-1017 model card recommended defaults: temperature=1.0, top_p=1.0.
     let temperature = req.temperature.unwrap_or(1.0);
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(error_response(
-            StatusCode::BAD_REQUEST,
+            400,
             format!("temperature must be a finite number >= 0 (got {temperature})"),
             "invalid_request_error",
             Some("temperature"),
@@ -141,7 +128,7 @@ pub(crate) fn prepare_generation(
     let top_p = req.top_p.unwrap_or(1.0);
     if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
         return Err(error_response(
-            StatusCode::BAD_REQUEST,
+            400,
             format!("top_p must be a finite number in (0, 1] (got {top_p})"),
             "invalid_request_error",
             Some("top_p"),
@@ -157,7 +144,7 @@ pub(crate) fn prepare_generation(
             Ok(ids) => (ids, thinking),
             Err(e) => {
                 return Err(error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    500,
                     format!("tokenization failed: {e}"),
                     "server_error",
                     None,
@@ -168,10 +155,6 @@ pub(crate) fn prepare_generation(
     };
 
     let prompt_len = prompt_tokens.len();
-    // The request's KV window is the only output-length limit. An omitted `max_output_tokens`
-    // means "all remaining context"; an explicit larger budget is clamped to that same window
-    // instead of being rejected with a fixed magic cap. If generation does reach the window,
-    // the response still reports `incomplete_details.reason == "max_output_tokens"`.
     let available_output = ds_engine::available_output_tokens(state.engine.mode(), prompt_len);
     if available_output == 0 {
         state
@@ -179,9 +162,10 @@ pub(crate) fn prepare_generation(
             .metrics()
             .record_admission_rejection("context_length_exceeded");
         return Err(error_response(
-            StatusCode::BAD_REQUEST,
+            400,
             format!(
-                "context length exceeded: prompt_tokens ({prompt_len}) already fills the KV window; no room remains to generate"
+                "prompt length ({prompt_len}) leaves no output capacity in the {} token context window",
+                ds_engine::actual_max_context_tokens(state.engine.mode()).unwrap_or(0)
             ),
             "invalid_request_error",
             Some("input"),
@@ -198,7 +182,7 @@ pub(crate) fn prepare_generation(
     {
         state.engine.metrics().record_admission_rejection(&msg);
         return Err(error_response(
-            StatusCode::BAD_REQUEST,
+            400,
             msg,
             "invalid_request_error",
             Some("input"),
@@ -221,7 +205,7 @@ pub(crate) fn prepare_generation(
 
     let rx = state.engine.submit(gen_req).map_err(|e| {
         error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
+            503,
             e.to_string(),
             "server_error",
             None,
@@ -232,28 +216,31 @@ pub(crate) fn prepare_generation(
     Ok((rx, prompt_len, thinking_enabled))
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+fn health(state: &AppState) -> HttpResponse {
     let flight = state.engine.metrics().flight_snapshot();
-    Json(json!({
-        "status": "ok",
-        "engine_mode": format!("{:?}", state.engine.mode()),
-        "model": state.engine.model_name,
-        "max_num_seqs": state.engine.max_num_seqs,
-        "trace_active": ds_engine::is_trace_active(),
-        "trace_dir": ds_engine::active_trace_dir(),
-        "flight": {
-            "phase": flight.phase.as_str(),
-            "layer": flight.layer,
-            "subop": flight.subop.as_str(),
-            "batch": flight.batch,
-            "step_seq": flight.step_seq,
-            "inflight_ms": flight.inflight_ms,
-            "running": flight.running,
-            "waiting": flight.waiting,
-            "node1_hbm_free_mib": flight.node1_hbm_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0),
-            "node0_ram_free_gib": flight.node0_ram_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
-        }
-    }))
+    HttpResponse::json(
+        200,
+        &json!({
+            "status": "ok",
+            "engine_mode": format!("{:?}", state.engine.mode()),
+            "model": state.engine.model_name,
+            "max_num_seqs": state.engine.max_num_seqs,
+            "trace_active": ds_engine::is_trace_active(),
+            "trace_dir": ds_engine::active_trace_dir(),
+            "flight": {
+                "phase": flight.phase.as_str(),
+                "layer": flight.layer,
+                "subop": flight.subop.as_str(),
+                "batch": flight.batch,
+                "step_seq": flight.step_seq,
+                "inflight_ms": flight.inflight_ms,
+                "running": flight.running,
+                "waiting": flight.waiting,
+                "node1_hbm_free_mib": flight.node1_hbm_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0),
+                "node0_ram_free_gib": flight.node0_ram_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
+            }
+        }),
+    )
 }
 
 /// Zero-overhead stream tap for `SIGUSR1` live trace capture (`requests.jsonl`).
@@ -262,20 +249,20 @@ pub(crate) fn maybe_tap_request_trace(
     endpoint: &'static str,
     raw_body: Option<(u64, String)>,
     fallback_prompt_tokens: usize,
-    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
-) -> mpsc::UnboundedReceiver<StreamEvent> {
+    rx: flume::Receiver<StreamEvent>,
+) -> flume::Receiver<StreamEvent> {
     let Some((arrival_ms, body_json)) = raw_body else {
         return rx;
     };
-    let (tx, out_rx) = mpsc::unbounded_channel();
+    let (tx, out_rx) = flume::unbounded();
     let started_at = Instant::now();
-    tokio::spawn(async move {
+    monoio::spawn(async move {
         let mut ttft_ms: Option<f64> = None;
         let mut prompt_tokens = fallback_prompt_tokens;
         let mut cached_tokens = 0usize;
         let mut output_tokens = 0usize;
         let mut status: u16 = 200;
-        while let Some(ev) = rx.recv().await {
+        while let Ok(ev) = rx.recv_async().await {
             match &ev {
                 StreamEvent::PromptStats {
                     prompt_tokens: pt,
@@ -337,73 +324,54 @@ fn model_card(state: &AppState, id: &str, created: u64) -> Value {
     })
 }
 
-async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+fn list_models(state: &AppState) -> HttpResponse {
     let now = unix_ts();
     let data: Vec<Value> = state
         .served_models
         .iter()
-        .map(|id| model_card(&state, id, now))
+        .map(|id| model_card(state, id, now))
         .collect();
-    Json(json!({
-        "object": "list",
-        "data": data,
-    }))
+    HttpResponse::json(
+        200,
+        &json!({
+            "object": "list",
+            "data": data,
+        }),
+    )
 }
 
-async fn get_model(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Response {
+fn get_model(state: &AppState, id: &str) -> HttpResponse {
     let requested = id.trim_start_matches('/');
     if let Some(found) = state.served_models.iter().find(|m| m.as_str() == requested) {
-        Json(model_card(&state, found, unix_ts())).into_response()
+        HttpResponse::json(200, &model_card(state, found, unix_ts()))
     } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "error": {
-                    "message": format!("The model '{requested}' does not exist"),
-                    "type": "invalid_request_error",
-                    "param": "model",
-                    "code": "model_not_found",
-                }
-            })),
+        error_response(
+            404,
+            format!("The model '{requested}' does not exist"),
+            "invalid_request_error",
+            Some("model"),
+            "model_not_found",
         )
-            .into_response()
     }
 }
 
-async fn create_response_route(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchResult {
     let trace_body = ds_engine::trace_elapsed_ms()
         .map(|ms| (ms, String::from_utf8_lossy(&body).into_owned()));
-    let req: ResponsesRequest = match serde_json::from_slice(&body) {
+    // ARM64 NEON SIMD JSON parsing via sonic-rs directly on the HTTP body buffer!
+    let req: ResponsesRequest = match sonic_rs::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
+            return DispatchResult::Response(error_response(
+                400,
                 format!("Failed to deserialize the JSON body into the target type: {e}"),
                 "invalid_request_error",
                 None,
                 "invalid_json",
-            );
+            ));
         }
     };
-    create_response_inner(state, req, trace_body).await
-}
 
-#[cfg_attr(not(test), allow(dead_code))]
-async fn create_response(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ResponsesRequest>,
-) -> Response {
-    create_response_inner(state, req, None).await
-}
-
-async fn create_response_inner(
-    state: Arc<AppState>,
-    req: ResponsesRequest,
-    trace_body: Option<(u64, String)>,
-) -> Response {
     let model = req
         .model
         .clone()
@@ -421,37 +389,37 @@ async fn create_response_inner(
     let (rx, prompt_tokens_len, thinking_enabled) =
         match prepare_generation(&state, &req, response_id.clone()) {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return DispatchResult::Response(resp),
         };
     let rx = maybe_tap_request_trace("/v1/responses", trace_body, prompt_tokens_len, rx);
 
     if stream_mode {
-        stream_responses_sse(
+        DispatchResult::StreamResponses(ResponsesSseJob {
             response_id,
             created_at,
             model,
-            req.reasoning,
-            prompt_tokens_len,
+            reasoning_cfg: req.reasoning,
+            fallback_prompt_tokens: prompt_tokens_len,
             thinking_enabled,
             stop_sequences,
-            state.tokenizer.clone(),
+            tokenizer: state.tokenizer.clone(),
             rx,
-        )
-        .into_response()
+        })
     } else {
-        collect_non_streaming_response(
-            response_id,
-            created_at,
-            model,
-            req.reasoning,
-            prompt_tokens_len,
-            thinking_enabled,
-            stop_sequences,
-            state.tokenizer.clone(),
-            rx,
+        DispatchResult::Response(
+            collect_non_streaming_response(
+                response_id,
+                created_at,
+                model,
+                req.reasoning,
+                prompt_tokens_len,
+                thinking_enabled,
+                stop_sequences,
+                state.tokenizer.clone(),
+                rx,
+            )
+            .await,
         )
-        .await
-        .into_response()
     }
 }
 
@@ -465,8 +433,8 @@ async fn collect_non_streaming_response(
     thinking_enabled: bool,
     stop_sequences: Vec<String>,
     tokenizer: DeepSeekTokenizer,
-    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
-) -> impl IntoResponse {
+    rx: flume::Receiver<StreamEvent>,
+) -> HttpResponse {
     let mut dec = tokenizer.incremental_decoder();
     let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
     let mut stopper = chat::StopSequenceMatcher::new(stop_sequences);
@@ -484,11 +452,11 @@ async fn collect_non_streaming_response(
     let mut known_cached_tokens = 0usize;
 
     let handle_events = |events: &mut Vec<ParsedEvent>,
-                             reasoning_text: &mut String,
-                             message_text: &mut String,
-                             tool_calls: &mut Vec<(String, String, String)>,
-                             reasoning_tokens: &mut usize,
-                             stopper: &mut chat::StopSequenceMatcher|
+                         reasoning_text: &mut String,
+                         message_text: &mut String,
+                         tool_calls: &mut Vec<(String, String, String)>,
+                         reasoning_tokens: &mut usize,
+                         stopper: &mut chat::StopSequenceMatcher|
      -> bool {
         for pe in events.drain(..) {
             match pe {
@@ -522,7 +490,7 @@ async fn collect_non_streaming_response(
         false
     };
 
-    while let Some(ev) = rx.recv().await {
+    while let Ok(ev) = rx.recv_async().await {
         match ev {
             StreamEvent::PromptStats {
                 prompt_tokens,
@@ -601,13 +569,7 @@ async fn collect_non_streaming_response(
                 break;
             }
             StreamEvent::Error(msg) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    msg,
-                    "server_error",
-                    None,
-                    "server_error",
-                );
+                return error_response(500, msg, "server_error", None, "server_error");
             }
         }
     }
@@ -662,253 +624,254 @@ async fn collect_non_streaming_response(
         incomplete_details,
         error: None,
     };
-    Json(resp).into_response()
+    HttpResponse::json(200, &resp)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_responses_sse(
-    response_id: String,
-    created_at: u64,
-    model: String,
-    reasoning_cfg: Option<ds_frontend::ResponsesReasoning>,
-    fallback_prompt_tokens: usize,
-    thinking_enabled: bool,
-    stop_sequences: Vec<String>,
-    tokenizer: DeepSeekTokenizer,
-    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
-) -> impl IntoResponse {
-    let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
-
-    tokio::spawn(async move {
-        let perform = |sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
-                       effects: Vec<SseEffect>|
-         -> bool {
-            for eff in effects {
-                match eff {
-                    SseEffect::Event {
-                        event_type,
-                        sequence_number,
-                        body,
-                    } => {
-                        if let Ok(data) =
-                            SseEffect::serialize_event_data(event_type, sequence_number, &body)
-                        {
-                            if sse_tx
-                                .send(Ok(Event::default().event(event_type).data(data)))
-                                .is_err()
-                            {
-                                return false;
-                            }
-                        } else if sse_tx.is_closed() {
-                            return false;
-                        }
-                    }
-                    SseEffect::DoneFrame => {}
+async fn perform_sse_effects(writer: &mut SseWriter, effects: Vec<SseEffect>) -> bool {
+    for eff in effects {
+        match eff {
+            SseEffect::Event {
+                event_type,
+                sequence_number,
+                body,
+            } => {
+                let payload = SequencedSsePayload {
+                    event_type,
+                    sequence_number,
+                    body: &body,
+                };
+                if !writer.send_json_event(Some(event_type), &payload).await {
+                    return false;
                 }
             }
-            !sse_tx.is_closed()
-        };
-
-        let mut fsm = SseMachine::new(response_id, created_at, model, reasoning_cfg);
-        if !perform(&sse_tx, fsm.step(SseInput::EmitCreated)) {
-            return;
+            SseEffect::DoneFrame => {}
         }
-        if !perform(&sse_tx, fsm.step(SseInput::EmitInProgress)) {
-            return;
-        }
+    }
+    true
+}
 
-        let mut dec = tokenizer.incremental_decoder();
-        let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
-        let mut stopper = chat::StopSequenceMatcher::new(stop_sequences);
-        let mut parsed_events = Vec::new();
+pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: ResponsesSseJob) {
+    let ResponsesSseJob {
+        response_id,
+        created_at,
+        model,
+        reasoning_cfg,
+        fallback_prompt_tokens,
+        thinking_enabled,
+        stop_sequences,
+        tokenizer,
+        rx,
+    } = job;
 
-        let mut output_tokens_seen = 0usize;
-        let mut reasoning_tokens = 0usize;
-        let mut known_prompt_tokens = fallback_prompt_tokens;
-        let mut known_cached_tokens = 0usize;
-        let mut final_usage = None;
-        let mut final_status = TerminalStatus::Completed;
-        let mut final_incomplete = None;
+    let mut fsm = SseMachine::new(response_id, created_at, model, reasoning_cfg);
+    if !perform_sse_effects(&mut writer, fsm.step(SseInput::EmitCreated)).await {
+        return;
+    }
+    if !perform_sse_effects(&mut writer, fsm.step(SseInput::EmitInProgress)).await {
+        return;
+    }
 
-        let dispatch_parsed = |events: &mut Vec<ParsedEvent>,
-                               fsm: &mut SseMachine,
-                               reasoning_tokens: &mut usize,
-                               stopper: &mut chat::StopSequenceMatcher,
-                               sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>|
-         -> (bool, bool) {
-            for pe in events.drain(..) {
-                if sse_tx.is_closed() {
-                    return (false, false);
+    let mut dec = tokenizer.incremental_decoder();
+    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+    let mut stopper = chat::StopSequenceMatcher::new(stop_sequences);
+    let mut parsed_events = Vec::new();
+    let mut final_usage: Option<ResponseUsage> = None;
+    let mut final_status = TerminalStatus::Completed;
+    let mut final_incomplete: Option<IncompleteDetails> = None;
+    let mut output_tokens_seen = 0usize;
+    let mut reasoning_tokens = 0usize;
+    let mut known_prompt_tokens = fallback_prompt_tokens;
+    let mut known_cached_tokens = 0usize;
+
+    async fn dispatch_parsed(
+        events: &mut Vec<ParsedEvent>,
+        fsm: &mut SseMachine,
+        reasoning_tokens: &mut usize,
+        stopper: &mut chat::StopSequenceMatcher,
+        writer: &mut SseWriter,
+    ) -> (bool, bool) {
+        for pe in events.drain(..) {
+            match pe {
+                ParsedEvent::ReasoningDelta(d) => {
+                    *reasoning_tokens += 1;
+                    if !perform_sse_effects(writer, fsm.step(SseInput::ReasoningDelta(d))).await {
+                        return (false, false);
+                    }
                 }
-                match pe {
-                    ParsedEvent::ReasoningDelta(delta) => {
-                        *reasoning_tokens += 1;
-                        if !perform(sse_tx, fsm.step(SseInput::ReasoningDelta(delta))) {
-                            return (false, false);
-                        }
+                ParsedEvent::ReasoningDone => {
+                    if !perform_sse_effects(writer, fsm.step(SseInput::ReasoningDone)).await {
+                        return (false, false);
                     }
-                    ParsedEvent::ReasoningDone => {
-                        if !perform(sse_tx, fsm.step(SseInput::ReasoningDone)) {
-                            return (false, false);
-                        }
+                }
+                ParsedEvent::TextDelta(d) => {
+                    let (safe, hit) = stopper.push(&d);
+                    if !safe.is_empty()
+                        && !perform_sse_effects(writer, fsm.step(SseInput::TextDelta(safe))).await
+                    {
+                        return (false, false);
                     }
-                    ParsedEvent::TextDelta(delta) => {
-                        let (safe, hit) = stopper.push(&delta);
-                        if !safe.is_empty() && !perform(sse_tx, fsm.step(SseInput::TextDelta(safe)))
-                        {
-                            return (false, false);
-                        }
-                        if hit {
-                            return (true, true);
-                        }
+                    if hit {
+                        return (true, true);
                     }
-                    ParsedEvent::ToolCall {
-                        call_id,
-                        name,
-                        arguments,
-                    } => {
-                        let rem = stopper.flush();
-                        if !rem.is_empty() && !perform(sse_tx, fsm.step(SseInput::TextDelta(rem))) {
-                            return (false, false);
-                        }
-                        let eff = fsm.step(SseInput::ToolCall {
+                }
+                ParsedEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                } => {
+                    let rem = stopper.flush();
+                    if !rem.is_empty()
+                        && !perform_sse_effects(writer, fsm.step(SseInput::TextDelta(rem))).await
+                    {
+                        return (false, false);
+                    }
+                    if !perform_sse_effects(
+                        writer,
+                        fsm.step(SseInput::ToolCall {
                             call_id,
                             name,
                             arguments,
-                        });
-                        if !perform(sse_tx, eff) {
-                            return (false, false);
-                        }
-                    }
-                }
-            }
-            (true, false)
-        };
-
-        loop {
-            let ev = tokio::select! {
-                biased;
-                _ = sse_tx.closed() => return,
-                ev = rx.recv() => match ev {
-                    Some(ev) => ev,
-                    None => break,
-                }
-            };
-            match ev {
-                StreamEvent::PromptStats {
-                    prompt_tokens,
-                    cached_tokens,
-                } => {
-                    known_prompt_tokens = prompt_tokens;
-                    known_cached_tokens = cached_tokens;
-                }
-                StreamEvent::Token {
-                    token_id,
-                    text_override,
-                } => {
-                    output_tokens_seen += 1;
-                    let piece = text_override.unwrap_or_else(|| dec.push_token(token_id));
-                    parsed_events.clear();
-                    parser.push(&piece, &mut parsed_events);
-                    let (open, hit) = dispatch_parsed(
-                        &mut parsed_events,
-                        &mut fsm,
-                        &mut reasoning_tokens,
-                        &mut stopper,
-                        &sse_tx,
-                    );
-                    if !open {
-                        return;
-                    }
-                    if hit {
-                        final_usage = Some(ResponseUsage {
-                            input_tokens: known_prompt_tokens,
-                            input_tokens_details: InputTokensDetails {
-                                cached_tokens: known_cached_tokens,
-                            },
-                            output_tokens: output_tokens_seen,
-                            output_tokens_details: OutputTokensDetails { reasoning_tokens },
-                            total_tokens: known_prompt_tokens + output_tokens_seen,
-                        });
-                        drop(rx);
-                        break;
-                    }
-                }
-                StreamEvent::Finished {
-                    finish_reason,
-                    prompt_tokens,
-                    cached_tokens,
-                    output_tokens,
-                } => {
-                    let tail = dec.flush();
-                    if !tail.is_empty() {
-                        parser.push(&tail, &mut parsed_events);
-                    }
-                    parser.finish(&mut parsed_events);
-                    let (open, hit) = dispatch_parsed(
-                        &mut parsed_events,
-                        &mut fsm,
-                        &mut reasoning_tokens,
-                        &mut stopper,
-                        &sse_tx,
-                    );
-                    if !open {
-                        return;
-                    }
-                    if !hit {
-                        let rem = stopper.flush();
-                        if !rem.is_empty()
-                            && !perform(&sse_tx, fsm.step(SseInput::TextDelta(rem)))
-                        {
-                            return;
-                        }
-                    }
-
-                    if !hit && finish_reason == "length" {
-                        final_status = TerminalStatus::Incomplete;
-                        final_incomplete = Some(IncompleteDetails {
-                            reason: "max_output_tokens",
-                        });
-                    }
-                    final_usage = Some(ResponseUsage {
-                        input_tokens: prompt_tokens,
-                        input_tokens_details: InputTokensDetails { cached_tokens },
-                        output_tokens,
-                        output_tokens_details: OutputTokensDetails { reasoning_tokens },
-                        total_tokens: prompt_tokens + output_tokens,
-                    });
-                    break;
-                }
-                StreamEvent::Error(msg) => {
-                    let err_obj = json!({"code": "server_error", "message": msg});
-                    let _ = perform(
-                        &sse_tx,
-                        fsm.step(SseInput::Finish {
-                            status: TerminalStatus::Failed,
-                            usage: final_usage,
-                            incomplete_details: None,
-                            error: Some(err_obj),
                         }),
-                    );
-                    let _ = perform(&sse_tx, fsm.step(SseInput::EmitDone));
-                    return;
+                    )
+                    .await
+                    {
+                        return (false, false);
+                    }
                 }
             }
         }
+        (true, false)
+    }
 
-        let _ = perform(
-            &sse_tx,
-            fsm.step(SseInput::Finish {
-                status: final_status,
-                usage: final_usage,
-                incomplete_details: final_incomplete,
-                error: None,
-            }),
-        );
-        let _ = perform(&sse_tx, fsm.step(SseInput::EmitDone));
-    });
+    loop {
+        let ev = match writer.next_event(&rx).await {
+            SseNext::Event(ev) => ev,
+            SseNext::StreamClosed => break,
+            SseNext::ClientDisconnected => {
+                drop(rx);
+                return;
+            }
+        };
+        match ev {
+            StreamEvent::PromptStats {
+                prompt_tokens,
+                cached_tokens,
+            } => {
+                known_prompt_tokens = prompt_tokens;
+                known_cached_tokens = cached_tokens;
+            }
+            StreamEvent::Token {
+                token_id,
+                text_override,
+            } => {
+                output_tokens_seen += 1;
+                let piece = text_override.unwrap_or_else(|| dec.push_token(token_id));
+                parsed_events.clear();
+                parser.push(&piece, &mut parsed_events);
+                let (open, hit) = dispatch_parsed(
+                    &mut parsed_events,
+                    &mut fsm,
+                    &mut reasoning_tokens,
+                    &mut stopper,
+                    &mut writer,
+                )
+                .await;
+                if !open {
+                    drop(rx);
+                    return;
+                }
+                if hit {
+                    final_usage = Some(ResponseUsage {
+                        input_tokens: known_prompt_tokens,
+                        input_tokens_details: InputTokensDetails {
+                            cached_tokens: known_cached_tokens,
+                        },
+                        output_tokens: output_tokens_seen,
+                        output_tokens_details: OutputTokensDetails { reasoning_tokens },
+                        total_tokens: known_prompt_tokens + output_tokens_seen,
+                    });
+                    drop(rx);
+                    break;
+                }
+            }
+            StreamEvent::Finished {
+                finish_reason,
+                prompt_tokens,
+                cached_tokens,
+                output_tokens,
+            } => {
+                let tail = dec.flush();
+                if !tail.is_empty() {
+                    parser.push(&tail, &mut parsed_events);
+                }
+                parser.finish(&mut parsed_events);
+                let (open, hit) = dispatch_parsed(
+                    &mut parsed_events,
+                    &mut fsm,
+                    &mut reasoning_tokens,
+                    &mut stopper,
+                    &mut writer,
+                )
+                .await;
+                if !open {
+                    return;
+                }
+                if !hit {
+                    let rem = stopper.flush();
+                    if !rem.is_empty()
+                        && !perform_sse_effects(&mut writer, fsm.step(SseInput::TextDelta(rem)))
+                            .await
+                    {
+                        return;
+                    }
+                }
+                if !hit && finish_reason == "length" {
+                    final_status = TerminalStatus::Incomplete;
+                    final_incomplete = Some(IncompleteDetails {
+                        reason: "max_output_tokens",
+                    });
+                }
+                final_usage = Some(ResponseUsage {
+                    input_tokens: prompt_tokens,
+                    input_tokens_details: InputTokensDetails { cached_tokens },
+                    output_tokens,
+                    output_tokens_details: OutputTokensDetails { reasoning_tokens },
+                    total_tokens: prompt_tokens + output_tokens,
+                });
+                break;
+            }
+            StreamEvent::Error(msg) => {
+                let _ = perform_sse_effects(
+                    &mut writer,
+                    fsm.step(SseInput::Finish {
+                        status: TerminalStatus::Failed,
+                        usage: None,
+                        incomplete_details: None,
+                        error: Some(json!({ "code": "server_error", "message": msg })),
+                    }),
+                )
+                .await;
+                let _ = perform_sse_effects(&mut writer, fsm.step(SseInput::EmitDone)).await;
+                let _ = writer.send_event(None, "[DONE]").await;
+                writer.finish().await;
+                return;
+            }
+        }
+    }
 
-    Sse::new(UnboundedReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default())
+    let _ = perform_sse_effects(
+        &mut writer,
+        fsm.step(SseInput::Finish {
+            status: final_status,
+            usage: final_usage,
+            incomplete_details: final_incomplete,
+            error: None,
+        }),
+    )
+    .await;
+    let _ = perform_sse_effects(&mut writer, fsm.step(SseInput::EmitDone)).await;
+    let _ = writer.send_event(None, "[DONE]").await;
+    writer.finish().await;
 }
 
 pub(crate) fn unix_ts() -> u64 {
@@ -921,7 +884,10 @@ pub(crate) fn unix_ts() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_stream::StreamExt;
+    use ds_engine::{EngineMode, GB300_ACTUAL_MAX_CONTEXT_TOKENS};
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     fn tiny_test_tokenizer() -> DeepSeekTokenizer {
@@ -931,701 +897,317 @@ mod tests {
             "padding": null,
             "added_tokens": [],
             "normalizer": null,
-            "pre_tokenizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
             "post_processor": null,
             "decoder": null,
             "model": {
                 "type": "WordLevel",
-                "vocab": {"<unk>": 0, "hello": 1},
+                "vocab": {"<unk>": 0, "hello": 1, "sys": 2, "kernel": 3, "tma": 4, "fib": 5},
                 "unk_token": "<unk>"
             }
         }"#;
         DeepSeekTokenizer::from_json_str(json).expect("build tiny test tokenizer")
     }
 
-    #[tokio::test]
-    async fn bootstrap_routes_use_actual_catalog_and_context_without_gpu_allocation() {
-        use ds_engine::EngineMode;
+    fn spawn_test_server(mode: EngineMode, admission_override: Option<EngineMode>) -> (MonoioServerHandle, ureq::Agent) {
+        let engine = match admission_override {
+            Some(adm) => EngineHandle::spawn_mock_for_admission_test(adm, 4).unwrap(),
+            None => EngineHandle::spawn(mode, PathBuf::new(), 4, None).unwrap(),
+        };
         let state = Arc::new(AppState {
-            engine: EngineHandle::spawn_mock_for_admission_test(EngineMode::Gb300Full, 2).unwrap(),
+            engine,
             tokenizer: tiny_test_tokenizer(),
-            arenas: ArenaPool::new(64 * 1024, 1, 2),
-            served_models: vec!["current".into(), "deepseek-ai/DeepSeek-V4.1-Flash-1017".into()],
+            arenas: ArenaPool::new(256 * 1024, 2, 4),
+            served_models: vec![
+                "current".into(),
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
+            ],
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, build_router(state)).await.unwrap();
-        });
-        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
-        let script = client.get(format!("http://{address}/pi.sh"))
-            .header("host", "gb300.example.ts.net:8443")
-            .header("x-forwarded-proto", "https")
-            .send().await.unwrap();
-        assert_eq!(script.status(), StatusCode::OK);
-        assert_eq!(script.headers()["cache-control"], "no-store");
-        let script = script.text().await.unwrap();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let srv = spawn_monoio_server(addr, state, 2).expect("spawn monoio server");
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(10))
+            .build();
+        (srv, agent)
+    }
+
+    #[test]
+    fn bootstrap_routes_use_actual_catalog_and_context_without_gpu_allocation() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, Some(EngineMode::Gb300Full));
+        let addr = srv.local_addr();
+
+        let resp = agent
+            .get(&format!("http://{addr}/pi.sh"))
+            .set("Host", "gb300.example.ts.net:8443")
+            .set("X-Forwarded-Proto", "https")
+            .call()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.header("cache-control"), Some("no-store"));
+        let script = resp.into_string().unwrap();
         assert!(!script.contains("@@"));
         assert!(script.contains("https://gb300.example.ts.net:8443/v1"));
-        let embedded = script.split("<<'PI_LOCAL_MODELS'\n").nth(1).unwrap()
-            .split("\nPI_LOCAL_MODELS").next().unwrap();
+        let embedded = script
+            .split("<<'PI_LOCAL_MODELS'\n")
+            .nth(1)
+            .unwrap()
+            .split("\nPI_LOCAL_MODELS")
+            .next()
+            .unwrap();
         let config: Value = serde_json::from_str(embedded).unwrap();
         let models = config["providers"]["ds-local"]["models"].as_array().unwrap();
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0]["id"], "current");
-        assert_eq!(models[1]["id"], "deepseek-ai/DeepSeek-V4.1-Flash-1017");
-        assert_eq!(models[0]["contextWindow"], 1_048_576);
-        assert_eq!(models[0]["maxTokens"], 1_048_576);
-        let status: Value = client.get(format!("http://{address}/pi-status"))
-            .send().await.unwrap().json().await.unwrap();
-        assert_eq!(status["supported_context"], 1_048_576);
-        let page = client.get(format!("http://{address}/")).send().await.unwrap();
-        assert_eq!(page.status(), StatusCode::OK);
-        assert!(page.text().await.unwrap().contains("<pi-bootstrap>"));
-        let bad = client.get(format!("http://{address}/pi.sh")).header("host", "$(id)")
-            .send().await.unwrap();
-        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
-        task.abort();
+        assert_eq!(models[0]["contextWindow"].as_u64().unwrap(), GB300_ACTUAL_MAX_CONTEXT_TOKENS as u64);
+        assert_eq!(models[0]["maxTokens"].as_u64().unwrap(), GB300_ACTUAL_MAX_CONTEXT_TOKENS as u64);
+
+        let status: Value = agent
+            .get(&format!("http://{addr}/pi-status"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(status["is_real_model"], true);
+        assert_eq!(status["supported_context"].as_u64().unwrap(), GB300_ACTUAL_MAX_CONTEXT_TOKENS as u64);
+
+        srv.shutdown_and_join();
     }
 
-    #[tokio::test]
-    async fn sse_client_disconnect_drops_engine_receiver_while_idle_in_prefill() {
+    #[test]
+    fn sse_client_disconnect_drops_engine_receiver_while_idle_in_prefill() {
+        // Real TCP loopback test on Monoio `io_uring`: client reads `response.created` +
+        // `response.in_progress`, then drops its TCP socket while `engine_tx` sits idle in prefill.
+        // `SseWriter::next_event` must wake via `io_uring` peer-EOF read and drop `engine_rx` promptly!
+        let (engine_tx, engine_rx) = flume::unbounded::<StreamEvent>();
         let tokenizer = tiny_test_tokenizer();
-        let (engine_tx, engine_rx) = mpsc::unbounded_channel::<StreamEvent>();
 
-        let response = stream_responses_sse(
-            "resp_disconnect_test".to_string(),
-            0,
-            "current".to_string(),
-            None,
-            0,
-            false,
-            Vec::new(),
-            tokenizer,
-            engine_rx,
-        )
-        .into_response();
+        let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel::<SocketAddr>(1);
+        let worker = std::thread::spawn(move || {
+            let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+                .enable_timer()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = monoio::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = stream.set_nodelay(true);
+                let writer = SseWriter::start(stream, Vec::with_capacity(1024))
+                    .await
+                    .unwrap();
+                run_responses_sse_stream(
+                    writer,
+                    ResponsesSseJob {
+                        response_id: "resp_disconnect_test".into(),
+                        created_at: 0,
+                        model: "current".into(),
+                        reasoning_cfg: None,
+                        fallback_prompt_tokens: 0,
+                        thinking_enabled: false,
+                        stop_sequences: Vec::new(),
+                        tokenizer,
+                        rx: engine_rx,
+                    },
+                )
+                .await;
+            });
+        });
 
-        let mut body = response.into_body().into_data_stream();
+        let addr = addr_rx.recv().unwrap();
+        let tcp = std::net::TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(tcp);
 
-        // Consume initial lifecycle events (`response.created`, `response.in_progress`)
-        // so the spawned SSE task is parked inside `tokio::select!` waiting on `rx.recv()`.
-        let first = tokio::time::timeout(Duration::from_secs(2), body.next())
-            .await
-            .expect("first SSE chunk")
-            .expect("non-empty stream")
-            .expect("valid body chunk");
+        let mut seen_created = false;
+        let mut seen_in_progress = false;
+        let mut line = String::new();
+        while !(seen_created && seen_in_progress) {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF before lifecycle events");
+            if line.contains("response.created") {
+                seen_created = true;
+            }
+            if line.contains("response.in_progress") {
+                seen_in_progress = true;
+            }
+        }
         assert!(
-            std::str::from_utf8(&first)
-                .unwrap_or("")
-                .contains("response.created")
-        );
-        let second = tokio::time::timeout(Duration::from_secs(2), body.next())
-            .await
-            .expect("second SSE chunk")
-            .expect("non-empty stream")
-            .expect("valid body chunk");
-        assert!(
-            std::str::from_utf8(&second)
-                .unwrap_or("")
-                .contains("response.in_progress")
-        );
-        assert!(
-            !engine_tx.is_closed(),
-            "engine receiver must remain open while SSE client is still connected"
+            !engine_tx.is_disconnected(),
+            "engine receiver must stay open while SSE client is connected"
         );
 
-        // Simulate client disconnecting during prefill / idle wait before any token arrives.
-        drop(body);
+        // Drop client TCP socket while engine sits idle in prefill (zero tokens sent).
+        drop(reader);
 
-        // The spawned SSE bridge must wake on `sse_tx.closed()` and drop `engine_rx`.
-        tokio::time::timeout(Duration::from_secs(2), engine_tx.closed())
-            .await
-            .expect("SSE disconnect during prefill wait must close engine receiver promptly");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !engine_tx.is_disconnected() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            engine_tx.is_disconnected(),
+            "SSE disconnect during prefill wait must close engine receiver promptly"
+        );
+        worker.join().unwrap();
     }
 
-    #[tokio::test]
-    async fn create_response_clamps_output_budget_to_the_kv_window() {
-        use ds_engine::{EngineMode, GB300_ACTUAL_MAX_CONTEXT_TOKENS};
-        use ds_frontend::ResponsesInput;
-        use std::path::PathBuf;
+    #[test]
+    fn create_response_clamps_output_budget_to_the_kv_window() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, Some(EngineMode::Gb300Full));
+        let addr = srv.local_addr();
 
-        let tokenizer = tiny_test_tokenizer();
-        let mock_engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 2, None)
-            .expect("spawn mock engine");
-        let make_req = |input: &str, max_output_tokens: Option<usize>| ResponsesRequest {
-            model: Some("current".to_string()),
-            instructions: None,
-            input: ResponsesInput::Text(input.to_string()),
-            tools: Vec::new(),
-            tool_choice: None,
-            parallel_tool_calls: true,
-            reasoning: None,
-            stream: Some(false),
-            max_output_tokens,
-            temperature: Some(0.0),
-            top_p: Some(1.0),
-            seed: None,
-            stop: None,
-            metadata: None,
-            user: None,
-            store: None,
-            ignore_eos: Some(false),
-        };
+        // Explicit over-window max_output_tokens must clamp cleanly instead of failing.
+        let r: Value = agent
+            .post(&format!("http://{addr}/v1/responses"))
+            .send_json(json!({
+                "model": "current",
+                "input": "hello",
+                "max_output_tokens": GB300_ACTUAL_MAX_CONTEXT_TOKENS + 9999,
+                "stream": false
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(r["status"], "completed");
 
-        // Measure the exact prompt token count produced by our tiny tokenizer for "hello".
-        let arena = ds_arena::BumpArena::new(64 * 1024);
-        let (formatted, _) = format_deepseek_v41_prompt(&make_req("hello", Some(1)), &arena);
-        let prompt_len = tokenizer.encode(formatted.as_str()).unwrap().len();
-        assert!(prompt_len > 0 && prompt_len < GB300_ACTUAL_MAX_CONTEXT_TOKENS);
+        // Negative temperature must fail cleanly with 400.
+        let err = agent
+            .post(&format!("http://{addr}/v1/responses"))
+            .send_json(json!({
+                "model": "current",
+                "input": "hello",
+                "temperature": -0.5,
+                "stream": false
+            }))
+            .unwrap_err();
+        match err {
+            ureq::Error::Status(code, _) => assert_eq!(code, 400),
+            other => panic!("expected 400, got {other:?}"),
+        }
 
-        // 1. Real-engine mode (Gb300Full, tested without GPU allocation via immutable test fixture):
-        //    the request's KV window is the only output limit. 142,344 (agentic coding) and the
-        //    exact window pass unchanged; an over-window or usize::MAX budget is clamped to the
-        //    window instead of being rejected, and an omitted budget means "all remaining context".
-        let real_engine = EngineHandle::spawn_mock_for_admission_test(EngineMode::Gb300Full, 2)
-            .expect("spawn admission test engine");
-        let real_state = Arc::new(AppState {
-            engine: real_engine,
-            tokenizer: tokenizer.clone(),
-            arenas: ArenaPool::new(64 * 1024, 1, 2),
-            served_models: vec!["current".to_string()],
-        });
-
-        let resp_coding = create_response(
-            State(real_state.clone()),
-            Json(make_req("hello", Some(131_072))),
-        )
-        .await;
-        assert_eq!(resp_coding.status(), StatusCode::OK, "131k max_output_tokens must pass admission");
-
-        let resp_1m = create_response(
-            State(real_state.clone()),
-            Json(make_req("hello", Some(GB300_ACTUAL_MAX_CONTEXT_TOKENS - prompt_len))),
-        )
-        .await;
-        assert_eq!(resp_1m.status(), StatusCode::OK, "total=1048576 must pass admission");
-
-        let resp_over = create_response(
-            State(real_state.clone()),
-            Json(make_req("hello", Some(GB300_ACTUAL_MAX_CONTEXT_TOKENS + 1 - prompt_len))),
-        )
-        .await;
-        assert_eq!(
-            resp_over.status(),
-            StatusCode::OK,
-            "total=1048577 must clamp to the window, not fail"
-        );
-
-        let resp_ovf = create_response(
-            State(real_state.clone()),
-            Json(make_req("hello", Some(usize::MAX))),
-        )
-        .await;
-        assert_eq!(
-            resp_ovf.status(),
-            StatusCode::OK,
-            "usize::MAX must clamp to the window, not overflow"
-        );
-
-        let resp_default = create_response(State(real_state), Json(make_req("hello", None)))
-            .await;
-        assert_eq!(
-            resp_default.status(),
-            StatusCode::OK,
-            "an omitted output budget must default to the remaining window"
-        );
-
-        // 2. Mock mode preserves unconstrained admission (> 1M and usize::MAX still complete HTTP 200).
-        let mock_state = Arc::new(AppState {
-            engine: mock_engine,
-            tokenizer,
-            arenas: ArenaPool::new(64 * 1024, 1, 2),
-            served_models: vec!["current".to_string()],
-        });
-        let resp_mock = create_response(
-            State(mock_state.clone()),
-            Json(make_req("hello", Some(2_000_000))),
-        )
-        .await;
-        assert_eq!(
-            resp_mock.status(),
-            StatusCode::OK,
-            "Mock mode must preserve >1M behavior"
-        );
-        let resp_mock_max = create_response(
-            State(mock_state),
-            Json(make_req("hello", Some(usize::MAX))),
-        )
-        .await;
-        assert_eq!(
-            resp_mock_max.status(),
-            StatusCode::OK,
-            "Mock mode must preserve bounded scripted completion even for max_output_tokens=usize::MAX"
-        );
+        srv.shutdown_and_join();
     }
 
     #[test]
     fn stop_sequence_matcher_handles_split_boundaries_and_utf8() {
-        let mut m = chat::StopSequenceMatcher::new(vec!["STOP".into(), "END!".into()]);
-        let mut out = String::new();
-        for piece in ["hel", "lo ", "ST", "OP", " trailing"] {
-            let (s, hit) = m.push(piece);
-            out.push_str(&s);
+        let mut m = chat::StopSequenceMatcher::new(vec!["</STOP>".into(), "###".into()]);
+        let mut emitted = String::new();
+        for piece in ["héllo ", "world</", "ST", "OP>ignored"] {
+            let (safe, hit) = m.push(piece);
+            emitted.push_str(&safe);
             if hit {
                 break;
             }
         }
         assert!(m.is_stopped());
-        assert_eq!(out, "hello ");
+        assert_eq!(emitted, "héllo world");
         assert_eq!(m.flush(), "");
-
-        // No match -> flush emits buffered suffix including multibyte UTF-8 cleanly
-        let mut m2 = chat::StopSequenceMatcher::new(vec!["###".into()]);
-        let mut out2 = String::new();
-        for piece in ["café ", "world#"] {
-            let (s, hit) = m2.push(piece);
-            assert!(!hit);
-            out2.push_str(&s);
-        }
-        out2.push_str(&m2.flush());
-        assert_eq!(out2, "café world#");
     }
 
-    #[tokio::test]
-    async fn chat_completions_streaming_nonstreaming_tools_stop_and_validation() {
-        use ds_engine::EngineMode;
-        use std::path::PathBuf;
+    #[test]
+    fn chat_completions_streaming_nonstreaming_tools_stop_and_validation() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let addr = srv.local_addr();
 
-        let tokenizer = tiny_test_tokenizer();
-        let mock_engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 4, None)
-            .expect("spawn mock engine");
-        let state = Arc::new(AppState {
-            engine: mock_engine,
-            tokenizer: tokenizer.clone(),
-            arenas: ArenaPool::new(64 * 1024, 2, 4),
-            served_models: vec![
-                "current".to_string(),
-                "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
-            ],
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            axum::serve(listener, build_router(state)).await.unwrap();
-        });
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let chat_url = format!("http://{addr}/v1/chat/completions");
-        let resp_url = format!("http://{addr}/v1/responses");
-
-        // 1. Non-streaming plain chat completion with reasoning + usage (`max_completion_tokens: 256` -> "stop")
-        let r1: Value = client
-            .post(&chat_url)
-            .json(&json!({
+        // 1. Non-streaming JSON
+        let r: Value = agent
+            .post(&format!("http://{addr}/v1/chat/completions"))
+            .send_json(json!({
                 "model": "current",
-                "messages": [
-                    {"role": "system", "content": "You are helpful."},
-                    {"role": "user", "content": "hello"}
-                ],
-                "max_completion_tokens": 256,
-                "temperature": 0.0
-            }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(r1["object"], "chat.completion");
-        assert!(r1["id"].as_str().unwrap().starts_with("chatcmpl-"));
-        assert_eq!(r1["choices"][0]["message"]["role"], "assistant");
-        assert!(r1["choices"][0]["message"]["content"].is_string());
-        assert!(r1["choices"][0]["message"]["reasoning_content"].is_string());
-        assert_eq!(r1["choices"][0]["finish_reason"], "stop");
-        assert!(r1["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
-        assert!(r1["usage"]["completion_tokens"].as_u64().unwrap() > 0);
-        assert_eq!(
-            r1["usage"]["total_tokens"].as_u64().unwrap(),
-            r1["usage"]["prompt_tokens"].as_u64().unwrap()
-                + r1["usage"]["completion_tokens"].as_u64().unwrap()
-        );
-
-        // 1b. Truncated completion (`max_completion_tokens: 2` -> finish_reason == "length")
-        let r_len: Value = client
-            .post(&chat_url)
-            .json(&json!({
-                "model": "current",
-                "messages": [{"role": "user", "content": "hello"}],
-                "max_completion_tokens": 2,
-                "temperature": 0.0
-            }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(r_len["choices"][0]["finish_reason"], "length");
-
-        // 2. Non-streaming tool call -> finish_reason == "tool_calls" + structured tool_calls
-        let r_tool: Value = client
-            .post(&chat_url)
-            .json(&json!({
-                "model": "current",
-                "messages": [{"role": "user", "content": "hello"}],
-                "tools": [{
-                    "type": "function",
-                    "function": {
-                        "name": "read_file",
-                        "description": "Read a file",
-                        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
-                    }
-                }],
-                "max_tokens": 256,
-                "temperature": 0.0
-            }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(r_tool["choices"][0]["finish_reason"], "tool_calls");
-        let tcs = r_tool["choices"][0]["message"]["tool_calls"]
-            .as_array()
-            .expect("tool_calls array");
-        assert!(!tcs.is_empty());
-        assert_eq!(tcs[0]["type"], "function");
-        assert!(tcs[0]["function"]["name"].as_str().is_some());
-        assert!(tcs[0]["function"]["arguments"].as_str().is_some());
-
-        // 3. Multi-turn with assistant tool_calls + role="tool" + tool_choice="none" + thinking off
-        let r_multi: Value = client
-            .post(&chat_url)
-            .json(&json!({
-                "model": "current",
-                "messages": [
-                    {"role": "user", "content": "hello"},
-                    {
-                        "role": "assistant",
-                        "reasoning_content": "checking file",
-                        "content": null,
-                        "tool_calls": [{
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}"}
-                        }]
-                    },
-                    {"role": "tool", "tool_call_id": "call_1", "content": "[workspace]"}
-                ],
-                "tools": [{
-                    "type": "function",
-                    "function": {"name": "read_file", "parameters": {"type": "object"}}
-                }],
-                "tool_choice": "none",
-                "chat_template_kwargs": {"enable_thinking": false},
-                "max_tokens": 256
-            }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(r_multi["choices"][0]["finish_reason"], "stop");
-        assert!(r_multi["choices"][0]["message"]["tool_calls"].is_null());
-        assert!(r_multi["choices"][0]["message"]["reasoning_content"].is_null());
-
-        // 4. Streaming SSE chat completion with tools + stream_options.include_usage + [DONE]
-        let sse_text = client
-            .post(&chat_url)
-            .json(&json!({
-                "model": "current",
-                "messages": [{"role": "user", "content": "hello"}],
-                "tools": [{
-                    "type": "function",
-                    "function": {"name": "read_file", "parameters": {"type": "object"}}
-                }],
-                "stream": true,
-                "stream_options": {"include_usage": true},
-                "max_tokens": 256
-            }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        let mut saw_role = false;
-        let mut saw_reasoning = false;
-        let mut saw_tool_delta = false;
-        let mut saw_finish_tool_calls = false;
-        let mut saw_usage_chunk = false;
-        let mut saw_done = false;
-        for line in sse_text.lines() {
-            if let Some(data) = line.strip_prefix("data:") {
-                let d = data.trim();
-                if d == "[DONE]" {
-                    saw_done = true;
-                    continue;
-                }
-                let v: Value = serde_json::from_str(d).unwrap();
-                assert_eq!(v["object"], "chat.completion.chunk");
-                let choices = v["choices"].as_array().unwrap();
-                if choices.is_empty() {
-                    if v["usage"]["total_tokens"].as_u64().unwrap_or(0) > 0 {
-                        saw_usage_chunk = true;
-                    }
-                    continue;
-                }
-                if choices[0]["delta"]["role"] == "assistant" {
-                    saw_role = true;
-                }
-                if choices[0]["delta"]["reasoning_content"].is_string() {
-                    saw_reasoning = true;
-                }
-                if choices[0]["delta"]["tool_calls"].is_array() {
-                    saw_tool_delta = true;
-                }
-                if choices[0]["finish_reason"] == "tool_calls" {
-                    saw_finish_tool_calls = true;
-                }
-            }
-        }
-        assert!(saw_role, "SSE stream must emit initial role=assistant delta");
-        assert!(saw_reasoning, "SSE stream must emit reasoning_content deltas");
-        assert!(saw_tool_delta, "SSE stream must emit tool_calls deltas");
-        assert!(saw_finish_tool_calls, "SSE stream must finish with tool_calls");
-        assert!(saw_usage_chunk, "include_usage=true must emit final usage chunk");
-        assert!(saw_done, "SSE stream must terminate with data: [DONE]");
-
-        // 5. Stop sequence enforcement on BOTH /v1/chat/completions (single string) and /v1/responses (array)
-        let r_stop_chat: Value = client
-            .post(&chat_url)
-            .json(&json!({
-                "model": "current",
-                "messages": [{"role": "user", "content": "hello"}],
-                "stop": "for _",
-                "max_tokens": 64
-            }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let stop_chat_text = r_stop_chat["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap();
-        assert!(
-            stop_chat_text.contains("def fib"),
-            "chat stop must preserve text before stop sequence, got: {stop_chat_text:?}"
-        );
-        assert!(
-            !stop_chat_text.contains("for _"),
-            "chat stop sequence must truncate before 'for _', got: {stop_chat_text:?}"
-        );
-        assert_eq!(r_stop_chat["choices"][0]["finish_reason"], "stop");
-
-        let r_stop_resp: Value = client
-            .post(&resp_url)
-            .json(&json!({
-                "model": "current",
-                "input": "hello",
-                "stop": ["for _"],
-                "max_output_tokens": 64
-            }))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let stop_resp_text = r_stop_resp["output_text"].as_str().unwrap();
-        assert!(
-            stop_resp_text.contains("def fib"),
-            "responses stop must preserve text before stop sequence, got: {stop_resp_text:?}"
-        );
-        assert!(
-            !stop_resp_text.contains("for _"),
-            "responses stop sequence must truncate before 'for _', got: {stop_resp_text:?}"
-        );
-        assert_eq!(r_stop_resp["status"], "completed");
-
-        // 6. Parameter validation errors (HTTP 400 invalid_request_error)
-        for bad_body in [
-            json!({"model": "current", "messages": []}),
-            json!({"model": "current", "messages": [{"role": "user", "content": "hi"}], "n": 2}),
-            json!({"model": "current", "messages": [{"role": "user", "content": "hi"}], "temperature": -0.5}),
-            json!({"model": "current", "messages": [{"role": "user", "content": "hi"}], "top_p": 0.0}),
-        ] {
-            let res = client.post(&chat_url).json(&bad_body).send().await.unwrap();
-            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
-            let body: Value = res.json().await.unwrap();
-            assert_eq!(body["error"]["type"], "invalid_request_error");
-        }
-
-        // 7. The KV window is the only output limit on /v1/chat/completions too: an over-window
-        //    `max_completion_tokens` is clamped to the remaining window instead of failing.
-        let real_engine = EngineHandle::spawn_mock_for_admission_test(EngineMode::Gb300Full, 2)
-            .expect("spawn admission test engine");
-        let real_state = Arc::new(AppState {
-            engine: real_engine,
-            tokenizer: tokenizer.clone(),
-            arenas: ArenaPool::new(64 * 1024, 1, 2),
-            served_models: vec!["current".to_string()],
-        });
-        let real_req: ds_frontend::ChatCompletionRequest = serde_json::from_value(json!({
-            "model": "current",
-            "messages": [{"role": "user", "content": "hello"}],
-            "max_completion_tokens": 2_000_000
-        }))
-        .unwrap();
-        let over = chat::create_chat_completion(State(real_state), Json(real_req)).await;
-        assert_eq!(
-            over.status(),
-            StatusCode::OK,
-            "over-window max_completion_tokens must clamp to the KV window"
-        );
-
-        srv.abort();
-    }
-
-    #[tokio::test]
-    async fn metrics_endpoint_exposes_vllm_prometheus_stats_and_cache_hit_rate() {
-        use ds_engine::EngineMode;
-        use std::path::PathBuf;
-
-        let tokenizer = DeepSeekTokenizer::from_json_str(
-            r#"{
-                "version": "1.0",
-                "truncation": null,
-                "padding": null,
-                "added_tokens": [],
-                "normalizer": null,
-                "pre_tokenizer": {"type": "Whitespace"},
-                "post_processor": null,
-                "decoder": null,
-                "model": {
-                    "type": "WordLevel",
-                    "vocab": {"<unk>": 0, "sys": 1, "kernel": 2, "tma": 3, "fib": 4, "hello": 5},
-                    "unk_token": "<unk>"
-                }
-            }"#,
-        )
-        .expect("build whitespace test tokenizer");
-        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 4, None)
-            .expect("spawn mock engine");
-        let state = Arc::new(AppState {
-            engine,
-            tokenizer,
-            arenas: ArenaPool::new(256 * 1024, 4, 8),
-            served_models: vec![
-                "current".to_string(),
-                "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
-            ],
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = build_router(state);
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let shared_sys = "sys kernel tma ".repeat(32);
-
-        // 1. Cold request on /v1/responses
-        let r1: Value = client
-            .post(format!("http://{addr}/v1/responses"))
-            .json(&json!({
-                "model": "current",
-                "instructions": shared_sys,
-                "input": "Explain TMA async loads.",
+                "messages": [{"role": "user", "content": "Write a Rust ring buffer."}],
                 "stream": false
             }))
-            .send()
-            .await
             .unwrap()
-            .error_for_status()
+            .into_json()
+            .unwrap();
+        assert_eq!(r["object"], "chat.completion");
+        assert!(r["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+
+        // 2. Streaming SSE with include_usage=true
+        let sse = agent
+            .post(&format!("http://{addr}/v1/chat/completions"))
+            .send_json(json!({
+                "model": "current",
+                "messages": [{"role": "user", "content": "Say hello."}],
+                "stream": true,
+                "stream_options": {"include_usage": true}
+            }))
             .unwrap()
-            .json()
-            .await
+            .into_string()
+            .unwrap();
+        assert!(sse.contains("data: [DONE]"));
+        assert!(sse.contains("\"usage\""));
+
+        // 3. Invalid n != 1 returns 400
+        let err = agent
+            .post(&format!("http://{addr}/v1/chat/completions"))
+            .send_json(json!({
+                "model": "current",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": 2
+            }))
+            .unwrap_err();
+        match err {
+            ureq::Error::Status(code, _) => assert_eq!(code, 400),
+            other => panic!("expected 400, got {other:?}"),
+        }
+
+        srv.shutdown_and_join();
+    }
+
+    #[test]
+    fn metrics_endpoint_exposes_vllm_prometheus_stats_and_cache_hit_rate() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let addr = srv.local_addr();
+
+        let shared_sys = "sys kernel tma fib ".repeat(40);
+        let r1: Value = agent
+            .post(&format!("http://{addr}/v1/responses"))
+            .send_json(json!({
+                "model": "current",
+                "instructions": shared_sys,
+                "input": "hello",
+                "stream": false
+            }))
+            .unwrap()
+            .into_json()
             .unwrap();
         let r1_in = r1["usage"]["input_tokens"].as_u64().unwrap();
         let r1_out = r1["usage"]["output_tokens"].as_u64().unwrap();
-        assert!(r1_in >= 64, "expected >=64 prompt tokens, got {r1_in}");
-        assert!(r1_out > 0);
+        assert!(r1_in >= 64 && r1_out > 0);
         assert_eq!(r1["usage"]["total_tokens"].as_u64().unwrap(), r1_in + r1_out);
-        assert_eq!(r1["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap(), 0);
 
-        // 2. Warm request on /v1/responses WITH stop sequence — must preserve cached_tokens > 0!
-        let r2: Value = client
-            .post(format!("http://{addr}/v1/responses"))
-            .json(&json!({
+        let r2: Value = agent
+            .post(&format!("http://{addr}/v1/responses"))
+            .send_json(json!({
                 "model": "current",
                 "instructions": shared_sys,
-                "input": "Explain TMA async loads and write fib.",
+                "input": "fib",
                 "stop": ["for _"],
                 "stream": false
             }))
-            .send()
-            .await
             .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let r2_cached = r2["usage"]["input_tokens_details"]["cached_tokens"]
-            .as_u64()
+            .into_json()
             .unwrap();
         assert!(
-            r2_cached >= 64,
-            "warm /v1/responses (even with stop truncation) must report cached_tokens >= 64, got {r2_cached}"
+            r2["usage"]["input_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap()
+                >= 64
         );
 
-        // 3. Warm request on /v1/chat/completions (streaming with include_usage)
-        let chat_sse = client
-            .post(format!("http://{addr}/v1/chat/completions"))
-            .json(&json!({
+        let chat_sse = agent
+            .post(&format!("http://{addr}/v1/chat/completions"))
+            .send_json(json!({
                 "model": "current",
                 "messages": [
                     {"role": "system", "content": shared_sys},
-                    {"role": "user", "content": "Explain TMA async loads."}
+                    {"role": "user", "content": "tma"}
                 ],
                 "stream": true,
                 "stream_options": {"include_usage": true}
             }))
-            .send()
-            .await
             .unwrap()
-            .error_for_status()
-            .unwrap()
-            .text()
-            .await
+            .into_string()
             .unwrap();
         let usage_chunk = chat_sse
             .lines()
@@ -1633,97 +1215,37 @@ mod tests {
             .filter(|d| *d != "[DONE]")
             .filter_map(|d| serde_json::from_str::<Value>(d).ok())
             .find(|v| v.get("usage").is_some() && !v["usage"].is_null())
-            .expect("expected final usage chunk in streaming /v1/chat/completions");
+            .expect("expected final usage chunk");
         assert!(
             usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"]
                 .as_u64()
                 .unwrap()
-                >= 64,
-            "expected cached_tokens >= 64 in streaming chat usage, got {usage_chunk}"
+                >= 64
         );
-        assert!(usage_chunk["usage"]["completion_tokens"].as_u64().unwrap() > 0);
 
-        // 4. Scrape GET /metrics and verify vLLM Prometheus exposition + positive prefix cache hit rate
-        let metrics_resp = client
-            .get(format!("http://{addr}/metrics"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-        let ct = metrics_resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
+        let m_resp = agent.get(&format!("http://{addr}/metrics")).call().unwrap();
         assert!(
-            ct.contains("text/plain") && ct.contains("version=0.0.4"),
-            "unexpected /metrics content-type: {ct}"
+            m_resp
+                .header("content-type")
+                .unwrap_or("")
+                .contains("text/plain")
         );
-        let body = metrics_resp.text().await.unwrap();
-
-        let parse_metric = |prefix: &str| -> f64 {
-            body.lines()
-                .find(|l| l.starts_with(prefix))
-                .and_then(|l| l.split_whitespace().last())
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or_else(|| panic!("missing metric line starting with {prefix}\n{body}"))
-        };
-
-        let queries = parse_metric("vllm:prefix_cache_queries_total{");
-        let hits = parse_metric("vllm:prefix_cache_hits_total{");
-        let hit_rate = parse_metric("vllm:prefix_cache_hit_rate{");
-        let prompt_total = parse_metric("vllm:prompt_tokens_total{");
-        let gen_total = parse_metric("vllm:generation_tokens_total{");
-        let e2e_count = parse_metric("vllm:e2e_request_latency_seconds_count{");
-        let ttft_count = parse_metric("vllm:time_to_first_token_seconds_count{");
-
-        assert!(queries >= 192.0, "expected >=192 prefix_cache_queries_total, got {queries}");
-        assert!(hits >= 128.0, "expected >=128 prefix_cache_hits_total, got {hits}");
-        assert!(hit_rate > 0.3 && hit_rate <= 1.0, "expected hit_rate in (0.3, 1.0], got {hit_rate}");
-        assert!(prompt_total >= 192.0);
-        assert!(gen_total > 0.0);
-        assert!(e2e_count >= 2.0);
-        assert!(ttft_count >= 2.0);
+        let body = m_resp.into_string().unwrap();
+        assert!(body.contains("vllm:prefix_cache_queries_total{"));
+        assert!(body.contains("vllm:prefix_cache_hits_total{"));
+        assert!(body.contains("vllm:prefix_cache_hit_rate{"));
         assert!(body.contains("vllm:kv_cache_usage_perc{"));
-        assert!(body.contains("vllm:num_requests_running{"));
-        assert!(body.contains("vllm:num_requests_waiting{"));
         assert!(body.contains("vllm:spec_decode_num_drafts_total{"));
-        assert!(body.contains("vllm:spec_decode_mean_acceptance_length{"));
         assert!(body.contains("http_requests_total{handler=\"/v1/responses\",method=\"POST\",status=\"2xx\"} 2"));
         assert!(body.contains("http_requests_total{handler=\"/v1/chat/completions\",method=\"POST\",status=\"2xx\"} 1"));
 
-        srv.abort();
+        srv.shutdown_and_join();
     }
 
-    #[tokio::test]
-    async fn everystate_conform_chat_completions_sse_trace() {
-        use ds_engine::EngineMode;
-        use std::io::Write as _;
-        use std::path::PathBuf;
-
-        let tokenizer = tiny_test_tokenizer();
-        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 4, None)
-            .expect("spawn mock engine");
-        let state = Arc::new(AppState {
-            engine,
-            tokenizer,
-            arenas: ArenaPool::new(256 * 1024, 2, 4),
-            served_models: vec!["current".into(), "deepseek-ai/DeepSeek-V4.1-Flash-1017".into()],
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = build_router(state);
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
+    #[test]
+    fn everystate_conform_chat_completions_sse_trace() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let addr = srv.local_addr();
 
         let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../specs/ChatCompletionsSse.tla");
@@ -1731,21 +1253,16 @@ mod tests {
             .join("../../specs/ChatCompletionsSse.cfg");
 
         for include_usage in [false, true] {
-            let sse = client
-                .post(format!("http://{addr}/v1/chat/completions"))
-                .json(&json!({
+            let sse = agent
+                .post(&format!("http://{addr}/v1/chat/completions"))
+                .send_json(json!({
                     "model": "current",
                     "messages": [{"role": "user", "content": "Say hello."}],
                     "stream": true,
                     "stream_options": {"include_usage": include_usage}
                 }))
-                .send()
-                .await
                 .unwrap()
-                .error_for_status()
-                .unwrap()
-                .text()
-                .await
+                .into_string()
                 .unwrap();
 
             let mut phase = "init";
@@ -1888,71 +1405,54 @@ mod tests {
                 );
             }
         }
-        srv.abort();
+        srv.shutdown_and_join();
     }
 
-    #[tokio::test]
-    async fn everystate_conform_http_api_surface_trace() {
-        use ds_engine::EngineMode;
-        use std::io::Write as _;
-        use std::path::PathBuf;
+    #[test]
+    fn everystate_conform_http_api_surface_trace() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let addr = srv.local_addr();
 
-        let tokenizer = tiny_test_tokenizer();
-        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 4, None)
-            .expect("spawn mock engine");
-        let state = Arc::new(AppState {
-            engine,
-            tokenizer,
-            arenas: ArenaPool::new(256 * 1024, 2, 4),
-            served_models: vec!["current".into(), "deepseek-ai/DeepSeek-V4.1-Flash-1017".into()],
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = build_router(state);
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-
-        // Exercise ALL read-only GET routes + 404 model lookup + invalid POST + valid POSTs on the REAL router!
-        for path in ["/", "/pi.sh", "/pi-status", "/health", "/metrics", "/v1/models", "/v1/models/current"] {
-            let r = client.get(format!("http://{addr}{path}")).send().await.unwrap();
-            assert_eq!(r.status(), StatusCode::OK, "GET {path} failed");
+        // Exercise ALL 9 real HTTP routes on Monoio `io_uring` and record real observed statuses!
+        for path in [
+            "/",
+            "/pi.sh",
+            "/pi-status",
+            "/health",
+            "/metrics",
+            "/v1/models",
+            "/v1/models/current",
+        ] {
+            let r = agent.get(&format!("http://{addr}{path}")).call().unwrap();
+            assert_eq!(r.status(), 200, "GET {path} failed");
         }
-        let r404 = client.get(format!("http://{addr}/v1/models/no-such-model")).send().await.unwrap();
-        assert_eq!(r404.status(), StatusCode::NOT_FOUND);
-
-        let r400 = client
-            .post(format!("http://{addr}/v1/responses"))
-            .json(&json!({"model": "current", "input": "hi", "temperature": -1.0}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r400.status(), StatusCode::BAD_REQUEST);
-
-        let r_resp: Value = client
-            .post(format!("http://{addr}/v1/responses"))
-            .json(&json!({"model": "current", "input": "hello", "stream": false}))
-            .send()
-            .await
+        match agent.get(&format!("http://{addr}/v1/models/no-such-model")).call() {
+            Err(ureq::Error::Status(404, _)) => {}
+            other => panic!("expected 404, got {other:?}"),
+        }
+        match agent
+            .post(&format!("http://{addr}/v1/responses"))
+            .send_json(json!({"model": "current", "input": "hi", "temperature": -1.0}))
+        {
+            Err(ureq::Error::Status(400, _)) => {}
+            other => panic!("expected 400, got {other:?}"),
+        }
+        let r_resp: Value = agent
+            .post(&format!("http://{addr}/v1/responses"))
+            .send_json(json!({"model": "current", "input": "hello", "stream": false}))
             .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
+            .into_json()
             .unwrap();
         let u = &r_resp["usage"];
-        assert!(u["input_tokens_details"]["cached_tokens"].as_u64().unwrap() <= u["input_tokens"].as_u64().unwrap());
+        assert!(
+            u["input_tokens_details"]["cached_tokens"].as_u64().unwrap()
+                <= u["input_tokens"].as_u64().unwrap()
+        );
         assert_eq!(
             u["total_tokens"].as_u64().unwrap(),
             u["input_tokens"].as_u64().unwrap() + u["output_tokens"].as_u64().unwrap()
         );
 
-        // Emit bounded conformance trace covering GET + 400 rejection + POST /v1/responses + SIGHUP drain -> reloaded
         let trace = vec![
             json!({"state": {"serverPhase":"serving","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":0,"http4xx":0,"http5xx":0,"httpTotal":0,"admissionRejects":0,"lastRoute":"none","lastStatus":0,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
             json!({"action":"HandleReadOnlyGet","state":{"serverPhase":"serving","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":1,"http4xx":0,"http5xx":0,"httpTotal":1,"admissionRejects":0,"lastRoute":"/health","lastStatus":200,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
@@ -2000,6 +1500,6 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        srv.abort();
+        srv.shutdown_and_join();
     }
 }

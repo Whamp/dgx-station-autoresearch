@@ -1,15 +1,9 @@
 //! OpenAI Chat Completions API (`POST /v1/chat/completions`) and shared streaming
-//! stop-sequence matcher for both `/v1/responses` and `/v1/chat/completions`.
+//! stop-sequence matcher for both `/v1/responses` and `/v1/chat/completions`, running
+//! natively on Monoio `io_uring` without Tokio or Axum.
 
-use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::Json;
-use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
 use ds_engine::StreamEvent;
 use ds_frontend::{
     ChatAssistantMessage, ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice,
@@ -19,10 +13,9 @@ use ds_frontend::{
     DeepSeekV41OutputParser, ParsedEvent,
 };
 use serde_json::json;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use uuid::Uuid;
 
+use crate::http::{DispatchResult, HttpResponse, SseNext, SseWriter};
 use crate::{AppState, error_response, maybe_tap_request_trace, prepare_generation, unix_ts};
 
 /// Streaming-safe stop sequence filter over visible assistant text.
@@ -64,7 +57,6 @@ impl StopSequenceMatcher {
 
         self.pending.push_str(delta);
 
-        // Earliest match across all stop sequences wins (exact OpenAI behavior).
         let mut earliest: Option<usize> = None;
         for stop in &self.stops {
             if let Some(pos) = self.pending.find(stop.as_str()) {
@@ -81,7 +73,6 @@ impl StopSequenceMatcher {
             return (emit, true);
         }
 
-        // Hold back at most `max_len - 1` trailing bytes (snapped to a char boundary).
         let keep = self.max_len.saturating_sub(1);
         if self.pending.len() <= keep {
             return (String::new(), false);
@@ -105,50 +96,47 @@ impl StopSequenceMatcher {
     }
 }
 
+pub struct ChatSseJob {
+    pub completion_id: String,
+    pub created: u64,
+    pub model: String,
+    pub fallback_prompt_tokens: usize,
+    pub thinking_enabled: bool,
+    pub include_usage: bool,
+    pub stop_sequences: Vec<String>,
+    pub tokenizer: DeepSeekTokenizer,
+    pub rx: flume::Receiver<StreamEvent>,
+}
+
 pub(crate) async fn create_chat_completion_route(
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+    state: Arc<AppState>,
+    body: Vec<u8>,
+) -> DispatchResult {
     let trace_body = ds_engine::trace_elapsed_ms()
         .map(|ms| (ms, String::from_utf8_lossy(&body).into_owned()));
-    let chat_req: ChatCompletionRequest = match serde_json::from_slice(&body) {
+    let chat_req: ChatCompletionRequest = match sonic_rs::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
+            return DispatchResult::Response(error_response(
+                400,
                 format!("Failed to deserialize the JSON body into the target type: {e}"),
                 "invalid_request_error",
                 None,
                 "invalid_json",
-            );
+            ));
         }
     };
-    create_chat_completion_inner(state, chat_req, trace_body).await
-}
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) async fn create_chat_completion(
-    State(state): State<Arc<AppState>>,
-    Json(chat_req): Json<ChatCompletionRequest>,
-) -> Response {
-    create_chat_completion_inner(state, chat_req, None).await
-}
-
-async fn create_chat_completion_inner(
-    state: Arc<AppState>,
-    chat_req: ChatCompletionRequest,
-    trace_body: Option<(u64, String)>,
-) -> Response {
     let resp_req = match chat_req.to_responses_request() {
         Ok(r) => r,
         Err((msg, param)) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
+            return DispatchResult::Response(error_response(
+                400,
                 msg,
                 "invalid_request_error",
                 Some(param),
                 "invalid_request",
-            );
+            ));
         }
     };
 
@@ -174,36 +162,36 @@ async fn create_chat_completion_inner(
     let (rx, prompt_tokens_len, thinking_enabled) =
         match prepare_generation(&state, &resp_req, completion_id.clone()) {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return DispatchResult::Response(resp),
         };
     let rx = maybe_tap_request_trace("/v1/chat/completions", trace_body, prompt_tokens_len, rx);
 
     if stream_mode {
-        stream_chat_completion_sse(
+        DispatchResult::StreamChat(ChatSseJob {
             completion_id,
             created,
             model,
-            prompt_tokens_len,
+            fallback_prompt_tokens: prompt_tokens_len,
             thinking_enabled,
             include_usage,
             stop_sequences,
-            state.tokenizer.clone(),
+            tokenizer: state.tokenizer.clone(),
             rx,
-        )
-        .into_response()
+        })
     } else {
-        collect_non_streaming_chat_completion(
-            completion_id,
-            created,
-            model,
-            prompt_tokens_len,
-            thinking_enabled,
-            stop_sequences,
-            state.tokenizer.clone(),
-            rx,
+        DispatchResult::Response(
+            collect_non_streaming_chat_completion(
+                completion_id,
+                created,
+                model,
+                prompt_tokens_len,
+                thinking_enabled,
+                stop_sequences,
+                state.tokenizer.clone(),
+                rx,
+            )
+            .await,
         )
-        .await
-        .into_response()
     }
 }
 
@@ -216,8 +204,8 @@ async fn collect_non_streaming_chat_completion(
     thinking_enabled: bool,
     stop_sequences: Vec<String>,
     tokenizer: DeepSeekTokenizer,
-    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
-) -> Response {
+    rx: flume::Receiver<StreamEvent>,
+) -> HttpResponse {
     let mut dec = tokenizer.incremental_decoder();
     let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
     let mut stopper = StopSequenceMatcher::new(stop_sequences);
@@ -233,11 +221,11 @@ async fn collect_non_streaming_chat_completion(
     let mut reasoning_tokens = 0usize;
 
     let handle_events = |events: &mut Vec<ParsedEvent>,
-                             reasoning_text: &mut String,
-                             content_text: &mut String,
-                             tool_calls: &mut Vec<ChatToolCall>,
-                             reasoning_tokens: &mut usize,
-                             stopper: &mut StopSequenceMatcher|
+                         reasoning_text: &mut String,
+                         content_text: &mut String,
+                         tool_calls: &mut Vec<ChatToolCall>,
+                         reasoning_tokens: &mut usize,
+                         stopper: &mut StopSequenceMatcher|
      -> bool {
         for pe in events.drain(..) {
             match pe {
@@ -260,9 +248,9 @@ async fn collect_non_streaming_chat_completion(
                     name,
                     arguments,
                 } => {
-                    let tail = stopper.flush();
-                    if !tail.is_empty() {
-                        content_text.push_str(&tail);
+                    let rem = stopper.flush();
+                    if !rem.is_empty() {
+                        content_text.push_str(&rem);
                     }
                     tool_calls.push(ChatToolCall {
                         id: call_id,
@@ -275,7 +263,7 @@ async fn collect_non_streaming_chat_completion(
         false
     };
 
-    while let Some(ev) = rx.recv().await {
+    while let Ok(ev) = rx.recv_async().await {
         match ev {
             StreamEvent::PromptStats {
                 prompt_tokens: pt,
@@ -345,13 +333,7 @@ async fn collect_non_streaming_chat_completion(
                 break;
             }
             StreamEvent::Error(msg) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    msg,
-                    "server_error",
-                    None,
-                    "server_error",
-                );
+                return error_response(500, msg, "server_error", None, "server_error");
             }
         }
     }
@@ -403,325 +385,364 @@ async fn collect_non_streaming_chat_completion(
             completion_tokens_details: ChatCompletionTokensDetails { reasoning_tokens },
         },
     };
-    Json(resp).into_response()
+    HttpResponse::json(200, &resp)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_chat_completion_sse(
-    completion_id: String,
+async fn write_chat_chunk(
+    writer: &mut SseWriter,
+    completion_id: &str,
     created: u64,
-    model: String,
-    fallback_prompt_tokens: usize,
-    thinking_enabled: bool,
-    include_usage: bool,
-    stop_sequences: Vec<String>,
-    tokenizer: DeepSeekTokenizer,
-    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
-) -> impl IntoResponse {
-    let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    model: &str,
+    choices: Vec<ChatCompletionChunkChoice>,
+    usage: Option<ChatCompletionUsage>,
+) -> bool {
+    let chunk = ChatCompletionChunk {
+        id: completion_id.to_string(),
+        object: "chat.completion.chunk",
+        created,
+        model: model.to_string(),
+        choices,
+        usage,
+    };
+    writer.send_json_event(None, &chunk).await
+}
 
-    tokio::spawn(async move {
-        let send_chunk = |sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
-                          choices: Vec<ChatCompletionChunkChoice>,
-                          usage: Option<ChatCompletionUsage>|
-         -> bool {
-            let chunk = ChatCompletionChunk {
-                id: completion_id.clone(),
-                object: "chat.completion.chunk",
-                created,
-                model: model.clone(),
-                choices,
-                usage,
-            };
-            if let Ok(data) = serde_json::to_string(&chunk) {
-                sse_tx.send(Ok(Event::default().data(data))).is_ok()
-            } else {
-                !sse_tx.is_closed()
-            }
-        };
+pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) {
+    let ChatSseJob {
+        completion_id,
+        created,
+        model,
+        fallback_prompt_tokens,
+        thinking_enabled,
+        include_usage,
+        stop_sequences,
+        tokenizer,
+        rx,
+    } = job;
 
-        // Initial assistant role delta chunk (standard OpenAI Chat Completions SSE contract)
-        if !send_chunk(
-            &sse_tx,
-            vec![ChatCompletionChunkChoice {
-                index: 0,
-                delta: ChatCompletionDelta {
-                    role: Some("assistant"),
-                    ..Default::default()
-                },
-                logprobs: None,
-                finish_reason: None,
-            }],
-            None,
-        ) {
-            return;
-        }
+    // Initial assistant role delta chunk (standard OpenAI Chat Completions SSE contract)
+    if !write_chat_chunk(
+        &mut writer,
+        &completion_id,
+        created,
+        &model,
+        vec![ChatCompletionChunkChoice {
+            index: 0,
+            delta: ChatCompletionDelta {
+                role: Some("assistant"),
+                ..Default::default()
+            },
+            logprobs: None,
+            finish_reason: None,
+        }],
+        None,
+    )
+    .await
+    {
+        return;
+    }
 
-        let mut dec = tokenizer.incremental_decoder();
-        let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
-        let mut stopper = StopSequenceMatcher::new(stop_sequences);
-        let mut parsed_events = Vec::new();
+    let mut dec = tokenizer.incremental_decoder();
+    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+    let mut stopper = StopSequenceMatcher::new(stop_sequences);
+    let mut parsed_events = Vec::new();
 
-        let mut prompt_tokens = fallback_prompt_tokens;
-        let mut cached_tokens = 0usize;
-        let mut completion_tokens = 0usize;
-        let mut reasoning_tokens = 0usize;
-        let mut tool_call_index = 0u32;
-        let mut finish_reason: &'static str = "stop";
+    let mut prompt_tokens = fallback_prompt_tokens;
+    let mut cached_tokens = 0usize;
+    let mut completion_tokens = 0usize;
+    let mut reasoning_tokens = 0usize;
+    let mut tool_call_index = 0u32;
+    let mut finish_reason: &'static str = "stop";
 
-        let dispatch_parsed = |events: &mut Vec<ParsedEvent>,
-                               sse_tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
-                               stopper: &mut StopSequenceMatcher,
-                               reasoning_tokens: &mut usize,
-                               tool_call_index: &mut u32|
-         -> (bool, bool) {
-            // Returns (still_open, hit_stop)
-            for pe in events.drain(..) {
-                if sse_tx.is_closed() {
-                    return (false, false);
+    async fn dispatch_parsed(
+        events: &mut Vec<ParsedEvent>,
+        writer: &mut SseWriter,
+        completion_id: &str,
+        created: u64,
+        model: &str,
+        stopper: &mut StopSequenceMatcher,
+        reasoning_tokens: &mut usize,
+        tool_call_index: &mut u32,
+    ) -> (bool, bool) {
+        for pe in events.drain(..) {
+            match pe {
+                ParsedEvent::ReasoningDelta(d) => {
+                    *reasoning_tokens += 1;
+                    if !write_chat_chunk(
+                        writer,
+                        completion_id,
+                        created,
+                        model,
+                        vec![ChatCompletionChunkChoice {
+                            index: 0,
+                            delta: ChatCompletionDelta {
+                                reasoning_content: Some(d),
+                                ..Default::default()
+                            },
+                            logprobs: None,
+                            finish_reason: None,
+                        }],
+                        None,
+                    )
+                    .await
+                    {
+                        return (false, false);
+                    }
                 }
-                match pe {
-                    ParsedEvent::ReasoningDelta(delta) => {
-                        *reasoning_tokens += 1;
-                        if !send_chunk(
-                            sse_tx,
+                ParsedEvent::ReasoningDone => {}
+                ParsedEvent::TextDelta(d) => {
+                    let (safe, hit) = stopper.push(&d);
+                    if !safe.is_empty()
+                        && !write_chat_chunk(
+                            writer,
+                            completion_id,
+                            created,
+                            model,
                             vec![ChatCompletionChunkChoice {
                                 index: 0,
                                 delta: ChatCompletionDelta {
-                                    reasoning_content: Some(delta),
+                                    content: Some(safe),
                                     ..Default::default()
                                 },
                                 logprobs: None,
                                 finish_reason: None,
                             }],
                             None,
-                        ) {
-                            return (false, false);
-                        }
-                    }
-                    ParsedEvent::ReasoningDone => {}
-                    ParsedEvent::TextDelta(delta) => {
-                        let (safe, hit) = stopper.push(&delta);
-                        if !safe.is_empty()
-                            && !send_chunk(
-                                sse_tx,
-                                vec![ChatCompletionChunkChoice {
-                                    index: 0,
-                                    delta: ChatCompletionDelta {
-                                        content: Some(safe),
-                                        ..Default::default()
-                                    },
-                                    logprobs: None,
-                                    finish_reason: None,
-                                }],
-                                None,
-                            )
-                        {
-                            return (false, false);
-                        }
-                        if hit {
-                            return (true, true);
-                        }
-                    }
-                    ParsedEvent::ToolCall {
-                        call_id,
-                        name,
-                        arguments,
-                    } => {
-                        let rem = stopper.flush();
-                        if !rem.is_empty()
-                            && !send_chunk(
-                                sse_tx,
-                                vec![ChatCompletionChunkChoice {
-                                    index: 0,
-                                    delta: ChatCompletionDelta {
-                                        content: Some(rem),
-                                        ..Default::default()
-                                    },
-                                    logprobs: None,
-                                    finish_reason: None,
-                                }],
-                                None,
-                            )
-                        {
-                            return (false, false);
-                        }
-                        let idx = *tool_call_index;
-                        *tool_call_index += 1;
-                        if !send_chunk(
-                            sse_tx,
-                            vec![ChatCompletionChunkChoice {
-                                index: 0,
-                                delta: ChatCompletionDelta {
-                                    tool_calls: Some(vec![ChatToolCallDelta {
-                                        index: idx,
-                                        id: Some(call_id),
-                                        kind: Some("function"),
-                                        function: ChatToolCallFunctionDelta {
-                                            name: Some(name),
-                                            arguments,
-                                        },
-                                    }]),
-                                    ..Default::default()
-                                },
-                                logprobs: None,
-                                finish_reason: None,
-                            }],
-                            None,
-                        ) {
-                            return (false, false);
-                        }
-                    }
-                }
-            }
-            (true, false)
-        };
-
-        loop {
-            let ev = tokio::select! {
-                biased;
-                _ = sse_tx.closed() => return,
-                ev = rx.recv() => match ev {
-                    Some(ev) => ev,
-                    None => break,
-                }
-            };
-            match ev {
-                StreamEvent::PromptStats {
-                    prompt_tokens: pt,
-                    cached_tokens: ct,
-                } => {
-                    prompt_tokens = pt;
-                    cached_tokens = ct;
-                }
-                StreamEvent::Token {
-                    token_id,
-                    text_override,
-                } => {
-                    completion_tokens += 1;
-                    let piece = text_override.unwrap_or_else(|| dec.push_token(token_id));
-                    parsed_events.clear();
-                    parser.push(&piece, &mut parsed_events);
-                    let (open, hit) = dispatch_parsed(
-                        &mut parsed_events,
-                        &sse_tx,
-                        &mut stopper,
-                        &mut reasoning_tokens,
-                        &mut tool_call_index,
-                    );
-                    if !open {
-                        return;
+                        )
+                        .await
+                    {
+                        return (false, false);
                     }
                     if hit {
-                        finish_reason = "stop";
-                        drop(rx);
-                        break;
+                        return (true, true);
                     }
                 }
-                StreamEvent::Finished {
-                    finish_reason: engine_finish,
-                    prompt_tokens: pt,
-                    cached_tokens: ct,
-                    output_tokens: ot,
+                ParsedEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
                 } => {
-                    prompt_tokens = pt;
-                    cached_tokens = ct;
-                    completion_tokens = ot;
-                    let tail = dec.flush();
-                    if !tail.is_empty() {
-                        parser.push(&tail, &mut parsed_events);
+                    let rem = stopper.flush();
+                    if !rem.is_empty()
+                        && !write_chat_chunk(
+                            writer,
+                            completion_id,
+                            created,
+                            model,
+                            vec![ChatCompletionChunkChoice {
+                                index: 0,
+                                delta: ChatCompletionDelta {
+                                    content: Some(rem),
+                                    ..Default::default()
+                                },
+                                logprobs: None,
+                                finish_reason: None,
+                            }],
+                            None,
+                        )
+                        .await
+                    {
+                        return (false, false);
                     }
-                    parser.finish(&mut parsed_events);
-                    let (open, hit) = dispatch_parsed(
-                        &mut parsed_events,
-                        &sse_tx,
-                        &mut stopper,
-                        &mut reasoning_tokens,
-                        &mut tool_call_index,
-                    );
-                    if !open {
-                        return;
-                    }
-                    if !hit {
-                        let rem = stopper.flush();
-                        if !rem.is_empty()
-                            && !send_chunk(
-                                &sse_tx,
-                                vec![ChatCompletionChunkChoice {
-                                    index: 0,
-                                    delta: ChatCompletionDelta {
-                                        content: Some(rem),
-                                        ..Default::default()
+                    let idx = *tool_call_index;
+                    *tool_call_index += 1;
+                    if !write_chat_chunk(
+                        writer,
+                        completion_id,
+                        created,
+                        model,
+                        vec![ChatCompletionChunkChoice {
+                            index: 0,
+                            delta: ChatCompletionDelta {
+                                tool_calls: Some(vec![ChatToolCallDelta {
+                                    index: idx,
+                                    id: Some(call_id),
+                                    kind: Some("function"),
+                                    function: ChatToolCallFunctionDelta {
+                                        name: Some(name),
+                                        arguments,
                                     },
-                                    logprobs: None,
-                                    finish_reason: None,
-                                }],
-                                None,
-                            )
-                        {
-                            return;
-                        }
+                                }]),
+                                ..Default::default()
+                            },
+                            logprobs: None,
+                            finish_reason: None,
+                        }],
+                        None,
+                    )
+                    .await
+                    {
+                        return (false, false);
                     }
-                    finish_reason = if hit {
-                        "stop"
-                    } else if engine_finish == "length" {
-                        "length"
-                    } else if tool_call_index > 0 {
-                        "tool_calls"
-                    } else {
-                        "stop"
-                    };
-                    break;
-                }
-                StreamEvent::Error(msg) => {
-                    let err_payload = json!({
-                        "error": {
-                            "message": msg,
-                            "type": "server_error",
-                            "param": serde_json::Value::Null,
-                            "code": "server_error",
-                        }
-                    });
-                    if let Ok(data) = serde_json::to_string(&err_payload) {
-                        let _ = sse_tx.send(Ok(Event::default().data(data)));
-                    }
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
-                    return;
                 }
             }
         }
+        (true, false)
+    }
 
-        // Terminal finish_reason chunk
-        if !send_chunk(
-            &sse_tx,
-            vec![ChatCompletionChunkChoice {
-                index: 0,
-                delta: ChatCompletionDelta::default(),
-                logprobs: None,
-                finish_reason: Some(finish_reason),
-            }],
-            None,
-        ) {
-            return;
+    loop {
+        let ev = match writer.next_event(&rx).await {
+            SseNext::Event(ev) => ev,
+            SseNext::StreamClosed => break,
+            SseNext::ClientDisconnected => {
+                drop(rx);
+                return;
+            }
+        };
+        match ev {
+            StreamEvent::PromptStats {
+                prompt_tokens: pt,
+                cached_tokens: ct,
+            } => {
+                prompt_tokens = pt;
+                cached_tokens = ct;
+            }
+            StreamEvent::Token {
+                token_id,
+                text_override,
+            } => {
+                completion_tokens += 1;
+                let piece = text_override.unwrap_or_else(|| dec.push_token(token_id));
+                parsed_events.clear();
+                parser.push(&piece, &mut parsed_events);
+                let (open, hit) = dispatch_parsed(
+                    &mut parsed_events,
+                    &mut writer,
+                    &completion_id,
+                    created,
+                    &model,
+                    &mut stopper,
+                    &mut reasoning_tokens,
+                    &mut tool_call_index,
+                )
+                .await;
+                if !open {
+                    drop(rx);
+                    return;
+                }
+                if hit {
+                    finish_reason = "stop";
+                    drop(rx);
+                    break;
+                }
+            }
+            StreamEvent::Finished {
+                finish_reason: engine_finish,
+                prompt_tokens: pt,
+                cached_tokens: ct,
+                output_tokens: ot,
+            } => {
+                prompt_tokens = pt;
+                cached_tokens = ct;
+                completion_tokens = ot;
+                let tail = dec.flush();
+                if !tail.is_empty() {
+                    parser.push(&tail, &mut parsed_events);
+                }
+                parser.finish(&mut parsed_events);
+                let (open, hit) = dispatch_parsed(
+                    &mut parsed_events,
+                    &mut writer,
+                    &completion_id,
+                    created,
+                    &model,
+                    &mut stopper,
+                    &mut reasoning_tokens,
+                    &mut tool_call_index,
+                )
+                .await;
+                if !open {
+                    return;
+                }
+                if !hit {
+                    let rem = stopper.flush();
+                    if !rem.is_empty()
+                        && !write_chat_chunk(
+                            &mut writer,
+                            &completion_id,
+                            created,
+                            &model,
+                            vec![ChatCompletionChunkChoice {
+                                index: 0,
+                                delta: ChatCompletionDelta {
+                                    content: Some(rem),
+                                    ..Default::default()
+                                },
+                                logprobs: None,
+                                finish_reason: None,
+                            }],
+                            None,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                }
+                finish_reason = if hit {
+                    "stop"
+                } else if engine_finish == "length" {
+                    "length"
+                } else if tool_call_index > 0 {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                break;
+            }
+            StreamEvent::Error(msg) => {
+                let err_payload = json!({
+                    "error": {
+                        "message": msg,
+                        "type": "server_error",
+                        "param": null,
+                        "code": "server_error",
+                    }
+                })
+                .to_string();
+                let _ = writer.send_event(Some("error"), &err_payload).await;
+                let _ = writer.send_event(None, "[DONE]").await;
+                writer.finish().await;
+                return;
+            }
         }
+    }
 
-        // Optional final usage-only chunk (`stream_options: {"include_usage": true}`)
-        if include_usage {
-            let _ = send_chunk(
-                &sse_tx,
-                Vec::new(),
-                Some(ChatCompletionUsage {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens: prompt_tokens + completion_tokens,
-                    prompt_tokens_details: ChatPromptTokensDetails { cached_tokens },
-                    completion_tokens_details: ChatCompletionTokensDetails { reasoning_tokens },
-                }),
-            );
-        }
+    if !write_chat_chunk(
+        &mut writer,
+        &completion_id,
+        created,
+        &model,
+        vec![ChatCompletionChunkChoice {
+            index: 0,
+            delta: ChatCompletionDelta::default(),
+            logprobs: None,
+            finish_reason: Some(finish_reason),
+        }],
+        None,
+    )
+    .await
+    {
+        return;
+    }
 
-        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
-    });
+    if include_usage {
+        let _ = write_chat_chunk(
+            &mut writer,
+            &completion_id,
+            created,
+            &model,
+            Vec::new(),
+            Some(ChatCompletionUsage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+                prompt_tokens_details: ChatPromptTokensDetails { cached_tokens },
+                completion_tokens_details: ChatCompletionTokensDetails { reasoning_tokens },
+            }),
+        )
+        .await;
+    }
 
-    Sse::new(UnboundedReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default())
+    let _ = writer.send_event(None, "[DONE]").await;
+    writer.finish().await;
 }

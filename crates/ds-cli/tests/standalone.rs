@@ -161,19 +161,52 @@ fn chat_tracks_local_and_remote_cache_hits_across_history_clear() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chat_does_not_count_unreported_remote_usage_as_a_miss() {
-    use axum::{
-        Router,
-        routing::{get, post},
-    };
+#[test]
+fn chat_does_not_count_unreported_remote_usage_as_a_miss() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
     use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
     let next = Arc::new(AtomicUsize::new(0));
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route("/v1/responses", post(move || {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            async move {
+    let next_srv = Arc::clone(&next);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    listener.set_nonblocking(true).unwrap();
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut body);
+            }
+            if req_line.starts_with("GET /health ") {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            } else {
+                let index = next_srv.fetch_add(1, Ordering::Relaxed);
                 let mut usage = serde_json::json!({"input_tokens": 100, "output_tokens": 1});
                 if index < 2 {
                     usage["input_tokens_details"] = serde_json::json!({
@@ -181,37 +214,38 @@ async fn chat_does_not_count_unreported_remote_usage_as_a_miss() {
                     });
                 }
                 let completed = serde_json::json!({"response": {"usage": usage}});
-                format!(
+                let sse = format!(
                     "event: response.output_text.delta\ndata: {{\"delta\":\"Hello\"}}\n\nevent: {}\ndata: {completed}\n\ndata: [DONE]\n\n",
                     if index == 1 { "response.incomplete" } else { "response.completed" },
-                )
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
             }
-        }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let output = tokio::task::spawn_blocking(move || {
-        let model = ModelFixture::new();
-        std::fs::remove_file(model.0.join("tokenizer.json")).unwrap();
-        let mut child = model
-            .command("chat")
-            .args(["--url", &format!("http://{addr}"), "First"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"Second\nThird\n/cache\n/quit\n")
-            .unwrap();
-        child.wait_with_output().unwrap()
-    })
-    .await
-    .unwrap();
-    server.abort();
+        }
+    });
+
+    let model = ModelFixture::new();
+    std::fs::remove_file(model.0.join("tokenizer.json")).unwrap();
+    let mut child = model
+        .command("chat")
+        .args(["--url", &format!("http://{addr}"), "First"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Second\nThird\n/cache\n/quit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{stderr}");

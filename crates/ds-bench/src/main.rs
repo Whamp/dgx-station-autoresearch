@@ -20,9 +20,8 @@ use ds_config::{ModelConfig, ds41};
 use ds_cuda::{DeviceBuf, Gb300Device, UvaPinnedBuf, check_cuda, ffi};
 use ds_engine::{EngineHandle, EngineMode, Gb300ModelRunner};
 use ds_frontend::DeepSeekTokenizer;
-use ds_server::{AppState, build_router};
+use ds_server::{AppState, DEFAULT_MONOIO_WORKERS, spawn_monoio_server};
 use ds_weights::SafetensorsStore;
-use futures::StreamExt;
 use half::bf16;
 use serde::Serialize;
 use serde_json::json;
@@ -786,8 +785,7 @@ fn read_native_context_length() -> Option<usize> {
 
 /// Send a coding prompt as the FIRST output over `POST /v1/responses`, extract the Python script,
 /// verify it parses cleanly with `ast.parse`, execute it, and assert `fib(10) == 55`!
-async fn run_python_coherence_check(
-    client: &reqwest::Client,
+fn run_python_coherence_check(
     url: &str,
     deadline: Instant,
 ) -> Result<CoherenceResult> {
@@ -802,15 +800,10 @@ async fn run_python_coherence_check(
         "reasoning": { "effort": "low" }
     });
 
-    let resp: serde_json::Value = client
-        .post(url)
-        .json(&body)
+    let agent = ureq::AgentBuilder::new()
         .timeout(remaining.min(Duration::from_secs(60)))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .build();
+    let resp: serde_json::Value = agent.post(url).send_json(&body)?.into_json()?;
 
     let output_text = resp
         .get("output_text")
@@ -1007,8 +1000,7 @@ fn verify_ruby_gol_json(stdout: &str) -> Result<[usize; 3]> {
 /// Longform coding quality check: asks the model to write a working Ruby Conway's Game of Life
 /// implementation on a random 100x100 grid computing two steps forward, runs `ruby -c` and `ruby`,
 /// and verifies all 20,000 cell transitions (`step0 -> step1 -> step2`) cell-for-cell!
-async fn run_ruby_gol_longform_check(
-    client: &reqwest::Client,
+fn run_ruby_gol_longform_check(
     url: &str,
     deadline: Instant,
 ) -> Result<LongformRubyGolResult> {
@@ -1023,15 +1015,10 @@ async fn run_ruby_gol_longform_check(
         "reasoning": { "effort": "low" }
     });
 
-    let resp: serde_json::Value = client
-        .post(url)
-        .json(&body)
+    let agent = ureq::AgentBuilder::new()
         .timeout(remaining.min(Duration::from_secs(90)))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .build();
+    let resp: serde_json::Value = agent.post(url).send_json(&body)?.into_json()?;
 
     let output_text = resp
         .get("output_text")
@@ -1471,14 +1458,13 @@ fn bench_real_layer0_probe(deadline: Instant) -> Result<Vec<LayerProbeResult>> {
     Ok(out)
 }
 
-async fn run_responses_concurrency(
-    client: &reqwest::Client,
+fn run_responses_concurrency(
     url: &str,
     concurrency: usize,
     max_output_tokens: usize,
     deadline: Instant,
 ) -> Result<(ConcurrencyResult, Vec<String>)> {
-    // Realistic coding-agent shared system + repository context prefix (~1200 tokens repeated)
+    use std::io::{BufRead, BufReader};
     let shared_repo_ctx = "You are an expert Rust + CUDA systems coding agent working on `deepseek-scratch` on DGX Station GB300.\n\
 Repository summary:\n\
 - crates/ds-arena: BumpArena implementing Rust 1.100 std::alloc::Allocator\n\
@@ -1489,13 +1475,12 @@ Repository summary:\n\
         .repeat(12);
 
     let t_wall = Instant::now();
-    let mut tasks = Vec::with_capacity(concurrency);
+    let mut handles = Vec::with_capacity(concurrency);
 
     for idx in 0..concurrency {
-        let client = client.clone();
         let url = url.to_string();
         let instructions = shared_repo_ctx.clone();
-        tasks.push(tokio::spawn(async move {
+        handles.push(std::thread::spawn(move || {
             let req_start = Instant::now();
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1525,25 +1510,27 @@ Repository summary:\n\
                 }]);
             }
 
-            let resp = client
-                .post(&url)
-                .json(&body)
+            let agent = ureq::AgentBuilder::new()
                 .timeout(remaining.min(Duration::from_secs(120)))
-                .send()
-                .await
-                .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?
-                .error_for_status()
-                .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
+                .build();
+            let resp = agent
+                .post(&url)
+                .send_json(&body)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-            let mut stream = resp.bytes_stream();
             let mut tracker = SseStreamTracker::default();
-
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
+            let mut reader = BufReader::new(resp.into_reader());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    break;
+                }
                 let now = Instant::now();
                 let chunk_req_s = now.duration_since(req_start).as_secs_f64();
                 let chunk_wall_s = now.duration_since(t_wall).as_secs_f64();
-                tracker.feed_chunk(&String::from_utf8_lossy(&bytes), chunk_req_s, chunk_wall_s);
+                tracker.feed_chunk(&line, chunk_req_s, chunk_wall_s);
             }
             let total_s = req_start.elapsed().as_secs_f64();
             tracker.finish(total_s)
@@ -1552,11 +1539,11 @@ Repository summary:\n\
 
     let mut samples = Vec::with_capacity(concurrency);
     let mut errors = Vec::new();
-    for t in tasks {
-        match t.await {
+    for h in handles {
+        match h.join() {
             Ok(Ok(sample)) => samples.push(sample),
             Ok(Err(e)) => errors.push(e.to_string()),
-            Err(e) => errors.push(format!("task join error: {e}")),
+            Err(_) => errors.push("worker thread panicked".into()),
         }
     }
 
@@ -1784,22 +1771,7 @@ fn write_receipt(results_dir: &Path, report: &CycleReport) -> Result<(PathBuf, P
 }
 
 fn main() -> std::process::ExitCode {
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("ERROR: failed to build tokio runtime: {err:?}");
-            return std::process::ExitCode::from(1);
-        }
-    };
-    let result = rt.block_on(run_main());
-    // Explicitly shut down the runtime (cancelling any lingering per-connection Axum tasks and
-    // dropping Arc<AppState> -> EngineHandle -> EngineCore::drop -> ds-engine-core join) BEFORE
-    // returning to libc exit() / CUDA atexit teardown on BOTH success and failure exit codes.
-    drop(rt);
-    match result {
+    match run_main() {
         Ok(code) => std::process::ExitCode::from(code),
         Err(err) => {
             eprintln!("ERROR: {err:?}");
@@ -1808,7 +1780,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-async fn run_main() -> Result<u8> {
+fn run_main() -> Result<u8> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1908,25 +1880,16 @@ async fn run_main() -> Result<u8> {
                     "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
                 ],
             });
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let addr = listener.local_addr()?;
-            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-            let handle = tokio::spawn(async move {
-                let _ = axum::serve(listener, build_router(state))
-                    .with_graceful_shutdown(async {
-                        let _ = shutdown_rx.await;
-                    })
-                    .await;
-            });
-            let local_url = format!("http://{addr}/v1/responses");
+            let addr: std::net::SocketAddr = "127.0.0.1:0".parse()?;
+            let srv = spawn_monoio_server(addr, state, DEFAULT_MONOIO_WORKERS)?;
+            let local_url = format!("http://{}/v1/responses", srv.local_addr());
             target_url = Some(sanitize_url_for_receipt(&local_url));
-            (local_url, Some((shutdown_tx, handle)))
+            (local_url, Some(srv))
         };
 
-        let client = reqwest::Client::new();
         // Run Python coherence check in non-mock modes, or when explicitly requested via --coherence-only.
         if !is_mock || args.coherence_only {
-            match run_python_coherence_check(&client, &url, deadline).await {
+            match run_python_coherence_check(&url, deadline) {
                 Ok(coh) => {
                     println!(
                         "COHERENCE_CHECK passed={} lines={} stdout={:?} err={:?}",
@@ -1954,7 +1917,7 @@ async fn run_main() -> Result<u8> {
 
         // Run longform Ruby 100x100 Game of Life check on real-model / external endpoints
         if (is_real_model || is_external) && failure.is_none() && !timed_out {
-            match run_ruby_gol_longform_check(&client, &url, deadline).await {
+            match run_ruby_gol_longform_check(&url, deadline) {
                 Ok(gol) => {
                     println!(
                         "LONGFORM_RUBY_GOL passed={} lines={} output_tokens={:?} alive={:?} err={:?}",
@@ -1994,9 +1957,7 @@ async fn run_main() -> Result<u8> {
                     timed_out = true;
                     break;
                 }
-                match run_responses_concurrency(&client, &url, c, args.max_output_tokens, deadline)
-                    .await
-                {
+                match run_responses_concurrency(&url, c, args.max_output_tokens, deadline) {
                     Ok((res, errs)) => {
                         let expired_during_row = Instant::now() >= deadline;
                         if res.requests_failed > 0 {
@@ -2031,24 +1992,8 @@ async fn run_main() -> Result<u8> {
                 ));
             }
         }
-        drop(client);
-        if let Some((shutdown_tx, mut handle)) = server_shutdown {
-            let _ = shutdown_tx.send(());
-            let join_res = match tokio::time::timeout(Duration::from_secs(5), &mut handle).await {
-                Ok(res) => res,
-                Err(_) => {
-                    eprintln!(
-                        "WARN: in-process server graceful shutdown timed out after 5s; aborting server task"
-                    );
-                    handle.abort();
-                    handle.await
-                }
-            };
-            if let Err(e) = join_res {
-                if !e.is_cancelled() {
-                    eprintln!("WARN: in-process server task join error during shutdown: {e}");
-                }
-            }
+        if let Some(srv) = server_shutdown {
+            srv.shutdown_and_join();
         }
     }
 

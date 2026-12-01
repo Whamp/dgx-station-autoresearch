@@ -2,8 +2,8 @@
 //! and arena-backed zero-churn decode steps.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,8 +13,29 @@ use ds_config::ds41;
 use ds_engram::EngramHasher;
 use ds_frontend::DeepSeekTokenizer;
 use ds_weights::SafetensorsStore;
-use tokio::sync::{broadcast, mpsc};
 use tracing::{error, info};
+
+/// Runtime-agnostic stats fanout built on `flume` (zero Tokio dependency).
+#[derive(Clone, Default)]
+struct StatsBus {
+    subs: Arc<Mutex<Vec<flume::Sender<RequestStats>>>>,
+}
+
+impl StatsBus {
+    fn subscribe(&self) -> flume::Receiver<RequestStats> {
+        let (tx, rx) = flume::bounded(256);
+        self.subs.lock().unwrap().push(tx);
+        rx
+    }
+
+    fn send(&self, stats: RequestStats) {
+        let mut subs = self.subs.lock().unwrap();
+        subs.retain(|tx| match tx.try_send(stats.clone()) {
+            Ok(()) | Err(flume::TrySendError::Full(_)) => true,
+            Err(flume::TrySendError::Disconnected(_)) => false,
+        });
+    }
+}
 
 use crate::kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
 use crate::lane::{self, Lane, SeqPhase, seq_phase};
@@ -194,13 +215,13 @@ pub struct RequestStats {
 
 struct PendingJob {
     req: GenerationRequest,
-    tx: mpsc::UnboundedSender<StreamEvent>,
+    tx: flume::Sender<StreamEvent>,
     queued_at: Instant,
 }
 
 struct ActiveSeq {
     req: GenerationRequest,
-    tx: mpsc::UnboundedSender<StreamEvent>,
+    tx: flume::Sender<StreamEvent>,
     kv_blocks: Vec<usize>,
     reserved_decode_blocks: usize,
     cached_tokens: usize,
@@ -220,8 +241,8 @@ struct ActiveSeq {
 }
 
 struct EngineCore {
-    submit_tx: Option<mpsc::UnboundedSender<PendingJob>>,
-    stats_tx: broadcast::Sender<RequestStats>,
+    submit_tx: Option<flume::Sender<PendingJob>>,
+    stats_tx: StatsBus,
     metrics: Arc<EngineMetrics>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -253,7 +274,7 @@ impl EngineHandle {
         self.mode
     }
 
-    pub fn subscribe_stats(&self) -> broadcast::Receiver<RequestStats> {
+    pub fn subscribe_stats(&self) -> flume::Receiver<RequestStats> {
         self.core.stats_tx.subscribe()
     }
 
@@ -288,8 +309,8 @@ impl EngineHandle {
         tokenizer: Option<DeepSeekTokenizer>,
         mut on_phase: F,
     ) -> Result<Self> {
-        let (submit_tx, mut submit_rx) = mpsc::unbounded_channel::<PendingJob>();
-        let (stats_tx, _) = broadcast::channel::<RequestStats>(256);
+        let (submit_tx, submit_rx) = flume::unbounded::<PendingJob>();
+        let stats_tx = StatsBus::default();
         let stats_tx_thread = stats_tx.clone();
         let metrics = Arc::new(EngineMetrics::new());
         let metrics_thread = Arc::clone(&metrics);
@@ -457,14 +478,14 @@ impl EngineHandle {
                                 }
                                 continue;
                             }
-                            match submit_rx.blocking_recv() {
-                                Some(job) => waiting.push_back(job),
-                                None => break,
+                            match submit_rx.recv() {
+                                Ok(job) => waiting.push_back(job),
+                                Err(_) => break,
                             }
                         } else {
-                            match submit_rx.blocking_recv() {
-                                Some(job) => waiting.push_back(job),
-                                None => break, // channel closed -> clean shutdown
+                            match submit_rx.recv() {
+                                Ok(job) => waiting.push_back(job),
+                                Err(_) => break, // channel closed -> clean shutdown
                             }
                         }
                     }
@@ -1343,14 +1364,14 @@ impl EngineHandle {
     pub fn submit(
         &self,
         req: GenerationRequest,
-    ) -> Result<mpsc::UnboundedReceiver<StreamEvent>> {
+    ) -> Result<flume::Receiver<StreamEvent>> {
         if let Err(msg) =
             self.validate_admission_bounds(req.prompt_tokens.len(), req.max_output_tokens)
         {
             self.core.metrics.record_admission_rejection(&msg);
             anyhow::bail!(msg);
         }
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = flume::unbounded();
         self.core
             .submit_tx
             .as_ref()
@@ -1444,7 +1465,7 @@ fn admit_waiting_sequences(
     // decode row (preventing e.g. probe pos=8192 from failing a batch or HOL blocking).
     let mut ready = VecDeque::with_capacity(waiting.len());
     while let Some(job) = waiting.pop_front() {
-        if job.tx.is_closed() {
+        if job.tx.is_disconnected() {
             continue;
         }
         if let Err(msg) = validate_admission_bounds(
@@ -1492,7 +1513,7 @@ fn admit_waiting_sequences(
         let Some(job) = ready.pop_front() else {
             break;
         };
-        if job.tx.is_closed() {
+        if job.tx.is_disconnected() {
             continue;
         }
 
@@ -1609,7 +1630,7 @@ fn admit_waiting_sequences(
 }
 
 fn prune_cancelled_waiting(waiting: &mut VecDeque<PendingJob>) {
-    waiting.retain(|job| !job.tx.is_closed());
+    waiting.retain(|job| !job.tx.is_disconnected());
 }
 
 fn prune_cancelled_active(
@@ -1620,7 +1641,7 @@ fn prune_cancelled_active(
 ) {
     let mut i = 0usize;
     while i < active.len() {
-        if active[i].tx.is_closed() {
+        if active[i].tx.is_disconnected() {
             let cancelled = active.swap_remove(i);
             kv.release_blocks(&cancelled.kv_blocks);
             *reserved_decode_blocks =
@@ -1639,7 +1660,7 @@ fn deliver_step_and_retire(
     kv: &mut PagedKvAllocator,
     free_slots: &mut VecDeque<usize>,
     reserved_decode_blocks: &mut usize,
-    stats_tx: Option<&broadcast::Sender<RequestStats>>,
+    stats_tx: Option<&StatsBus>,
     metrics: Option<&EngineMetrics>,
 ) {
     let now = Instant::now();
@@ -1805,7 +1826,7 @@ fn deliver_step_and_retire(
                 );
             }
             if let Some(tx) = stats_tx {
-                let _ = tx.send(RequestStats {
+                tx.send(RequestStats {
                     request_id: done.req.request_id.clone(),
                     prompt_tokens: done.req.prompt_tokens.len(),
                     cached_tokens: done.cached_tokens,
@@ -1907,7 +1928,7 @@ fn emit_gb300_tokens_and_retire(
     slot_dspark_steps: &[usize; MAX_RUNNER_TOKENS],
     slot_dspark_accepted: &[usize; MAX_RUNNER_TOKENS],
     slot_dspark_us: &[[u64; 3]; MAX_RUNNER_TOKENS],
-    stats_tx: &broadcast::Sender<RequestStats>,
+    stats_tx: &StatsBus,
     metrics: &EngineMetrics,
 ) {
     let now = Instant::now();
@@ -2047,7 +2068,7 @@ fn emit_gb300_tokens_and_retire(
                 "DSpark-5 speculative decode stats"
             );
         }
-        let _ = stats_tx.send(RequestStats {
+        stats_tx.send(RequestStats {
             request_id: done.req.request_id.clone(),
             prompt_tokens: done.req.prompt_tokens.len(),
             cached_tokens: done.cached_tokens,
@@ -2106,7 +2127,7 @@ mod tests {
             .expect("spawn mock engine");
         let shared_prompt: Vec<u32> = (10..50).collect(); // 40 tokens -> 2 full blocks (32 tokens)
 
-        let mut rx1 = engine
+        let rx1 = engine
             .submit(GenerationRequest {
                 request_id: "r1".into(),
                 prompt_tokens: shared_prompt.clone(),
@@ -2120,14 +2141,14 @@ mod tests {
             })
             .unwrap();
         let mut cached1 = None;
-        while let Some(ev) = rx1.blocking_recv() {
+        while let Some(ev) = rx1.recv().ok() {
             if let StreamEvent::Finished { cached_tokens, .. } = ev {
                 cached1 = Some(cached_tokens);
             }
         }
         assert_eq!(cached1, Some(0));
 
-        let mut rx2 = engine
+        let rx2 = engine
             .submit(GenerationRequest {
                 request_id: "r2".into(),
                 prompt_tokens: shared_prompt,
@@ -2141,7 +2162,7 @@ mod tests {
             })
             .unwrap();
         let mut cached2 = None;
-        while let Some(ev) = rx2.blocking_recv() {
+        while let Some(ev) = rx2.recv().ok() {
             if let StreamEvent::Finished { cached_tokens, .. } = ev {
                 cached2 = Some(cached_tokens);
             }
@@ -2160,7 +2181,7 @@ mod tests {
         let b0 = kv.alloc_block(None).unwrap();
         let b1 = kv.alloc_block(None).unwrap();
         assert_eq!(kv.free_blocks(), 6);
-        let (active_tx, active_rx) = mpsc::unbounded_channel();
+        let (active_tx, active_rx) = flume::unbounded();
         let mut active = vec![ActiveSeq {
             req: GenerationRequest {
                 request_id: "active-prefill".into(),
@@ -2193,8 +2214,8 @@ mod tests {
         }];
 
         // Queue two waiting requests while batch is saturated; drop the first waiting receiver.
-        let (wait_drop_tx, wait_drop_rx) = mpsc::unbounded_channel();
-        let (wait_live_tx, _wait_live_rx) = mpsc::unbounded_channel();
+        let (wait_drop_tx, wait_drop_rx) = flume::unbounded();
+        let (wait_live_tx, _wait_live_rx) = flume::unbounded();
         waiting.push_back(PendingJob {
             req: GenerationRequest {
                 request_id: "wait-dropped".into(),
@@ -2250,8 +2271,8 @@ mod tests {
         let mut kv = PagedKvAllocator::new(8);
         let mut free_slots: VecDeque<usize> = VecDeque::new();
         let mut reserved_decode_blocks = 0usize;
-        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
-        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let (tx_a, rx_a) = flume::unbounded();
+        let (tx_b, rx_b) = flume::unbounded();
         let ba = kv.alloc_block(None).unwrap();
         let bb = kv.alloc_block(None).unwrap();
 
@@ -2385,7 +2406,7 @@ mod tests {
         let mut reserved_decode_blocks = 0usize;
 
         let make_job = |id: &str, prompt_len: usize, max_out: usize| {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = flume::unbounded();
             (
                 PendingJob {
                     req: GenerationRequest {
@@ -2520,7 +2541,7 @@ mod tests {
         let b0 = kv.alloc_block(None).unwrap();
         assert_eq!(kv.free_blocks(), 0);
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, rx) = flume::unbounded();
         let mut active = vec![ActiveSeq {
             req: GenerationRequest {
                 request_id: "oom-decode".into(),
@@ -2578,8 +2599,8 @@ mod tests {
         let mut active: Vec<ActiveSeq> = Vec::new();
         let mut reserved_decode_blocks = 0usize;
 
-        let (tx_zero, mut rx_zero) = mpsc::unbounded_channel();
-        let (tx_peer, _rx_peer) = mpsc::unbounded_channel();
+        let (tx_zero, rx_zero) = flume::unbounded();
+        let (tx_peer, _rx_peer) = flume::unbounded();
         waiting.push_back(PendingJob {
             req: GenerationRequest {
                 request_id: "probe-8192-zero".into(),
@@ -2646,7 +2667,7 @@ mod tests {
         let mut reserved_decode_blocks = 0usize;
 
         let make_job = |id: &str, prompt_len: usize, max_out: usize| {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = flume::unbounded();
             (
                 PendingJob {
                     req: GenerationRequest {
@@ -2704,7 +2725,7 @@ mod tests {
     fn mock_submit_completes_with_usize_max_output_budget() {
         let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 1, None)
             .expect("spawn mock engine");
-        let mut rx = engine
+        let rx = engine
             .submit(GenerationRequest {
                 request_id: "mock-max".into(),
                 prompt_tokens: vec![1, 2, 3, 4],
@@ -2719,7 +2740,7 @@ mod tests {
             .expect("mock submit must accept usize::MAX");
 
         let mut finished = false;
-        while let Some(ev) = rx.blocking_recv() {
+        while let Some(ev) = rx.recv().ok() {
             match ev {
                 StreamEvent::Error(e) => panic!("mock must not error on usize::MAX: {e}"),
                 StreamEvent::Finished { output_tokens, .. } => {

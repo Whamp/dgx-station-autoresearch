@@ -20,26 +20,25 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1.0"
-axum = { version = "0.8", features = ["json", "macros"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = "0.28"
-futures = "0.3"
+flume = "0.11"
 half = { version = "2.7", features = ["bytemuck"] }
+httparse = "1.10"
 libc = "0.2"
 memmap2 = "0.9"
+monoio = { version = "0.2", features = ["sync"] }
 parking_lot = "0.12"
 ratatui = "0.29"
 rayon = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sonic-rs = "0.5"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
-tokio = { version = "1.47", features = ["full"] }
-tokio-stream = "0.1"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 unicode-normalization = "0.1"
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 uuid = { version = "1.18", features = ["v4"] }
 
 ds-arena = { path = "crates/ds-arena" }
