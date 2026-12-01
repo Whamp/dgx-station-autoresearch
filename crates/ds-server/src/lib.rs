@@ -74,6 +74,9 @@ pub(crate) async fn dispatch_request(state: Arc<AppState>, req: HttpRequest) -> 
         ("POST", "/v1/decisions" | "/v1/systemone" | "/v1/decisions/batch") => {
             d1_proxy::forward_decision_route(&req.path, req.body).await
         }
+        ("POST", "/v1/embeddings") => {
+            d1_proxy::forward_embedding_route(&req.path, req.body).await
+        }
         _ => DispatchResult::Response(error_response(
             404,
             format!("Route {} {} not found", req.method, req.path),

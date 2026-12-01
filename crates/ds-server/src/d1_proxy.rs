@@ -1,13 +1,15 @@
-//! Lazy-spawned `ds-d1` sidecar proxy on RTX PRO 2000 Blackwell.
+//! Mutually-exclusive lazy sidecar proxy on RTX PRO 2000 Blackwell (16 GiB VRAM):
+//!   - `ds-d1` (`127.0.0.1:18003`): `LiquidAI/d1-3B` BF16 (`~5.82 GiB`) for `/v1/decisions`, `/v1/systemone`, `/v1/decisions/batch`
+//!   - `ds-embed` (`127.0.0.1:18004`): `Qwen/Qwen3-Embedding-8B` BF16 (`~12.62 GiB` VRAM + `1.18 GiB` host mmap) for `/v1/embeddings`
 //!
-//! - Zero RTX 2000 VRAM used until the first `POST /v1/decisions`, `/v1/systemone`,
-//!   or `/v1/decisions/batch` request arrives.
-//! - Spawns `ds-d1` as an isolated RTX-only OS process (`CUDA_VISIBLE_DEVICES=RTX2000_UUID`,
-//!   `CUDA_DEVICE_MODALITY` removed) — never mixes GB300 ATS and RTX 2000 HMM.
-//! - Passes `--idle-timeout-secs 900` (15 minutes) so `ds-d1` automatically unloads
-//!   and releases 100% of RTX 2000 VRAM when idle, and transparently re-spawns on demand.
-//! - Once running, forwards requests directly over native Monoio `io_uring` `TcpStream`
-//!   (zero per-request OS thread spawn).
+//! Safety invariants (formally verified in `specs/D1Sidecar.tla`):
+//! - Zero RTX 2000 VRAM used until first decision or embedding request arrives.
+//! - Mutual exclusion: before spawning one sidecar, cleanly stops the other so RTX 2000
+//!   never OOMs (`5.82 + 12.62 > 15.44 GiB`).
+//! - Strict GPU isolation: spawns with `CUDA_DEVICE_MODALITY` removed and
+//!   `CUDA_VISIBLE_DEVICES=RTX2000_UUID` (never mixes GB300 ATS and RTX 2000 HMM).
+//! - 15-minute (`900s`) idle auto-unload on both sidecars.
+//! - Once running, forwards directly over native Monoio `io_uring` `TcpStream` (0 OS threads/req).
 
 use std::io::{Read, Write};
 use std::net::TcpStream as StdTcpStream;
@@ -24,83 +26,114 @@ use tracing::info;
 use crate::http::HttpResponse;
 use crate::{DispatchResult, error_response};
 
-const D1_SIDECAR_HOST: &str = "127.0.0.1";
-const D1_SIDECAR_PORT: u16 = 18003;
-const D1_IDLE_TIMEOUT_SECS: u64 = 900; // 15 minutes
+const SIDECAR_HOST: &str = "127.0.0.1";
+const D1_PORT: u16 = 18003;
+const EMBED_PORT: u16 = 18004;
+const IDLE_TIMEOUT_SECS: u64 = 900; // 15 minutes
 const RTX2000_UUID: &str = "GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00";
 
-struct D1Sidecar {
-    child: Mutex<Option<Child>>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidecarKind {
+    D1,
+    Embed,
 }
 
-impl D1Sidecar {
+impl SidecarKind {
+    fn bin_name(self) -> &'static str {
+        match self {
+            Self::D1 => "ds-d1",
+            Self::Embed => "ds-embed",
+        }
+    }
+    fn port(self) -> u16 {
+        match self {
+            Self::D1 => D1_PORT,
+            Self::Embed => EMBED_PORT,
+        }
+    }
+}
+
+struct ActiveSidecar {
+    kind: SidecarKind,
+    child: Child,
+}
+
+struct RtxSidecarMux {
+    active: Mutex<Option<ActiveSidecar>>,
+}
+
+impl RtxSidecarMux {
     fn global() -> &'static Self {
-        static SIDECAR: OnceLock<D1Sidecar> = OnceLock::new();
-        SIDECAR.get_or_init(|| D1Sidecar {
-            child: Mutex::new(None),
+        static MUX: OnceLock<RtxSidecarMux> = OnceLock::new();
+        MUX.get_or_init(|| RtxSidecarMux {
+            active: Mutex::new(None),
         })
     }
 
-    fn resolve_ds_d1_binary() -> Result<PathBuf> {
+    fn resolve_binary(kind: SidecarKind) -> Result<PathBuf> {
+        let name = kind.bin_name();
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let sibling = dir.join("ds-d1");
+                let sibling = dir.join(name);
                 if sibling.is_file() {
                     return Ok(sibling);
                 }
             }
         }
-        let fallback = PathBuf::from("./target/release/ds-d1");
+        let fallback = PathBuf::from(format!("./target/release/{name}"));
         if fallback.is_file() {
             return Ok(fallback);
         }
-        bail!(
-            "ds-d1 binary not found next to ds or at ./target/release/ds-d1 (run: cargo build --release -p d1-decision)"
-        );
+        bail!("{name} binary not found next to ds or at ./target/release/{name}");
     }
 
-    fn is_child_alive(&self) -> bool {
-        let mut guard = self.child.lock().unwrap();
-        if let Some(ch) = guard.as_mut() {
-            if matches!(ch.try_wait(), Ok(None)) {
-                return true;
+    fn is_kind_alive(&self, kind: SidecarKind) -> bool {
+        let mut guard = self.active.lock().unwrap();
+        if let Some(act) = guard.as_mut() {
+            if act.kind == kind {
+                if matches!(act.child.try_wait(), Ok(None)) {
+                    return true;
+                }
+                let _ = act.child.wait();
+                *guard = None;
             }
-            let _ = ch.wait();
-            *guard = None;
         }
         false
     }
 
-    fn ensure_running(&self) -> Result<()> {
-        let mut guard = self.child.lock().unwrap();
-        if let Some(ch) = guard.as_mut() {
-            if matches!(ch.try_wait(), Ok(None)) {
+    fn ensure_running(&self, kind: SidecarKind) -> Result<()> {
+        let mut guard = self.active.lock().unwrap();
+        if let Some(act) = guard.as_mut() {
+            if act.kind == kind && matches!(act.child.try_wait(), Ok(None)) {
                 return Ok(());
             }
-            let _ = ch.wait();
+            // Mutual exclusion: stop any other RTX PRO 2000 sidecar cleanly before spawning!
+            let _ = act.child.kill();
+            let _ = act.child.wait();
             *guard = None;
         }
 
-        // If an external ds-d1 is already healthy on the sidecar port, reuse it.
-        if probe_health() {
+        let port = kind.port();
+        if probe_health(port) {
             return Ok(());
         }
 
-        let bin = Self::resolve_ds_d1_binary()?;
+        let bin = Self::resolve_binary(kind)?;
         info!(
+            sidecar = kind.bin_name(),
             bin = %bin.display(),
-            port = D1_SIDECAR_PORT,
-            idle_timeout_secs = D1_IDLE_TIMEOUT_SECS,
-            "lazy-spawning ds-d1 sidecar on RTX PRO 2000 Blackwell"
+            port,
+            idle_timeout_secs = IDLE_TIMEOUT_SECS,
+            "lazy-spawning RTX PRO 2000 Blackwell sidecar"
         );
         let child = Command::new(&bin)
             .args([
                 "--host",
-                D1_SIDECAR_HOST,
+                SIDECAR_HOST,
                 "--port",
-                &D1_SIDECAR_PORT.to_string(),
+                &port.to_string(),
                 "--idle-timeout-secs",
-                &D1_IDLE_TIMEOUT_SECS.to_string(),
+                &IDLE_TIMEOUT_SECS.to_string(),
             ])
             .env_remove("CUDA_DEVICE_MODALITY")
             .env("CUDA_VISIBLE_DEVICES", RTX2000_UUID)
@@ -109,42 +142,43 @@ impl D1Sidecar {
             .stderr(Stdio::inherit())
             .spawn()
             .with_context(|| format!("spawn {}", bin.display()))?;
-        *guard = Some(child);
+        *guard = Some(ActiveSidecar { kind, child });
 
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
-            if probe_health() {
+            if probe_health(port) {
                 return Ok(());
             }
-            if let Some(ch) = guard.as_mut() {
-                if let Ok(Some(status)) = ch.try_wait() {
+            if let Some(act) = guard.as_mut() {
+                if let Ok(Some(status)) = act.child.try_wait() {
                     *guard = None;
-                    bail!("ds-d1 exited during startup with status {status}");
+                    bail!("{} exited during startup with status {status}", kind.bin_name());
                 }
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         bail!(
-            "timed out waiting for ds-d1 sidecar /health on {D1_SIDECAR_HOST}:{D1_SIDECAR_PORT}"
+            "timed out waiting for {} /health on {SIDECAR_HOST}:{port}",
+            kind.bin_name()
         );
     }
 
     fn shutdown(&self) {
-        let mut guard = self.child.lock().unwrap();
-        if let Some(mut ch) = guard.take() {
-            let _ = ch.kill();
-            let _ = ch.wait();
+        let mut guard = self.active.lock().unwrap();
+        if let Some(mut act) = guard.take() {
+            let _ = act.child.kill();
+            let _ = act.child.wait();
         }
     }
 }
 
-/// Cleanly terminate any lazily spawned `ds-d1` sidecar child on server exit/reload.
+/// Cleanly terminate any lazily spawned RTX PRO 2000 sidecar (`ds-d1` or `ds-embed`).
 pub fn shutdown_d1_sidecar() {
-    D1Sidecar::global().shutdown();
+    RtxSidecarMux::global().shutdown();
 }
 
-fn probe_health() -> bool {
-    let addr = format!("{D1_SIDECAR_HOST}:{D1_SIDECAR_PORT}");
+fn probe_health(port: u16) -> bool {
+    let addr = format!("{SIDECAR_HOST}:{port}");
     let Ok(mut stream) = StdTcpStream::connect(&addr) else {
         return false;
     };
@@ -163,8 +197,8 @@ fn probe_health() -> bool {
     }
 }
 
-async fn forward_over_monoio(path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
-    let addr = format!("{D1_SIDECAR_HOST}:{D1_SIDECAR_PORT}");
+async fn forward_over_monoio(port: u16, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let addr = format!("{SIDECAR_HOST}:{port}");
     let mut stream = MonoioTcpStream::connect(&addr)
         .await
         .with_context(|| format!("connect {addr}"))?;
@@ -185,7 +219,7 @@ Connection: close\r\n\r\n",
     }
     req.extend_from_slice(body);
     let (res, _) = stream.write_all(req).await;
-    res.context("write request to ds-d1")?;
+    res.context("write request to RTX sidecar")?;
 
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = vec![0u8; 4096];
@@ -195,14 +229,14 @@ Connection: close\r\n\r\n",
         match r {
             Ok(0) => break,
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
-            Err(e) => return Err(e).context("read response from ds-d1"),
+            Err(e) => return Err(e).context("read response from RTX sidecar"),
         }
     }
 
     let hdr_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| anyhow::anyhow!("malformed HTTP response from ds-d1"))?;
+        .ok_or_else(|| anyhow::anyhow!("malformed HTTP response from RTX sidecar"))?;
     let status_line = std::str::from_utf8(&raw[..hdr_end])
         .unwrap_or("")
         .lines()
@@ -216,46 +250,53 @@ Connection: close\r\n\r\n",
     Ok((status, raw[hdr_end + 4..].to_vec()))
 }
 
-pub(crate) async fn forward_decision_route(path: &str, body: Vec<u8>) -> DispatchResult {
-    // Fast path: if sidecar is already alive, forward directly on Monoio io_uring (0 threads spawned!).
-    if !D1Sidecar::global().is_child_alive() {
+async fn forward_to_sidecar(kind: SidecarKind, path: &str, body: Vec<u8>) -> DispatchResult {
+    if !RtxSidecarMux::global().is_kind_alive(kind) {
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send(D1Sidecar::global().ensure_running());
+            let _ = tx.send(RtxSidecarMux::global().ensure_running(kind));
         });
         match rx.recv_async().await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 return DispatchResult::Response(error_response(
                     503,
-                    format!("ds-d1 sidecar unavailable: {e}"),
+                    format!("{} sidecar unavailable: {e}", kind.bin_name()),
                     "service_unavailable",
                     None,
-                    "d1_sidecar_unavailable",
+                    "sidecar_unavailable",
                 ));
             }
             Err(_) => {
                 return DispatchResult::Response(error_response(
                     500,
-                    "ds-d1 sidecar launcher exited unexpectedly",
+                    "RTX sidecar launcher exited unexpectedly",
                     "server_error",
                     None,
-                    "d1_proxy_error",
+                    "sidecar_proxy_error",
                 ));
             }
         }
     }
 
-    match forward_over_monoio(path, &body).await {
+    match forward_over_monoio(kind.port(), path, &body).await {
         Ok((status, resp_body)) => {
             DispatchResult::Response(HttpResponse::text(status, "application/json", resp_body))
         }
         Err(e) => DispatchResult::Response(error_response(
             503,
-            format!("ds-d1 sidecar error: {e}"),
+            format!("{} sidecar error: {e}", kind.bin_name()),
             "service_unavailable",
             None,
-            "d1_sidecar_unavailable",
+            "sidecar_unavailable",
         )),
     }
+}
+
+pub(crate) async fn forward_decision_route(path: &str, body: Vec<u8>) -> DispatchResult {
+    forward_to_sidecar(SidecarKind::D1, path, body).await
+}
+
+pub(crate) async fn forward_embedding_route(path: &str, body: Vec<u8>) -> DispatchResult {
+    forward_to_sidecar(SidecarKind::Embed, path, body).await
 }
