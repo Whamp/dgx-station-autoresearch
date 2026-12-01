@@ -1135,6 +1135,9 @@ pub struct DsparkState {
     pub d_reject_count: UvaPinnedBuf<u32>, // [1]
     pub draft_graph: Option<CudaGraphExec>,
     pub draft_prob_graph: Option<CudaGraphExec>,
+    /// Dedicated B=6 stochastic verify CUDA Graph: L0..L39 + lm_head + fused `ds_dspark_reject_sample_f32`
+    /// overlapped with `aux_stream` DSpark KV seeding (skips dead `argmax` + eliminates 1 CPU sync + 9 ungraphed launches!).
+    pub verify_prob_graph_b6: Option<CudaGraphExec>,
     pub seed_graphs: HashMap<usize, CudaGraphExec>,
 }
 
@@ -2333,6 +2336,7 @@ impl DsparkState {
             d_reject_count: UvaPinnedBuf::alloc(1)?,
             draft_graph: None,
             draft_prob_graph: None,
+            verify_prob_graph_b6: None,
             seed_graphs: HashMap::new(),
         })
     }
@@ -3928,6 +3932,17 @@ impl Gb300ModelRunner {
 
     /// Record the post-MoE portion of layer `lid` (cross-layer fused hc_post + next_attn_norm / final_norm!).
     fn record_layer_post_moe(&self, lid: usize, b: usize, real_kv: bool, stream: &CudaStream) -> Result<()> {
+        self.record_layer_post_moe_opts(lid, b, real_kv, false, stream)
+    }
+
+    fn record_layer_post_moe_opts(
+        &self,
+        lid: usize,
+        b: usize,
+        real_kv: bool,
+        fuse_dspark_reject_b6: bool,
+        stream: &CudaStream,
+    ) -> Result<()> {
         let d = ds41::HIDDEN_SIZE as i32;
         let hc = ds41::HC_MULT as i32;
         let s = stream.raw();
@@ -4119,18 +4134,38 @@ impl Gb300ModelRunner {
                     },
                     "lm_head",
                 )?;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_argmax_f32(
-                            self.scratch.logits.as_ptr(),
-                            self.scratch.out_ids.as_ptr() as *mut _,
-                            b as i32,
-                            ds41::VOCAB_SIZE as i32,
-                            s,
-                        )
-                    },
-                    "argmax",
-                )?;
+                if fuse_dspark_reject_b6 {
+                    if let Some(ref dsp) = self.dspark {
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_dspark_reject_sample_f32(
+                                    self.scratch.logits.as_ptr(),
+                                    dsp.draft_logits.as_ptr(),
+                                    dsp.d_out_ids.as_ptr().add(1),
+                                    dsp.d_reject_params.as_ptr(),
+                                    dsp.d_reject_tokens.as_ptr() as *mut u32,
+                                    dsp.d_reject_count.as_ptr() as *mut u32,
+                                    ds41::VOCAB_SIZE as i32,
+                                    s,
+                                )
+                            },
+                            "ds_dspark_reject_sample_f32_fused",
+                        )?;
+                    }
+                } else {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_argmax_f32(
+                                self.scratch.logits.as_ptr(),
+                                self.scratch.out_ids.as_ptr() as *mut _,
+                                b as i32,
+                                ds41::VOCAB_SIZE as i32,
+                                s,
+                            )
+                        },
+                        "argmax",
+                    )?;
+                }
             }
             if overlap_dspark_seed {
                 self.ev_join_ffn.wait_on(stream)?;
@@ -4952,6 +4987,170 @@ impl Gb300ModelRunner {
         }
         self.step_arena.reset();
         Ok(next_tokens)
+    }
+
+    /// Execute ONE fused B=6 stochastic verify + on-GPU exact DSpark-5 rejection-sampling step in
+    /// ONE CUDA Graph launch (`verify_prob_graph_b6`):
+    /// - Skips dead `argmax` on Layer 39
+    /// - Overlaps `ds_dspark_reject_sample_f32` on `stream` with `dspark_seed_wkv_aux` on `aux_stream`
+    /// - Eliminates 1 full CPU-GPU `stream.sync()` + 9 ungraphed kernel launches per decode step!
+    #[allow(clippy::too_many_arguments)]
+    fn forward_real_verify_prob_b6(
+        &mut self,
+        token_ids: &[u32; 6],
+        pos_ids: &[i32; 6],
+        seq_slots: &[i32; 6],
+        engram_histories: &[[i64; 3]; 6],
+        temperature: f32,
+        top_p: f32,
+        rng_state: &mut u64,
+    ) -> Result<(usize, [u32; 6])> {
+        let b = 6usize;
+        let dummy_temps = [0.0f32; 6];
+        let dummy_top_ps = [1.0f32; 6];
+        validate_forward_real_step_inputs(
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            &dummy_temps,
+            &dummy_top_ps,
+            self.scratch.max_batch,
+            self.scratch.max_seq_len,
+        )?;
+        self.flush_async_prefill()?;
+        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, b);
+        _flight.set_subop(FlightSubop::GpuExec);
+
+        // 1. Write ATS-coherent UVA inputs, epoch, AND rejection sampler params BEFORE graph launch!
+        self.engram_epoch = self.engram_epoch.wrapping_add(1);
+        if self.engram_epoch == 0 {
+            self.engram_epoch = 1;
+        }
+        let epoch = self.engram_epoch;
+        self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
+        self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
+        self.scratch.d_seq_slots.as_mut_slice()[..b].copy_from_slice(seq_slots);
+        {
+            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+            let p = dsp.d_reject_params.as_mut_slice();
+            p[0] = temperature;
+            p[1] = top_p;
+            for i in 0..5 {
+                p[2 + i] = next_uniform_f32(rng_state);
+            }
+            p[7] = next_uniform_f32(rng_state);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        unsafe {
+            uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
+        }
+
+        let gather_engram = |eng_idx: usize,
+                             ptrs: [(usize, usize, usize, usize); 2],
+                             hasher: &EngramHasher,
+                             engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
+         -> Result<()> {
+            let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+            let (w_bytes, s_bytes) = unsafe {
+                (
+                    std::slice::from_raw_parts(w_addr as *const u8, w_len),
+                    std::slice::from_raw_parts(s_addr as *const u8, s_len),
+                )
+            };
+            let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
+                [..b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
+            let out_bf16: &mut [bf16] = unsafe {
+                std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
+            };
+            hasher.hash_and_gather_dequant_bf16(
+                eng_idx,
+                token_ids,
+                engram_histories,
+                w_bytes,
+                s_bytes,
+                out_bf16,
+            )
+        };
+
+        let has_graph = self
+            .dspark
+            .as_ref()
+            .is_some_and(|d| d.verify_prob_graph_b6.is_some());
+        if !has_graph {
+            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
+                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+            }
+            unsafe {
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                uva_store_release(rp, epoch);
+                uva_store_release(rp.add(1), epoch);
+            }
+            let n_layers = self.layers.len();
+            for lid in 0..n_layers {
+                self.record_layer_pre_moe(lid, b, true, &self.stream)?;
+                self.record_layer_post_moe_opts(lid, b, true, true, &self.stream)?;
+            }
+            self.stream.sync()?;
+            let graph = CudaGraphExec::capture(&self.stream, |st| {
+                for lid in 0..n_layers {
+                    self.record_layer_pre_moe(lid, b, true, st)?;
+                    self.record_layer_post_moe_opts(lid, b, true, true, st)?;
+                }
+                Ok(())
+            })?;
+            self.dspark.as_mut().unwrap().verify_prob_graph_b6 = Some(graph);
+        } else {
+            if !self.pending_swaps.is_empty() {
+                self.commit_completed_hot_swaps()?;
+            }
+            self.dspark
+                .as_ref()
+                .unwrap()
+                .verify_prob_graph_b6
+                .as_ref()
+                .unwrap()
+                .launch(&self.stream)?;
+            let _ = self.stream.is_idle();
+            _flight.set_subop(FlightSubop::EngramGather);
+            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                let mut guard = EngramFlagGuard {
+                    ready_ptr: rp,
+                    epoch,
+                    done0: false,
+                    done1: false,
+                };
+                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                unsafe {
+                    uva_store_release(rp, epoch);
+                }
+                guard.done0 = true;
+                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                unsafe {
+                    uva_store_release(rp.add(1), epoch);
+                }
+                guard.done1 = true;
+            }
+            _flight.set_subop(FlightSubop::StreamSync);
+            self.stream.sync()?;
+        }
+
+        // Kick async hot-swaps AFTER sync so DMA overlaps behind next step's draft_prob_graph!
+        _flight.set_subop(FlightSubop::HotSwap);
+        self.step_async_hot_swap(12, 1)?;
+
+        let (cnt, toks) = {
+            let dsp = self.dspark.as_ref().unwrap();
+            let cnt = (dsp.d_reject_count.as_slice()[0] as usize).clamp(1, 6);
+            let mut toks = [0u32; 6];
+            toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
+            (cnt, toks)
+        };
+        self.validate_output_tokens("dspark_verify_prob_b6", &toks[..cnt])?;
+        self.step_arena.reset();
+        Ok((cnt, toks))
     }
 
     /// Execute ONE intermediate prompt-prefill chunk (`!is_final`):
@@ -7672,53 +7871,18 @@ impl Gb300ModelRunner {
             cur_h = [cur_h[1], cur_h[2], cid];
             after_hists[i] = cur_h;
         }
-        // Run B=6 verify graph (populates exact [6, vocab] F32 target logits in `self.scratch.logits`
-        // + seeds DSpark KV on aux_stream). Pass temp=0 so we don't pay redundant sampling before reject.
-        let target_preds = self.forward_real_step(
-            &verify_tids,
-            &verify_pos,
-            &verify_slots,
-            &hists,
-            &[0.0; 6],
-            &[1.0; 6],
-            rng_state,
-        )?;
-
         let mut emitted = Vec::with_capacity(6);
         let mut n_accepted = 0usize;
-        if stochastic {
-            let (raw_count, raw_tokens) = {
-                let dsp = self.dspark.as_mut().context("dspark not loaded")?;
-                let p = dsp.d_reject_params.as_mut_slice();
-                p[0] = temperature;
-                p[1] = top_p;
-                for i in 0..5 {
-                    p[2 + i] = next_uniform_f32(rng_state);
-                }
-                p[7] = next_uniform_f32(rng_state);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                check_cuda(
-                    unsafe {
-                        ffi::ds_dspark_reject_sample_f32(
-                            self.scratch.logits.as_ptr(),
-                            dsp.draft_logits.as_ptr(),
-                            dsp.d_out_ids.as_ptr().add(1),
-                            dsp.d_reject_params.as_ptr(),
-                            dsp.d_reject_tokens.as_mut_ptr(),
-                            dsp.d_reject_count.as_mut_ptr(),
-                            ds41::VOCAB_SIZE as i32,
-                            self.stream.raw(),
-                        )
-                    },
-                    "ds_dspark_reject_sample_f32",
-                )?;
-                self.stream.sync()?;
-                let cnt = (dsp.d_reject_count.as_slice()[0] as usize).clamp(1, 6);
-                let mut toks = [0u32; 6];
-                toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
-                (cnt, toks)
-            };
-            self.validate_output_tokens("dspark_reject_sample", &raw_tokens[..raw_count])?;
+        if stochastic && self.head_weight.is_some() {
+            let (raw_count, raw_tokens) = self.forward_real_verify_prob_b6(
+                &verify_tids,
+                &verify_pos,
+                &verify_slots,
+                &hists,
+                temperature,
+                top_p,
+                rng_state,
+            )?;
             for k in 0..raw_count {
                 let tok = raw_tokens[k];
                 emitted.push(tok);
@@ -7731,6 +7895,17 @@ impl Gb300ModelRunner {
                 }
             }
         } else {
+            // Run B=6 verify graph (populates exact [6, vocab] F32 target logits in `self.scratch.logits`
+            // + seeds DSpark KV on aux_stream).
+            let target_preds = self.forward_real_step(
+                &verify_tids,
+                &verify_pos,
+                &verify_slots,
+                &hists,
+                &[0.0; 6],
+                &[1.0; 6],
+                rng_state,
+            )?;
             for k in 0..6 {
                 let pred = target_preds[k];
                 emitted.push(pred);
