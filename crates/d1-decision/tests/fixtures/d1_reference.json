@@ -1,5 +1,5 @@
 {
-  "checkpoint": "/home/tobi/.cache/huggingface/hub/models--LiquidAI--d1-3B/snapshots/05b80faf55536582ad5ffb2da7456f6a653acf71",
+  "checkpoint": "./models/d1-3b",
   "device": "NVIDIA RTX PRO 2000 Blackwell",
   "compute_cap": [
     12,

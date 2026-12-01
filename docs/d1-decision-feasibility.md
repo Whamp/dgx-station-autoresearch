@@ -2,7 +2,6 @@
 
 Status: investigation only; no endpoint or inference provider implemented.
 
-Worktree: `/home/tobi/src/deepseek-d1-decision`
 Branch: `feat/d1-decision-endpoint`
 Base: `0096e70` (clean HEAD, excluding the original worktree's unrelated edits).
 Inspection: 2026-11-30 (host local time).

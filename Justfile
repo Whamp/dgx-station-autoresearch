@@ -17,9 +17,10 @@ test-conform:
     cargo test --release -p ds-server everystate_conform_ -- --nocapture
     cargo test --release -p ds-cli --bin ds printer_fsm_tests -- --nocapture
 
-# Run all 15 TLA+ specs + 17 mutations + workspace CPU & conform tests (safe alongside live server).
+# Run all 17 TLA+ specs + 19 mutations + workspace CPU & conform tests (safe alongside live server).
 test: verify-specs
     cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -- --skip gb300_
+    cargo test --release -p d1-decision -- --skip rtx2000_
     cargo test --release -p ds-cli --bin ds -- --skip gb300_
 
 # Measure max C=1 & C=4 TPS on a 3-turn shared-prefix coding task against live ds serve (<=300s).

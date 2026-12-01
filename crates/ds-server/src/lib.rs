@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use sse_fsm::{SequencedSsePayload, SseEffect, SseInput, SseMachine, TerminalStatus};
 use uuid::Uuid;
 
+pub use d1_proxy::shutdown_d1_sidecar;
 pub use http::{
     DEFAULT_MONOIO_WORKERS, MonoioServerHandle, preflight_bind_addr, spawn_monoio_server,
 };
