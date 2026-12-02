@@ -1388,7 +1388,7 @@ fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) ->
                 "id": id,
                 "name": display_name,
                 "reasoning": true,
-                "input": ["text"],
+                "input": ["text", "image"],
                 "contextWindow": 1_048_576,
                 "maxTokens": 131_072,
                 "thinkingLevelMap": {
