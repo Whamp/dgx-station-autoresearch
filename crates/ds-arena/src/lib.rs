@@ -8,7 +8,7 @@
 
 use std::alloc::{AllocError, Allocator, Layout};
 use std::cell::Cell;
-use std::fmt;
+use std::fmt::{self, Debug};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::slice;
@@ -25,6 +25,7 @@ pub const SLAB_ALIGN: usize = 64 * 1024;
 /// - Allocation is a single pointer bump (no locks, no syscalls).
 /// - `grow` on the tip allocation extends in-place without copying!
 /// - `reset()` reclaims the entire arena in O(1).
+#[derive(Debug)]
 pub struct BumpArena {
     base: NonNull<u8>,
     capacity: usize,
@@ -41,6 +42,10 @@ unsafe impl Send for BumpArena {}
 impl BumpArena {
     /// Allocate a new bump arena with at least `capacity` bytes, backed by anonymous `mmap`
     /// on Grace Linux (64 KiB page-aligned, NUMA-local to node 0 via `MADV_WILLNEED`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the `mmap` fallback heap layout is inavid or the heap allocation fails.
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(SLAB_ALIGN).next_multiple_of(SLAB_ALIGN);
         // SAFETY: Anonymous private mmap with valid length.
@@ -57,6 +62,8 @@ impl BumpArena {
         if ptr == libc::MAP_FAILED {
             // Fallback to aligned heap allocation if mmap fails.
             let layout = Layout::from_size_align(cap, 64).expect("valid arena layout");
+            // SAFETY: `layout` was validated above, has non-zero size (capacity >= `SLAB_ALIGN`),
+            // and the returned pointer is checked for null on the next line.
             let heap_ptr = unsafe { std::alloc::alloc(layout) };
             let base = NonNull::new(heap_ptr).expect("arena allocation OOM");
             return Self {
@@ -69,6 +76,7 @@ impl BumpArena {
         }
         // Hint transparent huge pages on Grace 64k kernel for large arenas.
         #[cfg(target_os = "linux")]
+        // SAFETY: `ptr` is a valid, non-null `mmap` region of `cap` bytes until `munmap`.
         unsafe {
             let _ = libc::madvise(ptr, cap, libc::MADV_HUGEPAGE);
         }
@@ -106,21 +114,25 @@ impl BumpArena {
         self.last_alloc.set(usize::MAX);
     }
 
+    /// Total capacity of the arena in bytes.
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
+    /// Bytes allready handed out by the bump pointer.
     #[inline]
     pub fn used_bytes(&self) -> usize {
         self.offset.get()
     }
 
+    /// Bytes still available below [`BumpArena::capacity`].
     #[inline]
     pub fn remaining_bytes(&self) -> usize {
         self.capacity.saturating_sub(self.offset.get())
     }
 
+    /// Address of the first arena byte (non-null for the arena lifetime).
     #[inline]
     pub fn base_ptr(&self) -> *mut u8 {
         self.base.as_ptr()
@@ -145,21 +157,41 @@ impl BumpArena {
     }
 
     /// Allocate and copy a slice directly into the arena.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AllocError`] when the arena cannot satisfy the requested layout.
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "a bump arena hand out disjoint arena-backed `&mut [T]` from `&self`; the arena is \
+            single-owner and never aliases those regions"
+    )]
     pub fn alloc_slice_copy<T: Copy>(&self, src: &[T]) -> Result<&mut [T], AllocError> {
         let layout = Layout::array::<T>(src.len()).map_err(|_| AllocError)?;
         let raw = self.allocate(layout)?;
         let ptr = raw.as_ptr().cast::<T>();
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
-            Ok(slice::from_raw_parts_mut(ptr, src.len()))
-        }
+        // SAFETY: `ptr` is a fresh, aligned, disjoint region of `src.len()` `T`s inside the arena,
+        // and `src` may not overlap it because the arena cannot hold a `&[T]` borrow of itself here.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len()) };
+        // SAFETY: `ptr` points to `src.len()` initialised, aligned `T` values in the arena.
+        unsafe { Ok(slice::from_raw_parts_mut(ptr, src.len())) }
     }
 
     /// Allocate a zero-initialized slice in the arena.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AllocError`] when the arena cannot satisfy the requested layout.
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "a bump arena hand out disjoint arena-backed `&mut [T]` from `&self`; the arena is \
+            single-owner and never aliases those regions"
+    )]
     pub fn alloc_slice_zeroed<T: Copy>(&self, len: usize) -> Result<&mut [T], AllocError> {
         let layout = Layout::array::<T>(len).map_err(|_| AllocError)?;
         let raw = self.allocate_zeroed(layout)?;
         let ptr = raw.as_ptr().cast::<T>();
+        // SAFETY: `ptr` points to `len` zeroed, aligned `T` values handed out by `allocate_zeroed`.
         unsafe { Ok(slice::from_raw_parts_mut(ptr, len)) }
     }
 
@@ -174,7 +206,7 @@ impl BumpArena {
             return Ok(NonNull::slice_from_raw_parts(ptr, 0));
         }
 
-        let base_addr = self.base.as_ptr() as usize;
+        let base_addr = self.base.as_ptr().addr();
         let cur = self.offset.get();
         let aligned_addr = (base_addr.checked_add(cur).ok_or(AllocError)?)
             .checked_add(align - 1)
@@ -188,7 +220,10 @@ impl BumpArena {
         self.offset.set(end);
         self.last_alloc.set(start);
 
-        let ptr = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(start)) };
+        // SAFETY: `start` is a bounded byte offset inside `0..=self.capacity` (checked above).
+        let base_ptr = unsafe { self.base.as_ptr().add(start) };
+        // SAFETY: arena bases are constructed from non-null `mmap`/heap/foreign allocations.
+        let ptr = unsafe { NonNull::new_unchecked(base_ptr) };
         Ok(NonNull::slice_from_raw_parts(ptr, size))
     }
 }
@@ -196,6 +231,7 @@ impl BumpArena {
 impl Drop for BumpArena {
     fn drop(&mut self) {
         if self.backed_by_mmap {
+            // SAFETY: `base`/`capacity` are exactly the `mmap` region and this arena owns it.
             unsafe {
                 let _ = libc::munmap(self.base.as_ptr().cast(), self.capacity);
             }
@@ -217,7 +253,7 @@ unsafe impl Allocator for &BumpArena {
         if layout.size() == 0 {
             return;
         }
-        let rel = ptr.as_ptr() as usize - self.base.as_ptr() as usize;
+        let rel = ptr.as_ptr().addr() - self.base.as_ptr().addr();
         // Reclaim if freeing the very last allocation at the tip of the bump pointer.
         if rel == self.last_alloc.get() && rel + layout.size() == self.offset.get() {
             self.offset.set(rel);
@@ -232,15 +268,18 @@ unsafe impl Allocator for &BumpArena {
         old_layout: Layout,
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        debug_assert!(new_layout.size() >= old_layout.size());
+        debug_assert!(
+            new_layout.size() >= old_layout.size(),
+            "grow is only called with a non-shrinking layout (allocator contract)"
+        );
         if old_layout.size() == 0 {
             return self.alloc_raw(new_layout);
         }
-        let rel = ptr.as_ptr() as usize - self.base.as_ptr() as usize;
+        let rel = ptr.as_ptr().addr() - self.base.as_ptr().addr();
         // Fast path: extend in-place when growing the tip allocation with compatible alignment!
         if rel == self.last_alloc.get()
             && rel + old_layout.size() == self.offset.get()
-            && (ptr.as_ptr() as usize).is_multiple_of(new_layout.align())
+            && ptr.as_ptr().addr().is_multiple_of(new_layout.align())
         {
             let new_end = rel.checked_add(new_layout.size()).ok_or(AllocError)?;
             if new_end <= self.capacity {
@@ -251,6 +290,8 @@ unsafe impl Allocator for &BumpArena {
         }
         // Fallback: allocate new region and copy.
         let new_ptr = self.alloc_raw(new_layout)?;
+        // SAFETY: both regions are distinct, disjoint arena allocations and the stale one holds
+        // at least `old_layout.size()` initialised bytes (the new one is larger per the contract).
         unsafe {
             std::ptr::copy_nonoverlapping(
                 ptr.as_ptr(),
@@ -268,19 +309,25 @@ unsafe impl Allocator for &BumpArena {
         old_layout: Layout,
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        debug_assert!(new_layout.size() <= old_layout.size());
+        debug_assert!(
+            new_layout.size() <= old_layout.size(),
+            "shrink is only called with a non-growting layout (allocator contract)"
+        );
         if new_layout.size() == 0 {
+            // SAFETY: `ptr` is the live allocation described by `old_layout` (allocator contract).
             unsafe { self.deallocate(ptr, old_layout) };
             return self.alloc_raw(new_layout);
         }
-        if (ptr.as_ptr() as usize).is_multiple_of(new_layout.align()) {
-            let rel = ptr.as_ptr() as usize - self.base.as_ptr() as usize;
+        if ptr.as_ptr().addr().is_multiple_of(new_layout.align()) {
+            let rel = ptr.as_ptr().addr() - self.base.as_ptr().addr();
             if rel == self.last_alloc.get() && rel + old_layout.size() == self.offset.get() {
                 self.offset.set(rel + new_layout.size());
             }
             return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
         }
         let new_ptr = self.alloc_raw(new_layout)?;
+        // SAFETY: both regions are distinct, disjoint arena allocations of at least
+        // `new_layout.size()` bytes each and the source holds `old_layout.size()` initialised bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 ptr.as_ptr(),
@@ -300,7 +347,14 @@ pub struct ArenaString<'a> {
     buf: Vec<u8, &'a BumpArena>,
 }
 
+impl Debug for ArenaString<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.as_str(), f)
+    }
+}
+
 impl<'a> ArenaString<'a> {
+    /// Create an empty builder with `cap` bytes pre-reserved in `arena`.
     #[inline]
     pub fn with_capacity_in(cap: usize, arena: &'a BumpArena) -> Self {
         Self {
@@ -308,28 +362,33 @@ impl<'a> ArenaString<'a> {
         }
     }
 
+    /// Append `s` verbatim.
     #[inline]
     pub fn push_str(&mut self, s: &str) {
         self.buf.extend_from_slice(s.as_bytes());
     }
 
+    /// Append the UTF-8 encoding of `c`.
     #[inline]
     pub fn push(&mut self, c: char) {
         let mut tmp = [0u8; 4];
         self.buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
     }
 
+    /// View the acumulated bytes as a string slice.
     #[inline]
     pub fn as_str(&self) -> &str {
         // SAFETY: Only valid UTF-8 slices/chars are pushed.
         unsafe { std::str::from_utf8_unchecked(&self.buf) }
     }
 
+    /// Number of bytes acumulated so far.
     #[inline]
     pub fn len(&self) -> usize {
         self.buf.len()
     }
 
+    /// Whether nothing has been acumulated yet.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
@@ -359,7 +418,7 @@ impl Deref for ArenaString<'_> {
 }
 
 /// Thread-safe pool of reusable [`BumpArena`]s for concurrent HTTP request handlers.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ArenaPool {
     inner: Arc<Mutex<Vec<BumpArena>>>,
     arena_capacity: usize,
@@ -367,6 +426,11 @@ pub struct ArenaPool {
 }
 
 impl ArenaPool {
+    /// Create a pool of `arena_capacity`-byte arenas, `prewarm` of them allready allocated.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the `mmap` backing of a prewarmed arena fails.
     pub fn new(arena_capacity: usize, prewarm: usize, max_pooled: usize) -> Self {
         let mut arenas = Vec::with_capacity(prewarm);
         for _ in 0..prewarm {
@@ -379,6 +443,7 @@ impl ArenaPool {
         }
     }
 
+    /// Lease a resetted arena, reusing a pooled one when available.
     pub fn checkout(&self) -> PooledArena {
         let arena = self
             .inner
@@ -393,6 +458,7 @@ impl ArenaPool {
 }
 
 /// RAII lease of a [`BumpArena`] that resets in O(1) and returns to the [`ArenaPool`] on drop.
+#[derive(Debug)]
 pub struct PooledArena {
     arena: Option<BumpArena>,
     pool: ArenaPool,
