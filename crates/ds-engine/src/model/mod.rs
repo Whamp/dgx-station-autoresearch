@@ -3046,7 +3046,7 @@ impl Gb300ModelRunner {
         }
         drop(staging);
 
-        let max_batch = max_batch.max(8);
+        let max_batch = max_batch.max(16);
         on_phase("Loading DSpark-5 MTP draft head (3 layers + 128 HBM experts)");
         let dspark = match DsparkState::load(store, max_batch, &stream) {
             Ok(ds) => {
