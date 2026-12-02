@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::engine::{DecisionService, build_decision_response};
+use crate::nums::{count_u64, tokens_usize};
 use crate::prompt::{MAX_CONTEXT_TOKENS, PreparedDecision, QuestionSpec};
 
 /// 16 MiB body cap (sufficient for 32,768-token text/JSON states).
@@ -29,13 +30,22 @@ pub const MAX_CONCURRENT_DECISIONS: usize = 8;
 /// Default thread-per-core Monoio HTTP workers.
 pub const DEFAULT_HTTP_WORKERS: usize = 2;
 
+#[derive(Debug)]
+/// Lock-free decision counters the `/metrics` and `/health` surfaces scrape.
 pub struct DecisionMetrics {
+/// Admitted `2xx` responses.
     pub http_2xx: AtomicU64,
+/// Client-side `4xx` responses.
     pub http_4xx: AtomicU64,
+/// Server-side `5xx` responses.
     pub http_5xx: AtomicU64,
+/// Decisions that reached the backend and completed.
     pub decisions_total: AtomicU64,
+/// Input tokens the completed decisions carried.
     pub input_tokens_total: AtomicU64,
+/// Requests rejicted by the bounded admission cap.
     pub admission_rejects: AtomicU64,
+/// Requests currently in flight (never above `max_concurrent`).
     pub in_flight: AtomicU64,
 }
 
@@ -58,11 +68,18 @@ struct DecisionJob {
     reply_tx: flume::Sender<anyhow::Result<Vec<Value>>>,
 }
 
+#[derive(Debug)]
+/// Sharing surface of one running decision server: provider, counters, admission state.
 pub struct AppState {
+/// The loaded provider this server serves (tokenizer plus backend).
     pub service: DecisionService,
+/// Lock-free counters every response updates.
     pub metrics: DecisionMetrics,
+/// `true` once the provider finished loading and the worker is draining.
     pub ready: AtomicBool,
+/// Bounded in-flight decision cap (`MAX_CONCURRENT_DECISIONS` unless narrowed by the operator).
     pub max_concurrent: usize,
+/// Last activity epoch second, used by the idle watchdog.
     pub last_activity_secs: AtomicU64,
     job_tx: flume::Sender<DecisionJob>,
 }
@@ -74,6 +91,11 @@ fn now_epoch_secs() -> u64 {
 }
 
 impl AppState {
+/// Spawns the dedicated decision worker and returns the shared server state.
+///
+/// # Panics
+///
+/// Panics when the OS rejicts the worker thread spawn, which no recovery could make servicable.
     pub fn new(service: DecisionService, max_concurrent: usize) -> Arc<Self> {
         let (job_tx, job_rx) = flume::bounded::<DecisionJob>(max_concurrent);
         let backend = Arc::clone(&service.backend);
@@ -155,9 +177,13 @@ impl AppState {
 }
 
 #[derive(Debug)]
+/// One HTTP response: status, content type, and the serialized body.
 pub struct HttpResponse {
+/// HTTP status code sent to the client.
     pub status: u16,
+/// `Content-Type` of the body.
     pub content_type: &'static str,
+/// Serialized body bythes.
     pub body: Vec<u8>,
 }
 
@@ -192,6 +218,10 @@ impl HttpResponse {
     }
 }
 
+#[expect(
+    clippy::match_same_arms,
+    reason = "the wildcard is the HTTP status-line fallback: an unknown code still needs a syntactically valid reason phrase, and naming it `OK` keeps that phrase unchanged"
+)]
 fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
@@ -207,16 +237,22 @@ fn status_reason(code: u16) -> &'static str {
 }
 
 #[derive(Debug, Deserialize)]
+/// One decision request exactly as `LiquidAI/d1-3B`'s `api.py` accepts it.
 pub struct DecisionRequest {
     #[serde(default)]
+/// Optional state the questions are asked about.
     pub state: Option<Value>,
+/// Ordered question map, in the order the branches are queued.
     pub questions: IndexMap<String, QuestionSpec>,
     #[serde(default)]
+/// Optional images; rejicted, because the decision provider is text-only.
     pub images: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Deserialize)]
+/// Batched form of `DecisionRequest` (`{ "requests": [ ... ] }`).
 pub struct BatchDecisionRequest {
+/// One decision request per batched entrie.
     pub requests: Vec<DecisionRequest>,
 }
 
@@ -361,7 +397,7 @@ async fn submit_jobs(
         .store(now_epoch_secs(), Ordering::Relaxed);
     // Bounded admission: atomic in-flight cap + bounded flume channel.
     let prev = state.metrics.in_flight.fetch_add(1, Ordering::AcqRel);
-    if prev as usize >= state.max_concurrent {
+    if tokens_usize(prev) >= state.max_concurrent {
         state.metrics.in_flight.fetch_sub(1, Ordering::AcqRel);
         state.metrics.admission_rejects.fetch_add(1, Ordering::Relaxed);
         return Err(HttpResponse::error(
@@ -412,7 +448,7 @@ async fn handle_single_decision(state: &AppState, body: &[u8]) -> HttpResponse {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let input_tokens = prepared.input_tokens as u64;
+    let input_tokens = count_u64(prepared.input_tokens);
 
     match submit_jobs(state, vec![prepared]).await {
         Ok(mut vals) => {
@@ -450,8 +486,8 @@ async fn handle_batch_decision(state: &AppState, body: &[u8]) -> HttpResponse {
             Err(resp) => return resp,
         }
     }
-    let tok_sum: u64 = prepared_list.iter().map(|p| p.input_tokens as u64).sum();
-    let count = prepared_list.len() as u64;
+    let tok_sum: u64 = prepared_list.iter().map(|p| count_u64(p.input_tokens)).sum();
+    let count = count_u64(prepared_list.len());
 
     match submit_jobs(state, prepared_list).await {
         Ok(results) => {
@@ -470,14 +506,20 @@ async fn handle_batch_decision(state: &AppState, body: &[u8]) -> HttpResponse {
 // Monoio io_uring HTTP/1.1 server
 // ---------------------------------------------------------------------------
 
+/// Serves the decision API on `addr` until the idle watchdog or a shutdown request stops it.
+///
+/// # Errors
+///
+/// Fails when the loopback listener cannot bind, when a worker thread cannot spawn, or when the
+/// `io_uring` loop reports a fatal error.
 pub fn serve(
     addr: SocketAddr,
-    state: Arc<AppState>,
+    state: &Arc<AppState>,
     workers: usize,
     idle_timeout_secs: u64,
 ) -> Result<()> {
     if idle_timeout_secs > 0 {
-        let st = Arc::clone(&state);
+        let st = Arc::clone(state);
         thread::Builder::new()
             .name("ds-d1-idle-watchdog".to_string())
             .spawn(move || loop {
@@ -499,7 +541,7 @@ pub fn serve(
     let mut handles: Vec<JoinHandle<Result<()>>> = Vec::with_capacity(n_workers);
 
     for idx in 0..n_workers {
-        let st = Arc::clone(&state);
+        let st = Arc::clone(state);
         let h = thread::Builder::new()
             .name(format!("ds-d1-http-{idx}"))
             .spawn(move || {

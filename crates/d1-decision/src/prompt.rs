@@ -4,7 +4,9 @@
 //! readout groups, max-pooled option softmax, and typed `noul` / `choice` /
 //! `score` response schemas.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use crate::nums::{count_f64, dim_u8, token_i32, token_usize, tree_i32};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -13,41 +15,67 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokenizers::Tokenizer;
 
+/// Fixed instruction-turn start marker of the d1-3B chatt template.
 pub const IM_START: &str = "<|im_start|>";
+/// Fixed instruction-turn end marker of the d1-3B chatt template.
 pub const IM_END: &str = "<|im_end|>";
+/// Beginning-of-sequence token the prompt prefix opens with.
 pub const BOS_TOKEN: &str = "<|startoftext|>";
+/// Full native decision context, never truncated (32,768 tokens).
 pub const MAX_CONTEXT_TOKENS: usize = 32_768;
 
 const YES_FORMS: [&str; 3] = ["yes", "Yes", "YES"];
 const NO_FORMS: [&str; 3] = ["no", "No", "NO"];
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "every match over this schema must render each of the three answer shapes, so an unhandled future variant has to be a compile error, not a silent default"
+)]
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
+/// One decision question exactly as the d1-3B `api.py` accepts it.
 pub enum QuestionSpec {
+/// Yes/no question scored through one calibrated probability.
     Noul {
+/// Question text sent before the answer block.
         instructions: String,
         #[serde(default)]
+/// Optional descriptions of what the two answers mean.
         criteria: Option<NoulCriteria>,
     },
+/// Ordered multiple-choice question over the option codes.
     Choice {
+/// Question text sent before the option block.
         instructions: String,
+/// Ordered option label -> optional description map.
         criteria: IndexMap<String, Option<String>>,
     },
+/// Ordinal score question over 2..=10 named levels.
     Score {
+/// Question text sent before the level legend.
         instructions: String,
+/// Level names ordered from the lowest to the highest score.
         criteria: Vec<String>,
     },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+/// Optional yes/no answer descriptions of a `noul` question.
 pub struct NoulCriteria {
     #[serde(rename = "true", default)]
+/// Description of what a `true` answer means, when supplied.
     pub true_desc: Option<String>,
     #[serde(rename = "false", default)]
+/// Description of what a `false` answer means, when supplied.
     pub false_desc: Option<String>,
 }
 
 impl QuestionSpec {
+/// Rejicts a question the chatt template cannot render.
+///
+/// # Errors
+///
+/// Fails when the question text is empty, when a choice question carries no option, or when a score question has fewer than 2 or more than 10 levels.
     pub fn validate(&self, name: &str) -> Result<()> {
         match self {
             QuestionSpec::Noul { instructions, .. } => {
@@ -85,12 +113,21 @@ impl QuestionSpec {
     }
 }
 
+/// Wrapper over the checkpoient tokenizer, pinned to the d1-3B special tokens.
+#[derive(Debug)]
 pub struct D1Tokenizer {
+    /// Opaque tokenizer handle loaded from the fixed model symlink.
     inner: Tokenizer,
+    /// Beginning-of-sequence token the prompt prefix opens with.
     bos: String,
 }
 
 impl D1Tokenizer {
+/// Loads `tokenizer.json` from the fixed model symlink.
+///
+/// # Errors
+///
+/// Fails when the tokenizer file is missing or unreadable, never falling back to another path or checkpooint.
     pub fn from_model_dir(model_dir: &Path) -> Result<Self> {
         let tok_path = model_dir.join("tokenizer.json");
         let inner = Tokenizer::from_file(&tok_path)
@@ -101,16 +138,22 @@ impl D1Tokenizer {
         })
     }
 
+/// Returns the beginning-of-sequence token the prompt prefix opens with.
     pub fn bos(&self) -> &str {
         &self.bos
     }
 
+/// Encodes text without special tokens into the `i32` ids the tree kernels read.
+///
+/// # Errors
+///
+/// Propagates any error of the tokenizer encode.
     pub fn encode_no_special(&self, text: &str) -> Result<Vec<i32>> {
         let enc = self
             .inner
             .encode(text, false)
             .map_err(|e| anyhow::anyhow!("tokenizer encode failed: {e}"))?;
-        Ok(enc.get_ids().iter().map(|&id| id as i32).collect())
+        Ok(enc.get_ids().iter().map(|&id| token_i32(id)).collect())
     }
 
     fn single_token_ids(&self, texts: &[&str]) -> Result<Vec<usize>> {
@@ -119,7 +162,7 @@ impl D1Tokenizer {
         for &t in texts {
             let ids = self.encode_no_special(t)?;
             if ids.len() == 1 {
-                let id = ids[0] as usize;
+                let id = token_usize(ids[0]);
                 if seen.insert(id) {
                     out.push(id);
                 }
@@ -140,13 +183,16 @@ impl D1Tokenizer {
         }
         if labs.len() <= 26 {
             return (0..labs.len())
-                .map(|i| ((b'A' + i as u8) as char).to_string())
+                .map(|i| char::from(b'A' + dim_u8(i)).to_string())
                 .collect();
         }
         (0..labs.len()).map(|i| format!("{i:02}")).collect()
     }
 
     /// Exact port of `prompt.py:aliases`.
+/// # Errors
+///
+/// Fails when no single-token alias is left for the option codes, which would silently merge two options into one code.
     pub fn aliases(&self, labels: &[String]) -> Result<Vec<(String, usize)>> {
         let codes = Self::option_codes(labels);
         let mut used: HashSet<usize> = HashSet::new();
@@ -157,7 +203,7 @@ impl D1Tokenizer {
             if ids.len() != 1 {
                 return Ok(false);
             }
-            let id = ids[0] as usize;
+            let id = token_usize(ids[0]);
             if used.contains(&id) {
                 return Ok(false);
             }
@@ -187,6 +233,9 @@ impl D1Tokenizer {
     }
 
     /// Exact port of `prompt.py:readout_ids`.
+/// # Errors
+///
+/// Fails when the tokenizer has no single-token yes/no form, or no single-token digit/alias for a score level or a choice option.
     pub fn readout_ids(&self, q: &QuestionSpec) -> Result<Vec<Vec<usize>>> {
         match q {
             QuestionSpec::Noul { .. } => {
@@ -232,6 +281,11 @@ impl D1Tokenizer {
         }
     }
 
+/// Renders the shared prompt prefix: the state block plus the instruction turn start.
+///
+/// # Errors
+///
+/// Propagates any error of serializing the state JSON.
     pub fn prefix_text(&self, state: &Option<Value>) -> Result<String> {
         let body = match state {
             None | Some(Value::Null) => String::new(),
@@ -240,11 +294,21 @@ impl D1Tokenizer {
         Ok(format!("{}{IM_START}user\n{body}", self.bos))
     }
 
+/// Renders one question's suffix block up to the assistant turn start.
+///
+/// # Errors
+///
+/// Propagates every error of rendering that question's block.
     pub fn suffix_text(&self, q: &QuestionSpec) -> Result<String> {
         let body = self.question_block(q)?;
         Ok(format!("{body}{IM_END}\n{IM_START}assistant\n"))
     }
 
+/// Renders the question block itself: the option list, the yes/no pair, or the level legend.
+///
+/// # Errors
+///
+/// Propagates every error of resolving the option codes.
     pub fn question_block(&self, q: &QuestionSpec) -> Result<String> {
         match q {
             QuestionSpec::Choice {
@@ -303,26 +367,29 @@ impl D1Tokenizer {
 fn build_fallback_pool() -> Vec<String> {
     let mut pool = Vec::with_capacity(26 + 100 + 26 + 200 + 676);
     for c in b'A'..=b'Z' {
-        pool.push((c as char).to_string());
+        pool.push(char::from(c).to_string());
     }
     for i in 0..100 {
         pool.push(format!("{i:02}"));
     }
     for c in b'a'..=b'z' {
-        pool.push((c as char).to_string());
+        pool.push(char::from(c).to_string());
     }
     for i in 0..200 {
         pool.push(format!("#{i}"));
     }
     for a in b'A'..=b'Z' {
         for b in b'A'..=b'Z' {
-            pool.push(format!("{}{}", a as char, b as char));
+            pool.push(format!("{}{}", char::from(a), char::from(b)));
         }
     }
     pool
 }
 
 /// Exact port of `prompt.py:state_block` with `style = "json_only"`.
+/// # Errors
+///
+/// Fails when the state cannot be serialized as JSON.
 pub fn state_block(state: &Value) -> Result<String> {
     if let Some(s) = state.as_str() {
         return Ok(format!("{s}\n\n"));
@@ -374,7 +441,7 @@ pub fn format_answer(q: &QuestionSpec, probs: &[f64]) -> Value {
             let expected: f64 = probs
                 .iter()
                 .enumerate()
-                .map(|(i, &p)| (i as f64) * p)
+                .map(|(i, &p)| count_f64(i) * p)
                 .sum();
             let mut prob_map = Map::new();
             let mut legend_map = Map::new();
@@ -408,15 +475,26 @@ fn argmax_first(xs: &[f64]) -> usize {
 /// Prepared tokenized tree for one decision request (shared trunk + N question branches).
 #[derive(Debug, Clone)]
 pub struct PreparedDecision {
+/// Names of the questions, in the order their branches were queued.
     pub question_names: Vec<String>,
+/// Question specifications, index-aligned with `question_names`.
     pub questions: Vec<QuestionSpec>,
+/// Shared trunk token ids (the rendered prompt prefix).
     pub trunk_ids: Vec<i32>,
+/// Per-question branch token ids, index-aligned with `question_names`.
     pub branch_ids: Vec<Vec<i32>>,
+/// Per-question readout token-id groups, index-aligned with `question_names`.
     pub readout_groups: Vec<Vec<Vec<usize>>>,
+/// Tokens the whole packed request carries: the trunk plus every branch.
     pub input_tokens: usize,
 }
 
 impl PreparedDecision {
+/// Pess decision questions against one state and readout schemas.
+///
+/// # Errors
+///
+/// Fails when no question was given, when any question is unrenderable, or when the packed request would exceed the 32,768-token native context.
     pub fn prepare(
         tok: &D1Tokenizer,
         state: &Option<Value>,
@@ -479,17 +557,26 @@ impl PreparedDecision {
 /// Tree metadata arrays passed to `SM120a` `ShortConv` and Attention kernels.
 #[derive(Debug, Clone)]
 pub struct TreeSchedule {
+/// Tokens in the shared trunk.
     pub trunk_len: usize,
+/// Tokens in the trunk plus every branch.
     pub total_tokens: usize,
+/// Token ids in tree order: the trunk first, then each branch.
     pub token_ids: Vec<i32>,
+/// Position of every token, so a branch token shares the trunk's positions.
     pub positions: Vec<i32>,
+/// First parent index of every token (-1 at the sequence start).
     pub prev1: Vec<i32>,
+/// Second parent index of every token (-1 below two parents).
     pub prev2: Vec<i32>,
+/// Branch start index of every token (0 for trunk tokens).
     pub branch_start: Vec<i32>,
+/// Index of each branch's last token, i.e. the readout leaf.
     pub leaf_indices: Vec<i32>,
 }
 
 impl TreeSchedule {
+/// Builds the schedule for one trunck plus its independent branches.
     pub fn from_trunk_and_branches(trunk: &[i32], branches: &[Vec<i32>]) -> Self {
         let p = trunk.len();
         let total: usize = p + branches.iter().map(std::vec::Vec::len).sum::<usize>();
@@ -503,9 +590,9 @@ impl TreeSchedule {
         // Trunk tokens [0..p)
         for (i, &tid) in trunk.iter().enumerate() {
             token_ids.push(tid);
-            positions.push(i as i32);
-            prev1.push(if i >= 1 { (i - 1) as i32 } else { -1 });
-            prev2.push(if i >= 2 { (i - 2) as i32 } else { -1 });
+            positions.push(tree_i32(i));
+            prev1.push(if i >= 1 { tree_i32(i - 1) } else { -1 });
+            prev2.push(if i >= 2 { tree_i32(i - 2) } else { -1 });
             branch_start.push(0);
         }
 
@@ -516,29 +603,29 @@ impl TreeSchedule {
             for (off, &tid) in b.iter().enumerate() {
                 let t = bs + off;
                 token_ids.push(tid);
-                positions.push((p + off) as i32);
+                positions.push(tree_i32(p + off));
                 let p1 = if off >= 1 {
-                    (t - 1) as i32
+                    tree_i32(t - 1)
                 } else if p >= 1 {
-                    (p - 1) as i32
+                    tree_i32(p - 1)
                 } else {
                     -1
                 };
                 let p2 = if off >= 2 {
-                    (t - 2) as i32
+                    tree_i32(t - 2)
                 } else if off == 1 {
-                    if p >= 1 { (p - 1) as i32 } else { -1 }
+                    if p >= 1 { tree_i32(p - 1) } else { -1 }
                 } else if p >= 2 {
-                    (p - 2) as i32
+                    tree_i32(p - 2)
                 } else {
                     -1
                 };
                 prev1.push(p1);
                 prev2.push(p2);
-                branch_start.push(bs as i32);
+                branch_start.push(tree_i32(bs));
                 cursor += 1;
             }
-            leaf_indices.push((cursor - 1) as i32);
+            leaf_indices.push(tree_i32(cursor - 1));
         }
 
         Self {
@@ -577,9 +664,7 @@ impl TreeSchedule {
 
 /// Keep a tiny helper for deterministic mock probabilities in CPU unit tests.
 pub fn uniform_probs(n: usize) -> Vec<f64> {
-    let p = 1.0 / (n.max(1) as f64);
+    let p = 1.0 / count_f64(n.max(1));
     vec![p; n]
 }
 
-#[expect(dead_code)]
-pub fn _unused_map_guard(_: &HashMap<String, Value>) {}

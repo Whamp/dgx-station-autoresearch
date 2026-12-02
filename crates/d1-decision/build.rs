@@ -1,4 +1,8 @@
+//! Builds the native SM 12.0 (`sm_120a`) RTX PRO 2000 decision kernels and links them.
+
 use std::env;
+use std::io;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -18,7 +22,7 @@ fn main() {
             "-c",
             "csrc/d1_kernels.cu",
             "-o",
-            obj.to_str().unwrap(),
+            obj.to_str().expect("OUT_DIR path is not utf8"),
             "-gencode=arch=compute_120a,code=sm_120a",
             "-O3",
             "-Xptxas=-v",
@@ -28,13 +32,13 @@ fn main() {
             "-I",
             "csrc",
             "-I",
-            cuda_inc.to_str().unwrap(),
+            cuda_inc.to_str().expect("CUDA_HOME include path is not utf8"),
         ])
         .output()
         .expect("failed to invoke nvcc for sm_120a");
 
     if !output.status.success() {
-        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        let _ = writeln!(io::stderr(), "{}", String::from_utf8_lossy(&output.stderr));
         panic!("nvcc failed compiling csrc/d1_kernels.cu for sm_120a");
     }
 

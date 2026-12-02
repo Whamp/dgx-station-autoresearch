@@ -1,4 +1,9 @@
+//! Parity and API tests for the `d1-decision` decision provider: the six reference cases
+//! against their recorded readout probabilities, plus the decision API surface.
+
 use std::path::Path;
+
+use d1_decision::nums::{count_f64, tokens_usize};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -55,7 +60,7 @@ fn cpu_prompt_and_readout_match_reference() {
             let expected_groups = &case.readout_groups[name];
             assert_eq!(&prep.readout_groups[idx], expected_groups, "readout_groups mismatch for {}::{name}", case.name);
         }
-        let expected_tokens = case.result["usage"]["input_tokens"].as_u64().unwrap() as usize;
+        let expected_tokens = case.result["usage"]["input_tokens"].as_u64().map(tokens_usize).unwrap();
         assert_eq!(prep.input_tokens, expected_tokens, "input_tokens mismatch for {}", case.name);
     }
 }
@@ -173,7 +178,7 @@ fn rtx2000_numerical_parity_and_bench() {
         times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let p50 = times_ms[times_ms.len() / 2];
         let min = times_ms[0];
-        let tok_s = (prep.input_tokens as f64) / (p50 / 1000.0);
+        let tok_s = count_f64(prep.input_tokens) / (p50 / 1000.0);
         println!("[rtx2000] BENCH {:<32} tokens={:<5} p50={:.3} ms min={:.3} ms ({:.0} tok/s)", case.name, prep.input_tokens, p50, min, tok_s);
     }
     println!("[rtx2000] ALL 6 REFERENCE CASES PASSED | global_max_abs_prob_diff={max_abs_diff:.5}");
