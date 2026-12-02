@@ -14,6 +14,7 @@
 //! `docs/knowledge/memory-and-expert-residency.md`.
 
 use std::collections::HashMap;
+use std::fmt::{self, Debug};
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ unsafe extern "C" {
     fn mincore(addr: *mut std::ffi::c_void, length: usize, vec: *mut u8) -> i32;
 }
 const MADV_DONTNEED: i32 = 4;
-const _SC_PAGESIZE: i32 = 30;
+const SC_PAGESIZE: i32 = 30;
 const POSIX_FADV_WILLNEED: i32 = 3;
 const POSIX_FADV_DONTNEED: i32 = 4;
 /// Only evict non-Engram shard page cache when Grace `MemAvailable` falls below 64 GiB.
@@ -50,20 +51,39 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use serde::Deserialize;
 
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the dtype set is fixed by the checkpoint; a new variant must break every match"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Safetensors on-disk element formats used by the DeepSeek-V4.1-Flash-1017 shards.
 pub enum DType {
+    /// BF16 brain-float (8 exponent + 8 mantissa bits): dense, attention, embeddings, head.
     BF16,
+    /// IEEE F16 half precision.
     F16,
+    /// IEEE F32 single precision (norms, routers, HC).
     F32,
+    /// FP8 E4M3 block-scaled expert weights.
     F8E4M3,
+    /// FP8 E8M0 block exponent scales.
     F8E8M0,
+    /// Signed 8-bit integers.
     I8,
+    /// Unsigned 8-bit integers.
     U8,
+    /// Signed 32-bit integers.
     I32,
+    /// Signed 64-bit integers.
     I64,
 }
 
 impl DType {
+    /// Parse the safetensors `dtype` header string into a [`DType`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the unsupported format for any other safetensors dtype.
     pub fn from_safetensors(s: &str) -> Result<Self> {
         match s {
             "BF16" => Ok(Self::BF16),
@@ -79,6 +99,7 @@ impl DType {
         }
     }
 
+    /// Storage size of one element of this dtype in bytes.
     pub fn elem_size(self) -> usize {
         match self {
             Self::BF16 | Self::F16 => 2,
@@ -89,7 +110,12 @@ impl DType {
     }
 }
 
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the residency tiers are the fixed GB300 memory contract; matches must stay exhautive"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Planned GB300 residency tier of one safetensors tensor.
 pub enum MemoryTier {
     /// Pinned directly in GB300 `HBM3e` (256.7 GiB total).
     HbmPinned,
@@ -101,15 +127,22 @@ pub enum MemoryTier {
     Skip,
 }
 
+/// One safetensors tensor: name, source shard, on-disk geometry and planned GB300 tier.
 #[derive(Debug, Clone)]
 pub struct TensorMeta {
+    /// Safetensors tensor name, e.g. `layers.0.attn.attn_sink`.
     pub name: String,
+    /// Index of the shard file holding this tensor.
     pub shard_idx: usize,
+    /// On-disk element format.
     pub dtype: DType,
+    /// Logical element shape as recorded in the shard header.
     pub shape: Vec<usize>,
     /// Byte offset inside the mmap'd shard file (already includes header offset).
     pub file_offset: usize,
+    /// Payload length of this tensor in bytes.
     pub byte_len: usize,
+    /// Planned residency tier on this DGX Station GB300.
     pub tier: MemoryTier,
 }
 
@@ -129,23 +162,51 @@ pub struct SafetensorsStore {
     tensors: HashMap<String, TensorMeta>,
 }
 
+impl Debug for SafetensorsStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SafetensorsStore")
+            .field("model_dir", &self.model_dir)
+            .field("shards", &self.shards.len())
+            .field("tensors", &self.tensors.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Aggregate byte footprint of a [`SafetensorsStore`] split by planned residency tier.
 #[derive(Debug, Clone, Default)]
 pub struct ResidencySummary {
+    /// Number of tensors in the store.
     pub total_tensors: usize,
+    /// Bytes planned to be pinned in GB300 `HBM3e`.
     pub hbm_bytes: usize,
+    /// Bytes planned for coherent Grace `LPDDR5x` UVA access from SM103 kernels.
     pub grace_uva_bytes: usize,
+    /// Bytes kept in Grace host RAM / mmap for Grace CPU gather (Engram tables).
     pub grace_host_bytes: usize,
+    /// Bytes skipped because they are not resident for this machine (vision encoder).
     pub skipped_bytes: usize,
 }
 
+/// One parsed safetensors shard: zero-copy view, owning file, Engram flag, and its tensors.
+type ParsedShard = (Mmap, File, bool, Vec<TensorMeta>);
+
 impl SafetensorsStore {
     /// Open and parse headers of all safetensors shards in parallel using Rayon across Grace cores.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a shard cannot be opened or mmap'd, when a shard header is truncasted
+    /// or malformed, or when a tensor header carries an unsupported dtype.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a shard header is shorter than its declared 8-byte length prefix.
     pub fn open(model_dir: impl AsRef<Path>, hot_experts_per_layer: usize) -> Result<Self> {
         let model_dir = model_dir.as_ref().to_path_buf();
         let index = ds_config::SafetensorsIndex::load_from_dir(&model_dir)?;
         let shard_files = index.shard_files();
 
-        let parsed: Result<Vec<(Mmap, File, bool, Vec<TensorMeta>)>> = shard_files
+        let parsed: Result<Vec<ParsedShard>> = shard_files
             .par_iter()
             .enumerate()
             .map(|(shard_idx, fname)| {
@@ -158,7 +219,10 @@ impl SafetensorsStore {
                 if mmap.len() < 8 {
                     bail!("truncated safetensors header in {}", path.display());
                 }
-                let header_len = u64::from_le_bytes(mmap[..8].try_into().unwrap()) as usize;
+                let header_len = usize::try_from(u64::from_le_bytes(
+                    mmap[..8].try_into().expect("8-byte safetensors header length"),
+                ))
+                .with_context(|| "safetensors header length exceeds usize")?;
                 let data_start = 8 + header_len;
                 if data_start > mmap.len() {
                     bail!("invalid header length {header_len} in {}", path.display());
@@ -219,6 +283,11 @@ impl SafetensorsStore {
         })
     }
 
+    /// Open the `./models/deepseek-4.1-flash-1017` store with the hardcoded GB300 resident-expert split.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the module symlink is missing/broken or a shard cannot be parsed.
     pub fn open_default() -> Result<Self> {
         Self::open(
             ds_config::require_model_dir()?,
@@ -240,6 +309,11 @@ impl SafetensorsStore {
     /// server boot. Uses `mincore` to skip already-resident 64 MiB chunks (zero I/O on warm
     /// reloads) and stops immediately if `MemAvailable < 64 GiB` so Grace RAM is never pressured.
     /// Eliminates multi-millisecond `NVMe` page-fault stalls inside `wait_uva_flag_u32_kernel`!
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an Engram shard exceeds 2^64 bytes of mappable range, which cannot happen
+    /// for the 189 GiB Engram tables on this machine.
     pub fn warm_engram_page_cache_bg(&self) {
         let mut jobs: Vec<(File, usize)> = Vec::new();
         for (idx, file) in self.shard_files.iter().enumerate() {
@@ -256,9 +330,10 @@ impl SafetensorsStore {
         let _ = std::thread::Builder::new()
             .name("engram-page-warmer".to_string())
             .spawn(move || {
-                let page_sz = unsafe { sysconf(_SC_PAGESIZE) }.max(4096) as usize;
                 const CHUNK_BYTES: usize = 64 * 1024 * 1024;
                 const READ_BUF_BYTES: usize = 4 * 1024 * 1024;
+                // SAFETY: `sysconf` is a pure libc query for the Grace page size and takes no pointers.
+                let page_sz = unsafe { sysconf(SC_PAGESIZE) }.max(4096).cast_unsigned();
                 let mut buf = vec![0u8; READ_BUF_BYTES];
                 let mut vec_buf = vec![0u8; CHUNK_BYTES / page_sz + 2];
 
@@ -272,9 +347,10 @@ impl SafetensorsStore {
                             }
                         let chunk = (len - off).min(CHUNK_BYTES);
                         let mut need_read = true;
+                        // SAFETY: `file` outlives `probe_mm` (same scope) and stays open for the loop.
                         if let Ok(probe_mm) = unsafe {
                             memmap2::MmapOptions::new()
-                                .offset(off as u64)
+                                .offset(u64::try_from(off).expect("mmap offset fits u64"))
                                 .len(chunk)
                                 .map(&file)
                         } {
@@ -283,8 +359,10 @@ impl SafetensorsStore {
                                 vec_buf.resize(npages, 0);
                             }
                             let rc = unsafe {
+                                // SAFETY: `probe_mm` is a live mmap of `chunk` bytes and `vec_buf` was
+                                // grown to hold `npages` residency bits.
                                 mincore(
-                                    probe_mm.as_ptr() as *mut std::ffi::c_void,
+                                    probe_mm.as_ptr().cast::<std::ffi::c_void>().cast_mut(),
                                     chunk,
                                     vec_buf.as_mut_ptr(),
                                 )
@@ -294,24 +372,33 @@ impl SafetensorsStore {
                             }
                         }
                         if need_read {
+                            // SAFETY: `fd` is the open shard file and `[off, off+chunk)` lies inside
+                            // the mmap'd file length, so the readahead hint is in bounds.
                             unsafe {
-                                posix_fadvise(fd, off as i64, chunk as i64, POSIX_FADV_WILLNEED);
+                                posix_fadvise(
+                                    fd,
+                                    i64::try_from(off).expect("file offset fits i64"),
+                                    i64::try_from(chunk).expect("ferred length fits i64"),
+                                    POSIX_FADV_WILLNEED,
+                                );
                             }
                             let mut sub = 0usize;
                             while sub < chunk {
                                 let n = (chunk - sub).min(READ_BUF_BYTES);
+                                // SAFETY: `buf` holds `n` writable bytes, the file offset is in
+                                // bounds, and `fd` is the open shard file.
                                 let got = unsafe {
                                     pread(
                                         fd,
                                         buf.as_mut_ptr().cast::<std::ffi::c_void>(),
                                         n,
-                                        (off + sub) as i64,
+                                        i64::try_from(off + sub).expect("file offset fits i64"),
                                     )
                                 };
                                 if got <= 0 {
                                     break;
                                 }
-                                sub += got as usize;
+                                sub += got.cast_unsigned();
                             }
                         }
                         off += chunk;
@@ -331,9 +418,22 @@ impl SafetensorsStore {
         for idx in 0..self.shards.len() {
             if !self.is_engram_shard[idx] {
                 let mmap = &self.shards[idx];
+                // SAFETY: `mmap` is a live anonymous mapping of `mmap.len()` bytes owned by this store.
                 unsafe {
-                    madvise(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), MADV_DONTNEED);
-                    posix_fadvise(self.shard_files[idx].as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+                    madvise(
+                        mmap.as_ptr().cast::<std::ffi::c_void>().cast_mut(),
+                        mmap.len(),
+                        MADV_DONTNEED,
+                    );
+                }
+                // SAFETY: `shard_files[idx]` is the open file `mmap` was mapped from; advisory hint.
+                unsafe {
+                    posix_fadvise(
+                        self.shard_files[idx].as_raw_fd(),
+                        0,
+                        0,
+                        POSIX_FADV_DONTNEED,
+                    );
                 }
             }
         }
@@ -348,6 +448,11 @@ impl SafetensorsStore {
     }
 
     /// Issue asynchronous `POSIX_FADV_WILLNEED` readahead on all non-Engram byte ranges of `layer_id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a shard byte offset exceeds `i64::MAX`, which cannot happen for this
+    /// checkpoint's shard sizes on this machine.
     pub fn prefetch_layer(&self, layer_id: usize) {
         let prefix = format!("layers.{layer_id}.");
         let mut ranges: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -365,11 +470,13 @@ impl SafetensorsStore {
         }
         for (shard_idx, (lo, hi)) in ranges {
             if hi > lo {
+                // SAFETY: `[lo, hi)` lies inside the mmap'd shard file and `shard_idx` belongs to
+                // tensors of that shard, so both the fd and the range are valid.
                 unsafe {
                     posix_fadvise(
                         self.shard_files[shard_idx].as_raw_fd(),
-                        lo as i64,
-                        (hi - lo) as i64,
+                        i64::try_from(lo).expect("file offset fits i64"),
+                        i64::try_from(hi - lo).expect("ferred length fits i64"),
                         POSIX_FADV_WILLNEED,
                     );
                 }
@@ -377,23 +484,31 @@ impl SafetensorsStore {
         }
     }
 
+    /// Directory holding the safetensors shards.
     pub fn model_dir(&self) -> &Path {
         &self.model_dir
     }
 
+    /// Number of tensors in the store.
     pub fn len(&self) -> usize {
         self.tensors.len()
     }
 
+    /// Whether the checkpoint declared no tensors at all.
     pub fn is_empty(&self) -> bool {
         self.tensors.is_empty()
     }
 
+    /// Metadata of `name`, when the checkpoint carries such a tensor.
     pub fn get_meta(&self, name: &str) -> Option<&TensorMeta> {
         self.tensors.get(name)
     }
 
     /// Zero-copy raw byte slice of a tensor directly from the mmap'd safetensors shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no tensor named `name` exists in this checkpoint.
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         let meta = self
             .tensors
@@ -403,10 +518,12 @@ impl SafetensorsStore {
         Ok(&shard[meta.file_offset..meta.file_offset + meta.byte_len])
     }
 
+    /// Iterate every tensor's metadata in unspecified order.
     pub fn iter_metas(&self) -> impl Iterator<Item = &TensorMeta> {
         self.tensors.values()
     }
 
+    /// Sum the planned byte footprint per residency tier.
     pub fn residency_summary(&self) -> ResidencySummary {
         let mut s = ResidencySummary {
             total_tensors: self.tensors.len(),
@@ -457,6 +574,20 @@ pub fn classify_tensor_tier(name: &str, hot_experts_per_layer: usize) -> MemoryT
 mod tests {
     use super::*;
 
+    // Residency assertions only compare GiB magnitudes of a 475 GiB checkpoint, so neither the
+    // usise->f64 mantissa round nor its narrowing on another pointer width can change the outcome.
+    #[expect(
+        clippy::as_conversions,
+        reason = "assertion-only GiB convort of byte counts; the round is irrelevant at 1e-12 relative"
+    )]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "assertion-only GiB convort of byte counts; f64 mantissa convors 225..252 exactly enough"
+    )]
+    fn gibi(bytes: usize) -> f64 {
+        bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    }
+
     #[test]
     fn opens_real_checkpoint_and_plans_gb300_residency() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -470,9 +601,9 @@ mod tests {
         let summary = store.residency_summary();
         assert!(summary.total_tensors > 90_000);
         // Verify HBM footprint fits comfortably inside 250 GiB HBM3e leaving room for KV cache!
-        let hbm_gib = summary.hbm_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let uva_gib = summary.grace_uva_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let engram_gib = summary.grace_host_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let hbm_gib = gibi(summary.hbm_bytes);
+        let uva_gib = gibi(summary.grace_uva_bytes);
+        let engram_gib = gibi(summary.grace_host_bytes);
         assert!(hbm_gib > 225.0 && hbm_gib < 252.0, "unexpected hbm_gib={hbm_gib:.2}");
         assert!(uva_gib > 30.0 && uva_gib < 55.0, "unexpected uva_gib={uva_gib:.2}");
         assert!(engram_gib > 185.0 && engram_gib < 192.0, "unexpected engram_gib={engram_gib:.2}");
