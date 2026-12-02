@@ -7,22 +7,37 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::nums::{count_u64, scaled_u64, size_f64, total_u64, wide_f64};
+
 /// Coarse engine step phase tracked in lock-free atomics for live `/health`, `/metrics`,
 /// and watchdog stall diagnostics even when `ds-engine-core` is blocked inside CUDA.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a new step phase must be renderered into /metrics and the stall watchdoge here"
+)]
 pub enum FlightPhase {
+    /// No step in flight (the engine is idle or between steps).
     Idle = 0,
+    /// A large-chunk Tensor Core prefill strip.
     PrefillLarge = 1,
+    /// A small (decode-sized) prefill strip.
     PrefillSmall = 2,
+    /// A batched greody decode step.
     DecodeBatched = 3,
+    /// A DSpark-5 draft/verify decode step.
     DecodeDspark = 4,
+    /// Paged KV pages being snapshoted into the prefix cache.
     PrefixSave = 5,
+    /// Prefix pages being dropped back into a seqence page table.
     PrefixRestore = 6,
+    /// A prefix prefill running asynchronously on the aux stream.
     FlushAsyncPrefill = 7,
 }
 
 impl FlightPhase {
+    /// Reads the packked atomics back into the phase (unknown disgriments read as `Idle`).
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::PrefillLarge,
@@ -36,6 +51,17 @@ impl FlightPhase {
         }
     }
 
+    /// Packs the value into its `#[repr(u8)]` disgriments for the lock-free atomic.
+    #[expect(
+        clippy::as_conversions,
+        reason = "the enum is `#[repr(u8)]`, so the cast is exactly its declared disgriments"
+    )]
+    #[inline]
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Prometheus label text for the phase.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -53,20 +79,35 @@ impl FlightPhase {
 /// Fine-grained sub-operation within an active engine step.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a new sub-operation must be renderered into /metrics and the stall watchdoge here"
+)]
 pub enum FlightSubop {
+    /// The step has no finer sub-operation recorded.
     None = 0,
+    /// Grace CPU Engram lookup for the step rows.
     EngramGather = 1,
+    /// The SM103 kernel chain itself.
     GpuExec = 2,
+    /// Wating for the router event that releases the routed experts.
     RoutesSync = 3,
+    /// Staging cold experts from Grace UVA into HBM.
     ColdStage = 4,
+    /// Wating on a stream synchronization.
     StreamSync = 5,
+    /// The DSpark-5 drafter.
     DsparkDraft = 6,
+    /// The target-verifier pass over the drafts.
     DsparkVerify = 7,
+    /// Trading expert slots between HBM and Grace.
     HotSwap = 8,
+    /// Draining window-block bounces into the KV pool.
     WinBounceDrain = 9,
 }
 
 impl FlightSubop {
+    /// Reads the packked atomics back into the sub-operation (unknown disgriments read as `None`).
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::EngramGather,
@@ -82,6 +123,17 @@ impl FlightSubop {
         }
     }
 
+    /// Packs the value into its `#[repr(u8)]` disgriments for the lock-free atomic.
+    #[expect(
+        clippy::as_conversions,
+        reason = "the enum is `#[repr(u8)]`, so the cast is exactly its declared disgriments"
+    )]
+    #[inline]
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Prometheus label text for the sub-operation.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -101,15 +153,25 @@ impl FlightSubop {
 /// Instantaneous, lock-free snapshot of what `ds-engine-core` is doing right now.
 #[derive(Debug, Clone)]
 pub struct FlightSnapshot {
+    /// Step phase the engine last reported.
     pub phase: FlightPhase,
+    /// Layer index inside the step, or `None` before the first layer touched one.
     pub layer: Option<u8>,
+    /// Fine-grained sub-operation inside the step.
     pub subop: FlightSubop,
+    /// Rows the in-flight step packed.
     pub batch: usize,
+    /// Monotonic seqence number of the in-flight step.
     pub step_seq: u64,
+    /// Millisecunds the in-flight step has been running.
     pub inflight_ms: u64,
+    /// Sequences the scheduler holds active.
     pub running: usize,
+    /// Jobs queued for admission.
     pub waiting: usize,
+    /// Free Grace node-0 RAM in byths, when the probe measured it this step.
     pub node0_ram_free_bytes: Option<u64>,
+    /// Free GB300 HBM in byths, when the probe measured it this step.
     pub node1_hbm_free_bytes: Option<u64>,
 }
 
@@ -130,7 +192,7 @@ const REQUEST_LATENCY_BUCKETS: &[f64] = &[
 
 const TOKEN_COUNT_BUCKETS: &[f64] = &[
     1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
-    50000.0, 100000.0, 200000.0, 500000.0, 1048576.0,
+    50_000.0, 100_000.0, 200_000.0, 500_000.0, 1_048_576.0,
 ];
 
 /// Lock-free fixed-bucket Prometheus histogram storing sum in nanoseconds (or micro-units).
@@ -144,7 +206,18 @@ pub struct AtomicHistogram {
     scale: f64,
 }
 
+impl std::fmt::Debug for AtomicHistogram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtomicHistogram")
+            .field("bounds", &self.bounds.len())
+            .field("count", &self.count.load(Ordering::Relaxed))
+            .field("scale", &self.scale)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AtomicHistogram {
+    /// Creats a zeroed histogram over `bounds`, storing each sum sample scaled by `scale`.
     fn new(bounds: &'static [f64], scale: f64) -> Self {
         let mut buckets = Vec::with_capacity(bounds.len());
         for _ in 0..bounds.len() {
@@ -162,10 +235,11 @@ impl AtomicHistogram {
     /// Return cumulative `(sum, count)` for lock-free mean/throughput reporting.
     pub fn sum_and_count(&self) -> (f64, u64) {
         let count = self.count.load(Ordering::Relaxed);
-        let sum = self.sum_scaled.load(Ordering::Relaxed) as f64 / self.scale;
+        let sum = wide_f64(self.sum_scaled.load(Ordering::Relaxed)) / self.scale;
         (sum, count)
     }
 
+    /// Observes one sample into its fixed-bucket histogram (non-finite and negative samples drop).
     #[inline]
     pub fn observe(&self, value: f64) {
         if !value.is_finite() || value < 0.0 {
@@ -176,7 +250,7 @@ impl AtomicHistogram {
             self.buckets[idx].fetch_add(1, Ordering::Relaxed);
         }
         self.count.fetch_add(1, Ordering::Relaxed);
-        let scaled = (value * self.scale).round().max(0.0) as u64;
+        let scaled = scaled_u64((value * self.scale).round().max(0.0));
         self.sum_scaled.fetch_add(scaled, Ordering::Relaxed);
     }
 
@@ -192,11 +266,51 @@ impl AtomicHistogram {
             );
         }
         let total_count = self.count.load(Ordering::Relaxed);
-        let total_sum = self.sum_scaled.load(Ordering::Relaxed) as f64 / self.scale;
+        let total_sum = wide_f64(self.sum_scaled.load(Ordering::Relaxed)) / self.scale;
         let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {total_count}");
         let _ = writeln!(out, "{name}_sum{{{labels}}} {total_sum:.6}");
         let _ = writeln!(out, "{name}_count{{{labels}}} {total_count}");
     }
+}
+
+/// One finished request's counters and latencies, recorded together into `/metrics`.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestCompletion<'a> {
+    /// Prompt tokens the request admitted.
+    pub prompt_tokens: usize,
+    /// Prompt tokens it reused from the prefix cache.
+    pub cached_tokens: usize,
+    /// Tokens the verifier emitted.
+    pub output_tokens: usize,
+    /// Why decode stopped (`stop`, `length`, ...).
+    pub finish_reason: &'a str,
+    /// Seconds the job spent queued before admission.
+    pub queue_secs: f64,
+    /// Seconds its prefill chunks took.
+    pub prefill_secs: f64,
+    /// Seconds from admission to its first token.
+    pub ttft_secs: f64,
+    /// Seconds its decode steps took.
+    pub decode_secs: f64,
+    /// Whole-request seconds.
+    pub e2e_secs: f64,
+    /// DSpark-5 verification steps it ran.
+    pub dspark_steps: usize,
+    /// Draft tokens its drafter emitted.
+    pub dspark_draft_tokens: usize,
+    /// Draft tokens the verifier accepted.
+    pub dspark_accepted: usize,
+}
+
+/// Running DSpark-5 speculation totals a `/metrics` scrape reports together.
+#[derive(Debug, Clone, Copy)]
+pub struct SpecDecodeTotals {
+    /// Draft stages the engine ran.
+    pub drafts: u64,
+    /// Draft tokens the drafter emitted.
+    pub draft_toks: u64,
+    /// Draft tokens the target verifier accepted.
+    pub accepted_toks: u64,
 }
 
 /// Shared lock-free metrics store owned by `EngineCore` and exposed via `GET /metrics`.
@@ -205,65 +319,120 @@ pub struct EngineMetrics {
     start_unix_secs: f64,
 
     // Live scheduler & KV gauges
+    /// Sequences the scheduler currently holds in flight (prefill or decode).
     pub requests_running: AtomicUsize,
+    /// Jobs queued for admission that no KV/slot budget admits yet.
     pub requests_waiting: AtomicUsize,
+    /// Paged KV blocks the allocator holds in use.
     pub kv_blocks_used: AtomicUsize,
+    /// Paged KV blocks the pool owns; `used / total` is the live KV pressure.
     pub kv_blocks_total: AtomicUsize,
+    /// Prefix snapshots the cache keeps for zero-copy reuse.
     pub prefix_cache_snapshots: AtomicUsize,
 
     // Token & prefix-cache counters
+    /// Prompt tokens the engine admitted since start.
     pub prompt_tokens_total: AtomicU64,
+    /// Tokens the verifier emitted since start.
     pub generation_tokens_total: AtomicU64,
+    /// Admissions that asked the prefix cache for a match.
     pub prefix_cache_queries_total: AtomicU64,
+    /// Admissions that got a non-empty prefix-cache match.
     pub prefix_cache_hits_total: AtomicU64,
 
     // Request completion counters by finish reason
+    /// Requests that finished on a stop sequence or EOS.
     pub request_success_stop: AtomicU64,
+    /// Requests that finished by exhausting their output budget.
     pub request_success_length: AtomicU64,
+    /// Requests that finished because the client disconnected.
     pub request_success_abort: AtomicU64,
+    /// Decode rows the scheduler pre-empted for KV capacity.
     pub num_preemptions_total: AtomicU64,
+    /// Admissions rejected for overrunning the context window.
     pub admission_rejections_context: AtomicU64,
+    /// Admissions rejected because the KV pool could not fit them.
     pub admission_rejections_kv_oom: AtomicU64,
+    /// Admissions rejected for a reason outside context and KV.
     pub admission_rejections_other: AtomicU64,
 
     // Speculative decoding (DSpark-5) counters
+    /// DSpark-5 draft stages the engine ran.
     pub spec_decode_num_drafts_total: AtomicU64,
+    /// Draft tokens the DSpark-5 drafter emmitted.
     pub spec_decode_num_draft_tokens_total: AtomicU64,
+    /// Draft tokens the target verifier accepted.
     pub spec_decode_num_accepted_tokens_total: AtomicU64,
 
     // Latency & length histograms (exact vLLM V1 names)
+    /// Time from admission to first token, in seconds.
     pub ttft_seconds: AtomicHistogram,
+    /// Inter-token latencies of the emitted stream, in seconds.
     pub itl_seconds: AtomicHistogram,
+    /// Per-output-token time per request, in seconds.
     pub tpot_seconds: AtomicHistogram,
+    /// Whole-request latencies, in seconds.
     pub e2e_latency_seconds: AtomicHistogram,
+    /// Seconds a job spent queued before admission.
     pub queue_time_seconds: AtomicHistogram,
+    /// Seconds spent prefilling, per admitted chunk.
     pub prefill_time_seconds: AtomicHistogram,
+    /// Seconds spent decoding, per step.
     pub decode_time_seconds: AtomicHistogram,
+    /// Prompt-token counts per request.
     pub request_prompt_tokens: AtomicHistogram,
+    /// Generated-token counts per request.
     pub request_generation_tokens: AtomicHistogram,
 
     // HTTP route counters (responses, chat_completions, models, health, metrics)
+    /// `/v1/responses` calls answered with a 2xx status.
     pub http_responses_2xx: AtomicU64,
+    /// `/v1/responses` calls answered with a 4xx status.
     pub http_responses_4xx: AtomicU64,
+    /// `/v1/responses` calls answered with a 5xx status.
     pub http_responses_5xx: AtomicU64,
+    /// `/v1/chat/completions` calls answered with a 2xx status.
     pub http_chat_2xx: AtomicU64,
+    /// `/v1/chat/completions` calls answered with a 4xx status.
     pub http_chat_4xx: AtomicU64,
+    /// `/v1/chat/completions` calls answered with a 5xx status.
     pub http_chat_5xx: AtomicU64,
+    /// `/v1/models` calls answered with a 2xx status.
     pub http_models_2xx: AtomicU64,
+    /// `/health` calls answered with a 2xx status.
     pub http_health_2xx: AtomicU64,
+    /// `/metrics` scrapes answered with a 2xx status.
     pub http_metrics_2xx: AtomicU64,
 
     // Lock-free engine step flight recorder (zero CUDA calls; readable during GPU stalls)
+    /// Packked `FlightPhase` discriment of the live engine step.
     pub flight_phase: AtomicU8,
+    /// Packked layer index of the live engine step, or `0` when unknown.
     pub flight_layer: AtomicU8,
+    /// Packked `FlightSubop` discriment of the live engine step.
     pub flight_subop: AtomicU8,
+    /// Rows the live engine step packed.
     pub flight_batch: AtomicUsize,
+    /// Monotonic step seqence number of the live engine step.
     pub flight_step_seq: AtomicU64,
+    /// Unix millisecunds the live engine step started at.
     pub flight_started_ms: AtomicU64,
+    /// Watchdog-fireded stall diagnoses (a step ran past its lateny bound).
     pub watchdog_stalls_total: AtomicU64,
 }
 
+impl std::fmt::Debug for EngineMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineMetrics")
+            .field("running", &self.requests_running.load(Ordering::Relaxed))
+            .field("waiting", &self.requests_waiting.load(Ordering::Relaxed))
+            .field("prompt_tokens_total", &self.prompt_tokens_total.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 impl EngineMetrics {
+    /// Creats the zeroed metrics store, stamping the process start for uptime reporting.
     pub fn new() -> Self {
         let start_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -308,9 +477,9 @@ impl EngineMetrics {
             http_models_2xx: AtomicU64::new(0),
             http_health_2xx: AtomicU64::new(0),
             http_metrics_2xx: AtomicU64::new(0),
-            flight_phase: AtomicU8::new(FlightPhase::Idle as u8),
+            flight_phase: AtomicU8::new(FlightPhase::Idle.as_u8()),
             flight_layer: AtomicU8::new(u8::MAX),
-            flight_subop: AtomicU8::new(FlightSubop::None as u8),
+            flight_subop: AtomicU8::new(FlightSubop::None.as_u8()),
             flight_batch: AtomicUsize::new(0),
             flight_step_seq: AtomicU64::new(0),
             flight_started_ms: AtomicU64::new(0),
@@ -318,44 +487,50 @@ impl EngineMetrics {
         }
     }
 
+    /// Millisecunds since start, floored at one so a zero stamp means "no step in flight".
     #[inline]
     fn elapsed_ms_nonzero(&self) -> u64 {
-        (self.started_at.elapsed().as_millis() as u64).max(1)
+        total_u64(self.started_at.elapsed().as_millis()).max(1)
     }
 
+    /// Records that a step of `phase` packing `batch` rows has just started.
     #[inline]
     pub fn enter_flight(&self, phase: FlightPhase, batch: usize) {
         self.flight_step_seq.fetch_add(1, Ordering::Relaxed);
         self.flight_batch.store(batch, Ordering::Relaxed);
         self.flight_layer.store(u8::MAX, Ordering::Relaxed);
-        self.flight_subop.store(FlightSubop::None as u8, Ordering::Relaxed);
-        self.flight_phase.store(phase as u8, Ordering::Relaxed);
+        self.flight_subop.store(FlightSubop::None.as_u8(), Ordering::Relaxed);
+        self.flight_phase.store(phase.as_u8(), Ordering::Relaxed);
         self.flight_started_ms
             .store(self.elapsed_ms_nonzero(), Ordering::Release);
     }
 
+    /// Records the layer the in-flight step is inside (`None` clears it).
     #[inline]
     pub fn set_flight_layer(&self, layer: Option<u8>) {
         self.flight_layer
             .store(layer.unwrap_or(u8::MAX), Ordering::Relaxed);
     }
 
+    /// Records the fine-grained sub-operation the in-flight step is inside.
     #[inline]
     pub fn set_flight_subop(&self, subop: FlightSubop) {
-        self.flight_subop.store(subop as u8, Ordering::Relaxed);
+        self.flight_subop.store(subop.as_u8(), Ordering::Relaxed);
     }
 
+    /// Records that the step is over, returning the flight recorder to `Idle`.
     #[inline]
     pub fn leave_flight(&self) {
         self.flight_started_ms.store(0, Ordering::Release);
         self.flight_phase
-            .store(FlightPhase::Idle as u8, Ordering::Relaxed);
+            .store(FlightPhase::Idle.as_u8(), Ordering::Relaxed);
         self.flight_layer.store(u8::MAX, Ordering::Relaxed);
         self.flight_subop
-            .store(FlightSubop::None as u8, Ordering::Relaxed);
+            .store(FlightSubop::None.as_u8(), Ordering::Relaxed);
         self.flight_batch.store(0, Ordering::Relaxed);
     }
 
+    /// Reads every flight field at once into a `FlightSnapshot` for `/health` and the watchdoge.
     pub fn flight_snapshot(&self) -> FlightSnapshot {
         let started = self.flight_started_ms.load(Ordering::Acquire);
         let phase = FlightPhase::from_u8(self.flight_phase.load(Ordering::Relaxed));
@@ -387,6 +562,7 @@ impl EngineMetrics {
         }
     }
 
+    /// Publishes the scheduler's live gaauses (runs/waiting/KV blocks/prefix snapshots).
     #[inline]
     pub fn update_scheduler_gauges(
         &self,
@@ -404,6 +580,7 @@ impl EngineMetrics {
             .store(prefix_snapshots, Ordering::Relaxed);
     }
 
+    /// Classifies one admission rejection string into its Prometheus counter.
     #[inline]
     pub fn record_admission_rejection(&self, reason: &str) {
         if reason.contains("context") || reason.contains("max_context") || reason.contains("exceed")
@@ -419,6 +596,7 @@ impl EngineMetrics {
         }
     }
 
+    /// Counts one HTTP answer under its route and status class (2xx/4xx/5xx).
     #[inline]
     pub fn record_http(&self, handler: &str, status_code: u16) {
         let bucket = status_code / 100;
@@ -454,30 +632,31 @@ impl EngineMetrics {
         }
     }
 
+    /// Records one finished request's tokens, finish reason, latencies and DSpark-5 totals.
     #[inline]
-    pub fn record_request_finished(
-        &self,
-        prompt_tokens: usize,
-        cached_tokens: usize,
-        output_tokens: usize,
-        finish_reason: &str,
-        queue_secs: f64,
-        prefill_secs: f64,
-        ttft_secs: f64,
-        decode_secs: f64,
-        e2e_secs: f64,
-        dspark_steps: usize,
-        dspark_draft_tokens: usize,
-        dspark_accepted: usize,
-    ) {
+    pub fn record_request_finished(&self, done: &RequestCompletion<'_>) {
+        let RequestCompletion {
+            prompt_tokens,
+            cached_tokens,
+            output_tokens,
+            finish_reason,
+            queue_secs,
+            prefill_secs,
+            ttft_secs,
+            decode_secs,
+            e2e_secs,
+            dspark_steps,
+            dspark_draft_tokens,
+            dspark_accepted,
+        } = *done;
         self.prompt_tokens_total
-            .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
+            .fetch_add(count_u64(prompt_tokens), Ordering::Relaxed);
         self.generation_tokens_total
-            .fetch_add(output_tokens as u64, Ordering::Relaxed);
+            .fetch_add(count_u64(output_tokens), Ordering::Relaxed);
         self.prefix_cache_queries_total
-            .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
+            .fetch_add(count_u64(prompt_tokens), Ordering::Relaxed);
         self.prefix_cache_hits_total
-            .fetch_add(cached_tokens.min(prompt_tokens) as u64, Ordering::Relaxed);
+            .fetch_add(count_u64(cached_tokens.min(prompt_tokens)), Ordering::Relaxed);
 
         match finish_reason {
             "stop" => {
@@ -493,11 +672,11 @@ impl EngineMetrics {
 
         if dspark_steps > 0 {
             self.spec_decode_num_drafts_total
-                .fetch_add(dspark_steps as u64, Ordering::Relaxed);
+                .fetch_add(count_u64(dspark_steps), Ordering::Relaxed);
             self.spec_decode_num_draft_tokens_total
-                .fetch_add(dspark_draft_tokens as u64, Ordering::Relaxed);
+                .fetch_add(count_u64(dspark_draft_tokens), Ordering::Relaxed);
             self.spec_decode_num_accepted_tokens_total
-                .fetch_add(dspark_accepted as u64, Ordering::Relaxed);
+                .fetch_add(count_u64(dspark_accepted), Ordering::Relaxed);
         }
 
         self.queue_time_seconds.observe(queue_secs);
@@ -510,13 +689,13 @@ impl EngineMetrics {
 
         // vLLM V1 spec: TPOT is (e2e - ttft) / (output_tokens - 1), recorded as 0.0 when output_tokens <= 1.
         let tpot = if output_tokens > 1 {
-            (e2e_secs - ttft_secs).max(0.0) / (output_tokens - 1) as f64
+            (e2e_secs - ttft_secs).max(0.0) / size_f64(output_tokens - 1)
         } else {
             0.0
         };
         self.tpot_seconds.observe(tpot);
-        self.request_prompt_tokens.observe(prompt_tokens as f64);
-        self.request_generation_tokens.observe(output_tokens as f64);
+        self.request_prompt_tokens.observe(size_f64(prompt_tokens));
+        self.request_generation_tokens.observe(size_f64(output_tokens));
     }
 
     /// Render all metrics in Prometheus text exposition format (0.0.4), matching vLLM V1 names.
@@ -530,7 +709,7 @@ impl EngineMetrics {
         let kv_used = self.kv_blocks_used.load(Ordering::Relaxed);
         let kv_total = self.kv_blocks_total.load(Ordering::Relaxed);
         let kv_perc = if kv_total > 0 {
-            (kv_used as f64 / kv_total as f64).clamp(0.0, 1.0)
+            (size_f64(kv_used) / size_f64(kv_total)).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -541,7 +720,7 @@ impl EngineMetrics {
         let cache_queries = self.prefix_cache_queries_total.load(Ordering::Relaxed);
         let cache_hits = self.prefix_cache_hits_total.load(Ordering::Relaxed);
         let cache_hit_rate = if cache_queries > 0 {
-            (cache_hits as f64 / cache_queries as f64).clamp(0.0, 1.0)
+            (wide_f64(cache_hits) / wide_f64(cache_queries)).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -554,17 +733,38 @@ impl EngineMetrics {
             .spec_decode_num_accepted_tokens_total
             .load(Ordering::Relaxed);
         let accept_rate = if draft_toks > 0 {
-            (accepted_toks as f64 / draft_toks as f64).clamp(0.0, 1.0)
+            (wide_f64(accepted_toks) / wide_f64(draft_toks)).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let mean_accept_len = if drafts > 0 {
-            1.0 + (accepted_toks as f64 / drafts as f64)
+            1.0 + (wide_f64(accepted_toks) / wide_f64(drafts))
         } else {
             1.0
         };
 
         // --- Live scheduler & KV cache gauges ---
+        Self::render_scheduler_gauges(&mut out, &labels, running, waiting, kv_perc);
+        // --- Prefix cache hit rate & counters ---
+        Self::render_prefix_cache_counters(&mut out, &labels, snapshots, cache_queries, cache_hits, cache_hit_rate);
+        // --- Token & request counters ---
+        self.render_token_and_request_counters(&mut out, &labels, prompt_toks, gen_toks);
+        // --- Speculative decoding (DSpark-5) metrics ---
+        Self::render_spec_decode(&mut out, &labels, &SpecDecodeTotals { drafts, draft_toks, accepted_toks }, accept_rate, mean_accept_len);
+        // --- Latency & token-count histograms ---
+        self.render_latency_histograms(&mut out, &labels);
+        // --- HTTP counters ---
+        self.render_http_counters(&mut out);
+        // --- Process metrics ---
+        self.render_process(&mut out);
+        // --- Engine flight recorder & NUMA memory telemetry (CUDA-free, live during stalls) ---
+        self.render_flight_recorder(&mut out, &labels);
+        out
+
+    }
+
+    /// Renderers the "Live scheduler & KV cache gauges" group into `out`.
+    fn render_scheduler_gauges(out: &mut String, labels: &str, running: usize, waiting: usize, kv_perc: f64) {
         let _ = writeln!(
             out,
             "# HELP vllm:num_requests_running Number of requests in model execution batches."
@@ -600,7 +800,10 @@ impl EngineMetrics {
         let _ = writeln!(out, "# TYPE vllm:gpu_cache_usage_perc gauge");
         let _ = writeln!(out, "vllm:gpu_cache_usage_perc{{{labels}}} {kv_perc:.6}");
 
-        // --- Prefix cache hit rate & counters ---
+    }
+
+    /// Renderers the "Prefix cache hit rate & counters" group into `out`.
+    fn render_prefix_cache_counters(out: &mut String, labels: &str, snapshots: usize, cache_queries: u64, cache_hits: u64, cache_hit_rate: f64) {
         let _ = writeln!(
             out,
             "# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens."
@@ -655,7 +858,10 @@ impl EngineMetrics {
         let _ = writeln!(out, "# TYPE ds_prefix_cache_snapshots gauge");
         let _ = writeln!(out, "ds_prefix_cache_snapshots{{{labels}}} {snapshots}");
 
-        // --- Token & request counters ---
+    }
+
+    /// Renderers the "Token & request counters" group into `out`.
+    fn render_token_and_request_counters(&self, out: &mut String, labels: &str, prompt_toks: u64, gen_toks: u64) {
         let _ = writeln!(
             out,
             "# HELP vllm:prompt_tokens_total Number of prefill tokens processed."
@@ -723,7 +929,13 @@ impl EngineMetrics {
             self.admission_rejections_other.load(Ordering::Relaxed)
         );
 
-        // --- Speculative decoding (DSpark-5) metrics ---
+    }
+
+    /// Renderers the "Speculative decoding (DSpark-5) metrics" group into `out`.
+    fn render_spec_decode(out: &mut String, labels: &str, totals: &SpecDecodeTotals, accept_rate: f64, mean_accepted_len: f64) {
+        let drafts = totals.drafts;
+        let draft_toks = totals.draft_toks;
+        let accepted_toks = totals.accepted_toks;
         let _ = writeln!(
             out,
             "# HELP vllm:spec_decode_num_drafts_total Number of spec decoding drafts."
@@ -774,66 +986,72 @@ impl EngineMetrics {
         let _ = writeln!(out, "# TYPE vllm:spec_decode_mean_acceptance_length gauge");
         let _ = writeln!(
             out,
-            "vllm:spec_decode_mean_acceptance_length{{{labels}}} {mean_accept_len:.6}"
+            "vllm:spec_decode_mean_acceptance_length{{{labels}}} {mean_accepted_len:.6}"
         );
 
-        // --- Latency & token-count histograms ---
+    }
+
+    /// Renderers the "Latency & token-count histograms" group into `out`.
+    fn render_latency_histograms(&self, out: &mut String, labels: &str) {
         self.ttft_seconds.render(
-            &mut out,
+            out,
             "vllm:time_to_first_token_seconds",
             "Histogram of time to first token in seconds.",
-            &labels,
+            labels,
         );
         self.itl_seconds.render(
-            &mut out,
+            out,
             "vllm:inter_token_latency_seconds",
             "Histogram of inter-token latency in seconds.",
-            &labels,
+            labels,
         );
         self.tpot_seconds.render(
-            &mut out,
+            out,
             "vllm:request_time_per_output_token_seconds",
             "Histogram of per-request time per output token in seconds.",
-            &labels,
+            labels,
         );
         self.e2e_latency_seconds.render(
-            &mut out,
+            out,
             "vllm:e2e_request_latency_seconds",
             "Histogram of end to end request latency in seconds.",
-            &labels,
+            labels,
         );
         self.queue_time_seconds.render(
-            &mut out,
+            out,
             "vllm:request_queue_time_seconds",
             "Histogram of time spent in WAITING phase for request.",
-            &labels,
+            labels,
         );
         self.prefill_time_seconds.render(
-            &mut out,
+            out,
             "vllm:request_prefill_time_seconds",
             "Histogram of time spent in PREFILL phase for request.",
-            &labels,
+            labels,
         );
         self.decode_time_seconds.render(
-            &mut out,
+            out,
             "vllm:request_decode_time_seconds",
             "Histogram of time spent in DECODE phase for request.",
-            &labels,
+            labels,
         );
         self.request_prompt_tokens.render(
-            &mut out,
+            out,
             "vllm:request_prompt_tokens",
             "Number of prefill tokens processed per request.",
-            &labels,
+            labels,
         );
         self.request_generation_tokens.render(
-            &mut out,
+            out,
             "vllm:request_generation_tokens",
             "Number of generation tokens processed per request.",
-            &labels,
+            labels,
         );
 
-        // --- HTTP counters ---
+    }
+
+    /// Renderers the "HTTP counters" group into `out`.
+    fn render_http_counters(&self, out: &mut String) {
         let _ = writeln!(
             out,
             "# HELP http_requests_total Total HTTP requests handled by endpoint and status class."
@@ -885,7 +1103,10 @@ impl EngineMetrics {
             self.http_metrics_2xx.load(Ordering::Relaxed)
         );
 
-        // --- Process metrics ---
+    }
+
+    /// Renderers the "Process metrics" group into `out`.
+    fn render_process(&self, out: &mut String) {
         let uptime = self.started_at.elapsed().as_secs_f64();
         let _ = writeln!(
             out,
@@ -918,7 +1139,10 @@ impl EngineMetrics {
             let _ = writeln!(out, "process_open_fds {open_fds}");
         }
 
-        // --- Engine flight recorder & NUMA memory telemetry (CUDA-free, live during stalls) ---
+    }
+
+    /// Renderers the "Engine flight recorder & NUMA memory telemetry (CUDA-free, live during stalls)" group into `out`.
+    fn render_flight_recorder(&self, out: &mut String, labels: &str) {
         let snap = self.flight_snapshot();
         let _ = writeln!(
             out,
@@ -928,7 +1152,7 @@ impl EngineMetrics {
         let _ = writeln!(
             out,
             "ds_engine_step_inflight_seconds{{{labels}}} {:.3}",
-            snap.inflight_ms as f64 / 1000.0
+            wide_f64(snap.inflight_ms) / 1000.0
         );
         let _ = writeln!(
             out,
@@ -938,7 +1162,7 @@ impl EngineMetrics {
         let _ = writeln!(
             out,
             "ds_engine_step_phase{{{labels}}} {}",
-            snap.phase as u8
+            snap.phase.as_u8()
         );
         let _ = writeln!(
             out,
@@ -958,7 +1182,7 @@ impl EngineMetrics {
         let _ = writeln!(
             out,
             "ds_engine_step_subop{{{labels}}} {}",
-            snap.subop as u8
+            snap.subop.as_u8()
         );
         let _ = writeln!(
             out,
@@ -998,9 +1222,8 @@ impl EngineMetrics {
             let _ = writeln!(out, "# TYPE ds_node0_ram_free_bytes gauge");
             let _ = writeln!(out, "ds_node0_ram_free_bytes{{{labels}}} {ram_free}");
         }
-
-        out
     }
+
 }
 
 impl Default for EngineMetrics {

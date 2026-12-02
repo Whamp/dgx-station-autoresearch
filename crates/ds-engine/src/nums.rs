@@ -93,6 +93,31 @@ pub(crate) fn size_f64(v: usize) -> f64 {
     v as f64
 }
 
+
+/// Narrows a scaled `f64` counter (a histogram sum divided by its scale) back into `u64`.
+///
+/// A Prometheus sum can sit marginally outside the `u64` range on a rounding edge, so the
+/// conversion clamps at both ends instead of wrapping into an unrelated reading.
+#[inline]
+pub(crate) fn scaled_u64(v: f64) -> u64 {
+    if v.is_nan() || v <= 0.0 {
+        return 0;
+    }
+    if v >= u64::MAX as f64 {
+        return u64::MAX;
+    }
+    v as u64
+}
+
+
+/// Narrows a row/token count into the `u64` Prometheus counter, clamping at `u64::MAX`.
+///
+/// Counters only ever grow by the tokens one cycle admits or emits, far below `u64::MAX`.
+#[inline]
+pub(crate) fn count_u64(v: usize) -> u64 {
+    u64::try_from(v).unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
