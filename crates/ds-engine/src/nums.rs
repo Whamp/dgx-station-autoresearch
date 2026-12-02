@@ -94,10 +94,69 @@ pub(crate) fn size_f64(v: usize) -> f64 {
 }
 
 
+/// Turns a stored Grace-`UVa`/mmap address back into the read-only pointer of `T` it came from.
+///
+/// The Engram tables and the expert slabs keep their bases as `usize` so they can live in plain
+/// host tables; this is the only lossless direction of that round trip.
+#[expect(
+    clippy::as_conversions,
+    reason = "an address stored as `usize` converts back to the pointer it came from; no value is lost"
+)]
+#[inline]
+pub(crate) fn addr_ptr<T>(addr: usize) -> *const T {
+    addr as *const T
+}
+
+/// Writeable twin of [`addr_ptr`] for a staging slot the launcher writes.
+#[expect(
+    clippy::as_conversions,
+    reason = "an address stored as `usize` converts back to the pointer it came from; no value is lost"
+)]
+#[inline]
+pub(crate) fn addr_ptr_mut<T>(addr: usize) -> *mut T {
+    addr as *mut T
+}
+
+/// Reports the address of a read-only pointer as the `usize` the host tables store.
+#[expect(
+    clippy::as_conversions,
+    reason = "a live pointer is losslessly representable as an address on this 64-bit host"
+)]
+#[inline]
+pub(crate) fn ptr_usize<T>(p: *const T) -> usize {
+    p as usize
+}
+
+/// Writeable twin of [`ptr_usize`].
+#[expect(
+    clippy::as_conversions,
+    reason = "a live pointer is losslessly representable as an address on this 64-bit host"
+)]
+#[inline]
+pub(crate) fn ptr_usize_mut<T>(p: *mut T) -> usize {
+    p as usize
+}
+
 /// Narrows a scaled `f64` counter (a histogram sum divided by its scale) back into `u64`.
 ///
 /// A Prometheus sum can sit marginally outside the `u64` range on a rounding edge, so the
 /// conversion clamps at both ends instead of wrapping into an unrelated reading.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the clamp above bounds `v` inside the `u64` range, so the narrowing cannot drop a set bit"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the clamp above bounds `v` inside the `u64` range before the narrowing"
+)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "`v` is clamped to `0.0..` before the narrowing, so no sign is lost"
+)]
+#[expect(
+    clippy::as_conversions,
+    reason = "the clamp above bounds `v` inside the `u64` range before the narrowing"
+)]
 #[inline]
 pub(crate) fn scaled_u64(v: f64) -> u64 {
     if v.is_nan() || v <= 0.0 {
@@ -119,7 +178,7 @@ pub(crate) fn count_u64(v: usize) -> u64 {
 }
 
 
-/// Widen a `usize` row/token/texel count into the `f32` a ViT scale multiplies with.
+/// Widen a `usize` row/token/texel count into the `f32` a `ViT` scale multiplies with.
 ///
 /// Texel and token counts stay far below `f32`'s 2^23 exact-integer range on this machine.
 #[inline]

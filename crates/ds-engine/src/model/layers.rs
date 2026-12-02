@@ -1,11 +1,19 @@
 use crate::nums::{count_i32, dim_i16, size_f32};
 
-use super::*;
+use super::{Gb300ModelRunner, CudaStream, Result, ds41, check_cuda, ffi, WINDOW_RING_CAP, EXP_STRIDE, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF};
 
 impl Gb300ModelRunner {
     /// Record the pre-MoE portion of layer `lid` (static pointers -> 100% CUDA Graph capturable!).
     /// When `real_kv == true`, executes exact DeepSeek-V4.1 Engram (L1/L14), dual `RoPE` (10k SW / 160k `YaRN`),
     /// per-sequence sliding-window KV scatter, 4-source Compressor, 8-source Lightning Indexer, and dual-KV MLA!
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
     pub(super) fn record_layer_pre_moe(&self, lid: usize, b: usize, real_kv: bool, stream: &CudaStream) -> Result<()> {
         let d = count_i32(ds41::HIDDEN_SIZE);
         let hc = count_i32(ds41::HC_MULT);
@@ -19,6 +27,7 @@ impl Gb300ModelRunner {
 
         if lid == 0 {
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2d(
                         pm_a.cast(),
@@ -31,6 +40,7 @@ impl Gb300ModelRunner {
             )?;
             if let Some(ref embed) = self.embed_weight {
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_embed_expand_hc_bf16(
                             self.scratch.d_token_ids.as_ptr(),
@@ -52,6 +62,11 @@ impl Gb300ModelRunner {
             && let Some(ref eng) = layer.engram {
                 if self.engram_table_ptrs.is_some() {
                     check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                        )]
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_wait_uva_flag_u32(
                                 self.scratch.d_engram_ready.as_ptr().add(eng.layer_hash_idx),
@@ -63,6 +78,11 @@ impl Gb300ModelRunner {
                     )?;
                 }
                 check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
+                    )]
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         if b == 1 {
                             ffi::ds_fp8_block32_gemm_bf16(
@@ -91,6 +111,7 @@ impl Gb300ModelRunner {
                     "engram_wkv",
                 )?;
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_engram_gate_bf16(
                             h_a,
@@ -113,6 +134,7 @@ impl Gb300ModelRunner {
             && let Some(ref dsp) = self.dspark
                 && (37..=39).contains(&lid) {
                     check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_extract_hc_mean_bf16(
                                 h_a,
@@ -133,6 +155,11 @@ impl Gb300ModelRunner {
         let attn_norm_prefused = lid > 0 && !(real_kv && layer.engram.is_some());
         if !attn_norm_prefused {
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if b >= 2 {
                         ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
@@ -174,6 +201,11 @@ impl Gb300ModelRunner {
             self.rope_cos_sin.as_ptr()
         };
         check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 if b == 1 {
                     ffi::ds_fp8_wqa_160t_bf16(
@@ -204,6 +236,11 @@ impl Gb300ModelRunner {
         self.ev_fork_attn.wait_on(&self.aux_stream)?;
         if real_kv {
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_kv_norm_rope_scatter_strided_bf16(
                         self.scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
@@ -228,6 +265,7 @@ impl Gb300ModelRunner {
             if let Some(ref idx) = layer.indexer {
                 if let Some(ref comp) = layer.compressor {
                     check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_cublaslt_bf16_gemm_f32(
                                 self.scratch.h_norm.as_ptr(),
@@ -243,6 +281,7 @@ impl Gb300ModelRunner {
                     )?;
                     let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
                         check_cuda(
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                             unsafe {
                                 ffi::ds_cublaslt_bf16_gemm_f32(
                                     self.scratch.h_norm.as_ptr(),
@@ -265,6 +304,7 @@ impl Gb300ModelRunner {
                         (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
                     };
                     check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_compressor_pool_norm_bf16(
                                 self.scratch.comp_kv_f32.as_ptr(),
@@ -287,6 +327,7 @@ impl Gb300ModelRunner {
                     let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
                     let kn = idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
                     check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_cublaslt_bf16_gemm_f32(
                                 self.scratch.comp_latent.as_ptr(),
@@ -301,6 +342,7 @@ impl Gb300ModelRunner {
                         "indexer_wk_aux",
                     )?;
                     check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_indexer_append_k_and_rope_latent_bf16(
                                 self.scratch.idx_k_raw_f32.as_ptr(),
@@ -325,6 +367,7 @@ impl Gb300ModelRunner {
                     )?;
                 }
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             self.scratch.h_norm.as_ptr(),
@@ -341,6 +384,11 @@ impl Gb300ModelRunner {
             }
         } else {
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_kv_norm_rope_write_strided_bf16(
                         self.scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
@@ -363,9 +411,9 @@ impl Gb300ModelRunner {
         self.ev_join_kv.record(&self.aux_stream)?;
 
         // 3. Q projection + (when real_kv) Lightning Indexer (100% bit-exact BF16 qr_norm, reusing MXFP8 quant!).
-        if real_kv && layer.indexer.is_some() {
-            let idx = layer.indexer.as_ref().unwrap();
+        if real_kv && let Some(idx) = layer.indexer.as_ref() {
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_rmsnorm_strided_bf16(
                         self.scratch.qr.as_ptr(),
@@ -382,6 +430,7 @@ impl Gb300ModelRunner {
             )?;
             if b == 1 {
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_fp8_block32_gemm_bf16(
                             self.scratch.qr_norm.as_ptr(),
@@ -397,6 +446,7 @@ impl Gb300ModelRunner {
                     "wq_b_post_qnorm",
                 )?;
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_fp8_block32_gemm_bf16(
                             self.scratch.qr_norm.as_ptr(),
@@ -413,6 +463,7 @@ impl Gb300ModelRunner {
                 )?;
             } else {
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16(
                             self.scratch.qr_norm.as_ptr(),
@@ -428,6 +479,7 @@ impl Gb300ModelRunner {
                     "wq_b_post_qnorm",
                 )?;
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                             idx.wq_b.weight.as_ptr(),
@@ -443,6 +495,7 @@ impl Gb300ModelRunner {
                 )?;
             }
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_rope_bf16(
                         self.scratch.idx_q_bf16.as_ptr().cast_mut(),
@@ -460,18 +513,16 @@ impl Gb300ModelRunner {
             )?;
             // Join aux_stream (kv_norm_rope_scatter + compressor + indexer_append_k + weights_proj) before scoring!
             self.ev_join_kv.wait_on(stream)?;
-            let cand_mode = if lid == ds41::CANDIDATE_SOURCE_LAYER_ID {
-                1
-            } else if lid > ds41::CANDIDATE_SOURCE_LAYER_ID {
-                2
-            } else {
-                0
-            };
-            let max_cand_blocks = self
+            let cand_mode = match lid {
+                ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
+                l if l > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
+                _ => 0,
+            };            let max_cand_blocks = self
                 .scratch
                 .max_seq_len
                 .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_indexer_score_topk_candidates_ring_bf16(
                         self.scratch.idx_q_bf16.as_ptr(),
@@ -502,6 +553,11 @@ impl Gb300ModelRunner {
             )?;
         } else {
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if b == 1 {
                         ffi::ds_rmsnorm_fp8_block32_gemm_bf16_strided(
@@ -537,6 +593,7 @@ impl Gb300ModelRunner {
             )?;
             if real_kv && layer.compress_ratio == 0 {
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_build_window_topk_idxs_ring(
                             self.scratch.d_pos_ids.as_ptr(),
@@ -569,6 +626,11 @@ impl Gb300ModelRunner {
                 (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
             };
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if b == 1 {
                         ffi::ds_sparse_mla_attn_rope_dual_bf16(
@@ -618,6 +680,11 @@ impl Gb300ModelRunner {
             )?;
         } else {
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_sparse_mla_attn_rope_mxfp8(
                         self.scratch.q.as_ptr(),
@@ -640,6 +707,11 @@ impl Gb300ModelRunner {
             )?;
         }
         check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 if b <= 16 {
                     ffi::ds_hc_mixes_sinkhorn_fused_bf16(
@@ -680,6 +752,11 @@ impl Gb300ModelRunner {
         self.ev_join_attn.record(&self.aux_stream)?;
         // ONE-CALL grouped_wo_a: zero-barrier SM103 FP8 GEMV at B=1 (zero act_quant!), cuBLASLt MXFP8 at B>=2!
         check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 if b == 1 && real_kv {
                     ffi::ds_grouped_wo_a_fp8_bf16(
@@ -709,6 +786,11 @@ impl Gb300ModelRunner {
             "grouped_wo_a",
         )?;
         check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 if b == 1 {
                     ffi::ds_fp8_block32_gemm_bf16(
@@ -746,6 +828,7 @@ impl Gb300ModelRunner {
         // 4+5. Fused hc_post_attn + hc_pre_ffn_norm when use_router_hc_mega (saves 40 launches + 40x 40KB*B round-trips!)
         if use_router_hc_mega {
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                         self.scratch.sub_out.as_ptr(),
@@ -769,6 +852,7 @@ impl Gb300ModelRunner {
             )?;
         } else {
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_hc_post_bf16(
                         self.scratch.sub_out.as_ptr(),
@@ -787,6 +871,11 @@ impl Gb300ModelRunner {
             self.ev_fork_ffn.record(stream)?;
             self.ev_fork_ffn.wait_on(&self.aux_stream)?;
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the MoE launcher reads the expert slab through offsets computed in its argument list, so the arithmetic and the lauch are one devic step"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if (2..=16).contains(&b) {
                         ffi::ds_hc_pre_rmsnorm_bf16_and_moe_f16(
@@ -817,6 +906,7 @@ impl Gb300ModelRunner {
                 "hc_pre_ffn_norm",
             )?;
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_hc_mixes_sinkhorn_bf16(
                         h_b,
@@ -846,6 +936,11 @@ impl Gb300ModelRunner {
             // Launch router-only (384 CTAs, h_b_hc=null) on high-priority main stream so MoE starts ~5-11us earlier,
             // while hc_ffn_mixes_sinkhorn (200 CTAs) runs completely hidden on aux_stream behind MoE w13+w2!
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the MoE launcher reads the expert slab through offsets computed in its argument list, so the arithmetic and the lauch are one devic step"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     let miss_ptr = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8);
                     let used_ptr = self.scratch.d_layer_used_mask.as_ptr().cast_mut().add(lid * 6);
@@ -881,6 +976,11 @@ impl Gb300ModelRunner {
         }
 
         check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the two GEMM launchers of this pair share one argument stagere and stay in one block so their stream order is visible"
+            )]
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 if b == 1 {
                     ffi::ds_fp8_block32_gemm_bf16(
@@ -919,6 +1019,11 @@ impl Gb300ModelRunner {
             "shared_w13_aux",
         )?;
         check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 if b == 1 {
                     ffi::ds_swiglu_stacked_bf16(
@@ -942,6 +1047,11 @@ impl Gb300ModelRunner {
             "shared_swiglu_aux",
         )?;
         check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 if b == 1 {
                     ffi::ds_fp8_block32_gemm_bf16(
@@ -970,6 +1080,7 @@ impl Gb300ModelRunner {
         )?;
         if use_router_hc_mega {
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                         h_b,
@@ -993,6 +1104,11 @@ impl Gb300ModelRunner {
 
         if !use_router_hc_mega {
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if b <= 8 {
                         ffi::ds_bf16_gate_coop_f32(
@@ -1020,6 +1136,11 @@ impl Gb300ModelRunner {
             )?;
             if (2..=16).contains(&b) {
                 check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the MoE launcher reads the expert slab through offsets computed in its argument list, so the arithmetic and the lauch are one devic step"
+                    )]
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         let miss_ptr = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8);
                         ffi::ds_moe_gate_topk_and_group(
@@ -1043,6 +1164,7 @@ impl Gb300ModelRunner {
                 )?;
             } else {
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_moe_gate_topk(
                             self.scratch.gate_logits.as_ptr(),
@@ -1061,6 +1183,7 @@ impl Gb300ModelRunner {
             }
         }
         check_cuda(
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 ffi::ds_moe_grouped_mxfp4_forward(
                     if (2..=16).contains(&b) { std::ptr::null() } else { self.scratch.h_norm.as_ptr() },
@@ -1088,10 +1211,22 @@ impl Gb300ModelRunner {
     }
 
     /// Record the post-MoE portion of layer `lid` (cross-layer fused `hc_post` + `next_attn_norm` / `final_norm`!).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
+    )]
     pub(super) fn record_layer_post_moe(&self, lid: usize, b: usize, real_kv: bool, stream: &CudaStream) -> Result<()> {
         self.record_layer_post_moe_opts(lid, b, real_kv, false, stream)
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
     pub(super) fn record_layer_post_moe_opts(
         &self,
         lid: usize,
@@ -1108,9 +1243,7 @@ impl Gb300ModelRunner {
         let pm_a = self.scratch.pre_mix.as_ptr().cast_mut();
 
         let is_last = lid + 1 == self.layers.len();
-        let fuse_next_attn = !is_last && !(real_kv && self.layers[lid + 1].engram.is_some());
-        let (f32_ptr, add_mode, topk_p) = if b <= 16 {
-            (
+        let fuse_next_attn = !(is_last || (real_kv && self.layers[lid + 1].engram.is_some()));        let (f32_ptr, add_mode, topk_p) = if b <= 16 {            (
                 self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                 2,
                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
@@ -1127,6 +1260,7 @@ impl Gb300ModelRunner {
             };
             let out_extra = if fuse_next_attn && b >= 2 { 2 } else { 0 };
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                         self.scratch.sub_out.as_ptr(),
@@ -1150,6 +1284,11 @@ impl Gb300ModelRunner {
             )?;
         } else {
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the MoE launcher reads the expert slab through offsets computed in its argument list, so the arithmetic and the lauch are one devic step"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if b <= 16 {
                         ffi::ds_hc_post_add_moe_partials_batch_bf16(
@@ -1191,11 +1330,11 @@ impl Gb300ModelRunner {
             let overlap_dspark_seed =
                 real_kv && self.dspark.is_some() && matches!(b, 1 | 2 | 3 | 4 | 6 | 12 | 15 | 16);
             if overlap_dspark_seed {
-                let dsp = self.dspark.as_ref().unwrap();
-                let aux = self.aux_stream.raw();
+                let dsp = self.dspark.as_ref().expect("dspark checked loaded above");                let aux = self.aux_stream.raw();
                 self.ev_fork_shared.record(stream)?;
                 self.ev_fork_shared.wait_on(&self.aux_stream)?;
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
                             dsp.main_hidden.as_ptr(),
@@ -1211,6 +1350,7 @@ impl Gb300ModelRunner {
                     "dspark_main_proj_aux",
                 )?;
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_rmsnorm_bf16(
                             dsp.main_x_raw.as_ptr(),
@@ -1227,6 +1367,11 @@ impl Gb300ModelRunner {
                 for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
                     let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
                     check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "the two GEMM launchers of this pair share one argument stagere and stay in one block so their stream order is visible"
+                        )]
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             if m_lid == 0 {
                                 ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
@@ -1254,6 +1399,11 @@ impl Gb300ModelRunner {
                         "dspark_seed_wkv_aux",
                     )?;
                     check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                        )]
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_kv_norm_rope_scatter_strided_bf16(
                                 dsp.main_kv_raw.as_ptr(),
@@ -1278,6 +1428,7 @@ impl Gb300ModelRunner {
             }
             if let Some(ref head) = self.head_weight {
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             self.scratch.h_norm.as_ptr(),
@@ -1294,6 +1445,11 @@ impl Gb300ModelRunner {
                 if fuse_dspark_reject_b6 {
                     if let Some(ref dsp) = self.dspark {
                         check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                            )]
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                             unsafe {
                                 ffi::ds_dspark_reject_sample_b6_reuse_f32(
                                     self.scratch.logits.as_ptr(),
@@ -1311,6 +1467,7 @@ impl Gb300ModelRunner {
                     }
                 } else {
                     check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_argmax_f32(
                                 self.scratch.logits.as_ptr(),
@@ -1336,6 +1493,10 @@ impl Gb300ModelRunner {
     /// and `window_kv[lid]`), skipping dead Layer-39 attention, shared expert, `MoE` (including
     /// Grace-C2C cold experts), `hc_post_ffn`, `final_norm`, `lm_head`, and `argmax`.
     /// 100% bit-identical for all subsequent tokens and final logits!
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
     pub(super) fn record_last_layer_kv_only(
         &self,
         lid: usize,
@@ -1351,6 +1512,7 @@ impl Gb300ModelRunner {
 
         if lid == 0 {
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2d(
                         pm_a.cast(),
@@ -1363,6 +1525,7 @@ impl Gb300ModelRunner {
             )?;
             if let Some(ref embed) = self.embed_weight {
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_embed_expand_hc_bf16(
                             self.scratch.d_token_ids.as_ptr(),
@@ -1382,6 +1545,11 @@ impl Gb300ModelRunner {
         if let Some(ref eng) = layer.engram {
             if self.engram_table_ptrs.is_some() {
                 check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                    )]
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_wait_uva_flag_u32(
                             self.scratch.d_engram_ready.as_ptr().add(eng.layer_hash_idx),
@@ -1393,6 +1561,11 @@ impl Gb300ModelRunner {
                 )?;
             }
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if b == 1 {
                         ffi::ds_fp8_block32_gemm_bf16(
@@ -1421,6 +1594,7 @@ impl Gb300ModelRunner {
                 "engram_wkv",
             )?;
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_engram_gate_bf16(
                         h_a,
@@ -1441,6 +1615,7 @@ impl Gb300ModelRunner {
         if let Some(ref dsp) = self.dspark
             && (37..=39).contains(&lid) {
                 check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_extract_hc_mean_bf16(
                             h_a,
@@ -1460,6 +1635,11 @@ impl Gb300ModelRunner {
         let attn_norm_prefused = lid > 0 && layer.engram.is_none();
         if !attn_norm_prefused {
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if b >= 2 {
                         ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
@@ -1499,6 +1679,11 @@ impl Gb300ModelRunner {
             self.rope_cos_sin.as_ptr()
         };
         check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 if b == 1 {
                     ffi::ds_fp8_wqa_160t_bf16(
@@ -1526,6 +1711,11 @@ impl Gb300ModelRunner {
             "wq_a_kv_last_prefill",
         )?;
         check_cuda(
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 ffi::ds_kv_norm_rope_scatter_strided_bf16(
                     self.scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
@@ -1583,21 +1773,35 @@ impl Gb300ModelRunner {
             if committed >= 32 || !self.swap_events[ev_idx].is_complete()? {
                 break;
             }
-            let (lid, e_cold, hbm_slot, _) = self.pending_swaps.pop_front().unwrap();
-            let layer = &mut self.layers[lid];
+            let (lid, e_cold, hbm_slot, _) = self
+                .pending_swaps
+                .pop_front()
+                .expect("`pending_swaps` checked non-empty above");            let layer = &mut self.layers[lid];
             let Some(hbm_slab) = layer.hbm_expert_slab.as_ref() else {
                 continue;
             };
+            // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
             let hbm_base_ro = unsafe { hbm_slab.as_ptr().add(hbm_slot * EXP_STRIDE) };
             let ptr_hbm = ffi::DsMxfp4ExpertPtrs {
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w1: unsafe { hbm_base_ro.add(EXP_W1_OFF) },
+                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
                 w1_scale: unsafe { hbm_base_ro.add(EXP_W1_SC_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w2: unsafe { hbm_base_ro.add(EXP_W2_OFF) },
+                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
                 w2_scale: unsafe { hbm_base_ro.add(EXP_W2_SC_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w3: unsafe { hbm_base_ro.add(EXP_W3_OFF) },
+                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
                 w3_scale: unsafe { hbm_base_ro.add(EXP_W3_SC_OFF) },
                 is_hbm: 1,
             };
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the patch lands in one stagere slot through the slab offset it computes"
+            )]
+            // SAFETY: the staging slot was sized for this batch and layer count and the current index stays below it, so the write lands inside the stagere.
             unsafe {
                 self.commit_ptr_stage[bank].as_mut_ptr().add(committed).write(
                     ffi::DsExpertPtrPatch {
@@ -1621,6 +1825,11 @@ impl Gb300ModelRunner {
             for lid in 0..n_layers.min(mask_dirty.len()) {
                 if mask_dirty[lid] {
                     let layer = &self.layers[lid];
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the patch lands in one stagere slot through the slab offset it computes"
+                    )]
+                    // SAFETY: the staging slot was sized for this batch and layer count and the current index stays below it, so the write lands inside the stagere.
                     unsafe {
                         mask_stage_ptr.add(n_mask).write(ffi::DsMaskPatch {
                             dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
@@ -1631,6 +1840,7 @@ impl Gb300ModelRunner {
                 }
             }
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_patch_expert_tables(
                         self.commit_ptr_stage[bank].as_ptr(),

@@ -439,7 +439,7 @@ impl EngineHandle {
                     None
                 };
                 let mut r = Gb300ModelRunner::load_full_with_engram(
-                    store,
+                    &store,
                     engram_hasher,
                     max_batch,
                     &mut on_phase,

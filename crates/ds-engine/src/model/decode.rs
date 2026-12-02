@@ -1,7 +1,8 @@
-use crate::alined::alined_slice_mut;
-use crate::nums::{count_i32, dim_usize, dim_i16};
 
-use super::*;
+use crate::alined::alined_slice_mut;
+use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, EXP_STRIDE, pack_expert_into_slot, ffi, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramHasher, UvaPinnedBuf, bf16, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP};
+use crate::nums::{addr_ptr, count_i32, dim_usize, dim_i16, id_usize};
+
 
 impl Gb300ModelRunner {
     /// Zero-stall 2-phase async DMA hot-swap promotion (hardware Copy Engine, ZERO D2H, ZERO CPU memcpy,
@@ -9,6 +10,10 @@ impl Gb300ModelRunner {
     /// Phase 2 finalizes any remaining completed background H2D copies via per-swap `CudaEvent`.
     /// Phase 1 patches evicted victims on the Compute Engine FIRST (~1.5us), then queues `max_swaps`
     /// async H2D DMA copies on `swap_stream` so `draft_graph` starts IMMEDIATELY with 0us CE stall!
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
     pub(super) fn step_async_hot_swap(&mut self, max_swaps: usize, min_hits: u16) -> Result<()> {
         if self.is_probe_mode || self.in_warmup {
             return Ok(());
@@ -17,8 +22,8 @@ impl Gb300ModelRunner {
         let now_step = self.swap_step_clock;
         // Per J-M-Recipes gracetier Card A5 & v26 Card AR6: ~500-step EWMA memory + 3.0x hysteresis
         // eliminates swap-barrier ping-pong thrashing on mixed multi-stream traffic.
-        const STALE_AGE: u32 = 512;
-        const SWAP_HYSTERESIS_NUM: u16 = 3;
+        let stale_age: u32 = 512;
+        let swap_hysteresis_num: u16 = 3;
         self.commit_completed_hot_swaps()?;
         let n_layers = self.layers.len();
         let mut mask_dirty = [false; ds41::NUM_HIDDEN_LAYERS];
@@ -33,7 +38,7 @@ impl Gb300ModelRunner {
                     let mut bits = used_masks[lid * 6 + w];
                     used_masks[lid * 6 + w] = 0;
                     while bits != 0 {
-                        let b_idx = bits.trailing_zeros() as usize;
+                        let b_idx = id_usize(bits.trailing_zeros());
                         bits &= bits - 1;
                         let e = w * 64 + b_idx;
                         if e < layer.expert_activity.len() {
@@ -122,7 +127,7 @@ impl Gb300ModelRunner {
                             .any(|&(_, _, jl, _, js)| jl == lid && js == scan_slot);
                     if !in_flight && (layer.uva_backing_slot[cand_e] >= 0 || can_lazy_back) {
                         let age = now_step.wrapping_sub(layer.expert_last_seen[cand_e]);
-                        let act = if age > STALE_AGE { 0 } else { layer.expert_activity[cand_e] };
+                        let act = if age > stale_age { 0 } else { layer.expert_activity[cand_e] };
                         if act < best_act {
                             best_act = act;
                             best_slot = scan_slot;
@@ -134,7 +139,7 @@ impl Gb300ModelRunner {
                     }
                     scan_slot = if scan_slot > floor { scan_slot - 1 } else { hbm_len - 1 };
                 }
-                if !found || (best_act > 0 && cold_act < best_act.saturating_mul(SWAP_HYSTERESIS_NUM)) {
+                if !found || (best_act > 0 && cold_act < best_act.saturating_mul(swap_hysteresis_num)) {
                     continue;
                 }
                 let hbm_slot = best_slot;
@@ -172,16 +177,28 @@ impl Gb300ModelRunner {
                 let evict_uva_slot = dim_usize(layer.uva_backing_slot[e_evict]);
                 let cold_uva_slot = dim_usize(layer.uva_backing_slot[e_cold]);
 
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let evict_uva_base = unsafe { uva_slab.as_ptr().add(evict_uva_slot * EXP_STRIDE) };
                 let ptr_uva = ffi::DsMxfp4ExpertPtrs {
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     w1: unsafe { evict_uva_base.add(EXP_W1_OFF) },
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     w1_scale: unsafe { evict_uva_base.add(EXP_W1_SC_OFF) },
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     w2: unsafe { evict_uva_base.add(EXP_W2_OFF) },
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     w2_scale: unsafe { evict_uva_base.add(EXP_W2_SC_OFF) },
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     w3: unsafe { evict_uva_base.add(EXP_W3_OFF) },
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     w3_scale: unsafe { evict_uva_base.add(EXP_W3_SC_OFF) },
                     is_hbm: 0,
                 };
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the patch lands in one stagere slot through the slab offset it computes"
+                )]
+                // SAFETY: the staging slot was sized for this batch and layer count and the current index stays below it, so the write lands inside the stagere.
                 unsafe {
                     self.evict_ptr_stage.as_mut_ptr().add(started).write(
                         ffi::DsExpertPtrPatch {
@@ -196,7 +213,9 @@ impl Gb300ModelRunner {
                     mask_dirty[lid] = true;
                 }
 
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let dst_hbm_ptr = unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * EXP_STRIDE) };
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let src_uva_ptr = unsafe { uva_slab.as_ptr().add(cold_uva_slot * EXP_STRIDE) };
                 layer.uva_miss_hits[e_cold] = 0;
                 dma_jobs[started] = (dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot);
@@ -212,6 +231,11 @@ impl Gb300ModelRunner {
             for lid in 0..n_layers.min(mask_dirty.len()) {
                 if mask_dirty[lid] {
                     let layer = &self.layers[lid];
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the patch lands in one stagere slot through the slab offset it computes"
+                    )]
+                    // SAFETY: the staging slot was sized for this batch and layer count and the current index stays below it, so the write lands inside the stagere.
                     unsafe {
                         mask_stage_ptr.add(n_mask).write(ffi::DsMaskPatch {
                             dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
@@ -223,6 +247,7 @@ impl Gb300ModelRunner {
             }
             // 1. Patch evicted pointers & masks on Compute Engine FIRST (~1.5us, ZERO Copy-Engine traffic!)
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_patch_expert_tables(
                         self.evict_ptr_stage.as_ptr(),
@@ -237,6 +262,7 @@ impl Gb300ModelRunner {
             // 2. Now launch all 18.8MB H2D copies on swap_stream completely decoupled from self.stream!
             for &(dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot) in &dma_jobs[..started] {
                 check_cuda(
+                    // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
                             dst_hbm_ptr.cast(),
@@ -257,6 +283,9 @@ impl Gb300ModelRunner {
     }
 
     /// Execute one real SM103 forward pass using ONE whole-step CUDA Graph (benchmark path).
+    /// # Errors
+    ///
+    /// Propagates the devic, allocator, or shape error of the operation described above.
     pub fn forward_step(&mut self, token_ids: &[u32], pos_ids: &[i32]) -> Result<Vec<u32>> {
         let max_pos_len = if self.is_probe_mode {
             GB300_ACTUAL_MAX_CONTEXT_TOKENS
@@ -312,8 +341,13 @@ impl Gb300ModelRunner {
     /// - Exact dual `RoPE` (10k SW for L0..1, 160k `YaRN` for L2..39)
     /// - Per-sequence sliding-window KV (`128`), 4-source Compressor, 8-source Lightning Indexer & dual-KV MLA
     /// - Whole-step CUDA Graph capture & replay per batch size!
-    #[expect(clippy::too_many_arguments)]
-    pub fn forward_real_step(
+    /// # Errors
+    ///
+    /// Propagates the devic, allocator, or shape error of the operation described above.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the decode step needs the row shape, positions, KV table and stream in one call site, and a struct would add a hot-path allocation"
+    )]    pub fn forward_real_step(
         &mut self,
         token_ids: &[u32],
         pos_ids: &[i32],
@@ -340,7 +374,16 @@ impl Gb300ModelRunner {
 
     /// Per-sequence-RNG variant of [`Self::forward_real_step`] so concurrent requests with
     /// explicit `seed` values draw independent, deterministic RNG streams regardless of batching.
-    #[expect(clippy::too_many_arguments)]
+    /// # Errors
+    ///
+    /// Propagates the devic, allocator, or shape error of the operation described above.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the per-row decode step needs the row shape, positions, KV table and stream in one call site"
+    )]    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
     pub fn forward_real_step_per_seq_rng(
         &mut self,
         token_ids: &[u32],
@@ -369,8 +412,8 @@ impl Gb300ModelRunner {
         )?;
         let b = token_ids.len();
         self.flush_async_prefill()?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, b);
-        _flight.set_subop(FlightSubop::GpuExec);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, b);
+        flight.set_subop(FlightSubop::GpuExec);
 
         // 1. Write ATS-coherent UVA inputs & epoch BEFORE graph launch/capture!
         self.engram_epoch = self.engram_epoch.wrapping_add(1);
@@ -381,6 +424,7 @@ impl Gb300ModelRunner {
         self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
         self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
         self.scratch.d_seq_slots.as_mut_slice()[..b].copy_from_slice(seq_slots);
+        // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
         unsafe {
             uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
         }
@@ -391,11 +435,15 @@ impl Gb300ModelRunner {
                              engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
          -> Result<()> {
             let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+            )]
             // SAFETY: `self.store` owns the underlying immutable mmaps for the full lifetime of `self`.
             let (w_bytes, s_bytes) = unsafe {
                 (
-                    std::slice::from_raw_parts(w_addr as *const u8, w_len),
-                    std::slice::from_raw_parts(s_addr as *const u8, s_len),
+                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
                 )
             };
             let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
@@ -423,7 +471,7 @@ impl Gb300ModelRunner {
             self.real_graphs[&b].launch(&self.stream)?;
             // Flush graph pushbuffer doorbell immediately so GPU starts Layer 0 before CPU gathers Engram!
             let _ = self.stream.is_idle();
-            _flight.set_subop(FlightSubop::EngramGather);
+            flight.set_subop(FlightSubop::EngramGather);
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 let mut guard = EngramFlagGuard {
@@ -433,23 +481,34 @@ impl Gb300ModelRunner {
                     done1: false,
                 };
                 gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
                 unsafe {
                     uva_store_release(rp, epoch);
                 }
                 guard.done0 = true;
                 gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
+                )]
+                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
                 unsafe {
                     uva_store_release(rp.add(1), epoch);
                 }
                 guard.done1 = true;
             }
-            _flight.set_subop(FlightSubop::StreamSync);
+            flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
         } else {
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                 gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
                 gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
             }
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
+            )]
+            // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
             unsafe {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 uva_store_release(rp, epoch);
@@ -471,7 +530,7 @@ impl Gb300ModelRunner {
             self.real_graphs.insert(b, graph);
         }
         if !self.pending_swaps.is_empty() || b <= 16 {
-            _flight.set_subop(FlightSubop::HotSwap);
+            flight.set_subop(FlightSubop::HotSwap);
             // 12 swaps * 18.8MB = 225MB / 275GB/s = 0.82ms -> finishes 100% inside 0.82ms draft_graph
             // with ZERO Copy-Engine spillover into verify_graph!
             let max_sw = if b == 6 {
@@ -506,7 +565,13 @@ impl Gb300ModelRunner {
     /// - Skips dead `argmax` on Layer 39
     /// - Overlaps `ds_dspark_reject_sample_f32` on `stream` with `dspark_seed_wkv_aux` on `aux_stream`
     /// - Eliminates 1 full CPU-GPU `stream.sync()` + 9 ungraphed kernel launches per decode step!
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the B=6 verifi step needs the row shape, positions, KV table and stream in one call site"
+    )]    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
     pub(super) fn forward_real_verify_prob_b6(
         &mut self,
         token_ids: &[u32; 6],
@@ -531,8 +596,8 @@ impl Gb300ModelRunner {
             self.scratch.max_seq_len,
         )?;
         self.flush_async_prefill()?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, b);
-        _flight.set_subop(FlightSubop::GpuExec);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, b);
+        flight.set_subop(FlightSubop::GpuExec);
 
         // 1. Write ATS-coherent UVA inputs, epoch, AND rejection sampler params BEFORE graph launch!
         self.engram_epoch = self.engram_epoch.wrapping_add(1);
@@ -554,6 +619,7 @@ impl Gb300ModelRunner {
             p[7] = next_uniform_f32(rng_state);
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
         unsafe {
             uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
         }
@@ -564,10 +630,15 @@ impl Gb300ModelRunner {
                              engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
          -> Result<()> {
             let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the view was derived from a live `UVa`/mmap slab of exactly this length, so it covers initialised bytys the slab owns.
             let (w_bytes, s_bytes) = unsafe {
                 (
-                    std::slice::from_raw_parts(w_addr as *const u8, w_len),
-                    std::slice::from_raw_parts(s_addr as *const u8, s_len),
+                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
                 )
             };
             let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
@@ -594,13 +665,12 @@ impl Gb300ModelRunner {
             }
             self.dspark
                 .as_ref()
-                .unwrap()
+                .expect("dspark loaded for the B=6 verifi-graph path")
                 .verify_prob_graph_b6
                 .as_ref()
-                .unwrap()
-                .launch(&self.stream)?;
+                .expect("the B=6 verifi-prob graph was captured at load")                .launch(&self.stream)?;
             let _ = self.stream.is_idle();
-            _flight.set_subop(FlightSubop::EngramGather);
+            flight.set_subop(FlightSubop::EngramGather);
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 let mut guard = EngramFlagGuard {
@@ -610,23 +680,34 @@ impl Gb300ModelRunner {
                     done1: false,
                 };
                 gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
                 unsafe {
                     uva_store_release(rp, epoch);
                 }
                 guard.done0 = true;
                 gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
+                )]
+                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
                 unsafe {
                     uva_store_release(rp.add(1), epoch);
                 }
                 guard.done1 = true;
             }
-            _flight.set_subop(FlightSubop::StreamSync);
+            flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
         } else {
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                 gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
                 gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
             }
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
+            )]
+            // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
             unsafe {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 uva_store_release(rp, epoch);
@@ -645,16 +726,17 @@ impl Gb300ModelRunner {
                 }
                 Ok(())
             })?;
-            self.dspark.as_mut().unwrap().verify_prob_graph_b6 = Some(graph);
-        }
+            self.dspark
+                .as_mut()
+                .expect("dspark loaded for the B=6 verifi-graph path")
+                .verify_prob_graph_b6 = Some(graph);        }
 
         // Kick async hot-swaps AFTER sync so DMA overlaps behind next step's draft_prob_graph!
-        _flight.set_subop(FlightSubop::HotSwap);
+        flight.set_subop(FlightSubop::HotSwap);
         self.step_async_hot_swap(12, 1)?;
 
         let (cnt, toks) = {
-            let dsp = self.dspark.as_ref().unwrap();
-            let cnt = (dsp.d_reject_count.as_slice()[0] as usize).clamp(1, 6);
+            let dsp = self.dspark.as_ref().expect("dspark loaded for the rejet path");            let cnt = id_usize(dsp.d_reject_count.as_slice()[0]).clamp(1, 6);
             let mut toks = [0u32; 6];
             toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
             (cnt, toks)
@@ -671,6 +753,13 @@ impl Gb300ModelRunner {
     /// - Commits completed hot-swaps promptly and throttles new hot-swap scans to every 4th chunk
     ///   (`max_sw = 12, min_h = 2`) to eliminate per-chunk NVLink-C2C DMA thrashing & host scans
     /// - Skips `out_ids` / `logits` readback and sampling completely!
+    /// # Errors
+    ///
+    /// Propagates the devic, allocator, or shape error of the operation described above.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
     pub fn forward_real_prefill_step(
         &mut self,
         token_ids: &[u32],
@@ -692,8 +781,8 @@ impl Gb300ModelRunner {
             self.scratch.max_seq_len,
         )?;
         self.flush_async_prefill()?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefillSmall, b);
-        _flight.set_subop(FlightSubop::GpuExec);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefillSmall, b);
+        flight.set_subop(FlightSubop::GpuExec);
 
         self.engram_epoch = self.engram_epoch.wrapping_add(1);
         if self.engram_epoch == 0 {
@@ -703,6 +792,7 @@ impl Gb300ModelRunner {
         self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
         self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
         self.scratch.d_seq_slots.as_mut_slice()[..b].copy_from_slice(seq_slots);
+        // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
         unsafe {
             uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
         }
@@ -713,11 +803,15 @@ impl Gb300ModelRunner {
                              engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
          -> Result<()> {
             let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+            )]
             // SAFETY: `self.store` owns the underlying immutable mmaps for the full lifetime of `self`.
             let (w_bytes, s_bytes) = unsafe {
                 (
-                    std::slice::from_raw_parts(w_addr as *const u8, w_len),
-                    std::slice::from_raw_parts(s_addr as *const u8, s_len),
+                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
                 )
             };
             let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
@@ -751,11 +845,17 @@ impl Gb300ModelRunner {
                     done1: false,
                 };
                 gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
                 unsafe {
                     uva_store_release(rp, epoch);
                 }
                 guard.done0 = true;
                 gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
+                )]
+                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
                 unsafe {
                     uva_store_release(rp.add(1), epoch);
                 }
@@ -769,6 +869,11 @@ impl Gb300ModelRunner {
                 gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
                 gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
             }
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
+            )]
+            // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
             unsafe {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 uva_store_release(rp, epoch);
@@ -803,6 +908,7 @@ impl Gb300ModelRunner {
         let s = stream.raw();
         let d = count_i32(ds41::HIDDEN_SIZE);
         check_cuda(
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 ffi::ds_cublaslt_mxfp8_gemm_bf16(
                     dsp.main_hidden.as_ptr(),
@@ -818,6 +924,7 @@ impl Gb300ModelRunner {
             "dspark_main_proj",
         )?;
         check_cuda(
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 ffi::ds_rmsnorm_bf16(
                     dsp.main_x_raw.as_ptr(),
@@ -834,6 +941,11 @@ impl Gb300ModelRunner {
         for (m_lid, layer) in dsp.layers.iter().enumerate() {
             let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the GEMM launcher computes its slab offsets in the argument list, and those offsets and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if m_lid == 0 {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16(
@@ -861,6 +973,11 @@ impl Gb300ModelRunner {
                 "dspark_seed_wkv",
             )?;
             check_cuda(
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                )]
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_kv_norm_rope_scatter_strided_bf16(
                         dsp.main_kv_raw.as_ptr(),

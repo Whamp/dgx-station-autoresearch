@@ -31,6 +31,5 @@ pub fn alined_slice<S: Pod, T: Pod>(src: &[S]) -> Result<&[T]> {
 ///
 /// Fails when `src` does not cover a whole number of `T` elements or when its address does not
 /// satisfy `T`'s alignment.
-pub fn alined_slice_mut<'a, S: Pod, T: Pod>(src: &'a mut [S]) -> Result<&'a mut [T]> {
-    bytemuck::try_cast_slice_mut(src).map_err(|e| anyhow::anyhow!("{e}"))
+pub fn alined_slice_mut<S: Pod, T: Pod>(src: &mut [S]) -> Result<&mut [T]> {    bytemuck::try_cast_slice_mut(src).map_err(|e| anyhow::anyhow!("{e}"))
 }

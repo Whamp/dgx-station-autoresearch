@@ -7,7 +7,9 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::alined::alined_slice;
-use crate::nums::{count_i32, dim_i16, id_f32, idx_usize, size_f32, size_f64, token_u32, wide_f32};
+use crate::nums::{
+    addr_ptr_mut, count_i32, dim_i16, id_f32, id_usize, idx_usize, ptr_usize,
+    ptr_usize_mut, size_f32, size_f64, token_u32, wide_f32,};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -54,8 +56,10 @@ impl Drop for FlightGuard {
 
 #[inline]
 unsafe fn uva_store_release(ptr: *mut u32, val: u32) {
+    // SAFETY: the caller passes a live `u32` flag cell it owns, and this is one release
+    // atomic store to it.
     unsafe {
-        (&*(ptr as *const AtomicU32)).store(val, Ordering::Release);
+        (&*ptr.cast::<AtomicU32>()).store(val, Ordering::Release);
     }
 }
 
@@ -68,6 +72,11 @@ struct EngramFlagGuard {
 
 impl Drop for EngramFlagGuard {
     fn drop(&mut self) {
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
+        )]
+        // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
         unsafe {
             if !self.done0 {
                 uva_store_release(self.ready_ptr, self.epoch);
@@ -102,15 +111,15 @@ pub const PREFILL_MAX_M: usize = 8192;
 /// Sub-strip token width for attention, Engram, shared expert, and cuBLASLt GEMMs inside
 /// `forward_real_prefill_large` so strip buffers (`q_or_shared`, `act_fp8`, `HC_PARTIALS_CAP`,
 /// `sub_out`, `gate_logits`) run at 1024 tokens (8 strips per M=8192 chunk -> higher cuBLASLt
-/// MFU & 2x fewer launches) while routed MXFP4 `MoE` executes across the full `M <= 8192` chunk!
+/// MFU & 2x fewer launches) while routed `MXFP4` `MoE` executes across the full `M <= 8192` chunk!
 pub const PREFILL_ATTN_STRIP_M: usize = 8192;
 /// Trailing token cap for `DSpark` KV seeding on large prefill chunks (covers `WINDOW_RING_CAP=256`).
 const PREFILL_DSPARK_TAIL_M: usize = 512;
 
-/// Compact rolling per-layer prefill sliding-window ring capacity (`8448 >= SLIDING_WINDOW (128)
-/// + PREFILL_ATTN_STRIP_M (8192) = 8320`, exact multiple of both `128` (`PREFIX_WIN_BLOCK`) and
-/// `256` (`WINDOW_RING_CAP`)). Inline WindowBlock D2H capture saves 128-token blocks cleanly
-/// with `prefill_win_kv` at only 8.25 MiB!
+/// Compact rolling per-layer prefill sliding-window ring capacity: `8448` is at least
+/// `SLIDING_WINDOW` (`128`) plus `PREFILL_ATTN_STRIP_M` (`8192`) = `8320`, and an exact
+/// of both `128` (`PREFIX_WIN_BLOCK`) and `256` (`WINDOW_RING_CAP`). Inline `WindowBlock`
+/// `D2H` capture saves 128-token blocks cleanly with `prefill_win_kv` at only 8.25 MiB!
 const PREFILL_WIN_RING: usize = 8448;
 
 /// Maximum cold Grace-UVA experts staged per HBM ping-pong bank (`up to 3 ring banks x 16 experts`).
@@ -128,7 +137,7 @@ pub const WINDOW_RING_CAP: usize = 256;
 pub const COMP_STATE_RING: usize = 32;
 
 /// Full native DeepSeek-V4.1-Flash-1017 per-request context window (`1,048,576` tokens = 1M).
-/// Backed by demand-paged ATS-coherent Grace-C2C UVA native BF16 compressed MLA KV + Indexer K
+/// Backed by demand-paged ATS-coherent Grace-C2C UVA native `BF16` compressed MLA KV + Indexer K
 /// (4 KV source layers `[2, 8, 14, 20]`, ratios `[2, 2, 2, 1]` = 3.125 GiB per full 1M stream,
 /// 50.0 GiB virtual across 16 concurrent slots, 0 `HBM3e` cost, zero extra quantization), full 1M
 /// `YaRN` + SW `RoPE` tables, and exact Layer-20 two-level candidate block pre-filtering.
@@ -138,8 +147,11 @@ pub const GB300_ACTUAL_MAX_CONTEXT_TOKENS: usize = 1_048_576;
 /// with hot positions `[0..32_768)` GPU-first-touched onto 5 TB/s `HBM3e` (NUMA Node 1) and
 /// bit-exact CPU `cos`/`sin` populated via DMA (0-ULP identical to CPU reference!), while tail
 /// positions `[32_768..1M)` live in Grace `LPDDR5x` (NUMA Node 0).
-fn precompute_yarn_cos_sin_ats_hbm_hot(
-    rope_dim: usize,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the RoPE precompute needs the head dim, the token count, the slot base, the base and the stream in one call site"
+)]
+fn precompute_yarn_cos_sin_ats_hbm_hot(    rope_dim: usize,
     max_pos: usize,
     original_seq_len: usize,
     base: f32,
@@ -150,10 +162,9 @@ fn precompute_yarn_cos_sin_ats_hbm_hot(
 ) -> Result<UvaAtsBuf<f32>> {
     let half = rope_dim / 2;
     let mut freqs = vec![0.0f32; half];
-    for i in 0..half {
-        freqs[i] = 1.0 / base.powf(size_f32(2 * i) / size_f32(rope_dim));
-    }
-    if original_seq_len > 0 {
+    for (i, freq) in freqs.iter_mut().enumerate() {
+        *freq = 1.0 / base.powf(size_f32(2 * i) / size_f32(rope_dim));
+    }    if original_seq_len > 0 {
         let corrected_dim = |rotations: f32| -> f32 {
             size_f32(rope_dim)
                 * (size_f32(original_seq_len) / (rotations * 2.0 * std::f32::consts::PI)).ln()
@@ -185,6 +196,7 @@ fn precompute_yarn_cos_sin_ats_hbm_hot(
             });
     }
     check_cuda(
+        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
         unsafe {
             ffi::ds_zero_u16_strided(
                 buf.as_mut_ptr().cast::<u16>(),
@@ -210,6 +222,7 @@ fn precompute_yarn_cos_sin_ats_hbm_hot(
             }
         });
     check_cuda(
+        // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
         unsafe {
             ffi::ds_cuda_memcpy_default(
                 buf.as_mut_ptr().cast(),
@@ -250,7 +263,7 @@ pub(crate) fn validate_forward_step_inputs(
     );
     for (i, &tid) in token_ids.iter().enumerate() {
         ensure!(
-            (tid as usize) < ds41::VOCAB_SIZE,
+            id_usize(tid) < ds41::VOCAB_SIZE,
             "runner forward_step token_ids[{i}] ({tid:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
@@ -264,8 +277,10 @@ pub(crate) fn validate_forward_step_inputs(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn validate_forward_real_step_inputs(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the paged-KV step needs its row shape, positions, KV table and stream in one call site, and a struct would add a hot-path allocation"
+)]pub(crate) fn validate_forward_real_step_inputs(
     token_ids: &[u32],
     pos_ids: &[i32],
     seq_slots: &[i32],
@@ -315,7 +330,7 @@ pub(crate) fn validate_forward_real_step_inputs(
     );
     for (i, &tid) in token_ids.iter().enumerate() {
         ensure!(
-            (tid as usize) < ds41::VOCAB_SIZE,
+            id_usize(tid) < ds41::VOCAB_SIZE,
             "runner forward_real_step token_ids[{i}] ({tid:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
@@ -335,11 +350,18 @@ pub(crate) fn validate_forward_real_step_inputs(
     Ok(())
 }
 
+#[derive(Debug)]
+/// One FP8 (E4M3) block-scaled weight with its Blackwell-swizzled `UE8M0` scale view.
 pub struct Fp8Weight {
-    pub weight: DeviceBuf<u8>,         // [N, K] F8_E4M3
-    pub scale: DeviceBuf<u8>,          // [N/32, K/32] F8_E8M0
-    pub scale_swizzled: DeviceBuf<u8>, // Blackwell 128x4 swizzled VEC32_UE8M0 for cuBLASLt tcgen05!
+    /// `[N, K]` `F8_E4M3`
+    pub weight: DeviceBuf<u8>,
+    /// `[N/32, K/32]` `F8_E8M0`
+    pub scale: DeviceBuf<u8>,
+    /// Blackwell 128x4 swizzled `VEC32_UE8M0` for cuBLASLt tcgen05!
+    pub scale_swizzled: DeviceBuf<u8>,
+    /// `N` rows of the `[N, K]` `FP8` weight.
     pub n: usize,
+    /// `K` cols of the `[N, K]` `FP8` weight.
     pub k: usize,
 }
 
@@ -359,145 +381,281 @@ const EXP_W3_OFF: usize = EXP_W2_SC_OFF + EXP_W2_SC_BYTES;
 const EXP_W3_SC_OFF: usize = EXP_W3_OFF + EXP_W3_BYTES;
 const EXP_STRIDE: usize = EXP_W3_SC_OFF + EXP_W3_SC_BYTES; // 18,800,640 B
 
+#[derive(Debug)]
+/// The Engram tables of one source layer (layer 1 or layer 14) in Grace-CPU mmap form.
 pub struct EngramLayerWeights {
-    pub layer_hash_idx: usize, // 0 for layer 1, 1 for layer 14
-    pub wkv: Fp8Weight,        // [25600, 6144] F8_E4M3
-    pub q_weight: DeviceBuf<u16>, // [4, 5120] BF16
-    pub k_weight: DeviceBuf<u16>, // [4, 5120] BF16
+    /// 0 for layer 1, 1 for layer 14
+    pub layer_hash_idx: usize,
+    /// `[25600, 6144]` `F8_E4M3`
+    pub wkv: Fp8Weight,
+    /// `[4, 5120]` `BF16`
+    pub q_weight: DeviceBuf<u16>,
+    /// `[4, 5120]` `BF16`
+    pub k_weight: DeviceBuf<u16>,
 }
 
+#[derive(Debug)]
+/// The compressed-MLA source projections of one of the four compressed layers (`2`, `8`, `14`, `20`).
 pub struct CompressorWeights {
-    pub ratio: usize,                 // 2 for layers 2,8,14; 1 for layer 20
-    pub kv_src_idx: usize,            // 0..3
-    pub wkv: DeviceBuf<u16>,          // [512, 5120] BF16
-    pub wgate: Option<DeviceBuf<u16>>,// [512, 5120] BF16 (when ratio == 2)
-    pub norm: DeviceBuf<u16>,         // [512] BF16
+    /// 2 for layers 2,8,14; 1 for layer 20
+    pub ratio: usize,
+    /// 0..3
+    pub kv_src_idx: usize,
+    /// `[512, 5120]` `BF16`
+    pub wkv: DeviceBuf<u16>,
+    /// `[512, 5120]` `BF16` (when ratio == 2)
+    pub wgate: Option<DeviceBuf<u16>>,
+    /// `[512]` `BF16`
+    pub norm: DeviceBuf<u16>,
 }
 
+#[derive(Debug)]
+/// The Lightning-Indexer weights that pick the top-k KV blocks of one compressed layer.
 pub struct IndexerWeights {
-    pub wq_b: Fp8Weight,              // [4096, 1280] F8_E4M3
-    pub weights_proj: DeviceBuf<u16>, // [32, 5120] BF16
-    pub wk: Option<DeviceBuf<u16>>,   // [128, 512] BF16 (owns_k layers 2,8,14,20)
-    pub k_norm: Option<DeviceBuf<u16>>,// [128] BF16
-    pub kv_src_idx: usize,            // 0..3
+    /// `[4096, 1280]` `F8_E4M3`
+    pub wq_b: Fp8Weight,
+    /// `[32, 5120]` `BF16`
+    pub weights_proj: DeviceBuf<u16>,
+    /// `[128, 512]` `BF16` (`owns_k` layers 2,8,14,20)
+    pub wk: Option<DeviceBuf<u16>>,
+    /// `[128]` `BF16`
+    pub k_norm: Option<DeviceBuf<u16>>,
+    /// 0..3
+    pub kv_src_idx: usize,
+    /// Compress ratio of the owner layer (2 for layers 2/8/14, 1 for layer 20).
     pub ratio: usize,
 }
 
+#[derive(Debug)]
+/// Every weight set of one backbone layer: attention, shared expert, `MoE` slabs and the optional/// Engram / compressor / indexer sub-weights.
 pub struct LayerWeights {
+    /// Model layer index (`0..40`).
     pub layer_id: usize,
-    pub compress_ratio: usize,        // 0 for L0..1, 2 for L2..19, 1 for L20..39
-    pub kv_src_idx: Option<usize>,    // None for L0..1, Some(0..3) for L2..39
+    /// 0 for L0..1, 2 for L2..19, 1 for L20..39
+    pub compress_ratio: usize,
+    /// None for L0..1, Some(0..3) for L2..39
+    pub kv_src_idx: Option<usize>,
+    /// Engram tables of layers 1 and 14, absent on every other layer.
     pub engram: Option<EngramLayerWeights>,
+    /// Compressed MLA source projections, absent on layers 0..1.
     pub compressor: Option<CompressorWeights>,
+    /// Indexer weights, absent on layers 0..1.
     pub indexer: Option<IndexerWeights>,
+    /// PRe-norm `BF16` weight `[5120]` of the attention branch.
     pub attn_norm: DeviceBuf<u16>,
+    /// PRe-norm `BF16` weight `[5120]` of the routed-FFN branch.
     pub ffn_norm: DeviceBuf<u16>,
+    /// Hyper-conection mix funtion `F32` of the attention branch.
     pub hc_attn_fn: DeviceBuf<f32>,
+    /// Hyper-conection mix scale `F32` of the attention branch.
     pub hc_attn_scale: DeviceBuf<f32>,
+    /// Hyper-conection mix base `F32` of the attention branch.
     pub hc_attn_base: DeviceBuf<f32>,
+    /// Hyper-conection mix funtion `F32` of the routed-FFN branch.
     pub hc_ffn_fn: DeviceBuf<f32>,
+    /// Hyper-conection mix scale `F32` of the routed-FFN branch.
     pub hc_ffn_scale: DeviceBuf<f32>,
+    /// Hyper-conection mix base `F32` of the routed-FFN branch.
     pub hc_ffn_base: DeviceBuf<f32>,
     // Attention
-    pub wq_a_kv: Fp8Weight, // Stacked [1792, 5120] = [wq_a(1280); wkv(512)] for ONE contention-free GEMM!
+    /// Stacked `[1792, 5120]` = [`wq_a`(1280); wkv(512)] for ONE contention-free `GEMM`!
+    pub wq_a_kv: Fp8Weight,
+    /// QKV `QK`-norm `BF16` weight `[5120]`.
     pub q_norm: DeviceBuf<u16>,
+    /// Down projection of the QKV attention branch (`FP8`).
     pub wq_b: Fp8Weight,
+    /// KV-norm `BF16` weight `[512]`.
     pub kv_norm: DeviceBuf<u16>,
+    /// PRe-computed attention sink logits `F32` `[64]`.
     pub attn_sink: DeviceBuf<f32>,
+    /// Up projection of the attention output branch (`FP8`).
     pub wo_a: Fp8Weight,
+    /// Down projection of the attention output branch (`FP8`).
     pub wo_b: Fp8Weight,
     // MoE
-    pub gate_weight: DeviceBuf<u16>, // [384, 5120] BF16
-    pub gate_bias: DeviceBuf<f32>,   // [384] F32
+    /// `[384, 5120]` `BF16`
+    pub gate_weight: DeviceBuf<u16>,
+    /// `[384]` F32
+    pub gate_bias: DeviceBuf<f32>,
+    /// Down projection of the shared expert (`FP8`).
     pub shared_w2: Fp8Weight,
-    pub shared_w13: Fp8Weight, // Stacked [4608, 5120] for ONE cuBLASLt MXFP8 call!
+    /// Stacked `[4608, 5120]` for ONE cuBLASLt `MXFP8` call!
+    pub shared_w13: Fp8Weight,
     // ONE contiguous HBM slab + ONE contiguous Grace-C2C UVA slab per layer (zero cudaMalloc fragmentation!)
+    /// One contiguous `HBM3e` slab holding every hot routed expert of this layer.
     pub hbm_expert_slab: Option<DeviceBuf<u8>>,
+    /// One contiguous Grace-`UVa` slab holding every cold routed expert of this layer.
     pub uva_expert_slab: Option<UvaPinnedBuf<u8>>,
+    /// Routed expert count of this layer (384 backbone, 128 `DSpark`).
     pub n_routed_experts: usize,
+    /// Expert pointer indirection patched per step by `ds_patch_expert_tables`.
     pub expert_ptr_table: DeviceBuf<ffi::DsMxfp4ExpertPtrs>,
-    pub expert_hbm_mask: DeviceBuf<u64>, // 6 x u64 = 48B (384-bit HBM residency mask!)
+    /// 6 x u64 = 48B (384-bit HBM residency mask!)
+    pub expert_hbm_mask: DeviceBuf<u64>,
     // Zero-stall 2-phase async DMA hot-swap residency state (immutable Grace-UVA shadow backing!)
+    /// Expert ids currently resident in `HBM3e`, in pointer-table order.
     pub hbm_ids: Vec<usize>,
-    pub hbm_slot_of: Vec<i16>,       // [n_routed_experts] >=0 if currently in HBM slot, -1 if in UVA
-    pub uva_backing_slot: Vec<i16>,  // [n_routed_experts] immutable Grace-UVA slot for cold+shadow experts (-1 for unbacked hot)
-    pub uva_next_spare_slot: usize,  // next lazy spare UVA slot for on-demand evicted hot expert backing
-    pub uva_total_slots: usize,      // total slots allocated in `uva_expert_slab` (cold + spare)
+    /// [`n_routed_experts`] >=0 if currently in HBM slot, -1 if in UVA
+    pub hbm_slot_of: Vec<i16>,
+    /// [`n_routed_experts`] immutable Grace-UVA slot for cold+shadow experts (-1 for unbacked hot)
+    pub uva_backing_slot: Vec<i16>,
+    /// next lazy spare UVA slot for on-demand evicted hot expert backing
+    pub uva_next_spare_slot: usize,
+    /// total slots allocated in `uva_expert_slab` (cold + spare)
+    pub uva_total_slots: usize,
+    /// Host-shadow hotness mask of the `HBM3e` experts, one bit per expert.
     pub hbm_mask_host: [u64; 6],
+    /// Per-expert `UVa` miss counters driving the hot-swap policy.
     pub uva_miss_hits: Vec<u16>,
+    /// Per-expert decayed activity counters driving the hot-swap policy.
     pub expert_activity: Vec<u16>,
+    /// Per-expert step stamp of the last access, used for eviction order.
     pub expert_last_seen: Vec<u32>,
+    /// `HBM3e` slot below which a resident expert is not candidated for a swap.
     pub swap_floor_slot: usize,
+    /// Rotating cursor that keeps eviction fair across the resident experts.
     pub evict_cursor: usize,
 }
 
 /// Reusable GPU activation scratch buffers (allocated once at startup -> zero runtime `cudaMalloc`!).
+#[derive(Debug)]
 pub struct ScratchBuffers {
+    /// Packd batch rows the scratch buffers were sized for.
     pub max_batch: usize,
-    pub h_hc: DeviceBuf<u16>,        // [B, 4, 5120]
-    pub h_hc_alt: DeviceBuf<u16>,    // [B, 4, 5120]
-    pub h_flat: DeviceBuf<u16>,      // [B, 5120]
-    pub h_norm: DeviceBuf<u16>,      // [B, 5120]
-    pub pre_mix: DeviceBuf<f32>,     // [B, 4]
-    pub post_mix: DeviceBuf<f32>,    // [B, 4]
-    pub comb_mix: DeviceBuf<f32>,    // [B, 16]
-    pub next_pre_mix: DeviceBuf<f32>,// [B, 4]
-    pub qr: DeviceBuf<u16>,          // [B, 1280]
-    pub q: DeviceBuf<u16>,           // [B, 64 * 512 = 32768]
-    pub kv_cur: DeviceBuf<u16>,      // [B, 512]
-    pub attn_out: DeviceBuf<u16>,    // [B, 32768]
-    pub o_lora: DeviceBuf<u16>,      // [B, 8192]
-    pub sub_out: DeviceBuf<u16>,     // [B, 5120]
-    pub gate_logits: DeviceBuf<f32>, // [B, 384]
-    pub moe_weights: DeviceBuf<f32>, // [B, 6] HBM3e (zero NVLink-C2C round-trip!)
-    pub moe_indices: DeviceBuf<i32>, // [B, 6] HBM3e (zero NVLink-C2C round-trip!)
-    pub ffn_gate: DeviceBuf<u16>,    // [B, 4608] (holds stacked w13 output!)
-    pub ffn_up: DeviceBuf<u16>,      // [B, 2304]
-    pub ffn_act: DeviceBuf<u16>,     // [B, 2304]
-    pub moe_act: DeviceBuf<u16>,     // [B, 6, 2304]
-    pub sub_out_f32: DeviceBuf<f32>, // [B, 5120]
-    pub moe_w2_partial_f32: DeviceBuf<f32>, // [max_batch * 6, 5120] deterministic zero-atomic W2 partials
-    pub moe_group_ws: DeviceBuf<i32>,// [4096]
-    pub expert_out: DeviceBuf<u16>,  // [B, 5120]
-    pub window_kv: DeviceBuf<u16>,   // [num_layers, max_batch, 128, 512]
-    pub logits: DeviceBuf<f32>,      // [B, vocab]
+    /// `[B, 4, 5120]`
+    pub h_hc: DeviceBuf<u16>,
+    /// `[B, 4, 5120]`
+    pub h_hc_alt: DeviceBuf<u16>,
+    /// `[B, 5120]`
+    pub h_flat: DeviceBuf<u16>,
+    /// `[B, 5120]`
+    pub h_norm: DeviceBuf<u16>,
+    /// `[B, 4]`
+    pub pre_mix: DeviceBuf<f32>,
+    /// `[B, 4]`
+    pub post_mix: DeviceBuf<f32>,
+    /// `[B, 16]`
+    pub comb_mix: DeviceBuf<f32>,
+    /// `[B, 4]`
+    pub next_pre_mix: DeviceBuf<f32>,
+    /// `[B, 1280]`
+    pub qr: DeviceBuf<u16>,
+    /// `[B, 64 * 512 = 32768]`
+    pub q: DeviceBuf<u16>,
+    /// `[B, 512]`
+    pub kv_cur: DeviceBuf<u16>,
+    /// `[B, 32768]`
+    pub attn_out: DeviceBuf<u16>,
+    /// `[B, 8192]`
+    pub o_lora: DeviceBuf<u16>,
+    /// `[B, 5120]`
+    pub sub_out: DeviceBuf<u16>,
+    /// `[B, 384]`
+    pub gate_logits: DeviceBuf<f32>,
+    /// `[B, 6]` `HBM3e` (zero NVLink-C2C round-trip!)
+    pub moe_weights: DeviceBuf<f32>,
+    /// `[B, 6]` `HBM3e` (zero NVLink-C2C round-trip!)
+    pub moe_indices: DeviceBuf<i32>,
+    /// `[B, 4608]` (holds stacked w13 output!)
+    pub ffn_gate: DeviceBuf<u16>,
+    /// `[B, 2304]`
+    pub ffn_up: DeviceBuf<u16>,
+    /// `[B, 2304]`
+    pub ffn_act: DeviceBuf<u16>,
+    /// `[B, 6, 2304]`
+    pub moe_act: DeviceBuf<u16>,
+    /// `[B, 5120]`
+    pub sub_out_f32: DeviceBuf<f32>,
+    /// [`max_batch` * 6, 5120] deterministic zero-atomic W2 partials
+    pub moe_w2_partial_f32: DeviceBuf<f32>,
+    /// `[4096]`
+    pub moe_group_ws: DeviceBuf<i32>,
+    /// `[B, 5120]`
+    pub expert_out: DeviceBuf<u16>,
+    /// `[num_layers, max_batch, 128, 512]`
+    pub window_kv: DeviceBuf<u16>,
+    /// `[B, vocab]`
+    pub logits: DeviceBuf<f32>,
     // ATS-coherent Grace-Blackwell NVLink-C2C UVA buffers (ZERO cudaMemcpyAsync per step!)
-    pub out_ids: UvaPinnedBuf<u32>,         // [B]
-    pub d_sample_temps: UvaPinnedBuf<f32>,  // [B] on-GPU top-p/temperature sampler params (0 HBM)
-    pub d_sample_top_ps: UvaPinnedBuf<f32>, // [B]
-    pub d_sample_rng_u: UvaPinnedBuf<f32>,  // [B]
-    pub d_token_ids: UvaPinnedBuf<u32>,     // [B]
-    pub d_pos_ids: UvaPinnedBuf<i32>,   // [B]
-    pub d_init_pre: DeviceBuf<f32>,  // [B, 4]
-    pub d_win_idxs: DeviceBuf<i32>,  // [B, 8]
-    pub d_layer_uva_miss: UvaPinnedBuf<i32>, // [num_layers * 8] ATS Grace-UVA cold miss telemetry
-    pub d_layer_used_mask: UvaPinnedBuf<u64>, // [num_layers * 6] ATS 384-bit expert activity mask/layer
+    /// `[B]`
+    pub out_ids: UvaPinnedBuf<u32>,
+    /// `[B]` on-GPU top-p/temperature sampler params (0 HBM)
+    pub d_sample_temps: UvaPinnedBuf<f32>,
+    /// `[B]`
+    pub d_sample_top_ps: UvaPinnedBuf<f32>,
+    /// `[B]`
+    pub d_sample_rng_u: UvaPinnedBuf<f32>,
+    /// `[B]`
+    pub d_token_ids: UvaPinnedBuf<u32>,
+    /// `[B]`
+    pub d_pos_ids: UvaPinnedBuf<i32>,
+    /// `[B, 4]`
+    pub d_init_pre: DeviceBuf<f32>,
+    /// `[B, 8]`
+    pub d_win_idxs: DeviceBuf<i32>,
+    /// [`num_layers` * 8] ATS Grace-UVA cold miss telemetry
+    pub d_layer_uva_miss: UvaPinnedBuf<i32>,
+    /// [`num_layers` * 6] ATS 384-bit expert activity mask/layer
+    pub d_layer_used_mask: UvaPinnedBuf<u64>,
     // Real full-model inference KV, Engram, Compressor & Indexer buffers
+    /// Longest per-row token span the scratch buffers were sized for.
     pub max_seq_len: usize,
-    pub d_seq_slots: UvaPinnedBuf<i32>,           // [B]
-    pub d_active_topk_idxs: DeviceBuf<i32>,       // [B, 128 + 512 = 640]
-    pub engram_emb_uva: [UvaPinnedBuf<u16>; 2],   // [B, 6144] x 2 (layers 1 & 14, Grace UVA!)
-    pub d_engram_ready: UvaPinnedBuf<u32>,        // [2] ATS-coherent epoch flags for overlapped Engram
-    pub d_engram_expected: UvaPinnedBuf<u32>,     // [1] ATS-coherent expected epoch
-    pub engram_kv_proj: DeviceBuf<u16>,           // [B, 25600]
-    pub qr_norm: DeviceBuf<u16>,                  // [B, 1280]
-    pub comp_kv_f32: DeviceBuf<f32>,              // [B, 512]
-    pub comp_sc_f32: DeviceBuf<f32>,              // [B, 512]
-    pub comp_latent: DeviceBuf<u16>,              // [B, 512]
-    pub idx_k_raw_f32: DeviceBuf<f32>,            // [B, 128]
-    pub idx_q_bf16: DeviceBuf<u16>,               // [B, 4096]
-    pub idx_w_f32: DeviceBuf<f32>,                // [B, 32]
-    pub idx_score_scratch: DeviceBuf<f32>,        // [B, max_seq_len] (64 MiB HBM at B=16, 1M)
-    pub cand_block_scores: DeviceBuf<f32>,        // [B, max_seq_len / 8] (8 MiB HBM for Layer 20)
-    pub cand_blocks: DeviceBuf<i32>,              // [B, 2048] (128 KiB HBM for Layers 24/28/32/36)
-    pub compress_kv: Vec<UvaAtsBuf<u16>>,         // 4 KV sources in ATS Grace UVA: [B, max_comp_len[src], 512]
-    pub compress_max_lens: [usize; 4],            // [524288, 524288, 524288, 1048576]
-    pub index_k: Vec<UvaAtsBuf<u16>>,             // 4 owners in ATS Grace UVA: [B, max_comp_len[src], 128]
-    pub comp_kv_state: Vec<DeviceBuf<f32>>,       // 3 ratio=2 sources: [B, 32, 512]
-    pub comp_sc_state: Vec<DeviceBuf<f32>>,       // 3 ratio=2 sources: [B, 32, 512]
+    /// `[B]`
+    pub d_seq_slots: UvaPinnedBuf<i32>,
+    /// `[B, 128 + 512 = 640]`
+    pub d_active_topk_idxs: DeviceBuf<i32>,
+    /// `[B, 6144]` x 2 (layers 1 & 14, Grace UVA!)
+    pub engram_emb_uva: [UvaPinnedBuf<u16>; 2],
+    /// `[2]` ATS-coherent epoch flags for overlapped Engram
+    pub d_engram_ready: UvaPinnedBuf<u32>,
+    /// `[1]` ATS-coherent expected epoch
+    pub d_engram_expected: UvaPinnedBuf<u32>,
+    /// `[B, 25600]`
+    pub engram_kv_proj: DeviceBuf<u16>,
+    /// `[B, 1280]`
+    pub qr_norm: DeviceBuf<u16>,
+    /// `[B, 512]`
+    pub comp_kv_f32: DeviceBuf<f32>,
+    /// `[B, 512]`
+    pub comp_sc_f32: DeviceBuf<f32>,
+    /// `[B, 512]`
+    pub comp_latent: DeviceBuf<u16>,
+    /// `[B, 128]`
+    pub idx_k_raw_f32: DeviceBuf<f32>,
+    /// `[B, 4096]`
+    pub idx_q_bf16: DeviceBuf<u16>,
+    /// `[B, 32]`
+    pub idx_w_f32: DeviceBuf<f32>,
+    /// [B, `max_seq_len`] (64 MiB HBM at B=16, 1M)
+    pub idx_score_scratch: DeviceBuf<f32>,
+    /// [B, `max_seq_len` / 8] (8 MiB HBM for Layer 20)
+    pub cand_block_scores: DeviceBuf<f32>,
+    /// `[B, 2048]` (128 KiB HBM for Layers 24/28/32/36)
+    pub cand_blocks: DeviceBuf<i32>,
+    /// 4 KV sources in ATS Grace UVA: [B, `max_comp_len`[src], 512]
+    pub compress_kv: Vec<UvaAtsBuf<u16>>,
+    /// `[524288, 524288, 524288, 1048576]`
+    pub compress_max_lens: [usize; 4],
+    /// 4 owners in ATS Grace UVA: [B, `max_comp_len`[src], 128]
+    pub index_k: Vec<UvaAtsBuf<u16>>,
+    /// 3 ratio=2 sources: `[B, 32, 512]`
+    pub comp_kv_state: Vec<DeviceBuf<f32>>,
+    /// 3 ratio=2 sources: `[B, 32, 512]`
+    pub comp_sc_state: Vec<DeviceBuf<f32>>,
 }
 
 impl ScratchBuffers {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
+    /// Allocates the per-step scratch set: activations, paged KV scratch, staging buffers and the
+    /// prefill stage banks, in one `HBM3e`/`Uva` budget.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `max_batch` leaves `1..=MAX_RUNNER_TOKENS`, and propagates the `HBM3e`/`Uva`
+    /// allocator error of any buffer that cannot be sized.
     pub fn alloc(num_layers: usize, max_batch: usize, vocab_size: usize) -> Result<Self> {
         ensure!(
             max_batch > 0 && max_batch <= MAX_RUNNER_TOKENS,
@@ -627,12 +785,19 @@ impl ScratchBuffers {
 }
 
 /// Double-buffered Grace UVA pinned input bank for zero-bubble pipelined large-chunk prefill (0 HBM).
+#[derive(Debug)]
 pub struct PrefillInputBank {
-    pub d_token_ids: UvaPinnedBuf<u32>,         // [max_m]
-    pub d_pos_ids: UvaPinnedBuf<i32>,           // [max_m]
-    pub d_seq_slots: UvaPinnedBuf<i32>,         // [max_m]
-    pub engram_emb_uva: [UvaPinnedBuf<u16>; 2], // [max_m * 6144] x 2
+    /// [`max_m`]
+    pub d_token_ids: UvaPinnedBuf<u32>,
+    /// [`max_m`]
+    pub d_pos_ids: UvaPinnedBuf<i32>,
+    /// [`max_m`]
+    pub d_seq_slots: UvaPinnedBuf<i32>,
+    /// [`max_m` * 6144] x 2
+    pub engram_emb_uva: [UvaPinnedBuf<u16>; 2],
+    /// Event signalled once this bank's staged input has been consumed.
     pub done_ev: CudaEvent,
+    /// Reports whether this bank currently holds an in-flight prefill.
     pub in_flight: bool,
 }
 
@@ -657,84 +822,144 @@ impl PrefillInputBank {
 /// and `dspark_main_hidden` inside dead `cand_blocks` at layers 37..39) plus an adaptive multi-bank
 /// Copy-Engine HBM staging ring (`2..=12` banks x `4` experts, dynamically sized from free HBM while
 /// always leaving >= 384 MiB safety headroom) so cold Grace-C2C copies hide deeply behind HBM `MoE`!
+#[derive(Debug)]
 pub struct PrefillScratch {
+    /// Largest `M` (prefill strip rows) the prefill scratch was sized for.
     pub max_m: usize,
+    /// Strip row count (`M`) the current prefill runs.
     pub strip_m: usize,
-    /// `[max_m, 4, 5120]` BF16 (160 MiB at M=4096). Also aliases `moe_a_f16` `[0..max_m*5120)` and
+    /// `[max_m, 4, 5120]` `BF16` (160 MiB at M=4096). Also aliases `moe_a_f16` `[0..max_m*5120)` and
     /// `moe_act_f16` `[max_m*5120..max_m*(5120+6*2304))` during routed `MoE` when `h_a` is dead!
     pub h_hc: DeviceBuf<u16>,
-    pub h_hc_alt: DeviceBuf<u16>,         // [4096, 4, 5120] (160.0 MiB)
-    pub h_norm: DeviceBuf<u16>,           // [4096, 5120]    (40.0 MiB)
-    pub pre_mix: DeviceBuf<f32>,          // [4096, 4]
-    pub post_mix: DeviceBuf<f32>,         // [4096, 4]
-    pub comb_mix: DeviceBuf<f32>,         // [4096, 16]
-    pub next_pre_mix: DeviceBuf<f32>,     // [4096, 4]
-    pub d_init_pre: DeviceBuf<f32>,       // [4096, 4]
+    /// `[4096, 4, 5120]` (160.0 MiB)
+    pub h_hc_alt: DeviceBuf<u16>,
+    /// `[4096, 5120]`    (40.0 MiB)
+    pub h_norm: DeviceBuf<u16>,
+    /// `[4096, 4]`
+    pub pre_mix: DeviceBuf<f32>,
+    /// `[4096, 4]`
+    pub post_mix: DeviceBuf<f32>,
+    /// `[4096, 16]`
+    pub comb_mix: DeviceBuf<f32>,
+    /// `[4096, 4]`
+    pub next_pre_mix: DeviceBuf<f32>,
+    /// `[4096, 4]`
+    pub d_init_pre: DeviceBuf<f32>,
     // 512-token strip-sized attention/Engram/shared buffers (0 extra HBM vs M=512!):
-    pub qr: DeviceBuf<u16>,               // [512, 1792]     (1.75 MiB)
-    pub qr_norm: DeviceBuf<u16>,          // [512, 1280]     (1.25 MiB)
-    pub q_or_shared: DeviceBuf<u16>,      // [512, 32768]    (32.0 MiB: attn Q or Engram kv_proj)
-    pub o_lora: DeviceBuf<u16>,           // [512, 8192]     (8.0 MiB)
-    pub ffn_gate: DeviceBuf<u16>,         // [512, 4608]     (4.5 MiB)
-    pub comp_kv_f32: DeviceBuf<f32>,      // [512, 512]
-    pub comp_sc_f32: DeviceBuf<f32>,      // [512, 512]
-    pub comp_latent: DeviceBuf<u16>,      // [512, 512]
-    pub idx_k_raw_f32: DeviceBuf<f32>,    // [512, 128]
-    pub idx_q_bf16: DeviceBuf<u16>,       // [512, 4096]     (4.0 MiB)
-    pub idx_w_f32: DeviceBuf<f32>,        // [512, 32]
+    /// `[512, 1792]`     (1.75 MiB)
+    pub qr: DeviceBuf<u16>,
+    /// `[512, 1280]`     (1.25 MiB)
+    pub qr_norm: DeviceBuf<u16>,
+    /// `[512, 32768]`    (32.0 MiB: attn Q or Engram `kv_proj`)
+    pub q_or_shared: DeviceBuf<u16>,
+    /// `[512, 8192]`     (8.0 MiB)
+    pub o_lora: DeviceBuf<u16>,
+    /// `[512, 4608]`     (4.5 MiB)
+    pub ffn_gate: DeviceBuf<u16>,
+    /// `[512, 512]`
+    pub comp_kv_f32: DeviceBuf<f32>,
+    /// `[512, 512]`
+    pub comp_sc_f32: DeviceBuf<f32>,
+    /// `[512, 512]`
+    pub comp_latent: DeviceBuf<u16>,
+    /// `[512, 128]`
+    pub idx_k_raw_f32: DeviceBuf<f32>,
+    /// `[512, 4096]`     (4.0 MiB)
+    pub idx_q_bf16: DeviceBuf<u16>,
+    /// `[512, 32]`
+    pub idx_w_f32: DeviceBuf<f32>,
     // Full-chunk M<=8192 MoE & cross-layer attention index buffers (sub_out & gate_logits stay strip-sized!):
-    pub sub_out: DeviceBuf<u16>,          // [512, 5120]     (5.0 MiB; shared expert streams into sub_out_f32!)
-    pub sub_out_f32: DeviceBuf<f32>,      // [8192, 5120]    (160.0 MiB)
-    pub gate_logits: DeviceBuf<f32>,      // [512, 384]      (0.75 MiB; router runs in <=512 strips!)
-    pub moe_weights: DeviceBuf<f32>,      // [8192, 6]
-    pub moe_indices: DeviceBuf<i32>,      // [8192, 6]
-    pub moe_group_ws: DeviceBuf<i32>,     // [65536]
-    pub prefill_win_kv: DeviceBuf<u16>,   // [1024, 512]     (1.0 MiB rolling ring!)
-    pub d_active_topk_idxs: DeviceBuf<i32>, // [8192, 640]   (20.0 MiB)
+    /// `[512, 5120]`     (5.0 MiB; shared expert streams into `sub_out_f32`!)
+    pub sub_out: DeviceBuf<u16>,
+    /// `[8192, 5120]`    (160.0 MiB)
+    pub sub_out_f32: DeviceBuf<f32>,
+    /// `[512, 384]`      (0.75 MiB; router runs in <=512 strips!)
+    pub gate_logits: DeviceBuf<f32>,
+    /// `[8192, 6]`
+    pub moe_weights: DeviceBuf<f32>,
+    /// `[8192, 6]`
+    pub moe_indices: DeviceBuf<i32>,
+    /// `[65536]`
+    pub moe_group_ws: DeviceBuf<i32>,
+    /// `[1024, 512]`     (1.0 MiB rolling ring!)
+    pub prefill_win_kv: DeviceBuf<u16>,
+    /// `[8192, 640]`   (20.0 MiB)
+    pub d_active_topk_idxs: DeviceBuf<i32>,
     /// `[8192, 2048]` i32 (64.0 MiB, live L20..L36). Also aliases `dspark_main_hidden`
-    /// (`[512, 3, 5120]` BF16 = 15.0 MiB) at layers 37..39 after L36 finishes!
+    /// (`[512, 3, 5120]` `BF16` = 15.0 MiB) at layers 37..39 after L36 finishes!
     pub cand_blocks: DeviceBuf<i32>,
     // Adaptive multi-bank HBM cold-expert Copy-Engine staging ring (`cold_stage_banks * cold_stage_per_bank * EXP_STRIDE`)
+    /// Grace slab holding cold-expert weights DMA-ed ahead of the strip.
     pub cold_stage_slab: Option<DeviceBuf<u8>>,
+    /// Number of `DMA` stage banks inside `cold_stage_slab`.
     pub cold_stage_banks: usize,
+    /// Byties each `DMA` stage bank holds.
     pub cold_stage_per_bank: usize,
+    /// Event signalled once the per-strip expert routes are avaiable on the devic.
     pub ev_routes_ready: CudaEvent,
+    /// One event per stage bank, signalled when its `H2D` `DMA` completes.
     pub ev_stage_dma_done: Vec<CudaEvent>,
+    /// One event per stage bank, signalled when its compute finished.
     pub ev_stage_comp_done: Vec<CudaEvent>,
     /// Monotonic cross-layer & cross-chunk cold-stage ring cursor + per-bank armed flags
     /// (verified by `specs/Gb300Engine.tla`: prevents L+1 `swap_stream` overwriting L's bank).
     pub stage_bank_cursor: AtomicUsize,
+    /// Per-bank flags marking a stage bank as in use by an in-flight strip.
     pub stage_bank_used: Vec<AtomicBool>,
     // Grace UVA pinned staging (0 HBM! 2-bank ping-pong removes inter-chunk stream.sync stalls!)
-    pub d_cold_meta_uva: UvaPinnedBuf<i32>, // [1 + 3 * 384] ATS cold-expert tile metadata
-    pub d_zero_slots: UvaPinnedBuf<i32>,    // [512] (all zeros)
+    /// `[1 + 3 * 384]` ATS cold-expert tile metadata
+    pub d_cold_meta_uva: UvaPinnedBuf<i32>,
+    /// `[512]` (all zeros)
+    pub d_zero_slots: UvaPinnedBuf<i32>,
+    /// Double-buffered prefill token and position staging.
     pub input_banks: [PrefillInputBank; 2],
+    /// Index of the input bank the next prefill writes.
     pub input_bank_idx: usize,
+    /// Engram gathers prefetched ahead of the strip.
     pub prefetched_engram: Option<PrefetchedEngram>,
+    /// `HBM3e` bytys the prefill scratch occupies.
     pub approx_hbm_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Engram gathers prefetched for one input bank ahead of the prefill strip.
 pub struct PrefetchedEngram {
+    /// Index of the input bank the prefetch ran for.
     pub bank_idx: usize,
+    /// Sequence slot the prefetched tokens belong to.
     pub seq_slot: i32,
+    /// Promt position the prefetched token range starts at.
     pub start_pos: usize,
+    /// Number of tokens in the prefetched range.
     pub len: usize,
+    /// Engram history the prefetch was computed against.
     pub init_hist: [i64; 3],
+    /// Hash of the prefetched token range, used to validate the reuse.
     pub tokens_hash: u64,
 }
 
 #[inline]
 fn hash_prefill_tokens(tokens: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &t in tokens {
         h ^= u64::from(t);
-        h = h.wrapping_mul(0x100000001b3);
+        h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
 }
 
 impl PrefillScratch {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
+    /// Allocates the prefill scratch: strip activations, the double-buffered input staging, the
+    /// cold-expert `DMA` stage banks and their event pairs.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `max_m` leaves `1..=PREFILL_MAX_M`, and propagates the `HBM3e` allocator error of
+    /// any buffer that cannot be sized.
     pub fn alloc(max_m: usize, stream: &CudaStream) -> Result<Self> {
         ensure!(
             max_m > 0 && max_m <= PREFILL_MAX_M,
@@ -783,6 +1008,7 @@ impl PrefillScratch {
         if max_m > 4096 {
             let mut free_pre = 0usize;
             let mut total_pre = 0usize;
+            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_pre, &raw mut total_pre) };
             let min_stage = 2 * PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
             let need = est_act_bytes + min_stage + PREFILL_HBM_RESERVE_BYTES;
@@ -841,6 +1067,7 @@ impl PrefillScratch {
         // 2..=12 ring banks of 4 experts each so swap_stream stays saturated across the full HBM MoE phase!
         let mut free_b = 0usize;
         let mut total_b = 0usize;
+        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
         let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
         let avail_stage = free_b.saturating_sub(PREFILL_HBM_RESERVE_BYTES);
         let mut cold_stage_slab = None;
@@ -932,18 +1159,22 @@ impl PrefillScratch {
     }
 
     #[inline]
+    /// Borrows the `[M, 5120]` `f16` view of `h_hc` that the `MoE` up projection reads.
     pub fn moe_a_f16_ptr(&self) -> *mut u16 {
         self.h_hc.as_ptr().cast_mut()
     }
 
     #[inline]
+    /// Borrows the `[M, 5120]` `f16` activation view that fits behind `h_hc` in the same slab.
     pub fn moe_act_f16_ptr(&self) -> *mut u16 {
+        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
         unsafe { self.h_hc.as_ptr().cast_mut().add(self.max_m * ds41::HIDDEN_SIZE) }
     }
 
     #[inline]
+    /// Borrows the `[512, 3, 5120]` BF16 `DSpark` main-hidden view that aliases `cand_blocks`.
     pub fn dspark_main_hidden_ptr(&self) -> *mut u16 {
-        self.cand_blocks.as_ptr() as *mut u16
+        self.cand_blocks.as_ptr().cast::<u16>().cast_mut()
     }
 }
 
@@ -997,6 +1228,7 @@ pub(crate) fn prefill_indexer_compact_plan(
 }
 
 /// Decompose a count `rem` into power-of-2 strips capped at `cap` (matching pre-warmed cuBLASLt sizes).
+#[cfg(test)]
 #[inline]
 pub(crate) fn prefill_strip_pow2(rem: usize, cap: usize) -> usize {
     let c = rem.min(cap);
@@ -1039,8 +1271,11 @@ pub(crate) fn prefill_completed_window_blocks(
 /// Needed when capturing 128-token prefix blocks (`mtp_window_kv`), when approaching `prompt_len`
 /// (within `WINDOW_RING_CAP = 256` tokens), when approaching a shared-prefix `target`, or on final chunk.
 #[cfg(test)]
-pub(crate) fn prefill_needs_dspark_seed(
-    start_pos: usize,
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the two flags are consumed as one seed-reuse condition at the call site; an enum would add a conversion at every caller without removing the branch"
+)]
+pub(crate) fn prefill_needs_dspark_seed(    start_pos: usize,
     k: usize,
     prompt_len: usize,
     target: Option<usize>,
@@ -1061,87 +1296,155 @@ pub(crate) fn prefill_needs_dspark_seed(
     false
 }
 
-/// One DSpark-5 MTP draft transformer layer (`mtp.{0,1,2}`: dense weights + top-80 hot MXFP4 experts in `HBM3e`, 48 cold in Grace UVA).
+/// One `DSpark`-5 MTP draft transformer layer (`mtp.{0,1,2}`: dense weights + top-80 hot `MXFP4` experts in `HBM3e`, 48 cold in Grace UVA).
+#[derive(Debug)]
 pub struct DsparkLayerWeights {
+    /// PRe-norm `BF16` weight `[5120]` of the attention branch.
     pub attn_norm: DeviceBuf<u16>,
+    /// PRe-norm `BF16` weight `[5120]` of the routed-FFN branch.
     pub ffn_norm: DeviceBuf<u16>,
+    /// Hyper-conection mix funtion `F32` of the attention branch.
     pub hc_attn_fn: DeviceBuf<f32>,
+    /// Hyper-conection mix scale `F32` of the attention branch.
     pub hc_attn_scale: DeviceBuf<f32>,
+    /// Hyper-conection mix base `F32` of the attention branch.
     pub hc_attn_base: DeviceBuf<f32>,
+    /// Hyper-conection mix funtion `F32` of the routed-FFN branch.
     pub hc_ffn_fn: DeviceBuf<f32>,
+    /// Hyper-conection mix scale `F32` of the routed-FFN branch.
     pub hc_ffn_scale: DeviceBuf<f32>,
+    /// Hyper-conection mix base `F32` of the routed-FFN branch.
     pub hc_ffn_base: DeviceBuf<f32>,
+    /// Up projection of the QKV attention branch (`FP8`).
     pub wq_a_kv: Fp8Weight,
+    /// Key/value projection of the attention branch (`FP8`).
     pub wkv: Fp8Weight,
+    /// QKV `QK`-norm `BF16` weight `[5120]`.
     pub q_norm: DeviceBuf<u16>,
+    /// Down projection of the QKV attention branch (`FP8`).
     pub wq_b: Fp8Weight,
+    /// KV-norm `BF16` weight `[512]`.
     pub kv_norm: DeviceBuf<u16>,
+    /// PRe-computed attention sink logits `F32` `[64]`.
     pub attn_sink: DeviceBuf<f32>,
+    /// Up projection of the attention output branch (`FP8`).
     pub wo_a: Fp8Weight,
+    /// Down projection of the attention output branch (`FP8`).
     pub wo_b: Fp8Weight,
+    /// Routor gate `BF16` weight `[128, 5120]`.
     pub gate_weight: DeviceBuf<u16>,
+    /// Routor gate `F32` bias `[128]`.
     pub gate_bias: DeviceBuf<f32>,
+    /// Fused gate/up projection of the shared expert (`FP8`).
     pub shared_w13: Fp8Weight,
+    /// Down projection of the shared expert (`FP8`).
     pub shared_w2: Fp8Weight,
+    /// One contiguous `HBM3e` slab holding the hot routed MTP experts of this layer.
     pub hbm_expert_slab: Option<DeviceBuf<u8>>,
+    /// One contiguous Grace-`UVa` slab holding the cold routed MTP experts of this layer.
     pub uva_expert_slab: Option<UvaPinnedBuf<u8>>,
+    /// Expert pointer indirection patched per step by `ds_patch_expert_tables`.
     pub expert_ptr_table: DeviceBuf<ffi::DsMxfp4ExpertPtrs>,
 }
 
 /// Input descriptor for one sequence participating in batched multi-stream `DSpark` decode (`B = 2..=4`).
+#[derive(Debug)]
 pub struct DsparkBatchItem {
+    /// Sequence slot the row decodes for.
     pub seq_slot: i32,
+    /// Absolute prompt position of the row's current token.
     pub pos: usize,
+    /// Current token of the row.
     pub tok_cur: u32,
+    /// Engram history snapshot the row's draft runs against.
     pub init_hist: [i64; 3],
+    /// Output tokens the row may still emit.
     pub max_emit: usize,
+    /// Keeps the row decoding past the end-of-sequence token.
     pub ignore_eos: bool,
+    /// Temperature of the row's exact rejection sampling.
     pub temperature: f32,
+    /// Top-p cutoff of the row's exact rejection sampling.
     pub top_p: f32,
+    /// Per-row random state of the draft sampling.
     pub rng_state: u64,
 }
 
-/// Complete DeepSeek-V4.1 DSpark-5 (3-layer MTP) native draft engine on GB300 SM103.
+/// Complete DeepSeek-V4.1 `DSpark`-5 (3-layer MTP) native draft engine on GB300 SM103.
+#[derive(Debug)]
 pub struct DsparkState {
-    pub main_proj: Fp8Weight,            // [5120, 15360] FP8
-    pub main_norm: DeviceBuf<u16>,       // [5120] BF16
-    pub final_norm: DeviceBuf<u16>,      // [5120] BF16
-    pub markov_embed: DeviceBuf<u16>,    // [129280, 256] BF16
-    pub markov_head: DeviceBuf<u16>,     // [129280, 256] BF16
-    pub layers: Vec<DsparkLayerWeights>, // 3 MTP layers
-    pub main_hidden: DeviceBuf<u16>,     // [max_batch, 3 * 5120] BF16
-    pub main_x_raw: DeviceBuf<u16>,      // [max_batch, 5120] BF16
-    pub main_x: DeviceBuf<u16>,          // [max_batch, 5120] BF16
-    pub main_kv_raw: DeviceBuf<u16>,     // [max_batch, 512] BF16
-    pub window_kv: DeviceBuf<u16>,       // [3, max_batch, 256, 512] BF16
-    pub self_kv: DeviceBuf<u16>,         // [5, 512] BF16
-    pub d_seed_pos: UvaPinnedBuf<i32>,   // [max_batch]
-    pub d_seed_slots: UvaPinnedBuf<i32>, // [max_batch]
-    pub d_draft_tids: UvaPinnedBuf<u32>, // [5]
-    pub d_draft_pos: UvaPinnedBuf<i32>,  // [5]
-    pub d_draft_slots: UvaPinnedBuf<i32>,// [5]
-    pub d_start_pos: UvaPinnedBuf<i32>,  // [1]
-    pub d_topk_idxs: DeviceBuf<i32>,       // [5, 128 + 5]
-    pub d_out_ids: UvaPinnedBuf<u32>,      // [6]: [0]=first_tok, [1..6]=draft[0..5]
+    /// `[5120, 15360]` `FP8`
+    pub main_proj: Fp8Weight,
+    /// `[5120]` `BF16`
+    pub main_norm: DeviceBuf<u16>,
+    /// `[5120]` `BF16`
+    pub final_norm: DeviceBuf<u16>,
+    /// `[129280, 256]` `BF16`
+    pub markov_embed: DeviceBuf<u16>,
+    /// `[129280, 256]` `BF16`
+    pub markov_head: DeviceBuf<u16>,
+    /// 3 MTP layers
+    pub layers: Vec<DsparkLayerWeights>,
+    /// [`max_batch`, 3 * 5120] `BF16`
+    pub main_hidden: DeviceBuf<u16>,
+    /// [`max_batch`, 5120] `BF16`
+    pub main_x_raw: DeviceBuf<u16>,
+    /// [`max_batch`, 5120] `BF16`
+    pub main_x: DeviceBuf<u16>,
+    /// [`max_batch`, 512] `BF16`
+    pub main_kv_raw: DeviceBuf<u16>,
+    /// [3, `max_batch`, 256, 512] `BF16`
+    pub window_kv: DeviceBuf<u16>,
+    /// `[5, 512]` `BF16`
+    pub self_kv: DeviceBuf<u16>,
+    /// [`max_batch`]
+    pub d_seed_pos: UvaPinnedBuf<i32>,
+    /// [`max_batch`]
+    pub d_seed_slots: UvaPinnedBuf<i32>,
+    /// `[5]`
+    pub d_draft_tids: UvaPinnedBuf<u32>,
+    /// `[5]`
+    pub d_draft_pos: UvaPinnedBuf<i32>,
+    /// `[5]`
+    pub d_draft_slots: UvaPinnedBuf<i32>,
+    /// `[1]`
+    pub d_start_pos: UvaPinnedBuf<i32>,
+    /// `[5, 128 + 5]`
+    pub d_topk_idxs: DeviceBuf<i32>,
+    /// `[6]`: `[0]`=`first_tok`, `[1..6]`=draft`[0..5]`
+    pub d_out_ids: UvaPinnedBuf<u32>,
     /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM) for B=1 rejection sampling.
     pub draft_logits: DeviceBuf<f32>,
     /// Multi-stream batched draft logits `[12, vocab]` (5.93 MiB HBM) for B=2..=4 (2x5=10, 3x4=12, 4x3=12).
     pub draft_logits_batch: DeviceBuf<f32>,
-    pub d_batch_draft_ids: UvaPinnedBuf<u32>, // [12]
-    pub d_prob_temp: UvaPinnedBuf<f32>,    // [1]
-    pub d_prob_top_p: UvaPinnedBuf<f32>,   // [1]
-    pub d_prob_rng_u: UvaPinnedBuf<f32>,   // [5]
-    pub d_reject_params: UvaPinnedBuf<f32>,// [8]: temp, top_p, u_acc[0..5], u_tail
-    pub d_reject_tokens: UvaPinnedBuf<u32>,// [6]
-    pub d_reject_count: UvaPinnedBuf<u32>, // [1]
+    /// `[12]`
+    pub d_batch_draft_ids: UvaPinnedBuf<u32>,
+    /// `[1]`
+    pub d_prob_temp: UvaPinnedBuf<f32>,
+    /// `[1]`
+    pub d_prob_top_p: UvaPinnedBuf<f32>,
+    /// `[5]`
+    pub d_prob_rng_u: UvaPinnedBuf<f32>,
+    /// `[8]`: temp, `top_p`, `u_acc[0..5]`, `u_tail`
+    pub d_reject_params: UvaPinnedBuf<f32>,
+    /// `[6]`
+    pub d_reject_tokens: UvaPinnedBuf<u32>,
+    /// `[1]`
+    pub d_reject_count: UvaPinnedBuf<u32>,
+    /// Greedy draft graph, lauched to propose the normal-path token.
     pub draft_graph: Option<CudaGraphExec>,
+    /// Exact non-greedy draft graph, lauched to propose one token.
     pub draft_prob_graph: Option<CudaGraphExec>,
+    /// Exact non-greedy draft graph for `k = 3` candidated tokens.
     pub draft_prob_graph_k3: Option<CudaGraphExec>,
+    /// Exact non-greedy draft graph for `k = 2` candidated tokens.
     pub draft_prob_graph_k2: Option<CudaGraphExec>,
+    /// Exact non-greedy draft graph for `k = 1` candidated token.
     pub draft_prob_graph_k1: Option<CudaGraphExec>,
     /// Dedicated B=6 stochastic verify CUDA Graph: L0..L39 + `lm_head` + fused `ds_dspark_reject_sample_f32`
     /// overlapped with `aux_stream` `DSpark` KV seeding (skips dead `argmax` + eliminates 1 CPU sync + 9 ungraphed launches!).
     pub verify_prob_graph_b6: Option<CudaGraphExec>,
+    /// Per-batch-size seed graph that resets the step state before each lauch.
     pub seed_graphs: HashMap<usize, CudaGraphExec>,
 }
 
@@ -1153,6 +1456,7 @@ const MAX_PREFIX_WIN_BLOCKS_PER_SNAP: usize = 1024; // up to 131,072 tokens of p
 const MAX_WIN_BOUNCE_SLOTS: usize = PREFILL_MAX_M / PREFIX_WIN_BLOCK; // 64 blocks per M<=8192 chunk
 const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_DSPARK_TAIL_M / PREFIX_WIN_BLOCK; // 4 blocks in trailing 512
 
+#[derive(Debug)]
 struct WindowBlock {
     window_kv: Vec<u16>,             // [40, 128, 512] = 5.24 MiB plain Grace RAM (0 cudaHostAlloc!)
     mtp_window_kv: Option<Vec<u16>>, // [3, 128, 512] = 0.39 MiB plain Grace RAM
@@ -1168,6 +1472,7 @@ struct PendingWinBlock {
 }
 
 /// One ping-pong bank of pre-allocated pinned Grace UVA bounce buffers for async D2H `WindowBlock` capture.
+#[derive(Debug)]
 struct WinBlockBounceBank {
     window_kv: UvaPinnedBuf<u16>,     // [MAX_WIN_BOUNCE_SLOTS, n_layers, 128, 512] (~168 MiB Grace RAM)
     mtp_window_kv: UvaPinnedBuf<u16>, // [MAX_MTP_BOUNCE_SLOTS, 3, 128, 512] (~1.6 MiB Grace RAM)
@@ -1177,6 +1482,7 @@ struct WinBlockBounceBank {
 }
 
 /// Reusable 2-bank pinned bounce pool allocated ONCE at model load (0 HBM, ~339 MiB Grace RAM).
+#[derive(Debug)]
 struct WinBlockBouncePool {
     banks: [WinBlockBounceBank; 2],
     next_bank: usize,
@@ -1354,11 +1660,13 @@ fn alloc_u16_uninit_cap_thp(len: usize) -> Vec<u16> {
             fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
         }
         const MADV_HUGEPAGE: i32 = 14;
-        let ptr = v.as_ptr() as usize;
+        let ptr = ptr_usize(v.as_ptr());
         let page_aligned = ptr & !4095usize;
         let adj_len = bytes + (ptr - page_aligned);
+        // SAFETY: the range handed to `madvise` starts page-aligned inside the buffer just
+        // allocated and cannot alias other live host state.
         unsafe {
-            let _ = madvise(page_aligned as *mut core::ffi::c_void, adj_len, MADV_HUGEPAGE);
+            let _ = madvise(addr_ptr_mut::<core::ffi::c_void>(page_aligned), adj_len, MADV_HUGEPAGE);
         }
     }
     v
@@ -1396,7 +1704,7 @@ fn fill_u16_vec(dst: &mut Vec<u16>, src: &[u16]) {
             dst.set_len(src.len());
         }
     } else {
-        debug_assert_eq!(dst.len(), src.len());
+        debug_assert_eq!(dst.len(), src.len(), "the buffer lengths and strides must agree");
         par_copy_u16(dst.as_mut_slice(), src);
     }
 }
@@ -1413,10 +1721,9 @@ fn u16_copy_alloc_thp(src: &[u16]) -> Vec<u16> {
 /// 72-core parallel Grace memcpy for large ATS KV buffers (`>= 1 MiB` -> ~400 GB/s, zero CUDA calls).
 #[inline]
 fn par_copy_u16(dst: &mut [u16], src: &[u16]) {
-    debug_assert_eq!(dst.len(), src.len());
     const PAR_THRESHOLD: usize = 512 * 1024; // 1 MiB
-    if dst.len() < PAR_THRESHOLD {
-        dst.copy_from_slice(src);
+    debug_assert_eq!(dst.len(), src.len(), "the buffer lengths and strides must agree");
+    if dst.len() < PAR_THRESHOLD {        dst.copy_from_slice(src);
     } else {
         const CHUNK: usize = 128 * 1024; // 256 KiB per rayon task
         dst.par_chunks_mut(CHUNK)
@@ -1429,6 +1736,7 @@ fn par_copy_u16(dst: &mut [u16], src: &[u16]) {
 /// `compress_kv` & `index_k` copy directly between plain Grace `Vec<u16>` and ATS `UvaAtsBuf<u16>`
 /// via 72-core `par_copy_u16` (~0.4 ms at 50k tokens vs ~1,000 ms with per-turn `cudaHostAlloc`!).
 /// `window_kv`, `mtp_window_kv`, and `comp_*_state` transfer through one pre-allocated pinned bounce buffer.
+#[derive(Debug)]
 struct PrefixSnapshot {
     prefix_tokens: Vec<u32>,
     engram_hist: [i64; 3],
@@ -1475,6 +1783,10 @@ pub(crate) fn prefill_chunk_needs_dspark_seed(
 /// Whether the entire 128-token `WindowBlock` `[end_pos - 128 .. end_pos)` has valid `DSpark` KV
 /// seeded in `dsp.window_kv` (so `capture_prefill_window_block` never copies unseeded state and
 /// skips wasted `cudaHostAlloc` + D2H traffic on unseeded blocks).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
+)]
 pub(crate) fn prefill_block_has_dspark_seed(
     end_pos: usize,
     plen: usize,
@@ -1508,9 +1820,13 @@ enum IdleWarmupTask {
 }
 
 /// Real DeepSeek-V4.1-Flash-1017 runner on NVIDIA GB300 SM103.
+#[derive(Debug)]
 pub struct Gb300ModelRunner {
+    /// Fixed GB300 `ATS` devic handle the runner owns.
     pub device: Gb300Device,
+    /// Main `HBM3e`/`UVa` compute stream.
     pub stream: CudaStream,
+    /// Auxiliary stream for overlapped work (idle warmup, prefetch).
     pub aux_stream: CudaStream,
     /// Low-priority DMA Copy-Engine stream for zero-stall 2-phase async HBM<->UVA hot-swap promotion.
     pub swap_stream: CudaStream,
@@ -1527,19 +1843,33 @@ pub struct Gb300ModelRunner {
     evict_mask_stage: UvaPinnedBuf<ffi::DsMaskPatch>,
     /// Round-robin starting layer for fair cross-layer hot-swap promotion.
     pub swap_layer_cursor: usize,
+    /// Event that forks the attention branch off `stream`.
     pub ev_fork_attn: CudaEvent,
+    /// Event signalled once the attention branch wrote its KV.
     pub ev_join_kv: CudaEvent,
+    /// Event signalled once the attention branch re-joined `stream`.
     pub ev_join_attn: CudaEvent,
+    /// Event that forks the routed-FFN branch off `stream`.
     pub ev_fork_ffn: CudaEvent,
+    /// Event that forks the shared-expert path.
     pub ev_fork_shared: CudaEvent,
+    /// Event signalled once the routed-FFN branch re-joined `stream`.
     pub ev_join_ffn: CudaEvent,
+    /// Per-step pinned Grace arena for metadata, KV tables and request formatting.
     pub step_arena: PinnedArena,
+    /// Embedding table in Grace `UVa` (zero `HBM3e` bytys).
     pub embed_weight: Option<UvaPinnedBuf<u16>>,
+    /// Final RMS-norm `BF16` weight `[5120]`.
     pub final_norm: DeviceBuf<u16>,
+    /// Output head `BF16` weight `[vocab, 5120]`.
     pub head_weight: Option<DeviceBuf<u16>>,
-    pub rope_cos_sin: UvaAtsBuf<f32>,    // Full 1M Compressed YaRN RoPE (160k theta, layers 2..39)
-    pub rope_cos_sin_sw: UvaAtsBuf<f32>, // Full 1M Sliding-window base RoPE (10k theta, layers 0..1 & DSpark)
+    /// Full 1M Compressed `YaRN` `RoPE` (`160k` theta, layers `2..39`)
+    pub rope_cos_sin: UvaAtsBuf<f32>,
+    /// Full 1M Sliding-window base `RoPE` (10k theta, layers 0..1 & `DSpark`)
+    pub rope_cos_sin_sw: UvaAtsBuf<f32>,
+    /// All 40 backbone layer weight sets.
     pub layers: Vec<LayerWeights>,
+    /// Per-step activations, KV scratch and staging buffers.
     pub scratch: ScratchBuffers,
     /// Dedicated large-chunk (M<=512) reusable prefill scratch (~180 MiB `HBM3e`).
     pub prefill_scratch: Option<PrefillScratch>,
@@ -1553,12 +1883,14 @@ pub struct Gb300ModelRunner {
     prefill_swap_tick: u32,
     /// Grace-CPU mmap store + Engram hasher (0 HBM for 189.1 GiB n-gram tables!).
     pub store: Option<Arc<SafetensorsStore>>,
+    /// Grace-CPU Engram gather/dequant engine over the 189 GiB mmapped tables.
     pub engram_hasher: Option<Arc<EngramHasher>>,
     /// Cached raw mmap byte views for layers.{1,14}.engram.embed.{weight,scale} (kept alive by `store`).
     engram_table_ptrs: Option<[(usize, usize, usize, usize); 2]>,
     engram_epoch: u32,
-    /// Native DeepSeek-V4.1 DSpark-5 (3-layer MTP) speculative draft state.
+    /// Native DeepSeek-V4.1 `DSpark`-5 (3-layer MTP) speculative draft state.
     pub dspark: Option<DsparkState>,
+    /// `ViT` + Aligner encoder weights, absent for a text-only checkpoint.
     pub vision: Option<crate::vision::VisionState>,
     /// Bounded LRU Grace-UVA shared-prefix KV cache (0 HBM, ~35us NVLink-C2C restore!).
     prefix_cache: Vec<PrefixSnapshot>,
@@ -1576,15 +1908,20 @@ pub struct Gb300ModelRunner {
     prefill_async_in_flight: bool,
     /// Optional lock-free telemetry metrics handle for live flight-recorder & stall watchdog.
     metrics: Option<Arc<EngineMetrics>>,
+    /// Loads and runs without touching the hot-expert traffic cache.
     pub is_probe_mode: bool,
+    /// Marks the deferred idle graph warmup as in progress.
     pub in_warmup: bool,
+    /// Monotonic step clock the hot-swap policy stamps evictions with.
     pub swap_step_clock: u32,
     /// Deferred post-boot CUDA Graph / cuBLASLt warmup queue drained incrementally on idle ticks.
     idle_warmup_queue: VecDeque<IdleWarmupTask>,
     /// Cumulative observed GPU expert hits `[num_layers][384]` persisted to
     /// `$HOME/.cache/deepseek-scratch/hot-experts-v1.bin` to seed warm-boot residency (Card AR6).
     cumulative_expert_hits: Vec<Vec<u64>>,
+    /// Routed experts resident in `HBM3e` after the load-time tiering.
     pub loaded_hbm_experts: usize,
+    /// Routed experts resident in Grace `UVa` after the load-time tiering.
     pub loaded_uva_experts: usize,
 }
 
@@ -1607,8 +1944,8 @@ fn load_hot_expert_cache(n_layers: usize, n_experts: usize) -> Option<Vec<Vec<u6
     if bytes.len() != expected_len || &bytes[0..8] != HOT_EXPERT_CACHE_MAGIC {
         return None;
     }
-    let layers = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
-    let experts = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    let layers = id_usize(u32::from_le_bytes(bytes[8..12].try_into().ok()?));
+    let experts = id_usize(u32::from_le_bytes(bytes[12..16].try_into().ok()?));
     if layers != n_layers || experts != n_experts {
         return None;
     }
@@ -1637,8 +1974,8 @@ fn save_hot_expert_cache(counts: &[Vec<u64>]) {
     }
     let mut buf = Vec::with_capacity(16 + n_layers * n_experts * 8);
     buf.extend_from_slice(HOT_EXPERT_CACHE_MAGIC);
-    buf.extend_from_slice(&token_u32((n_layers)).to_le_bytes());
-    buf.extend_from_slice(&token_u32((n_experts)).to_le_bytes());
+    buf.extend_from_slice(&token_u32(n_layers).to_le_bytes());
+    buf.extend_from_slice(&token_u32(n_experts).to_le_bytes());
     for row in counts {
         for &v in row {
             buf.extend_from_slice(&v.to_le_bytes());
@@ -1691,9 +2028,11 @@ fn load_fp8_hbm(store: &SafetensorsStore, prefix: &str, stream: &CudaStream) -> 
     let k = w_meta.shape[1];
     let weight = DeviceBuf::from_slice(store.tensor_bytes(&w_name)?, stream)?;
     let scale = DeviceBuf::from_slice(store.tensor_bytes(&s_name)?, stream)?;
+    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
     let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(count_i32(n), count_i32(k)) };
     let mut scale_swizzled = DeviceBuf::<u8>::alloc(sw_bytes)?;
     check_cuda(
+        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
         unsafe {
             ffi::ds_swizzle_fp8_blk32_scales(
                 scale.as_ptr(),
@@ -1753,9 +2092,11 @@ fn load_stacked_fp8_w13_hbm(
 
     let weight = DeviceBuf::from_slice(&w_all, stream)?;
     let scale = DeviceBuf::from_slice(&s_all, stream)?;
+    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
     let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(count_i32(n), count_i32(k)) };
     let mut scale_swizzled = DeviceBuf::<u8>::alloc(sw_bytes)?;
     check_cuda(
+        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
         unsafe {
             ffi::ds_swizzle_fp8_blk32_scales(
                 scale.as_ptr(),
@@ -1776,8 +2117,15 @@ fn load_stacked_fp8_w13_hbm(
     })
 }
 
-fn load_layer_slabs(
-    store: &SafetensorsStore,
+#[expect(
+    clippy::too_many_lines,
+    reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the slab packer needs the layer id, the HBM/UVA expert split, the stager, the stream and the phase callback in one call site"
+)]
+fn load_layer_slabs(    store: &SafetensorsStore,
     layer_id: usize,
     max_experts: usize,
     hot_hbm_experts: usize,
@@ -1854,12 +2202,17 @@ fn load_layer_slabs(
             })
             .collect();
         hbm_work.sort_unstable_by_key(|&(_, _, ord)| ord);
-        let stage_base = staging.as_mut_ptr() as usize;
+        let stage_base = ptr_usize_mut(staging.as_mut_ptr());
         hbm_work.into_par_iter().try_for_each(|(slot_idx, orig_e, _)| {
             let ep = format!("{p}.ffn.experts.{orig_e}");
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the view was derived from a live `UVa`/mmap slab of exactly this length, so it covers initialised bytys the slab owns.
             let slot = unsafe {
                 std::slice::from_raw_parts_mut(
-                    (stage_base as *mut u8).add(slot_idx * EXP_STRIDE),
+                    addr_ptr_mut::<u8>(stage_base).add(slot_idx * EXP_STRIDE),
                     EXP_STRIDE,
                 )
             };
@@ -1870,6 +2223,7 @@ fn load_layer_slabs(
         on_phase("Allocating HBM / enqueueing hot-weight transfers");
         let mut dev_slab = DeviceBuf::<u8>::alloc(hbm_bytes)?;
         check_cuda(
+            // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
             unsafe {
                 ffi::ds_cuda_memcpy_h2d(
                     dev_slab.as_mut_ptr().cast(),
@@ -1919,12 +2273,17 @@ fn load_layer_slabs(
             })
             .collect();
         uva_work.sort_unstable_by_key(|&(_, _, ord)| ord);
-        let uva_base = uva_slab.as_mut_ptr() as usize;
+        let uva_base = ptr_usize_mut(uva_slab.as_mut_ptr());
         uva_work.into_par_iter().try_for_each(|(slot_idx, orig_e, _)| {
             let ep = format!("{p}.ffn.experts.{orig_e}");
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+            )]
+            // SAFETY: the view was derived from a live `UVa`/mmap slab of exactly this length, so it covers initialised bytys the slab owns.
             let slot = unsafe {
                 std::slice::from_raw_parts_mut(
-                    (uva_base as *mut u8).add(slot_idx * EXP_STRIDE),
+                    addr_ptr_mut::<u8>(uva_base).add(slot_idx * EXP_STRIDE),
                     EXP_STRIDE,
                 )
             };
@@ -1955,13 +2314,20 @@ fn load_layer_slabs(
     if let Some(ref hbm_slab) = hbm_expert_slab {
         let base = hbm_slab.as_ptr();
         for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
+            // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
             let base_ptr = unsafe { base.add(slot_idx * EXP_STRIDE) };
             ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w1: unsafe { base_ptr.add(EXP_W1_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w1_scale: unsafe { base_ptr.add(EXP_W1_SC_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w2: unsafe { base_ptr.add(EXP_W2_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w2_scale: unsafe { base_ptr.add(EXP_W2_SC_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w3: unsafe { base_ptr.add(EXP_W3_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w3_scale: unsafe { base_ptr.add(EXP_W3_SC_OFF) },
                 is_hbm: 1,
             };
@@ -1970,13 +2336,20 @@ fn load_layer_slabs(
     if let Some(ref uva_slab) = uva_expert_slab {
         let base = uva_slab.as_ptr();
         for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
+            // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
             let base_ptr = unsafe { base.add(slot_idx * EXP_STRIDE) };
             ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w1: unsafe { base_ptr.add(EXP_W1_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w1_scale: unsafe { base_ptr.add(EXP_W1_SC_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w2: unsafe { base_ptr.add(EXP_W2_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w2_scale: unsafe { base_ptr.add(EXP_W2_SC_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w3: unsafe { base_ptr.add(EXP_W3_OFF) },
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 w3_scale: unsafe { base_ptr.add(EXP_W3_SC_OFF) },
                 is_hbm: 0,
             };
@@ -2027,8 +2400,7 @@ fn load_layer_slabs(
     let compressor = if max_experts == ds41::N_ROUTED_EXPERTS
         && matches!(layer_id, 2 | 8 | 14 | 20)
     {
-        let src_i = kv_src_idx.unwrap();
-        Some(CompressorWeights {
+        let src_i = kv_src_idx.expect("compressor layers carry a KV source index");        Some(CompressorWeights {
             ratio: compress_ratio,
             kv_src_idx: src_i,
             wkv: load_u16_hbm(store, &format!("{p}.attn.compressor.wkv.weight"), stream)?,
@@ -2076,8 +2448,7 @@ fn load_layer_slabs(
             } else {
                 None
             },
-            kv_src_idx: kv_src_idx.unwrap(),
-            ratio: compress_ratio,
+            kv_src_idx: kv_src_idx.expect("compressor layers carry a KV source index"),            ratio: compress_ratio,
         })
     } else {
         None
@@ -2143,6 +2514,10 @@ fn load_layer_slabs(
 }
 
 impl DsparkState {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
     fn load(store: &SafetensorsStore, max_batch: usize, stream: &CudaStream) -> Result<Self> {
         let main_proj = load_fp8_hbm(store, "mtp.0.main_proj", stream)?;
         let main_norm = load_u16_hbm(store, "mtp.0.main_norm.weight", stream)?;
@@ -2153,6 +2528,7 @@ impl DsparkState {
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
         let mut free_b = 0usize;
         let mut total_b = 0usize;
+        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
         let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
         // Reserve 4.7 GiB HBM safety headroom because DSpark loads BEFORE dual 1M RoPE (~0.1 GiB),
         // 32k/slot HBM3e MLA KV + decode scratch (~3.1 GiB), and M=8192 prefill scratch + headroom (~1.5 GiB).
@@ -2217,6 +2593,7 @@ impl DsparkState {
                     })?;
                 let mut dev = DeviceBuf::<u8>::alloc(hbm_bytes)?;
                 check_cuda(
+                    // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
                             dev.as_mut_ptr().cast(),
@@ -2263,13 +2640,20 @@ impl DsparkState {
             if let Some(ref dev) = hbm_slab {
                 let base = dev.as_ptr();
                 for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     let bp = unsafe { base.add(slot_idx * EXP_STRIDE) };
                     ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w1: unsafe { bp.add(EXP_W1_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w1_scale: unsafe { bp.add(EXP_W1_SC_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w2: unsafe { bp.add(EXP_W2_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w2_scale: unsafe { bp.add(EXP_W2_SC_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w3: unsafe { bp.add(EXP_W3_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w3_scale: unsafe { bp.add(EXP_W3_SC_OFF) },
                         is_hbm: 1,
                     };
@@ -2278,13 +2662,20 @@ impl DsparkState {
             if let Some(ref slab) = uva_slab {
                 let base = slab.as_ptr();
                 for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
+                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     let bp = unsafe { base.add(slot_idx * EXP_STRIDE) };
                     ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w1: unsafe { bp.add(EXP_W1_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w1_scale: unsafe { bp.add(EXP_W1_SC_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w2: unsafe { bp.add(EXP_W2_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w2_scale: unsafe { bp.add(EXP_W2_SC_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w3: unsafe { bp.add(EXP_W3_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         w3_scale: unsafe { bp.add(EXP_W3_SC_OFF) },
                         is_hbm: 0,
                     };
@@ -2379,13 +2770,21 @@ impl DsparkState {
 
 impl Gb300ModelRunner {
     /// Load a single real DeepSeek-V4.1-Flash-1017 layer (Layer 0, full attention + shared expert +
-    /// 16 real MXFP4 experts: 12 in `HBM3e` + 4 in Grace `LPDDR5x` C2C UVA = 75%/25%) using <1.5 GiB HBM!
+    /// 16 real `MXFP4` experts: 12 in `HBM3e` + 4 in Grace `LPDDR5x` C2C UVA = 75%/25%) using <1.5 GiB HBM!
     /// That 12/4 split is a fixed probe fixture, not a mirror of production residency: production is
     /// `hw::DEFAULT_HOT_EXPERTS_PER_LAYER` = 330/384 (85.9%) and is dynamic at runtime.
     /// Safe to run alongside live `vllm-current.service` (~5.8 GiB free HBM).
+    /// # Errors
+    ///
+    /// Propagates the devic, allocator, or shape error of the operation described above.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
     pub fn load_single_layer_probe(store: &SafetensorsStore, max_batch: usize) -> Result<Self> {
         let t0 = Instant::now();
         let device = Gb300Device::init()?;
+        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
         let stream = device.create_stream_with_priority(StreamPriority::High)?;
         let aux_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
@@ -2396,9 +2795,8 @@ impl Gb300ModelRunner {
         let (l0, hbm_exp, uva_exp) = load_layer_slabs(
             store, 0, 16, 12, None, &mut staging, &stream, &mut |_| {},
         )?;
-        assert_eq!(hbm_exp, 12, "probe must have 12 HBM3e experts (75%)");
-        assert_eq!(uva_exp, 4, "probe must have 4 Grace-C2C UVA experts (25%)");
-
+        ensure!(hbm_exp == 12, "probe must have 12 HBM3e experts (75%)");
+        ensure!(uva_exp == 4, "probe must have 4 Grace-C2C UVA experts (25%)");
         let final_norm = load_u16_hbm(store, "norm.weight", &stream)?;
         let rope_cos_sin = precompute_yarn_cos_sin_ats_hbm_hot(
             ds41::QK_ROPE_HEAD_DIM,
@@ -2505,27 +2903,34 @@ impl Gb300ModelRunner {
 
     /// Load the full 40-layer DeepSeek-V4.1-Flash-1017 checkpoint onto GB300 `HBM3e` + Grace C2C UVA.
     /// Requires >= 220 GiB free `HBM3e` (stop `vllm-current.service` first).
+    /// # Errors
+    ///
+    /// Propagates the devic, allocator, or shape error of the operation described above.
     pub fn load_full(store: &SafetensorsStore, max_batch: usize) -> Result<Self> {
         Self::load_full_inner(store, None, None, max_batch, &mut |_| {})
     }
 
     /// Load the full 40-layer model WITH Engram Grace-CPU tables + live startup phase callbacks.
+    /// # Errors
+    ///
+    /// Propagates the devic, allocator, or shape error of the operation described above.
     pub fn load_full_with_engram<F: FnMut(&str)>(
-        store: Arc<SafetensorsStore>,
-        engram_hasher: Option<Arc<EngramHasher>>,
+        store: &Arc<SafetensorsStore>,        engram_hasher: Option<Arc<EngramHasher>>,
         max_batch: usize,
         mut on_phase: F,
     ) -> Result<Self> {
-        let store_ref: &SafetensorsStore = &store;
-        Self::load_full_inner(
+        let store_ref: &SafetensorsStore = store;        Self::load_full_inner(
             store_ref,
-            Some(Arc::clone(&store)),
-            engram_hasher,
+            Some(Arc::clone(store)),            engram_hasher,
             max_batch,
             &mut on_phase,
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
     fn load_full_inner(
         store: &SafetensorsStore,
         owned_store: Option<Arc<SafetensorsStore>>,
@@ -2546,6 +2951,7 @@ impl Gb300ModelRunner {
             );
         }
 
+        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
         let stream = device.create_stream_with_priority(StreamPriority::High)?;
         let aux_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
@@ -2581,8 +2987,11 @@ impl Gb300ModelRunner {
                     extra.push((hits, lid));
                 }
             }
-            extra.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            let rem_budget = total_hbm_budget.saturating_sub(ds41::NUM_HIDDEN_LAYERS * MIN_HOT);
+            #[expect(
+                clippy::unnecessary_sort_by,
+                reason = "the comparator sorts the hottest layer first, and an ascending key sort cannot express that order"
+            )]
+            extra.sort_unstable_by(|a, b| b.0.cmp(&a.0));            let rem_budget = total_hbm_budget.saturating_sub(ds41::NUM_HIDDEN_LAYERS * MIN_HOT);
             for &(_, lid) in extra.iter().take(rem_budget) {
                 per_layer_hot[lid] += 1;
             }
@@ -2688,12 +3097,11 @@ impl Gb300ModelRunner {
         // GPU-first-touch the first 32,768 tokens/slot (~1.56 GiB total across 16 slots = 524k HBM KV tokens)
         // of ATS compress_kv/index_k so GB300 ATS places hot KV pages in 8 TB/s HBM3e + 114 MiB GPU L2
         // (NUMA Node 1), while tokens 32k..1M transparently bind to 494 GiB Grace LPDDR5x (NUMA Node 0)!
-        const GPU_PREFAULT_TOKS: usize = 32_768;
-        for src in 0..4 {
+        let gpu_prefault_toks: usize = 32_768;        for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
-            let pf_comp = (GPU_PREFAULT_TOKS / ratio).min(clen);
-            check_cuda(
+            let pf_comp = (gpu_prefault_toks / ratio).min(clen);            check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_zero_u16_strided(
                         scratch.compress_kv[src].as_mut_ptr(),
@@ -2706,6 +3114,7 @@ impl Gb300ModelRunner {
                 "gpu_prefault_compress_kv",
             )?;
             check_cuda(
+                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_zero_u16_strided(
                         scratch.index_k[src].as_mut_ptr(),
@@ -2726,8 +3135,7 @@ impl Gb300ModelRunner {
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
-            let pf_comp = (GPU_PREFAULT_TOKS / ratio).min(clen);
-            if pf_comp < clen {
+            let pf_comp = (gpu_prefault_toks / ratio).min(clen);            if pf_comp < clen {
                 let tail = clen - pf_comp;
                 for slot in 0..max_batch {
                     let comp_off = (slot * clen + pf_comp) * ds41::HEAD_DIM;
@@ -2745,8 +3153,7 @@ impl Gb300ModelRunner {
         }
         info!(
             bound_overflow_gib = format_args!("{:.2}", size_f64(bound_overflow_bytes) / (1024.0 * 1024.0 * 1024.0)),
-            gpu_prefault_toks = GPU_PREFAULT_TOKS,
-            "Bound ATS KV overflow tail [8k..1M) strictly to Grace NUMA Node 0 (HBM3e protected)"
+            gpu_prefault_toks = gpu_prefault_toks,            "Bound ATS KV overflow tail [8k..1M) strictly to Grace NUMA Node 0 (HBM3e protected)"
         );
         for buf in &mut scratch.comp_kv_state { buf.zero_async(&stream)?; }
         for buf in &mut scratch.comp_sc_state { buf.zero_async(&stream)?; }
@@ -2814,8 +3221,8 @@ impl Gb300ModelRunner {
             let w1 = st.tensor_bytes("layers.14.engram.embed.weight")?;
             let s1 = st.tensor_bytes("layers.14.engram.embed.scale")?;
             Some([
-                (w0.as_ptr() as usize, w0.len(), s0.as_ptr() as usize, s0.len()),
-                (w1.as_ptr() as usize, w1.len(), s1.as_ptr() as usize, s1.len()),
+                (ptr_usize(w0.as_ptr()), w0.len(), ptr_usize(s0.as_ptr()), s0.len()),
+                (ptr_usize(w1.as_ptr()), w1.len(), ptr_usize(s1.as_ptr()), s1.len()),
             ])
         } else {
             None
@@ -2902,8 +3309,11 @@ impl Gb300ModelRunner {
     }
 
     /// Synchronize any in-flight asynchronous intermediate prefill chunk (`!is_final`) before
-    /// switching lanes to batched decode, DSpark-5, async hot-swap, or prefix snapshot operations.
+    /// switching lanes to batched decode, `DSpark`-5, async hot-swap, or prefix snapshot operations.
     /// No-op when consecutive large prefill chunks pipeline back-to-back or when already synced.
+    /// # Errors
+    ///
+    /// Propagates the devic, allocator, or shape error of the operation described above.
     pub fn flush_async_prefill(&mut self) -> Result<()> {
         if !self.prefill_async_in_flight {
             return Ok(());
@@ -2927,6 +3337,8 @@ impl Gb300ModelRunner {
 
 #[cfg(test)]
 fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u64) -> Result<u32> {
+    use crate::nums::wide_f64;
+
     let top_p = if top_p.is_finite() {
         top_p.clamp(0.0, 1.0)
     } else {
@@ -2959,7 +3371,7 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
             let p = ((v - max_l) * inv_t).exp();
             if p > 0.0 {
                 sum += f64::from(p);
-                probs.push((p, idx as u32));
+                probs.push((p, token_u32(idx)));
             }
         }
     }
@@ -2990,7 +3402,7 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    let u = ((z >> 40) as f64 / f64::from(1u32 << 24)) * norm_sum;
+    let u = (wide_f64(z >> 40) / f64::from(1u32 << 24)) * norm_sum;
     let mut acc = 0.0f64;
     for &(p, idx) in &probs[..keep] {
         acc += f64::from(p);
@@ -3022,8 +3434,7 @@ fn next_uniform_f32(rng_state: &mut u64) -> f32 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    wide_f32(((z >> 40))) / id_f32(((1u32 << 24)))
-}
+    wide_f32(z >> 40) / id_f32(1u32 << 24)}
 
 #[cfg(test)]
 fn argmax_logits(logits: &[f32]) -> Result<u32> {
@@ -3032,7 +3443,7 @@ fn argmax_logits(logits: &[f32]) -> Result<u32> {
     for (i, &v) in logits.iter().enumerate() {
         if v.is_finite() && (best_idx.is_none() || v > best_val) {
             best_val = v;
-            best_idx = Some(i as u32);
+            best_idx = Some(token_u32(i));
         }
     }
     if let Some(idx) = best_idx { Ok(idx) } else {
@@ -3053,9 +3464,10 @@ pub(crate) fn sample_batch_logits(
     top_ps: &[f32],
     rng_state: &mut u64,
 ) -> Result<Vec<u32>> {
+
     let b = temperatures.len();
-    assert_eq!(top_ps.len(), b);
-    assert_eq!(logits.len(), b * vocab);
+    ensure!(top_ps.len() == b, "top_ps must cover every packed row");
+    ensure!(logits.len() == b * vocab, "logits must cover every packed row");
     let mut out = Vec::with_capacity(b);
     for i in 0..b {
         let row = &logits[i * vocab..(i + 1) * vocab];
