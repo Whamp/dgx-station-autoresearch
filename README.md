@@ -1,430 +1,231 @@
-# dgx-station-autoresearch
+# server60-autoresearch
 
-Autoresearched Rust LLM inference providers for worthwhile models, built for a
-single, fixed NVIDIA DGX Station GB300 + RTX PRO 2000 Blackwell machine.
-**No hardware configuration, no portability layer, no alternate-machine support.**
+Rust inference for DeepSeek-V4.1-Flash-1017 Project Maya GGUFs on `server60`.
+The target is lower single-stream decode latency than Project Maya and strong
+throughput at C=4 through C=8, with the same checkpoint and full per-request
+KV capacity. The port targets fused and persistent Ampere kernels and a
+pipeline across four RTX 3090s.
 
-The goal is useful local inference, not a model zoo: pick models worth running,
-implement hardware-specialized providers, and improve them through repeatable
-experiments. Optimize both **single-stream latency** for interactive work and
-**concurrent throughput** for coding agents—without sacrificing correctness,
-model quality, or serving functionality.
+**Live Project Maya safety:** When `maya-ds4` is running on `server60`, keep it
+untouched and run CPU/mock checks only. Run `--engine rig` or `--engine probe`
+only during an operator-approved GPU window when all four RTX 3090s are idle.
 
-## Measured Performance (`ds serve` vs native `vLLM` on GB300)
+## Project Maya baseline vs target goals
 
-Measured head-to-head on this NVIDIA DGX Station GB300 (`deepseek-ai/DeepSeek-V4.1-Flash-1017`,
-native MXFP4/FP8/BF16 precision, 1,048,576 context, probabilistic DSpark-5, `thinking=low`,
-`temperature=0.6`, `top_p=0.95`) on the end-to-end in-memory Pi SDK + `just-bash` agentic
-coding benchmark (`benchmarks/pi-coding-bench`, 15k→53k context, 20–28 turns, 100% visible +
-hidden grader tests passing):
+Maya figures are local reference measurements. Cycle 8 used Mix-128G on all
+four RTX 3090s. Maya's calibration and 131K results use separate workloads.
 
-| Metric | `ds serve` (`da59dae`) | `vLLM` (`main69d27bf80`) | `ds serve` vs vLLM |
-| --- | ---: | ---: | --- |
-| **Boot time** | **5 s** | ~250 s | **~50× faster** |
-| **Decode TPS (accurate)** | **383.9–434.1 tok/s** | 253.6 tok/s | **1.51×–1.71× faster** |
-| **Step time (`step_ms`)** | **10.48–11.05 ms** | 18.49 ms | **1.67×–1.76× faster** |
-| **Output-Only TPS** | **503.3 tok/s** | 277.3 tok/s | **1.81× faster** |
-| **Thinking-Only TPS** | **304.6–347.4 tok/s** | 224.9 tok/s | **1.35×–1.54× faster** |
-| **Max Turn Decode TPS** | **538.9–561.5 tok/s** | 390.8 tok/s | **1.38×–1.44× faster** |
-| **ITL (mean / p50 / p95)** | **2.3–2.6 / 2.7 / 3.5 ms** | 3.9 / 3.8 / 4.5 ms | **1.5× lower latency** |
-| **Warm TTFT p50** | **132–172 ms** | 199.7 ms (max 2,956 ms) | **Faster & tighter tail** |
-| **Cold Prefill TPS (15k)** | 21,468–22,834 tok/s (warm FS) | **23,757 tok/s** (`634 ms`) | Within **~4%** |
-| **Wall time / Verdict** | **77.9 s** (`PASS`, 53/53) | 89.0 s (`PASS`, 52/52) | **12.5% faster E2E** |
-| **MMLU-Pro 200 (`C=4`)** | **83.0%** (`166/200`) | 84.5% (`169/200`) | Within 1σ (`p=0.18`) |
-| **MMLU-Pro 200 C=4 Throughput** | **131.9 tok/s/stream** | 81.2 tok/s/stream | **1.62× faster** |
+| Measure | Project Maya baseline | Cycle 8 ds serve |
+| --- | --- | --- |
+| Mix-128G C=1, draft disabled | ~37.9 tok/s | **36.10 tok/s** at Fibonacci 96, 27.52 ms median SSE ITL |
+| Mix-128G C=1, DSpark | ~48.1 tok/s at 131K · ~63.4 tok/s on calibration | **36.51 tok/s** at Fibonacci 96 with K=4 |
+| Mix-128G cold prefill | 1,821 tok/s at 131K | **379.15 tok/s at 4K · 373.80 tok/s at 16K**. Both returned 47 cold and restored |
+| Maya-S C=1 | ~35.4 tok/s without draft · ~42.4 tok/s with DSpark-5 | **Not measured** |
+| AR=1 concurrent decode | C=4 profile capacity | **102.05 tok/s steady, 68.87 aggregate at C=4** · **115.88 tok/s steady, 69.55 aggregate at C=8** |
+| KV and context | 512K or 1M × 4 slots | **25.00 GiB** native BF16 payload reserved for **8 × 1,048,576 tokens**, with exact 16-token prefix pages and retrieval tested through 16K |
 
-## Systems & Architecture Decisions
+### Cycle 9B drafter comparison
 
-- **Zero-config, single-machine specialization**: Hardcoded to this exact GB300 (`sm_103a`) + 72-core Grace Neoverse-V2 + ATS NVLink-C2C machine. No device selectors, portability layers, or user tuning configs; strict process-level GPU isolation (`CUDA_DEVICE_MODALITY=ATS` enforced before CUDA init, never mixing ATS and non-ATS GPUs in one process).
-- **5-second boot (vs ~250s for vLLM)**: Disk-ordered safetensors packing with async 2-layer NVMe lookahead, lazy on-demand shadow-slab packing for evicted experts, persistent `cuBLASLt` SM103 autotune (`cublaslt-sm103-v2.bin`) and hot-expert residency (`hot-experts-v1.bin`) caches, and a deferred post-boot `idle_warmup_queue` that pre-captures CUDA graphs during idle ticks and immediately preempts on incoming requests.
-- **Zero-allocation hot path**: `ds-arena::BumpArena` and `ds-cuda::PinnedArena` reset in O(1) per step for step metadata, gather staging, KV tables, and prompt formatting; direct native prompt token emission in Rust (no Jinja interpreter) + incremental streaming `<think>` and DSML tool-call parser.
-- **Monoio `io_uring` serving**: Thread-per-core `monoio` (`io_uring` × 4) OpenAI `/v1/responses` + `/v1/chat/completions` + vLLM-compatible `/metrics` server with clean client-disconnect cancellation and graceful `ds serve --reload`.
-- **O(1) prefix-cached KV pool & coherent Grace UVA tiering**: `IntrusiveFreeList` KV block allocator (45k-token warm admit `936 ms → 0.84 ms`); full 1M-token virtual KV pool in ATS-coherent Grace UVA with hot-prefix HBM3e first-touch and even-aligned partial-prefix reuse via `Arc<WindowBlock>` snapshots.
-- **Dynamic zero-stall expert hot-swapping & Grace CPU overlap**: Runtime `expert_ptr_table` indirection patched on the Compute Engine (~1.5 µs) so HBM3e and Grace UVA expert slots swap between steps without CUDA Graph recapture; 72-core Grace parallel Engram row gathers + non-blocking `mincore`-gated background page-cache warmer overlapped with GPU execution via UVA release/acquire flags.
-- **100% formal protocol verification (TLA+ via `everystate`)**: 14 TLA+ modules, 21 safety + liveness specs, 24 bug-catching broken mutations, and live Rust `everystate conform` trace tests covering every concurrent protocol (engine, hot-swap, scheduler lanes, idle warmup, KV pool, prefix-cache thinking boundary, HTTP API, SSE FSMs, DSML parser, stream printer, and sidecar mux; `just verify-specs` runs in `< 1s`).
-- **Symlink-only model contract**: Fixed relative symlinks (`./models/{name}`), no Hugging Face cache scanning, no startup downloads, no `--model-dir` or env-var overrides.
-- **RTX PRO 2000 Blackwell sidecars**: Isolated RTX-only OS processes (`sm_120a`, `LiquidAI/d1-3B` decision endpoint and `Qwen3-Embedding-8B` `/v1/embeddings` proxy, coordinated by a mutually-exclusive TLA+-verified `RtxSidecarMux`) that exist primarily to get productive value out of the extra 16 GiB RTX PRO 2000 display GPU without touching GB300 HBM or ATS state.
+All modes used the same release binary, Responses SSE, greedy decoding, and
+reasoning disabled. Mix-128G used eight 1M slots. Maya-S used one 1M slot.
 
-## Scope
+| Checkpoint and fixture | AR=1 tok/s | DSpark K=4 tok/s | DFly2 B=6 tok/s |
+| --- | ---: | ---: | ---: |
+| Mix-128G Fibonacci 96 | 36.09 | 36.53 | 39.96 |
+| Mix-128G Fibonacci 208 | 33.95 | 32.91 | 30.15 |
+| Mix-128G Counting 64 | 33.89 | 29.33 | 30.46 |
+| Mix-128G 16,384-token generation | 33.01 | 23.54 | 16.60 |
+| Maya-S Fibonacci 96 | 6.49 | 16.00 | 15.45 |
+| Maya-S Fibonacci 208 | 11.24 | 14.59 | 13.48 |
+| Maya-S 4,096-token generation | 14.40 | 12.29 | 9.52 |
+| Maya-S 16,384-token generation | 14.62 | 7.58 | 9.64 |
 
-- **Rust + native CUDA**, specialized for Grace Neoverse-V2 and Blackwell Ultra
-  SM 10.3 (`sm_103a`). Portability is not a goal.
-- **HBM + coherent Grace memory**: use NVLink-C2C to fit worthwhile models beyond
-  GPU memory, and measure the latency/bandwidth trade-offs.
-- **Real agent workloads**: long shared prefixes, multi-turn reasoning, tool
-  calls, streaming, and concurrent requests.
-- **Evidence-driven optimization**: bounded experiments, correctness checks,
-  reproducible benchmarks, and retained results—not unsupported TPS claims.
+At 16K, DSpark accepted 75/144 proposals (52.1%). DFly2 accepted 68/220
+(30.9%). All three modes returned `47` cold and from 16,383 cached prompt
+tokens. DFly2 reused the target KV and index picks with zero drafter KV
+seeding. On non-abliterated Maya-S at 16K, DSpark accepted 64/120 proposals
+(53.3%) and DFly2 accepted 62/170 (36.5%). The DSpark measurement includes
+a 5.18 s single-token fallback. TTFT, ITL, acceptance, kernel timings, and
+memory measurements are in the [Cycle 9B receipt](results/latest.md).
 
-A worthwhile model offers a meaningful capability, quality, latency, or throughput
-advantage on this machine. Adding a provider should have a concrete use case and
-a measurable baseline, not just another supported model name.
+## Hardware
 
-## Current provider
+One x86_64 Linux host with an AMD Ryzen Threadripper PRO 3945WX (12 cores,
+24 threads, Zen 2, 64 MiB L3, AVX2/FMA/F16C), 128 GB DDR4 (~123 GiB usable,
+zero swap), and 1.9 TiB NVMe at `/mnt/models-2tb`. The four Ampere RTX 3090s
+each have 24,576 MiB (24 GiB) GDDR6X, ~936 GB/s of device memory bandwidth,
+and a 230 W power cap. The PCIe Gen4 NODE topology has one NUMA node and P2P
+enabled across all six pairs. There is no NVLink or coherent GPU-to-host link.
 
-The existing workspace targets **`deepseek-ai/DeepSeek-V4.1-Flash-1017`**.
-Its crates and binaries retain the `ds-*` / `ds` names; the repository rename
-does not imply other model providers have been implemented.
+| GPU | UUID | PCIe address | Link and measured bandwidth |
+| --- | --- | --- | --- |
+| 0 | `GPU-b7d91730-fe96-db79-403e-14436f8d5a4e` | `0000:01:00.0` | ×16, ~26.2 GB/s |
+| 1 | `GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017` | `0000:2B:00.0` | ×8, ~13.0 GB/s |
+| 2 | `GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d` | `0000:41:00.0` | ×16, ~26.2 GB/s |
+| 3 | `GPU-4ac7d064-93e5-eca1-73b7-1062935863e8` | `0000:61:00.0` | ×16, ~26.2 GB/s |
 
-The workspace includes checkpoint loading, CPU Engram lookup, SM103 kernels,
-an inference engine, a CLI, and an OpenAI Responses API server. Production serving
-and performance targets are documented in [AGENTS.md](AGENTS.md); targets are not
-a claim that every path has been validated. See [results/](results/) for recorded
-experiments, including their mode and limitations.
+Build with Rust 1.100.0 (edition 2024, `-C target-cpu=znver2`) and CUDA 12.4.
+The compiler is `/usr/bin/nvcc -gencode=arch=compute_86,code=sm_86`. CUDA headers
+are in `/usr/include` and cuBLASLt is
+`/usr/lib/x86_64-linux-gnu/libcublasLt.so.12`.
 
-## Hardware and prerequisites
-
-This repository targets **only this exact machine**:
-
-| Component | Fixed hardware |
-| --- | --- |
-| Inference GPU | NVIDIA GB300, Blackwell Ultra SM 10.3 / `sm_103a`, 256,703 MiB HBM3e (~250.7 GiB) |
-| Inference GPU UUID | `GPU-266a22fe-380a-3200-afa4-40faf996ff4a` |
-| Display GPU | NVIDIA RTX PRO 2000 Blackwell, 16 GiB; never used for inference |
-| Display GPU UUID | `GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00` |
-| CPU | ARM Grace Neoverse-V2, 72 cores, 114 MiB L3, SVE2/BF16/I8MM |
-| System memory | 744 GiB total; roughly 488 GiB for the coherent Grace tier |
-| CPU–GPU link | ATS-coherent NVLink-C2C, Grace memory accessible through UVA |
-
-Hardware selection and tuning belong in provider code, not user configuration.
-Do not introduce GPU selectors, hardware profiles, architecture fallbacks, or
-runtime tuning files.
-
-- Rust **1.100.0**, pinned in `rust-toolchain.toml`; edition 2024.
-- CUDA **13.2** at `/usr/local/cuda`, targeting `sm_103a`.
-- Local model weights and tokenizer files, linked as described below.
-
-Providers and launchers must enforce the fixed GB300 UUID and ATS modality
-internally, before CUDA initialization. Users should not need to configure GPU
-environment variables. Never mix ATS and non-ATS devices in one CUDA process.
-
-**Do not stop `vllm-current.service` or other live inference services without
-explicit operator approval.** Full-model loading requires sufficient free HBM;
-check the live GPU state first.
-
-## Memory and KV budget (`DeepSeek-V4.1-Flash-1017`)
-
-The 475.24 GiB checkpoint is tiered across GB300 HBM3e (NUMA Node 1) and coherent
-Grace LPDDR5x (NUMA Node 0) over ATS NVLink-C2C, preserving native MXFP4/FP8
-weights and native BF16/FP32 KV with full 1,048,576-token context per stream:
+## Memory and KV budget
 
 ```text
-┌────────────────────────────────────────────────────────────────────────────┐
-│ GB300 HBM3e — NUMA Node 1 (~250.7 GiB total)                               │
-│  ├─ Hot routed experts (330/384 × 40 layers, MXFP4+E8M0) ....... ~231.1 GiB│
-│  ├─ Embeddings/head, attn, shared experts, HC, norms (FP8/BF16) .. ~8.2 GiB│
-│  ├─ DSpark-5 MTP draft head (3 layers, 128/128 experts, MXFP4) ... ~7.2 GiB│
-│  ├─ Decode scratch, logits, window ring, M=8192 prefill scratch .. ~2.6 GiB│
-│  ├─ Hot KV prefix [0..8,192) × 16 slots (ATS GPU-prefaulted) ..... ~0.4 GiB│
-│  └─ Safety headroom + OS page cache .............................. ~1.2 GiB│
-└───────────────────────────────────┬────────────────────────────────────────┘
-                                    │ ATS NVLink-C2C (UVA, zero copy)
-┌───────────────────────────────────▼────────────────────────────────────────┐
-│ Grace LPDDR5x — NUMA Node 0 (~494.5 GiB total; ~373 GiB available live)    │
-│  ├─ Engram hash tables (L1 & L14, mmap resident, CPU gathered) .. 189.0 GiB│
-│  ├─ Cold routed experts (54/384 + 16 lazy spare slots × 40 L) ... ~52.6 GiB│
-│  ├─ Overflow KV [8k..1M) × 16 slots (`mbind(MPOL_BIND, node0)`) . ≤49.5 GiB│
-│  │    └─ 3.12 GiB/slot virtual (2.50 GiB compress_kv + 0.62 GiB index_k)   │
-│  ├─ Prefix snapshot cache (up to 64 snaps / 16 GiB cap) ......... ≤16.0 GiB│
-│  └─ Linux page cache (warm reload shards) + free headroom ..... ~187+ GiB  │
-└────────────────────────────────────────────────────────────────────────────┘
+                 server60 placement plan
++-----------------------------------------------------------+
+| GPU VRAM: 96 GiB gross in four separate 24 GiB budgets     |
+| [GPU 0: 24] [GPU 1: 24] [GPU 2: 24] [GPU 3: 24]           |
+| Resident layers/experts + hot KV + scratch + headroom     |
++--------------------------+--------------------------------+
+       PCIe P2P between GPUs | PCIe DMA to/from pinned RAM
++--------------------------+--------------------------------+
+| DDR4: ~123 GiB Linux usable, shared with the live system  |
+| Cold weights + staged/overflow KV + bounded Engram cache  |
+| + pinned transfer buffers + OS/runtime headroom           |
++--------------------------+--------------------------------+
+                            | NVMe reads via host
++--------------------------+--------------------------------+
+| 1.9 TiB NVMe: Maya model GGUFs and auxiliary data          |
+| Engram-Q6_K: 151 GiB, backed by storage                    |
++-----------------------------------------------------------+
+
+Native BF16 compressed MLA payload at 3.125 KiB/token
+             per slot    4 independent slots     8 independent slots
+  512K       ~1.56 GiB          6.25 GiB                12.5 GiB
+  1M          3.125 GiB        12.5  GiB                25.0 GiB
 ```
 
-| Tier / Pool | Capacity | Measured / Budget | Code |
-| --- | --- | --- | --- |
-| **GB300 HBM3e (Node 1)** | 250.7 GiB (`256,703 MiB`) | ~249.5 GiB allocated, ~1 GiB headroom | `ds-config::hw`, `model.rs` |
-| **Grace LPDDR5x (Node 0)** | 494.5 GiB (744 GiB unified) | ~373 GiB Linux `available` (0 swap) | `ds-weights`, `ds-cuda` |
-| **Active KV Pool (`16 × 1M`)** | **16,777,216 tokens** (`1,048,576` blocks × 16 tok) | `3.12 GiB`/full-1M slot; `~0.22%` live under C=4 Terminal-Bench | `kv_cache.rs`, `ScratchBuffers::alloc` |
-| **Prefix Snapshot Cache** | **64 snapshots / 16 GiB** cap (`128`-tok `WindowBlock`s) | `49` live snaps (`91.5%` hit rate) | `model.rs` (`PrefixSnapshot`) |
-| **Hot ↔ Cold Expert Residency** | 330 HBM / 54 UVA + 16 lazy spare per layer | Dynamic runtime `expert_ptr_table` swap (`3.0×` hysteresis) | `model.rs` (`step_async_hot_swap`) |
-
-See [docs/knowledge/memory-and-expert-residency.md](docs/knowledge/memory-and-expert-residency.md)
-and [specs/README.md](specs/README.md) (`Gb300Engine.tla`, `KvCachePool.tla`, `PrefixCacheThinking.tla`)
-for implementation details and formally verified memory/KV invariants.
+The payload figures are derived before metadata, window state, and scratch.
+Exact 16-token prefix pages can share capacity across streams. Budget each GPU
+and pinned-host buffers separately. Neither GGUF set fits wholly in VRAM.
+Reserve KV, activation and staging scratch, runtime overhead, and safety
+headroom before assigning resident weights. Cycle 8 verified the asymmetric
+4-GPU placement (`[11, 8, 11, 10]` layers, GPU 1 100% VRAM-resident) and
+8 × 1,048,576-token native BF16 KV reservation (25.00 GiB in pinned DDR4). See
+[memory and expert residency](docs/knowledge/memory-and-expert-residency.md).
 
 ## Models: symlinks only
 
-Every checkpoint must be exposed through **`./models/{name}`**, relative to the
-repository root. Run provider commands from the repository root. Each entry is a
-symlink to an existing checkpoint directory containing its weights, tokenizer,
-and checkpoint metadata. Do not copy weights into the repository.
-
-Model entries link **directly to Hugging Face snapshot directories**. No extra
-shared model directory is needed; HF's cache already stores the shared weights.
-No checkpoint files are moved or copied.
-
-For a fresh checkout and the current provider:
+Run from the repository root. Point `./models/deepseek-4.1-flash-1017` at the
+installed checkpoint directory. Choose one command for a new link.
 
 ```bash
-# Manual download only; prints the checkpoint directory and reuses cached files.
-checkpoint="$(hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --quiet)"
 mkdir -p models
-ln -s "$checkpoint" models/deepseek-4.1-flash-1017
+# Mix-128G
+ln -s /mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G models/deepseek-4.1-flash-1017
+# Maya-S
+ln -s /mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-GGUF/Maya-S models/deepseek-4.1-flash-1017
 ```
 
-If `hf` is not installed, use `uvx hf download` instead
-([Hugging Face CLI docs](https://huggingface.co/docs/huggingface_hub/guides/cli)).
-For an already-downloaded checkpoint, set `checkpoint` to its existing directory
-instead. Preserve valid existing links; replace only missing/broken links deliberately.
-Missing or broken model entries print the manual `hf download` command, never run it.
+To switch an existing link, first verify that the entry is a symlink, then
+replace the link. The provider resolves its checkpoint through that entry and
+uses the installed Maya layout for auxiliary data. The loader uses the
+`maya-ds4/tensors.txt` companion-pack manifest where present. Otherwise it
+reads the GGUF shards in the linked directory. Model directories and their
+contents stay outside Git. Missing, broken, or incompatible checkpoints fail
+clearly. The CLI rejects `--model-dir`.
 
-Providers must use their fixed `models/{name}` entry: **no model-path flags,
-configuration files, environment overrides, cache scanning, or automatic
-downloads**. A missing, broken, or non-symlink entry must fail with a clear error.
-Changing the symlink target is the only checkpoint-location setup.
+| DeepSeek variant | Model GGUFs | Auxiliary data |
+| --- | --- | --- |
+| Mix-128G | 107 GiB, IQ1_S/IQ1_M/IQ2_XXS/Q4_K/Q5_K/Q6_K/Q8_0/BF16/F32 | Sibling 151 GiB `Engram-Q6_K`, 7.5 GiB `dspark.bin` (MXFP4/Q8_0), 926 MiB `vision.bin` |
+| Maya-S | 166 GiB, IQ2_XXS/IQ2_S/IQ3_XXS/IQ3_S/Q8_0/Q6_K/BF16/F32 | 151 GiB `Engram-Q6_K`, `dspark.bin`, `vision.bin` |
 
-The CLI, server, and benchmark runner use the fixed symlink path. The old
-`--model-dir` option is rejected and `DS_MODEL_DIR` is ignored. All of `models/`,
-including symlinks and checkpoint contents, is excluded from Git.
+Preserve the exact checkpoint quant types and native BF16/FP32 KV and
+activation precision. Keep the model's positional encoding, sliding window,
+and compressed MLA attention semantics intact. Scope is exclusively Project
+Maya's `DeepSeek-V4.1-Flash-1017` GGUFs (`Mix-128G` and `Maya-S`).
+
+### Speculative drafter
+
+`DS_DRAFTER=dspark` selects the checkpoint's DSpark weights. Rig serving
+defaults to DSpark when the weights are available. In Cycle 9B it decoded
+the 16K Mix-128G fixture and both Maya-S Fibonacci fixtures faster than
+DFly2. `DS_DRAFTER=none` selects
+autoregressive decoding. Set `DS_DRAFTER=dfly2` to select DFly2 in an
+approved GPU window.
+
+DFly2 requires `./models/deepseek-4.1-flash-dfly2` to be a directory symlink
+containing `DeepSeek-V4.1-Flash-DFly2-MXFP4-Q8_0.gguf`. Its three layers
+run on GPUs 0, 2, and 3. It reads the target's existing KV and index picks,
+so prefix restores use the same target cache and replay the final prompt row.
+The scheduler uses single-stream DFly2 speculation and the existing batched
+target path when several streams are ready to decode. The AngelSpec gate
+requires layer-0 operations and synthetic correction steps below 0.25%
+RMS with identical inputs, the full chain below 3.0% RMS, and all five
+greedy proposal IDs to match. See the [Cycle 9B receipt](results/latest.md).
 
 ## Build and use
 
-Install the `ds` CLI into Cargo's bin directory (normally `~/.cargo/bin`):
-
-```bash
-just install
-```
-
-This builds in release mode and replaces any existing `ds` installation. Keep
-running `ds` from the repository root so it can resolve `./models/`.
-
-To build the full workspace in release mode without installing:
+While Project Maya is live, keep checks to CPU/mock and static compilation.
+Use `--engine rig` or `--engine probe` only when all four RTX 3090s are idle.
 
 ```bash
 just build
-
-# Protocol testing without loading the full model.
-# The current server still requires local tokenizer files.
+just verify-specs     # CPU model checking, requires everystate on PATH
+just test             # CPU tests and trace conformance
+./scripts/run_model_path_cycle.sh
+./scripts/run_test_cycle.sh --mode mock
 ./target/release/ds serve --engine mock --port 8080
-
-# In another terminal: explicitly use that endpoint.
 ./target/release/ds query --url http://127.0.0.1:8080 "Write a Rust ring buffer"
 ```
 
-For real inference, once the GB300 has enough free memory:
+Mock serving still needs the model's tokenizer metadata. Only use GPU modes
+in an operator-approved window with verified free VRAM on each GPU.
 
 ```bash
-./target/release/ds serve --engine gb300           # default port 8002 (-p to override)
-./target/release/ds serve --reload                 # SIGHUP in-place reload of running ds serve
-./target/release/ds query "Explain this project"
-./target/release/ds chat
-./target/release/ds exec -- python my_agent.py     # injects PORT + OPENAI_* envs
-./target/release/ds pi -- -p "Review this repository"
+./scripts/run_test_cycle.sh --mode probe
+./scripts/run_test_cycle.sh --mode rig
+./target/release/ds serve --engine rig --port 8002
 ```
 
-### `Justfile` tasks
+`--engine probe` is for layer-level diagnostics. Use `--engine mock` for
+protocol work and `--engine rig` for full-model execution. `query`, `chat`,
+`exec`, and `pi` reuse a healthy local server. They can load a local engine
+when no healthy server is available. While Maya is live, use an explicit
+mock endpoint or explicitly select mock local execution. An unreachable
+explicit `--url` fails. A session-owned Pi bridge closes when Pi exits.
 
-Run `just --list` for all recipes. Benchmark and eval tasks target a running `ds serve`
-endpoint (`http://127.0.0.1:8002` by default; pass a custom URL as the first argument) and
-keep every individual cycle capped at `<= 300s` via `./scripts/run_test_cycle.sh`:
+### HTTP API
 
-| Command | Purpose |
-| --- | --- |
-| `just build` | Build the full workspace in release mode (`--locked`) |
-| `just install` | Build and install the release `ds` binary into `~/.cargo/bin` |
-| `just verify-specs` | Exhaustively model-check all 15 TLA+ specs (11 modules + 4 liveness) and 17 broken mutations (`< 1s`) |
-| `just test-conform` | Run all 10 live Rust `everystate conform` trace-conformance tests |
-| `just test` | Run `verify-specs` plus all workspace CPU & conform tests (safe alongside a live GB300 server) |
-| `just bench [url]` | Measure `C = 1` and `C = 4` max turn TPS, per-stream/aggregate TPS, TTFT, ITL, cache hit %, and DSpark acceptance on a 3-turn ~4k shared-prefix coding task (`results/bench-coding-<ts>.json`) |
-| `just bench-mmlu [url]` | Run ~10 minutes of stratified MMLU-Pro (`100` cases across 2× `<=300s` slices at `C = 4`, `temp = 1.0`) |
-| `just bench-mmlu-full [url]` | Run full `200/200` stratified MMLU-Pro across 4× `<=300s` slices at `C = 4` |
-| `just bench-terminal [url]` | Run ~10 minutes of Terminal-Bench (`12` trials = 3× `C = 4` bounded batches, auto-using the latest ARM64 `images.json` if present) |
-| `just bench-terminal-full [url]` | Run the full Terminal-Bench suite (all unique ready tasks at `C = 4` in `<=300s` batches) |
+- `POST /v1/responses` for SSE and non-streaming JSON, including reasoning
+  items and function-call round trips.
+- `GET /v1/models` for `current` and `deepseek-ai/DeepSeek-V4.1-Flash-1017`,
+  `GET /health` for readiness, and `GET /metrics` for serving metrics.
+- `POST /v1/chat/completions` for compatibility clients.
 
-`ds chat` shows each turn's backend-reported cache hit/miss, cached input tokens,
-and token reuse percentage. `/cache` displays session hit-turn and token-weighted
-reuse totals (also printed on exit). `/clear` resets history, not backend caches or
-session counters. Missing/invalid cache usage is shown as **unreported**, not a miss.
-The local `Gb300Full` engine supports arbitrary even-aligned partial-prefix reuse
-(`128`-token `Arc<WindowBlock>`s in Grace RAM, 64 snapshots / 16 GiB cap) and reports
-real `cached_tokens` in both `/v1/responses` and `/v1/chat/completions` (and via
-`vllm:prefix_cache_*` on `/metrics`).
+Report context and cached tokens from the engine's actual capacity and
+prefix reuse. Include expected generation in the context check and expose
+the stopping reason when the request reaches its allowance.
 
-`query`, `chat`, `exec`, and `pi` reuse a healthy server on `localhost:8002` by
-default. If none is available, they load the model **in-process**; the default local
-engine is `gb300`. Use `--local` (alias `--self`) to force a private session-only
-engine or `--port` to change discovery. `query` and `chat` also accept `--url`: an
-unavailable explicit endpoint fails instead of loading locally. Model locations must
-follow the symlink-only contract above, not a configurable path.
-`--url` and `--local` are mutually exclusive.
+## Verification and benchmarks
 
-In local mode, `ds pi` owns the engine and a private loopback Responses API bridge
-for the Pi session. It closes the bridge when Pi exits and leaves reused remote
-servers alone. Use `--pi-bin PATH` to select Pi.
+The [formal suite](specs/README.md) checks 13 protocol modules, 4 additional
+liveness configurations, and 20 broken mutations. `just test-conform` checks
+Rust traces against the specs. Run all test and benchmark cycles through
+`./scripts/run_test_cycle.sh`, capped at 300 seconds. Use `just bench [url]`
+or `just bench-pi [url]` to exercise an already running `ds serve`. Other
+recipes are listed by `just --list`.
 
-### HTTP interface
-
-- `POST /v1/responses` — streaming SSE or non-streaming JSON (primary agent API).
-- `POST /v1/chat/completions` — streaming SSE (`stream_options.include_usage`) and non-streaming JSON.
-- `GET /v1/models` — current model identifiers (`current`, `deepseek-ai/DeepSeek-V4.1-Flash-1017`).
-- `GET /metrics` — vLLM-compatible Prometheus / OpenMetrics exposition (`vllm:prefix_cache_*`, `vllm:kv_cache_usage_perc`, `vllm:spec_decode_*`, TTFT/ITL/TPOT/E2E histograms, HTTP/process counters).
-- `GET /health` — health check.
-
-### Output length: the KV window is the only limit
-
-There is no output-length cap, magic default, or per-endpoint budget. An omitted
-`max_output_tokens` (or `max_completion_tokens`) means "all remaining context":
-`ds_engine::available_output_tokens(mode, prompt_tokens)` =
-`1_048_576 - prompt_tokens`. A larger explicit budget is clamped to that same
-remaining window rather than rejected; reaching it still reports
-`incomplete_details.reason == "max_output_tokens"`, so truncation is never silent.
-`GET /v1/models` and `/pi.sh` therefore advertise `maxTokens` = the whole window.
-`ds query -m`/`ds chat -m` are optional overrides of that same default. Mock has no
-KV buffers, so its budget is unbounded and its scripted completion is bounded by
-the script.
-
-`scripts/run_terminal_bench.sh` and `evals/run.py` still pass their own explicit
-output budgets (Terminus model info, eval harness); those are external harness
-workload settings, not server restrictions.
-
-### Zero-to-Pi bootstrap
-
-The Rust server also serves `/`: a small model-status page with a copyable install
-command. `/pi.sh` is an inspectable Bash installer; `/pi-status` reports the engine
-mode, model IDs, and actual context guard (mock is explicitly labeled).
-
-```bash
-curl -fsSL https://YOUR-SERVER/pi.sh | bash
-# Later, from any project:
-pi-local
-```
-
-Linux/macOS clients need Bash, curl, internet access, and access to this server
-(e.g. the same Tailscale network). Windows clients can use WSL; this is not a native
-Windows installer. No sudo or local GPU is needed. Only run installers from a
-trusted server; HTTPS is recommended. Prompts and attached code go to this server.
-
-The installer reuses mise when available, installs **Bun 1.4.5** without changing
-any global mise tool selection, and installs **Pi 1.6.1** into
-`~/.pi-local/runtime`. `~/.local/bin/pi-local` uses `mise exec bun@1.4.5` to run
-Pi under Bun, with `PI_CODING_AGENT_DIR=~/.pi-local`. Configuration and sessions
-are isolated from the normal `~/.pi` installation. Bash/zsh login and interactive
-startup files and fish's `conf.d/pi-local.fish` gain idempotent PATH setup. A child
-installer cannot change its parent shell's PATH; the initial launch uses the full
-path, and new shells pick up the PATH addition.
-
-`~/.pi-local/models.json` (Pi uses the plural filename) contains exactly the
-server's advertised model IDs and the request's server origin. Model scope and
-startup selection are set in `settings.json`, with compaction budgets matched to
-the actual context limit. Re-running refreshes that snapshot, including context
-increases from autoresearch, while preserving other settings and sessions. Changed
-configuration gets a `.previous` backup. This installer owns `models.json` and
-`pi-local`; it does not merge unrelated providers into this isolated installation.
-Pi's automatic catalog/update checks are disabled; rerun the installer to refresh.
-The installer always writes `~/.pi-local/skills/herdr/SKILL.md` for longer tasks,
-background servers, multiplexing, splits, and cross-terminal coordination. Its
-shell expansion checks for `hc`: when present it runs `hc --skill` for local CLI
-guidance; otherwise it displays `curl -fsSL https://releases.herdr.dev/app/install.sh | sh`
-to install Herdr. The bootstrap itself does not execute the Herdr installer.
-
-A reverse proxy must preserve `Host` and set `X-Forwarded-Proto` to `http` or
-`https`; the installer rejects unsafe origin headers. Deploy the site with the
-inference API on the **same origin**, not as a standalone static page. These routes
-add no API authentication; keep access restricted to trusted clients.
-
-The one-liner reconnects stdin to `/dev/tty` and launches Pi. Without an interactive
-terminal it finishes installation and prints how to start Pi instead.
-
-Focused checks (no GPU allocation or live-service changes):
-
-```bash
-./scripts/run_test_cycle.sh --command bash -lc 'cargo test --release -p ds-server && mise exec bun@1.4.5 -- bun scripts/test_pi_bootstrap.mjs'
-./scripts/run_test_cycle.sh --command mise exec bun@1.4.5 -- bun scripts/test_pi_bootstrap_real.mjs
-```
-
-The latter uses disposable homes to download the real Bun/Pi packages, verify the
-Pi model catalog, and exercise the terminal handoff with `--version`. It does not
-validate real inference or model quality.
-
-## Formal verification (100% protocol TLA+ coverage)
-
-Every concurrent GPU/CPU protocol, scheduler, KV pool, prompt/cache rule, HTTP
-route, streaming SSE wire protocol, parser, and CLI renderer in this repository
-is formally modeled in executable TLA+ under [specs/](specs/) and exhaustively
-model-checked with [`everystate`](https://github.com/mattzcarey/everystate) in
-**under 1 second** (`11` TLA+ modules, `15` safety + liveness specs, `17`
-bug-catching broken mutations, and `10` live Rust `everystate conform` trace
-tests):
-
-```bash
-# Exhaustively verify all 15 TLA+ specs + 17 broken-mutation checks (~0.8s):
-just verify-specs
-
-# Run all TLA+ specs + workspace CPU & `everystate conform` tests (safe alongside a live server):
-just test
-
-# Run only the 10 Rust trace-conformance tests against the TLA+ specs:
-just test-conform
-```
-
-| Spec | Subsystem verified |
-| --- | --- |
-| `specs/Gb300Engine.tla` | ATS HBM/Grace KV overflow `mbind(node0)`, cold-stage bank ring, async prefill/decode flush, Engram spin (+ liveness) |
-| `specs/ExpertHotSwap.tla` | Dynamic HBM ↔ Grace UVA expert residency, pointer-patch-before-DMA ordering, lazy spare UVA packing (+ liveness) |
-| `specs/SchedulerLane.tla` | Continuous-batching prefill/decode lane fairness, KV decode reservations, DSpark sync soundness |
-| `specs/IdleWarmup.tla` | Post-boot deferred CUDA Graph warmup queue, immediate incoming-request preemption, slot-0 reset (+ liveness) |
-| `specs/KvCachePool.tla` | `PagedKvAllocator`, O(1) `IntrusiveFreeList`, refcounted prefix sharing, LRU eviction & hash unindexing |
-| `specs/PrefixCacheThinking.tla` | DeepSeek-V4.1 `drop_thinking`, `plen - 1` pre-`<think>` snapshots, post-decode snapshots, even-aligned partial restore |
-| `specs/HttpApiSurface.tla` | All 9 HTTP routes, request validation (`400`/`413`/`503`), metrics accounting, graceful `SIGHUP` reload drain (+ liveness) |
-| `specs/ResponsesSse.tla` | `POST /v1/responses` streaming SSE lifecycle, single open item, exact `sequence_number` |
-| `specs/ChatCompletionsSse.tla` | `POST /v1/chat/completions` SSE chunks, `StopSequenceMatcher`, `include_usage`, contiguous tool-call indices |
-| `specs/DsmlParser.tla` | Streaming `<think>...</think>` + `<｜DSML｜ calls>` / `invoke` / `parameter` extraction + EOF invoke preservation |
-| `specs/StreamPrinter.tla` | CLI incremental `<think>` rail & answer rendering state machine |
-
-*Scope note: TLA+ covers 100% of finite-state protocol and concurrency invariants;
-GPU numerical precision and model output quality are gated separately by reference
-numerical tests and `evals/`.*
-
-## Study guide
-
-If you are reading this repository to study GB300 / Blackwell SM103 LLM inference
-engineering, start in this order:
-
-1. **Model & memory layout:** [docs/knowledge/deepseek-v41-architecture.md](docs/knowledge/deepseek-v41-architecture.md) and [docs/knowledge/memory-and-expert-residency.md](docs/knowledge/memory-and-expert-residency.md) — why 4 compressed MLA KV layers + 384 MXFP4 experts + 189 GiB Engram shape every placement decision.
-2. **SM103 Blackwell kernels:** [docs/knowledge/sm103-kernels-and-audit.md](docs/knowledge/sm103-kernels-and-audit.md), `crates/ds-cuda/csrc/ds_quant_gemm.cu` (`tcgen05` `UTCQMMA`/TMEM MXFP4 MoE), `crates/ds-cuda/csrc/ds_megakernel.cu` (fused router/HC/attention), `crates/ds-cuda/csrc/ds_norm_rope.cu` (exact FP64-accumulated GPU top-p & DSpark rejection samplers), and `crates/ds-cuda/csrc/ds_cublaslt.cu` (disk-cached SM103 cuBLASLt algorithms).
-3. **Engine, KV cache & speculative decoding:** `crates/ds-engine/src/{kv_block,kv_cache,lane,scheduler,model}.rs` — O(1) `IntrusiveFreeList`, ATS `mbind(node0)` 1M-token KV overflow, dynamic `expert_ptr_table` hot-swapping, and non-greedy + batched `B=1..3` DSpark-5 speculation.
-4. **Prompt encoding & API server:** `crates/ds-frontend/src/{template,parser}.rs` (zero-Jinja arena DeepSeek-V4.1 formatter & streaming DSML parser) and `crates/ds-server/src/{lib,chat,sse_fsm}.rs`.
-5. **Formal models & autoresearch receipts:** [specs/README.md](specs/README.md) and [docs/knowledge/autoresearch-history.md](docs/knowledge/autoresearch-history.md) (including measured negative results not to repeat).
-
-## Autoresearch workflow
-
-1. Choose a model or bottleneck and state a testable hypothesis.
-2. Establish a correctness and performance baseline on the actual workload.
-3. Make one focused change and run a **maximum five-minute** test cycle.
-4. Compare quality, latency, throughput, and memory use under matching conditions.
-5. Keep improvements supported by evidence; revert regressions and record why.
-
-Run the existing bounded build/test/benchmark cycle with:
-
-```bash
-./scripts/run_test_cycle.sh
-
-# Focused build + CPU/mock checks for the fixed model-path contract; no GPU loads.
-./scripts/run_model_path_cycle.sh
-```
-
-Cycles must emit structured results and preserve `results/cycle-<timestamp>.json`
-and `results/latest.md`. Report mock/probe measurements as such; they are not
-full-model inference results. Missing measurements are not passes or zeroes.
+Check revision, checkpoint, and workload before citing
+`results/cycle-<YYYYMMDD-HHMMSS>.json` or `results/latest.md`. See the
+[receipt guide](docs/knowledge/benchmarking-and-receipts.md) and
+[SM86 static audit](docs/knowledge/sm86-kernels-and-audit.md).
 
 ## Workspace
 
-| Path | Purpose |
+| Crate | Responsibility |
 | --- | --- |
-| `crates/ds-arena` | Allocation arenas and reusable buffers |
-| `crates/ds-config` | Current model configuration and hardware constants |
-| `crates/ds-weights` | Safetensors loading and tiered weight residency |
-| `crates/ds-engram` | DeepSeek-specific CPU Engram lookup |
-| `crates/ds-cuda` | SM103 kernels, device guards, and pinned memory |
-| `crates/ds-engine` | Scheduling, KV cache, and model execution |
-| `crates/ds-frontend` | Tokenization, prompt formatting, and output parsing |
-| `crates/ds-server` | OpenAI Responses API HTTP/SSE server |
-| `crates/ds-cli` | `ds` query, chat, serve, and Pi commands |
-| `crates/ds-bench` | Benchmark and verification runner |
-| `models/{name}` | Required symlinks to local model checkpoints |
-| `specs/` | Executable TLA+ formal models (`11` modules, `15` specs, `17` broken mutations) verified by `everystate` |
-| `scripts/` | Bounded test, formal verification, and benchmark entry points |
-| `docs/knowledge/` | Notes on non-obvious engine facts (KV layout, expert residency, audit blind spots, receipt provenance) |
-| `results/` | Experiment receipts and summaries |
+| `ds-arena` | Allocation arenas and reusable buffers |
+| `ds-config` | Fixed rig and model contracts |
+| `ds-weights` | Checkpoint loading and weight residency |
+| `ds-engram` | CPU Engram lookup and staging |
+| `ds-cuda` | Native kernels, device guards, and pinned memory |
+| `ds-engine` | Scheduling, KV cache, and model execution |
+| `ds-frontend` | Tokenization, prompt formatting, and output parsing |
+| `ds-server` | HTTP and SSE serving |
+| `ds-cli` | `ds` CLI and coding-agent integration |
+| `ds-bench` | Benchmarks and cycle receipts |
 
-See [AGENTS.md](AGENTS.md) before changing providers, kernels, or benchmarks.
+The [knowledge index](docs/knowledge/README.md) links the design notes and
+historical research.

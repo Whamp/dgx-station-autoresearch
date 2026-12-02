@@ -109,8 +109,8 @@ pub struct FlightSnapshot {
     pub inflight_ms: u64,
     pub running: usize,
     pub waiting: usize,
-    pub node0_ram_free_bytes: Option<u64>,
-    pub node1_hbm_free_bytes: Option<u64>,
+    pub host_ram_available_bytes: Option<u64>,
+    pub rig_vram_free_bytes: Option<u64>,
 }
 
 const TTFT_BUCKETS: &[f64] = &[
@@ -159,7 +159,7 @@ impl AtomicHistogram {
         }
     }
 
-    /// Return cumulative `(sum, count)` for lock-free mean/throughput reporting.
+    /// Return the cumulative sum and count for lock-free throughput reporting.
     pub fn sum_and_count(&self) -> (f64, u64) {
         let count = self.count.load(Ordering::Relaxed);
         let sum = self.sum_scaled.load(Ordering::Relaxed) as f64 / self.scale;
@@ -261,6 +261,7 @@ pub struct EngineMetrics {
     pub flight_step_seq: AtomicU64,
     pub flight_started_ms: AtomicU64,
     pub watchdog_stalls_total: AtomicU64,
+    rig_vram_free_mib: AtomicU64,
 }
 
 impl EngineMetrics {
@@ -315,6 +316,7 @@ impl EngineMetrics {
             flight_step_seq: AtomicU64::new(0),
             flight_started_ms: AtomicU64::new(0),
             watchdog_stalls_total: AtomicU64::new(0),
+            rig_vram_free_mib: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -382,9 +384,19 @@ impl EngineMetrics {
             inflight_ms,
             running: self.requests_running.load(Ordering::Relaxed),
             waiting: self.requests_waiting.load(Ordering::Relaxed),
-            node0_ram_free_bytes: read_numa_node_memfree_bytes(0),
-            node1_hbm_free_bytes: read_numa_node_memfree_bytes(1),
+            host_ram_available_bytes: read_host_ram_available_bytes(),
+            rig_vram_free_bytes: self.rig_vram_free_mib().map(|mib| mib * MIB),
         }
+    }
+
+    pub(crate) fn refresh_rig_vram(&self) {
+        let free_mib = read_rig_vram_free_mib().map_or(u64::MAX, |rows| rows.iter().sum());
+        self.rig_vram_free_mib.store(free_mib, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rig_vram_free_mib(&self) -> Option<u64> {
+        let mib = self.rig_vram_free_mib.load(Ordering::Relaxed);
+        (mib != u64::MAX).then_some(mib)
     }
 
     #[inline]
@@ -650,7 +662,7 @@ impl EngineMetrics {
 
         let _ = writeln!(
             out,
-            "# HELP ds_prefix_cache_snapshots Number of resident Grace-UVA prefix KV snapshots."
+            "# HELP ds_prefix_cache_snapshots Number of resident pinned DDR4 prefix KV snapshots."
         );
         let _ = writeln!(out, "# TYPE ds_prefix_cache_snapshots gauge");
         let _ = writeln!(out, "ds_prefix_cache_snapshots{{{labels}}} {snapshots}");
@@ -982,21 +994,21 @@ impl EngineMetrics {
             "ds_watchdog_stalls_total{{{labels}}} {}",
             self.watchdog_stalls_total.load(Ordering::Relaxed)
         );
-        if let Some(hbm_free) = snap.node1_hbm_free_bytes {
+        if let Some(vram_free) = snap.rig_vram_free_bytes {
             let _ = writeln!(
                 out,
-                "# HELP ds_node1_hbm_free_bytes Free GB300 HBM3e bytes reported by Linux NUMA Node 1."
+                "# HELP ds_rig_vram_free_bytes Aggregate free VRAM bytes across the four server60 RTX 3090s."
             );
-            let _ = writeln!(out, "# TYPE ds_node1_hbm_free_bytes gauge");
-            let _ = writeln!(out, "ds_node1_hbm_free_bytes{{{labels}}} {hbm_free}");
+            let _ = writeln!(out, "# TYPE ds_rig_vram_free_bytes gauge");
+            let _ = writeln!(out, "ds_rig_vram_free_bytes{{{labels}}} {vram_free}");
         }
-        if let Some(ram_free) = snap.node0_ram_free_bytes {
+        if let Some(ram_free) = snap.host_ram_available_bytes {
             let _ = writeln!(
                 out,
-                "# HELP ds_node0_ram_free_bytes Free Grace LPDDR5x bytes reported by Linux NUMA Node 0."
+                "# HELP ds_host_ram_available_bytes Available host RAM bytes reported by /proc/meminfo."
             );
-            let _ = writeln!(out, "# TYPE ds_node0_ram_free_bytes gauge");
-            let _ = writeln!(out, "ds_node0_ram_free_bytes{{{labels}}} {ram_free}");
+            let _ = writeln!(out, "# TYPE ds_host_ram_available_bytes gauge");
+            let _ = writeln!(out, "ds_host_ram_available_bytes{{{labels}}} {ram_free}");
         }
 
         out
@@ -1037,17 +1049,86 @@ fn read_proc_open_fds() -> Option<usize> {
     std::fs::read_dir("/proc/self/fd").ok().map(std::iter::Iterator::count)
 }
 
-/// Read `MemFree` (in bytes) for a Linux NUMA node directly from sysfs (`/sys/devices/system/node/nodeN/meminfo`).
-/// Requires zero CUDA API calls so it remains responsive even if the GPU stream is stalled.
-pub fn read_numa_node_memfree_bytes(node: usize) -> Option<u64> {
-    let path = format!("/sys/devices/system/node/node{node}/meminfo");
-    let text = std::fs::read_to_string(path).ok()?;
-    for line in text.lines() {
-        if let Some(idx) = line.find("MemFree:") {
-            let rest = &line[idx + "MemFree:".len()..];
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb.saturating_mul(1024));
+const MIB: u64 = 1024 * 1024;
+
+/// Host memory available for new allocations, including reclaimable cache.
+pub fn read_host_ram_available_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+    kib.checked_mul(1024)
+}
+
+/// Read free VRAM in fixed UUID order through NVML without creating CUDA contexts.
+pub(crate) fn read_rig_vram_free_mib() -> Option<[u64; ds_config::hw::NUM_GPUS]> {
+    let output = std::process::Command::new("timeout")
+        .args([
+            "1",
+            "nvidia-smi",
+            "--query-gpu=uuid,memory.free",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_rig_vram_free_mib(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+fn parse_rig_vram_free_mib(output: &str) -> Option<[u64; ds_config::hw::NUM_GPUS]> {
+    let mut free = [None; ds_config::hw::NUM_GPUS];
+    for line in output.lines() {
+        let (uuid, mib) = line.split_once(',')?;
+        if let Some(index) = ds_config::RTX3090_UUIDS
+            .iter()
+            .position(|&id| id == uuid.trim())
+        {
+            let mib = mib.trim().parse().ok()?;
+            if free[index].replace(mib).is_some() {
+                return None;
+            }
         }
     }
-    None
+    Some([free[0]?, free[1]?, free[2]?, free[3]?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prometheus_preserves_serving_metrics_and_adds_passive_memory_gauges() {
+        let metrics = EngineMetrics::new();
+        metrics.rig_vram_free_mib.store(2, Ordering::Relaxed);
+        let rendered = metrics.render_prometheus("current");
+        for name in [
+            "ds_rig_vram_free_bytes",
+            "ds_host_ram_available_bytes",
+            "vllm:prefix_cache_queries_total",
+            "vllm:prefix_cache_hits_total",
+            "vllm:prefix_cache_hit_rate",
+            "vllm:kv_cache_usage_perc",
+            "vllm:spec_decode_num_drafts_total",
+        ] {
+            assert!(rendered.lines().any(|line| line.starts_with(&format!("{name}{{"))), "{name}");
+        }
+    }
+
+    #[test]
+    fn passive_vram_rows_require_each_expected_uuid_once() {
+        let ids = ds_config::RTX3090_UUIDS;
+        let rows = format!(
+            "{}, 99\n{}, 22\n{}, 77\n{}, 44\n",
+            ids[3], ids[1], ids[0], ids[2]
+        );
+        assert_eq!(parse_rig_vram_free_mib(&rows), Some([77, 22, 44, 99]));
+        assert_eq!(
+            parse_rig_vram_free_mib(&format!("{rows}{}, 10", ids[0])),
+            None
+        );
+        assert_eq!(parse_rig_vram_free_mib("GPU-other, 24576"), None);
+    }
 }

@@ -1,427 +1,225 @@
-# AGENTS.md — dgx-station-autoresearch
+# AGENTS.md — server60-autoresearch (4× RTX 3090 GGUF Inference)
 
 ## Mission
 
-Build and autoresearch **Rust LLM inference providers for worthwhile models** on
-this NVIDIA DGX Station GB300. This is a hardware-specialized inference repository,
-not a generic model zoo or a wrapper around a Python serving stack.
+Build and autoresearch a Rust + native CUDA inference engine for Project Maya's
+`DeepSeek-V4.1-Flash-1017` GGUFs on `server60`. Keep the existing `ds-*` crate
+names and `ds` commands. Optimize persistent and fused Ampere `sm_86` kernels
+together with the four-GPU pipeline and batched execution. Measure every step
+on this rig.
 
-**Autoresearch toward a full, persistent inference megakernel, ideally with no
-exposed stalls or register spills, shaped specifically for this machine. Prefer
-Blackwell-family hardware features over generic GPU implementation patterns.**
-This is the architectural north star; measure progress rather than claiming the
-ideal has already been reached.
+## Co-equal goals
 
-A worthwhile model has a concrete use case and a meaningful capability, quality,
-latency, or throughput advantage on this host. Before adding a provider, document
-why it matters, its checkpoint/native precision, memory budget, correctness
-reference, representative workloads, and baseline. Do not add speculative model
-support or build a generic registry ahead of a demonstrated need.
+1. Beat Project Maya at C=1 on the same GGUFs with and without DSpark-5. Report
+   decode TPS and inter-token latency (ITL). Measure time to first token (TTFT)
+   and prefill throughput separately.
+2. Scale mixed prefill/decode well at C=4 and test up to C=8. Preserve Maya's
+   512K–1,048,576-token per-request KV capacity, including generation allowance.
+   Exercise long shared repository prefixes, multi-turn reasoning, tool calls,
+   and different suffixes. Report both per-stream and aggregate results.
 
-The existing provider is `deepseek-ai/DeepSeek-V4.1-Flash-1017`. Existing `ds-*`
-crate names and `ds` commands remain valid. Broader repository scope is not
-evidence that additional providers exist.
+## Quality, context, and KV capacity
 
-## Co-equal optimization goals
+- Preserve the checkpoint's exact GGUF quant types and the reference's native
+  BF16/FP32 activation, accumulation, and KV precision. Forbid additional
+  quantization, lossy KV compression, approximate attention, and skipped model
+  computation. Speculation must preserve the target distribution.
+- Support the full native 1,048,576-token context as the goal. Preserve the
+  524,288-token Maya operating point and never admit a request by silently
+  truncating input or discarding required KV. Report the enforced limit and
+  tested context lengths.
+- Reserve device and host capacity for KV, prefix reuse, activations, scratch,
+  DMA staging, and runtime headroom before placing weights. Budget at least
+  one full-context request and useful concurrency. Use 16-token pages for
+  exact, reference-counted prefix sharing. Report the actual token capacity,
+  simultaneous slot limits, and memory per tier.
+- Gate changes on numerical parity with the same Maya GGUFs and on representative
+  output quality. Include long-context retrieval and reasoning and multi-turn
+  tool round trips. A budget estimate or short smoke test cannot validate
+  full-context output quality.
 
-1. **Maximum single-stream TPS / minimum inter-token latency** for interactive
-   coding, with TTFT measured separately.
-2. **Maximum concurrent throughput** for agentic coding workloads, initially
-   testing concurrency 4–24+ where resources allow.
+## Hardware contract and Project Maya safety
 
-Use realistic long shared system/repository prefixes, multi-turn reasoning, tool
-calls, and mixed prefill/decode traffic. Aggregate TPS alone is insufficient:
-report per-stream TPS and latency too. Never buy a microbenchmark gain by removing
-serving functionality, weakening correctness checks, or degrading model quality.
+Specialize for `server60`, x86_64 Linux. Fix the GPU order by UUID before CUDA
+initialization. Reject conflicting device state. Keep placement and kernel
+selection in code.
 
-## Non-negotiable quality, context, and KV capacity
+| GPU | UUID | PCIe address | Link and measured bandwidth |
+| --- | --- | --- | --- |
+| 0 | `GPU-b7d91730-fe96-db79-403e-14436f8d5a4e` | `0000:01:00.0` | Gen4 ×16, ~26.2 GB/s |
+| 1 | `GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017` | `0000:2B:00.0` | Gen4 ×8, ~13.0 GB/s |
+| 2 | `GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d` | `0000:41:00.0` | Gen4 ×16, ~26.2 GB/s |
+| 3 | `GPU-4ac7d064-93e5-eca1-73b7-1062935863e8` | `0000:61:00.0` | Gen4 ×16, ~26.2 GB/s |
 
-**Never compromise output quality to improve speed or make a model fit.** These
-are hard constraints on every autoresearch experiment, including megakernel work:
+- Four GeForce RTX 3090s, Ampere SM 8.6. Each has 24,576 MiB (24 GiB) of
+  GDDR6X, ~936 GB/s memory bandwidth, and a 230 W power cap. The 96 GiB total
+  is split into four separate device budgets. All four GPUs serve inference.
+- One NUMA node, PCIe Gen4 NODE topology, and PCIe peer-to-peer access on all
+  six pairs. There is no NVLink or coherent GPU-to-host memory interconnect.
+- AMD Ryzen Threadripper PRO 3945WX, 12 cores and 24 threads, Zen 2, AVX2,
+  FMA, F16C, and 64 MiB L3. System memory is 128 GB DDR4 (~123 GiB Linux
+  usable), with zero swap.
+- NVMe at `/mnt/models-2tb` provides 1.9 TiB. Maya checkpoints live under
+  `/mnt/models-2tb/Maya-data/models/`.
+- Rust 1.100.0, edition 2024, `-C target-cpu=znver2`. CUDA 12.4 uses
+  `/usr/bin/nvcc -gencode=arch=compute_86,code=sm_86`, headers in
+  `/usr/include`, and `/usr/lib/x86_64-linux-gnu/libcublasLt.so.12`.
 
-- **No additional quantization.** Preserve the checkpoint's native weight formats
-  and the reference model's activation, accumulation, and KV-cache precision.
-  Native checkpoint MXFP4/FP8 is allowed; requantizing weights, lowering KV or
-  activation precision, or using lossy cache compression as an optimization is
-  not. Prefer Blackwell instructions only when they preserve this contract.
-- **At least 500,000 tokens of supported context per request** for generative
-  coding/chat providers (e.g., DeepSeek-V4.1-Flash-1017). Prefer the model's
-  complete native context (currently 1,048,576 tokens). The operator permits a
-  lower context limit only for a measured speed benefit, never below 500,000
-  tokens including the generation allowance. This is a per-request floor, not
-  aggregate KV capacity across streams. Preserve the intended positional
-  encoding, attention rules, and native cache semantics; never silently
-  truncate prompts/history, discard required KV state, or introduce approximate
-  attention. Report the actual supported limit and validation coverage.
-  Temporary safety guards below this floor are not goal compliance.
-  *Scoped exception (operator-approved in this worktree):* the single-pass,
-  zero-output-token decision provider `LiquidAI/d1-3B` operates at its full
-  native **32,768-token** context (never truncated; over-context requests are
-  explicitly rejected).
-- **Useful KV capacity is part of fitting the model.** Reserve an explicit memory
-  budget for KV, prefix reuse, activations, scratch, runtime overhead, and safety
-  headroom before deciding how many weights or experts to pin in HBM. Loading
-  weights while leaving only a token demonstration's worth of KV space is not
-  success. Budget for at least one full-context request, including its generation
-  allowance, and meaningful concurrent coding-agent/prefix-cache use; report
-  the actual supported concurrency and token capacity instead of assuming them.
-- Use coherent Grace memory and better weight residency/layout/scheduling to
-  recover capacity rather than quantizing or preemptively shrinking context.
-  Any permitted context/speed tradeoff above the floor needs matched measured
-  evidence; a budget estimate alone is not a reason to reduce the limit. If
-  the supported context and a useful KV budget cannot fit, report the memory
-  blocker; do not silently weaken these requirements or claim production
-  readiness.
-- Gate changes on reference-model numerical checks and representative output
-  quality, including long-context retrieval/reasoning and multi-turn tool use.
-  Speculation must preserve the target distribution. Faster plausible-looking
-  output, a short-prompt smoke test, or a kernel tolerance check alone is not
-  evidence that model quality is preserved.
+**Live Project Maya owns all four GPUs.** Do not allocate GPU memory or stop,
+kill, restart, or reconfigure Project Maya (`maya-ds4`, `maya`, `maya-ik2`,
+`maya.py`, or `maya-switch`). Use passive `nvidia-smi` and process inspection.
+Only run `rig` or `probe` in a future operator-approved GPU window, after
+confirming enough headroom on each device. Keep CPU/mock checks and static
+compilation independent of the live service.
 
-## Hardware contract and operational safety
+## Model paths
 
-**This exact DGX Station GB300 + RTX PRO 2000 Blackwell machine only. No
-configuration.** Hardcode the known hardware contract and specialize for it.
-Do not add device selectors, hardware profiles, portable backends, architecture
-fallbacks, environment overrides, or user-authored tuning/configuration files.
-Select kernels and memory policies in code using measured results on this box.
+- Run from the repository root. The required `./models/deepseek-4.1-flash-1017`
+  entry is a symlink to the installed Maya `Mix-128G` or `Maya-S` directory.
+  Follow [the link setup](README.md#models-symlinks-only).
+- Resolve model, tokenizer metadata, Engram, and optional draft and vision data
+  through that entry and the checkpoint's documented layout. Reject missing,
+  broken, non-symlink, or incompatible checkpoints clearly. Keep checkpoint
+  contents and the complete `models/` directory out of Git.
+- Change the symlink to select a checkpoint. The loader must never download
+  weights at startup, scan external caches, or accept model-path flags or
+  environment overrides.
 
-| Component | Contract |
-| --- | --- |
-| Compute GPU | NVIDIA GB300, Blackwell Ultra SM 10.3, `sm_103a` |
-| Compute UUID | `GPU-266a22fe-380a-3200-afa4-40faf996ff4a` (NVML index 1) |
-| HBM | 256,703 MiB, approximately 250.7 GiB |
-| CPU | Grace Neoverse-V2, 72 ARM cores, SVE2/BF16/I8MM, 114 MiB L3 |
-| System RAM | Approximately 744 GiB total; roughly 488 GiB for the coherent Grace tier |
-| Interconnect | ATS-coherent NVLink-C2C; Grace memory accessible through UVA |
-| Display / Auxiliary Decision GPU | RTX PRO 2000 Blackwell, SM 12.0 (`sm_120a`), 16 GiB, NVML index 0; **never for DeepSeek/GB300 providers — operator-approved exclusively for the isolated `LiquidAI/d1-3B` decision provider process** |
-| Display / Auxiliary UUID | `GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00` |
-| Toolchain | Rust 1.100.0 / edition 2024; CUDA 13.2; cuBLASLt 13.3 |
-| Profiling | Full GPU hardware performance counter access is enabled for the user (`ncu` at `/usr/local/cuda/bin/ncu` and `nsys` at `/usr/local/cuda/bin/nsys`) for stall, warp, roofline, memory, and Tensor Core profiling |
+## Ampere optimization direction
 
-- DeepSeek/GB300 providers and launchers must enforce the fixed GB300 UUID and
-  ATS modality before CUDA initialization. Internal launch guards may set
-  `CUDA_VISIBLE_DEVICES` to the GB300 UUID above and `CUDA_DEVICE_MODALITY=ATS`;
-  these are fixed safety invariants, not user configuration. Reject conflicting
-  device state rather than silently selecting another GPU.
-- The isolated `LiquidAI/d1-3B` decision provider (`crates/d1-decision`) is
-  operator-approved to run exclusively on the RTX PRO 2000 Blackwell
-  (`GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00`, SM 12.0, native `sm_120a` CUDA)
-  in a **separate RTX-only OS process** enforcing
-  `CUDA_VISIBLE_DEVICES=GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00` before CUDA
-  initialization and reserving display/safety VRAM headroom.
-- Never mix the GB300 ATS device and the RTX 2000 HMM/non-ATS device in one
-  CUDA process. Use UUIDs rather than assuming CUDA ordinals match NVML indices.
-- Compile native GB300 kernels with `/usr/local/cuda/bin/nvcc -arch=sm_103a`
-  and native RTX 2000 decision kernels with `/usr/local/cuda/bin/nvcc -arch=sm_120a`.
-- **Do not stop, kill, restart, or reconfigure `vllm-current.service` or another
-  live inference service without explicit operator approval.** Do not change MIG
-  or device state to make an experiment fit.
-- Inspect current GPU use and free HBM before allocating. The live service may
-  occupy nearly all HBM; historical free-memory numbers are not a reservation.
-- Existing small tests/probes are intended to stay below 2 GiB HBM. Check the
-  actual test path and available headroom; do not assume new tests are safe.
-- Full DeepSeek model loading requires freeing substantial GB300 HBM first.
-  If approval is needed, ask instead of evicting the running service.
+- Fuse native GGUF unpacking with GEMV for decode and tiled GEMM for prefill
+  where it preserves model arithmetic. Evaluate `mma.sync`, `ldmatrix`, and
+  `cp.async` with explicit staging and barriers. Reuse on-chip state where the
+  register and shared-memory budgets permit it.
+- Overlap P2P activation transfers and pinned-host DMA with independent work.
+  Account for GPU 1's ×8 link when assigning layers, transfer volume, and
+  pipeline boundaries. Measure DMA, peer transfers, and contention separately.
+- Evaluate two CPU work lanes on Zen 2 for Engram and cold expert unpacking.
+  Reuse bounded pinned buffers. Use AVX2/FMA/F16C where suitable. Avoid
+  `pdep` in IQ1_S/IQ2 hot paths because Zen 2 implements it in slow microcode.
+- Target zero register spills and hide exposed synchronization and transfer
+  stalls. Check compiler resources, SASS, local-memory activity, scoreboard
+  and barrier stalls, and measured occupancy. Require a gain on a representative
+  workload before keeping a larger fused stage.
+- Keep cancellation, chunked prefill, continuous batching, fairness, and
+  prefix reuse intact. A persistent scheduler must only wait for work that
+  can become resident.
 
-## Model location contract — symlinks only
+## Implementation
 
-- Every model must be linked at **`./models/{name}`**, relative to the repository
-  root. The entry itself must be a symlink to an existing checkpoint directory
-  containing weights, tokenizer files, and checkpoint metadata.
-- Each provider uses a fixed, documented name. The DeepSeek provider's entry is
-  `./models/deepseek-4.1-flash-1017`, and the `LiquidAI/d1-3B` decision
-  provider's entry is `./models/d1-3b`.
-- Resolve all model files through that entry. Never bake a Hugging Face cache
-  path or snapshot hash into inference code, scan caches, download on startup,
-  or accept model-path flags, environment variables, or configuration files.
-- Fail clearly for missing/broken links, non-symlink entries, or incompatible
-  checkpoints. Do not fall back to another location or model.
-- Do not copy, move, modify, or commit checkpoint contents. Changing the symlink
-  target is the only checkpoint-location setup; validate compatibility on load.
-- Checkpoint metadata such as `config.json` is model data, not a reason to add
-  a user-authored provider configuration layer.
-- Run providers from the repository root. The CLI/server reject `--model-dir`;
-  `DS_MODEL_DIR` is ignored. Do not reintroduce either override.
-- Keep all of `models/` ignored by Git, including checkpoint symlinks and any
-  directory contents. Only the layout and setup instructions belong in Git.
+Use Rust for orchestration and serving and native `sm_86` CUDA for GPU kernels.
+Use `ds-arena::BumpArena` and `ds-cuda::PinnedArena` where they fit. Reuse buffers
+and bound scratch allocation. Keep prompt formatting, tokenization, cache
+semantics, and incremental DSML parsing explicit. Check unsafe lifetimes,
+device ownership, alignment, and producer/consumer synchronization.
 
-## Megakernel and Blackwell optimization direction
+## Autoresearch and the 300-second cycle cap
 
-- Aim for a full GPU-resident inference megakernel: fuse the model execution
-  pipeline across operators and layers, retain intermediate state on chip where
-  practical, and eliminate CPU launch gaps, redundant synchronization, and
-  unnecessary HBM round trips. Persistent execution is the destination, not just
-  replacing many launches with a CUDA graph. Graphs and smaller fused kernels
-  remain useful measured stepping stones and correctness/performance baselines.
-- Prefer hardware-native Blackwell paths: Tensor Cores and native MXFP4/FP8
-  block-scaled arithmetic where compatible with checkpoint precision; evaluate
-  `tcgen05`/TMEM, TMA, asynchronous transfers and barriers, and thread-block
-  clusters/distributed shared memory where supported and beneficial on SM103.
-  Verify instruction support and constraints against the installed toolchain;
-  inspect generated code rather than assuming a high-level API uses the feature.
-- Specialize tile shapes, layouts, register lifetimes, shared-memory/TMEM budgets,
-  warp roles, pipeline depth, and work distribution for the actual model shapes
-  and this GB300. Autoresearch these choices into code, not user tuning knobs.
-  Optimize useful throughput, not occupancy or fusion depth in isolation.
-- Target **zero register spills and no exposed pipeline bubbles** in the steady
-  state. Use producer/consumer warp specialization, asynchronous pipelines,
-  double/multi-buffering, and independent work to hide memory and execution
-  latency. Overlap HBM and Grace-C2C access with compute, stage expert weights
-  and KV data deliberately, and prevent shared-memory bank conflicts and
-  avoidable serialization. Keep Grace CPU work off the critical path where
-  possible; overlap necessary Engram gathers with independent GPU work.
-- Treat spill-free/stall-free execution as an ideal to prove within a measured
-  workload, not an unconditional promise. Track compiler register and spill
-  reports, local-memory traffic, shared-memory usage, active warps, barrier/
-  scoreboard stalls, Tensor Core utilization, and HBM/C2C traffic using generated
-  code inspection and bounded profiling. Report the dominant remaining stalls
-  and resource constraints; compiler reports alone do not prove stall freedom.
-- Fusion must earn its place: reject changes that introduce spills, resource
-  pressure, excess synchronization, or end-to-end regressions. If a split stage
-  wins, keep the measured winner, record why, and research how to remove the
-  limiting constraint rather than forcing a slower monolith.
-- Persistent scheduling must remain deadlock-free under actual residency limits;
-  do not rely on unscheduled blocks reaching a global barrier. Preserve dynamic
-  batching, request cancellation, prefix caching, fairness, and prefill/decode
-  progress. A megakernel that only wins on a fixed synthetic batch is not done.
+1. Write the bottleneck hypothesis, expected trade-offs, metric, and baseline
+   before editing.
+2. Change one idea at a time. Record revision, exact Maya GGUF set, draft mode,
+   workload, generation settings, concurrency, cache state, and device state.
+3. Gate on relevant CPU, CUDA reference, tokenizer, API, and real-weight output
+   checks. For changed attention, scheduling, or precision, include long-context
+   quality and KV accounting.
+4. Run every test and benchmark cycle through `./scripts/run_test_cycle.sh`.
+   Keep `MAX_CYCLE_SECONDS` in 1–300. Split larger evaluations into separately
+   recorded cycles. Compare equivalent workloads and repeat noisy gains.
+5. Preserve receipts and record the decision and reason. Mark skipped or
+   unavailable results as **not measured**. A mock or layer probe cannot
+   establish model TPS.
 
-## Implementation principles
-
-- Keep orchestration and serving in Rust, compute-heavy GPU paths in native
-  SM103 CUDA, and CPU work appropriate to Grace. Avoid Python/GIL dependencies
-  on the inference hot path.
-- Use `ds-arena::BumpArena` and `ds-cuda::PinnedArena` for step metadata, gather
-  staging, KV tables, and request formatting. Reuse buffers and reset arenas in
-  O(1); avoid per-token heap churn.
-- Keep model-specific tokenization, prompt formatting, cache semantics, and output
-  parsing explicit. For DeepSeek, write the native prompt tokens directly rather
-  than adding a Jinja interpreter. Share infrastructure only where it is useful.
-- Preserve native precision and the supported context's native behavior under
-  the quality/context contract above. No additional weight, activation, or KV
-  quantization; no quality-reducing approximations, pruning, or skipped model
-  computation for benchmark wins.
-- Validate unsafe Rust, pointer lifetimes, alignment, CUDA synchronization, and
-  Grace/UVA access. Correctness and memory safety are gates, not secondary metrics.
-- Keep changes focused. Preserve unrelated work and experiment receipts. Do not
-  rename every crate merely to match the repository name.
-
-## Autoresearch discipline
-
-For each experiment:
-
-1. **Hypothesis:** identify the bottleneck, proposed change, primary metric, and
-   expected trade-offs. Establish a baseline before editing.
-2. **Controlled change:** test one idea at a time; record the revision/diff,
-   model snapshot, workload, generation settings, concurrency, cache state,
-   engine mode, and relevant hardware/service state.
-3. **Correctness gate:** run relevant unit, kernel/reference, tokenizer, and API
-   checks. Include real-weight/output validation for changes to model execution,
-   and long-context/quality checks for changes affecting precision, attention,
-   KV storage, or scheduling. Unmeasured quality or full-context behavior remains
-   unvalidated; do not treat missing evidence as a pass.
-4. **Bounded measurement:** use the capped cycle below. Compare like-for-like
-   workloads; distinguish warm/cold cache, prefill/decode, and draft/verified tokens.
-5. **Decision:** retain supported improvements, revert regressions, and document
-   inconclusive results or negative findings. Recheck noisy wins before claiming
-   them. Do not silently change the benchmark to make a change win.
-
-Mark unavailable or unrun measurements as **not measured**, with a reason. Never
-substitute mock/probe TPS for full-model TPS, a kernel speedup for end-to-end
-speedup, or a smoke test for an agent benchmark score. Do not present targets as
-implemented or validated features.
-
-### Hard five-minute cycle cap
-
-**Every test and benchmark cycle must run through
-`./scripts/run_test_cycle.sh` and remain capped at 300 seconds.** Do not bypass
-the cap by invoking tests directly or raising the budget. Split larger evaluations
-into separately recorded bounded cycles.
-
-Each cycle must print structured results and persist:
-
-- `results/cycle-<YYYYMMDD-HHMMSS>.json`
-- `results/latest.md`
-
-Record:
-
-- Build, unit-test, and CUDA-kernel pass/fail/not-run status.
-- Single-stream TTFT, ITL, decode TPS, and end-to-end TPS.
-- Concurrent aggregate and per-stream TPS, latency, and tested concurrencies.
-- Relevant SM103 kernel bandwidth/latency, including HBM versus Grace-C2C.
-- For kernel experiments: fusion coverage, launch/synchronization overhead,
-  registers, spill/local-memory traffic, on-chip memory budgets, and dominant
-  measured stall reasons. Explicitly mark unavailable profiling counters.
-- Free HBM and live GPU/service state.
-- Native/supported context length, precision, and quality-validation status;
-  reserved KV bytes, usable KV token capacity at the model's native cache layout,
-  tested request concurrency/context lengths, prefix-cache allowance, and runtime
-  safety headroom. Distinguish a budget estimate from validated full-context use.
-- Correctness outcomes, mode, workload/configuration, elapsed time, and any
-  timeout, skipped stage, or missing measurement.
-
-If a build, failure, or timeout prevents later stages, say so explicitly; an old
-`results/latest.md` is not evidence for the new change. If the runner does not
-capture a required outcome, report the gap rather than inventing a result.
+Each cycle produces `results/cycle-<YYYYMMDD-HHMMSS>.json` and `results/latest.md`.
+Record stage outcomes and timeouts, passive per-GPU and aggregate VRAM use, and
+live Maya state. Record single-stream TTFT/ITL/TPS, concurrent latency and
+throughput, context and KV capacity, precision and quality checks, and kernel
+resources or profiling counters when available. Include KV reservation, unique
+token capacity, prefix allowance, and safety headroom. See
+[benchmarking and receipts](docs/knowledge/benchmarking-and-receipts.md).
 
 ## Serving contract
 
-Providers should support real coding-agent use through the **OpenAI Responses
-API**, preserving existing clients:
+- Keep `POST /v1/responses` streaming SSE and non-streaming JSON as the primary
+  coding-agent API, with `GET /v1/models` and `GET /health`. Preserve current
+  clients and compatibility routes.
+- Support instructions, string and item-list input, messages, reasoning items,
+  function calls and results, tool choice, reasoning effort, output limits,
+  stop sequences, temperature, and top-p.
+- Preserve lifecycle ordering for response creation and progress, output items,
+  reasoning and text deltas, tool arguments, completion, and `[DONE]`.
+  Cancel requests on client disconnect.
+- Keep reference-counted paged KV, exact prefix reuse with `cached_tokens`,
+  bounded eviction, and continuous batching. Chunk long prefills so decodes
+  can continue.
+- Keep automatic healthy-localhost reuse and explicit local loading. Explicit
+  unreachable URLs fail. A Pi session shuts down its own bridge and leaves
+  reused servers running.
 
-- `POST /v1/responses`: streaming SSE and non-streaming JSON.
-- `GET /v1/models` and `GET /health`.
-- Instructions, string/item-list input, messages, reasoning items, function calls,
-  function-call outputs, tools/tool choice, reasoning effort, output limits, stop
-  sequences, temperature, and top-p.
-- Real-time lifecycle events: `response.created`, `response.in_progress`,
-  output-item added/done, reasoning-summary-text delta/done, output-text delta/done,
-  function-call-arguments delta/done, and `response.completed`; preserve
-  `[DONE]` handling and clean cancellation on client disconnect.
-- Paged KV storage, automatic shared-prefix reuse with `cached_tokens` reporting,
-  reference-counted sharing, bounded eviction, continuous batching, and chunked
-  prefill. Do not allow long prefills to block all active decodes.
+## DeepSeek-V4.1-Flash-1017 GGUFs
 
-These are requirements, not a blanket validation claim. Document provider-specific
-gaps. `/v1/chat/completions` compatibility is not required.
+| Item | Budget or checkpoint fact |
+| --- | --- |
+| `Mix-128G` | 107 GiB model GGUFs. Types include IQ1_S, IQ1_M, IQ2_XXS, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F32. |
+| `Maya-S` | 166 GiB model GGUFs. Types include IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, Q8_0, Q6_K, BF16, F32. |
+| Engram | 151 GiB of Q6_K on NVMe, with bounded host staging and caching. |
+| Draft and vision | 7.5 GiB `dspark.bin` (MXFP4/Q8_0) and 926 MiB `vision.bin` for Mix-128G. Maya-S also has draft and vision assets. |
+| Device and host weights | Budget per GPU from 24 GiB after KV, scratch, and headroom. Put remaining weight residency and staging in the ~123 GiB DDR4 budget where feasible. |
+| BF16 compressed MLA KV | 3.125 KiB/token. About 1.56 GiB per 512K slot or 3.125 GiB per 1M slot, before metadata and runtime overhead. |
+| Four or eight independent 1M slots | 12.5 or 25 GiB of compressed payload respectively. Identical 16-token pages may be shared. |
 
-The CLI must keep automatic healthy-localhost reuse and explicit local loading.
-An explicit unavailable `--url` must fail, not silently allocate a local model.
-Session-owned Pi bridges must close on exit without stopping reused servers.
+Preserve the 128-token sliding window, compressed MLA sources at layers 2, 8,
+14, and 20, DeepSeek's prompt tokens, and incremental reasoning and DSML
+tool-result round trips. Keep `current` and
+`deepseek-ai/DeepSeek-V4.1-Flash-1017` model identifiers. The table is capacity
+planning. Report actual residency and measured supported concurrency separately.
 
-## Current DeepSeek provider notes
+## Formal verification
 
-Checkpoint: **475.24 GiB**, 48 safetensors shards, 96,085 tensors.
+The protocol suite contains 13 TLA+ modules, 4 additional liveness configs, and
+20 broken mutations. Its coverage includes `RigEngine`, `GgufPrefillHandoff`, `SchedulerLane`,
+`ResponsesSse`, `StreamPrinter`, `PrefixCacheThinking`, `ChatCompletionsSse`,
+`HttpApiSurface`, `KvCachePool`, `ExpertHotSwap`, `DsmlParser`, `IdleWarmup`,
+and `VisionCache`. See [specs and code mapping](specs/README.md).
 
-Required provider path: `./models/deepseek-4.1-flash-1017` (symlink).
-See [README.md](README.md#models-symlinks-only) for the link setup. The symlink
-target is storage location, not a configurable inference parameter.
+Run `just test` after protocol, scheduler, KV, parser, or API changes. Extend the
+spec, broken mutation, and Rust `everystate conform` trace test when changing
+a protocol. Finite-state proofs cover the modeled interleavings. Real-weight
+parity, transfer behavior, and production-scale capacity have separate gates.
 
-This is the load-time tiering plan, not a guarantee of current free capacity.
-The single source of truth for these numbers is the code named in the last
-column; see [docs/knowledge/memory-and-expert-residency.md](docs/knowledge/memory-and-expert-residency.md).
+## Roadmap against Project Maya
 
-| Component | Native format | Approximate placement/budget | Code |
-| --- | --- | --- | --- |
-| Embeddings, head, attention, shared experts, HC, norms, DSpark dense | BF16 / FP8 block-32 UE8M0 / F32 | 8.2 GiB HBM3e | `ds-config` `ds41`, `ds-engine` `load_*_hbm` |
-| Hot routed experts | MXFP4 E2M1 + E8M0 scales | 231.1 GiB HBM3e; 330/384 per layer (`18,800,640 B`/expert) | `hw::DEFAULT_HOT_EXPERTS_PER_LAYER` |
-| Cold routed experts | MXFP4 + E8M0 scales | 37.8 GiB Grace UVA; 54/384 per layer, plus the LFU shadow slab | `ds-engine` `load_layer_slabs` |
-| DSpark-5 MTP experts | MXFP4 + E8M0 scales | up to 7.2 GiB HBM3e for 128/128; count planned from free HBM at load (1.5 GiB reserved) | `DsparkState::load` |
-| KV (4 compressed MLA source layers + 4 index owners) | BF16 / `u16` in ATS-coherent Grace UVA | 3.12 GiB per 1,048,576-token request (2.50 GiB `compress_kv` + 0.62 GiB `index_k`); 16 slots ≈ 50 GiB virtual; only the first 8,192 tokens/slot (~400 MiB) are GPU-first-touched into HBM3e | `ScratchBuffers::alloc` |
-| Scratch, activations, logits, window ring | BF16 / F32 | a few GiB `DeviceBuf` HBM, inside the 215 GiB preflight floor | `ScratchBuffers::alloc` |
+1. Bring up the exact Maya GGUF layout, native-format kernels, and the fixed
+   four-GPU pipeline. Validate output with the same checkpoint on both engines.
+2. Establish matched C=1, 131k prefill, and C=4 baseline runs. Beat Maya's
+   decode with and without DSpark-5. See the [baseline table](README.md#project-maya-baseline-vs-target-goals).
+3. Validate 512K and 1M retrieval, native KV capacity, and 16-token prefix reuse
+   on multiple tool turns. Measure mixed traffic at C=4 and up to C=8.
+4. Use resource and stall measurements to choose persistent/fused stages.
+   Measure the ×8 PCIe bottleneck and cold-expert and Engram residency costs.
+5. Keep scope exclusively on `DeepSeek-V4.1-Flash-1017` Project Maya GGUFs
+   (`Mix-128G`, `Maya-S`). Do not add other model families unless requested.
 
-Expert residency is **dynamic**: the 330/384 split is only the load-time plan. A
-runtime `expert_ptr_table` indirection is patched by the compute engine
-(`ds_patch_expert_tables`) so HBM and Grace slots can trade places between steps
-without copying weights. Do not read the counts above as a fixed residency.
+## Workspace commands
 
-Preserve these model-specific requirements:
-
-- Native MXFP4 routed experts, FP8 block-32 dense/Engram weights, and BF16/FP32
-  norms/router/HC/embeddings/head.
-- Direct DeepSeek-V4.1 prompt tokens; incremental `<think>...</think>` reasoning
-  and DSML calls/invoke/parameter parsing, including tool-result round trips.
-- Sliding window 128 plus compressed MLA sources at layers 2, 8, 14, and 20,
-  with prefix-cached paged KV semantics.
-- Grace CPU Engram lookup, dynamic expert residency, and DSpark-5 draft/verify
-  as optimization targets. Speculation must preserve target-model correctness.
-- `/v1/models` identifiers `current` and
-  `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
-
-## Formal verification contract (100% TLA+ protocol coverage)
-
-Every concurrent GPU/CPU protocol, scheduler, KV pool, prompt/prefix-cache rule,
-HTTP API route, streaming SSE lifecycle, incremental parser, and CLI renderer in
-this repository has an executable TLA+ specification in `specs/` verified with
-`everystate` (`11` modules, `15` safety + liveness specs, `17` bug-catching
-broken mutations, and `10` live Rust `everystate conform` trace tests):
-
-- `Gb300Engine.tla` (+ liveness), `ExpertHotSwap.tla` (+ liveness),
-  `SchedulerLane.tla`, `IdleWarmup.tla` (+ liveness), `KvCachePool.tla`,
-  `PrefixCacheThinking.tla`, `HttpApiSurface.tla` (+ liveness),
-  `ResponsesSse.tla`, `ChatCompletionsSse.tla`, `DsmlParser.tla`, and
-  `StreamPrinter.tla`.
-- Run `just verify-specs` (`./scripts/verify_specs.sh`, `< 1s`) and `just test`
-  after any protocol, scheduler, KV, cache, parser, or API change. When adding
-  a new protocol or state machine, add or extend its `.tla` spec, broken
-  mutation config, and Rust `everystate conform` trace test so 100% protocol
-  coverage is preserved.
-- TLA+ proves design-level safety, deadlock-freedom, and liveness within finite
-  small-model bounds; numerical kernel parity and full-scale model quality are
-  still gated separately by reference numerical checks and `evals/`.
-
-## Roadmap: making this a world-competitive agentic inference server
-
-The current GB300 SM103 engine achieves strong single-stream greedy decode
-(`~425–434 tok/s` with DSpark-5 at 1M context), concurrent decode (`~745 tok/s`
-at C=8), **`8,730 tok/s` cold prefill** (`tcgen05` v4 256-thread dual-warpgroup
-+ conflict-free padded SMEM MXFP4 MoE + `M=8192` + `M=1024` strips), **`7.0s`
-warm boot** (gated page-cache drop, lazy shadow slab, `cuBLASLt` v2 disk cache,
-disk-ordered packing, and post-boot deferred idle graph warmup), non-greedy +
-batched `B=1..3` exact DSpark-5 speculation, O(1) `IntrusiveFreeList` KV cache,
-`100%` TLA+ protocol coverage (`11` modules), OpenAI `/v1/responses` +
-`/v1/chat/completions` + vLLM-compatible `/metrics`, and `ds exec`/`ds serve
---reload`/`ds serve --trace`/`ds pi` ergonomics. Remaining high-leverage areas:
-
-1. **Push large-chunk Tensor Core prefill from `8.7k → 15k–25k+ tok/s`:**
-   - Eliminate per-layer CPU `ev_routes_ready.sync()` stalls (40×/strip), fuse
-     `hc_post_ffn` + next-layer `hc_pre_norm` + single-pass `MXFP8` quant, and
-     push `tcgen05` HBM MoE + `sparse_mla_tc_fused_kernel` closer to SM103 peak.
-2. **Scale DSpark-5 speculative decoding beyond `B = 3`:**
-   - Exact non-greedy probabilistic drafting (`dspark_draft_5_prob`) and exact
-     FP64-guarded rejection sampling (`mb_dspark_reject_sample_k_f32`) are live
-     for `B ∈ {1, 2, 3}` (`k = 5/5/4`). Explore `B = 4..8` without regressing
-     C=8–16 aggregate throughput.
-3. **Zero-copy radix/paged prefix sharing, post-decode caching, and higher concurrency:**
-   - Arbitrary even-aligned partial-prefix reuse (`128`-token `Arc<WindowBlock>`s,
-     64 snapshots / 16 GiB Grace UVA cap, `cache_eval.py --strict-gaps` 8/8 PASS)
-     and O(1) `IntrusiveFreeList` (`45k` warm admit `936 ms → 0.84 ms`) are live.
-   - Add post-decode turn snapshotting for tool-call continuations (preserving
-     the `plen - 1` pre-`<think>` snapshot as proven in `PrefixCacheThinking.tla`),
-     radix-tree / zero-copy page-table sharing of `compress_kv`/`index_k`, and
-     scale `max_num_seqs` beyond 16 concurrent agents.
-4. **True persistent SM103 megakernel and automated `ncu`/`nsys` profiling:**
-   - Move beyond whole-step CUDA Graphs (`B=1..16`) toward warp-specialized,
-     spill-free fused SM103 stages (`tcgen05`/TMEM, TMA async pipelines, fused
-     norm/router/MoE epilogues), fix `scripts/sm103_static_audit.ts`'s `mma.sync`/
-     `ldmatrix`/`BAR` blind spots, and automate `ncu`/`nsys` stall, register,
-     spill, and HBM/C2C bandwidth counters into cycle receipts.
-5. **Structured outputs, full `tool_choice`, and continuous observability:**
-   - Add zero-overhead grammar/JSON-schema constrained decoding (`text.format` /
-     `response_format`), full `tool_choice` (`"required"` and named-function
-     forcing), and Prometheus / OpenTelemetry scraping of `127.0.0.1:8002/metrics`.
-6. **Validated long-context (500k–1M) and agentic benchmark gates:**
-   - Gate releases on full `200/200` `ds_mmlu_pro_200` parity vs reference,
-     `evals/cache_eval.py --strict-gaps`, multi-turn tool-use / Terminal-Bench
-     runs, and real-weight needle/reasoning retrieval validated across
-     500k–1,048,576 tokens (1M KV allocation, Layer-20 filtering at 24k, and
-     55k–63k needles are verified; end-to-end 500k–1M output quality remains
-     unvalidated).
-
-## Workspace and commands
-
-See [README.md](README.md#workspace) for the crate map. Keep model-specific
-requirements close to a future provider when introducing one; keep this file
-focused on repository-wide rules and the current implementation.
+See the [crate map](README.md#workspace). Run these from the repository root.
 
 ```bash
-# Fast formal verification (all 15 TLA+ specs + 17 mutations, <1s) + CPU/conform tests.
+just verify-specs
 just test
-
-# Bounded build, tests, and benchmarks.
-./scripts/run_test_cycle.sh
-
-# Build only.
-cargo build --release --workspace
-
-# API development; local tokenizer files are still required.
+./scripts/run_test_cycle.sh --mode mock
+./scripts/run_model_path_cycle.sh
 ./target/release/ds serve --engine mock --port 8080
-
-# Real full-model serving: only after checking capacity and obtaining any
-# required operator approval. The launcher must enforce the fixed GB300 guard.
-./target/release/ds serve --engine gb300 --port 8002
 ```
 
-Documentation-only changes do not require loading weights or running GPU
-benchmarks. Verify paths, flags, and links against the workspace, and state what
-was and was not tested.
+The following modes require an operator-approved GPU window with enough
+per-device VRAM. Keep them idle while Project Maya is running.
+
+```bash
+./scripts/run_test_cycle.sh --mode probe
+./scripts/run_test_cycle.sh --mode rig
+./target/release/ds serve --engine probe --port 8080
+./target/release/ds serve --engine rig --port 8002
+```
+
+Documentation-only changes require checking paths, flags, and links. Record
+any checks that depend on unfinished Rust/CUDA port work.

@@ -1,26 +1,26 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 /**
- * CPU-only SM103a static compiler resource & SASS audit for crates/ds-cuda/csrc.
+ * CPU-only SM86 static compiler resource & SASS audit for crates/ds-cuda/csrc.
  *
  * Performs ZERO GPU allocations, kernel launches, or profiling.
- * Mirrors the exact nvcc flags in crates/ds-cuda/build.rs and compares:
- *   1. baseline (exact build.rs flags)
+ * Targets the server60 build flags and compares:
+ *   1. baseline (without diagnostic flags)
  *   2. verbose  (+ -Xptxas=-v)
- *   3. lineinfo (+ -Xptxas=-v -lineinfo, when --compare-lineinfo is enabled)
+ *   3. lineinfo (+ -Xptxas=-v -lineinfo, unless --no-lineinfo is set)
  *
  * Usage:
- *   bun scripts/sm103_static_audit.ts --out-dir <new-dir> [--work-dir <tmp>] [--no-lineinfo]
+ *   node scripts/sm86_static_audit.ts --out-dir <new-dir> [--work-dir <tmp>] [--no-lineinfo]
  */
 
-import { createHash } from "crypto";
-import { spawn, spawnSync } from "child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { join, resolve } from "path";
+import { createHash } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
-const CUDA_BIN = "/usr/local/cuda/bin";
+const CUDA_BIN = "/usr/bin";
 const NVCC = join(CUDA_BIN, "nvcc");
 const CUOBJDUMP = join(CUDA_BIN, "cuobjdump");
-const CUDA_INC = "/usr/local/cuda/include";
+const CUDA_INC = "/usr/include";
 
 // Must stay aligned with crates/ds-cuda/build.rs
 const CU_STEMS = [
@@ -30,20 +30,23 @@ const CU_STEMS = [
   "ds_moe",
   "ds_cublaslt",
   "ds_megakernel",
+  "ds_vision",
+  "ds_gguf_gemm",
 ] as const;
 
 const COMMON_HEADERS = [
   "crates/ds-cuda/csrc/ds_kernels.h",
   "crates/ds-cuda/csrc/ds_common.cuh",
+  "crates/ds-cuda/csrc/ds_gguf_tables.cuh",
 ] as const;
 
-const BUILD_RS_NVCC_FLAGS = [
-  "-gencode=arch=compute_103a,code=sm_103a",
+const SM86_NVCC_FLAGS = [
+  "-gencode=arch=compute_86,code=sm_86",
   "-O3",
   "--use_fast_math",
   "-std=c++20",
   "-Xcompiler",
-  "-fPIC,-O3,-mcpu=neoverse-v2",
+  "-fPIC,-O3,-march=znver2",
   "-I",
   "crates/ds-cuda/csrc",
   "-I",
@@ -79,8 +82,8 @@ interface SassStats {
   mufu: number;
   mma: number;
   ldgsts: number;
-  tma: number;
-  f2fpE2m1: number;
+  ldsm: number;
+  copyBarrier: number;
   hfma2: number;
   shf: number;
   lop3: number;
@@ -99,6 +102,7 @@ function sha256Text(s: string): string {
 
 function runCmdSync(bin: string, args: string[]): string {
   const res = spawnSync(bin, args, { encoding: "utf8" });
+  if (res.error) throw res.error;
   if (res.status !== 0) {
     throw new Error(`${bin} ${args.join(" ")} failed (exit ${res.status}): ${res.stderr}`);
   }
@@ -123,6 +127,9 @@ function parsePtxasLog(txt: string): PtxasKernel[] {
   for (const line of txt.split("\n")) {
     let m = line.match(/Compiling entry function '([^']+)' for '([^']+)'/);
     if (m) {
+      if (m[2] !== "sm_86") {
+        throw new Error(`Expected sm_86 compiler resources for ${m[1]}, got ${m[2]}`);
+      }
       cur = {
         name: m[1],
         arch: m[2],
@@ -199,8 +206,8 @@ function parseSass(txt: string): Record<string, SassStats> {
         mufu: 0,
         mma: 0,
         ldgsts: 0,
-        tma: 0,
-        f2fpE2m1: 0,
+        ldsm: 0,
+        copyBarrier: 0,
         hfma2: 0,
         shf: 0,
         lop3: 0,
@@ -239,11 +246,11 @@ function parseSass(txt: string): Record<string, SassStats> {
       else if (/^(BAR|BSYNC|MEMBAR|FENCE|SYNCS)\b/.test(op)) cur.bar++;
       else if (/^SHFL\b/.test(op)) cur.shfl++;
       else if (/^MUFU\b/.test(op)) cur.mufu++;
-      else if (/^(HMMA|IMMA|QMMA|OMMA|DMMA|BMMA|UTCMMA|UTCQMMA|UTCHMMA|UTCOMMA|TCGEN)/.test(op)) cur.mma++;
-      else if (/^(UTMA[A-Z0-9]*|TMA[A-Z0-9]*)(\b|\.)/.test(op)) cur.tma++;
-      else if (/^F2FP\.F16\.E2M1/.test(op)) cur.f2fpE2m1++;
+      else if (/^(HMMA|IMMA|DMMA|BMMA)\b/.test(op)) cur.mma++;
+      else if (/^LDSM\b/.test(op)) cur.ldsm++;
+      else if (/^(LDGDEPBAR|DEPBAR)\b/.test(op)) cur.copyBarrier++;
       else if (/^HFMA2\b/.test(op)) cur.hfma2++;
-      else if (/^SHF\./.test(op)) cur.shf++;
+      else if (op.startsWith("SHF.")) cur.shf++;
       else if (/^LOP3\b/.test(op)) cur.lop3++;
       else if (/^PRMT\b/.test(op)) cur.prmt++;
       else if (/^BRA\b/.test(op)) cur.bra++;
@@ -268,7 +275,7 @@ function parseSass(txt: string): Record<string, SassStats> {
 
 function parseArgs(argv: string[]) {
   let outDir = "";
-  let workDir = "target/sm103-audit-work";
+  let workDir = "target/sm86-audit-work";
   let compareLineinfo = true;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -312,11 +319,7 @@ async function main() {
     throw new Error(`Refusing to clobber existing non-empty --out-dir: ${outDir}`);
   }
   mkdirSync(outDir, { recursive: true });
-  try {
-    mkdirSync(join(outDir, "raw"));
-  } catch (err) {
-    throw new Error(`Refusing to clobber --out-dir (failed to exclusively create raw/): ${String(err)}`);
-  }
+  mkdirSync(join(outDir, "raw"));
 
   writeFileSync(
     join(outDir, "raw", "compiler_versions.txt"),
@@ -354,18 +357,18 @@ async function main() {
     mkdirSync(verbDir, { recursive: true });
     if (compareLineinfo) mkdirSync(liDir, { recursive: true });
 
-    // Compile all 6 TUs in parallel (CPU-only); always settle all child processes before throwing
+    // Settle every CPU-only compiler process before cleaning up its work directory.
     const compileTasks: Promise<void>[] = [];
     for (const stem of CU_STEMS) {
       const src = `crates/ds-cuda/csrc/${stem}.cu`;
       compileTasks.push(
-        runAsync(NVCC, ["-c", src, "-o", join(baseDir, `${stem}.o`), ...BUILD_RS_NVCC_FLAGS]).then((r) => {
+        runAsync(NVCC, ["-c", src, "-o", join(baseDir, `${stem}.o`), ...SM86_NVCC_FLAGS]).then((r) => {
           if (r.code !== 0) throw new Error(`nvcc baseline failed for ${stem}:\n${r.stderr}`);
           if (r.stderr.trim()) warnings[stem] = r.stderr.trim();
         }),
       );
       compileTasks.push(
-        runAsync(NVCC, ["-c", src, "-o", join(verbDir, `${stem}.o`), ...BUILD_RS_NVCC_FLAGS, "-Xptxas=-v"]).then(
+        runAsync(NVCC, ["-c", src, "-o", join(verbDir, `${stem}.o`), ...SM86_NVCC_FLAGS, "-Xptxas=-v"]).then(
           (r) => {
             if (r.code !== 0) throw new Error(`nvcc -Xptxas=-v failed for ${stem}:\n${r.stderr}`);
             writeFileSync(join(outDir, "raw", `${stem}.ptxas.log`), r.stderr);
@@ -379,7 +382,7 @@ async function main() {
             src,
             "-o",
             join(liDir, `${stem}.o`),
-            ...BUILD_RS_NVCC_FLAGS,
+            ...SM86_NVCC_FLAGS,
             "-Xptxas=-v",
             "-lineinfo",
           ]).then((r) => {
@@ -394,6 +397,12 @@ async function main() {
     if (rejected.length > 0) {
       throw rejected[0].reason;
     }
+
+    const ptxasLog = CU_STEMS.map((stem) => {
+      const log = readFileSync(join(outDir, "raw", `${stem}.ptxas.log`), "utf8");
+      return `=== ${stem}.cu ===\n${log}`;
+    }).join("\n");
+    writeFileSync(join(outDir, "ptxas_sm86.log"), ptxasLog);
 
     // Extract cuobjdump resource usage and full encoded SASS in parallel per TU
     for (const stem of CU_STEMS) {
@@ -427,6 +436,9 @@ async function main() {
         const bs = bSass[pk.name];
         const vs = vSass[pk.name];
         const ls = compareLineinfo ? liSass[pk.name] : undefined;
+        if (pk.regs < 1 || pk.regs > 255) {
+          throw new Error(`Invalid sm_86 register count for ${pk.name} in ${stem}: ${pk.regs}`);
+        }
         if (!bs || !vs) {
           throw new Error(`Missing SASS for ${pk.name} in ${stem}`);
         }
@@ -450,7 +462,7 @@ async function main() {
       }
     }
   } finally {
-    rmSync(runWorkDir, { recursive: true, force: true });
+    rmSync(runWorkDir, { recursive: true });
   }
 
   kernels.sort(
@@ -461,17 +473,23 @@ async function main() {
       b.insts - a.insts,
   );
 
+  if (kernels.length === 0) {
+    throw new Error("No sm_86 kernels found in ptxas output");
+  }
   const report = {
-    schema_version: 1,
+    schema_version: 2,
+    architecture: "sm_86",
+    register_file_per_sm: 65_536,
+    max_registers_per_thread: 255,
     generated_at_iso: new Date().toISOString(),
     gpu_execution: "NONE (CPU-only nvcc + cuobjdump static audit)",
     caveats: [
-      "Static local-memory stack frame allocation is not dynamic local-memory traffic.",
-      "Register counts and zero static spills do not prove stall-free execution on hardware.",
-      "Object (.o) SHA-256 hashes include host ELF metadata/timestamps; GPU codegen identity is verified via full 128-bit encoded per-kernel SASS SHA-256 (opcode + scheduling/control words).",
+      "A static stack frame reports allocation size. Profile dynamic local-memory traffic separately.",
+      "Occupancy and stalls require hardware measurements alongside static register and spill counts.",
+      "Object hashes include host ELF metadata. Compare GPU code generation using SASS hashes that cover each full 128-bit encoding.",
     ],
     revision: { git_sha: gitSha, git_dirty: gitDirty },
-    nvcc_flags: BUILD_RS_NVCC_FLAGS,
+    nvcc_flags: SM86_NVCC_FLAGS,
     source_sha256: sourceHashes,
     object_sha256: objectHashes,
     compiler_warnings: warnings,
@@ -489,36 +507,39 @@ async function main() {
   writeFileSync(join(outDir, "report.json"), JSON.stringify(report, null, 2) + "\n");
 
   const mdLines: string[] = [
-    "# SM103a Static Kernel Resource & SASS Audit",
+    "# SM86 Static Kernel Resource & SASS Audit",
     "",
     `- **Generated**: \`${report.generated_at_iso}\``,
     `- **Git SHA**: \`${gitSha}\` (dirty=\`${gitDirty}\`)`,
     `- **GPU Execution**: \`NONE\` (CPU-only \`nvcc\` + \`cuobjdump\` static audit)`,
-    `- **Kernels Audited**: \`${kernels.length}\` across \`${CU_STEMS.length}\` TUs (\`sm_103a\`)`,
+    `- **Kernels Audited**: \`${kernels.length}\` across \`${CU_STEMS.length}\` TUs (\`sm_86\`)`,
     `- **Baseline vs \`-Xptxas=-v\` SASS diffs**: \`${verboseDiffs.length} / ${kernels.length}\``,
     `- **Baseline vs \`-lineinfo\` SASS diffs**: \`${compareLineinfo ? `${lineinfoDiffs.length} / ${kernels.length}` : "not run"}\``,
     `- **Kernels with static register spills**: \`${report.summary.kernels_with_spills}\``,
     `- **Kernels with static local stack frame**: \`${report.summary.kernels_with_stack_frame}\``,
+    "",
+    "The SM86 register file holds 65,536 32-bit registers. Each thread can use at most 255.",
+    "Estimate residency using the actual block size, register allocation granularity, and shared memory.",
     "",
     "## Caveats",
     ...report.caveats.map((c) => `- ${c}`),
     "",
     "## Top Kernels (by spill, stack, registers, SASS insts)",
     "",
-    "| TU | Regs | Stack B | Spill S/L B | Smem B | Insts | LDL/STL | LDS/LDS128 | BAR | MMA | LDGSTS/TMA | F2FP.E2M1 | SHF/LOP3/PRMT | Kernel |",
+    "| TU | Regs | Stack B | Spill S/L B | Smem B | Insts | LDL/STL | LDS/LDS128 | BAR | MMA | LDSM | LDGSTS / copy barriers | SHF/LOP3/PRMT | Kernel |",
     "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
   ];
 
   for (const k of kernels.slice(0, 35)) {
     mdLines.push(
-      `| \`${k.tu}\` | ${k.regs} | ${k.stackFrameBytes} | ${k.spillStoreBytes}/${k.spillLoadBytes} | ${k.smemBytes} | ${k.insts} | ${k.ldl}/${k.stl} | ${k.lds}/${k.lds128} | ${k.bar} | ${k.mma} | ${k.ldgsts}/${k.tma} | ${k.f2fpE2m1} | ${k.shf}/${k.lop3}/${k.prmt} | \`${k.name}\` |`,
+      `| \`${k.tu}\` | ${k.regs} | ${k.stackFrameBytes} | ${k.spillStoreBytes}/${k.spillLoadBytes} | ${k.smemBytes} | ${k.insts} | ${k.ldl}/${k.stl} | ${k.lds}/${k.lds128} | ${k.bar} | ${k.mma} | ${k.ldsm} | ${k.ldgsts}/${k.copyBarrier} | ${k.shf}/${k.lop3}/${k.prmt} | \`${k.name}\` |`,
     );
   }
   mdLines.push("");
   writeFileSync(join(outDir, "report.md"), mdLines.join("\n"));
 
   console.log(
-    `SM103a static audit complete: ${kernels.length} kernels, ${report.summary.kernels_with_spills} with spills, ` +
+    `SM86 static audit complete: ${kernels.length} kernels, ${report.summary.kernels_with_spills} with spills, ` +
       `${report.summary.kernels_with_stack_frame} with stack frame, ` +
       `lineinfo SASS diffs=${compareLineinfo ? lineinfoDiffs.length : "skipped"}. Output: ${outDir}`,
   );

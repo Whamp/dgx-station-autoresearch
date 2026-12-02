@@ -1,4 +1,4 @@
-//! `ds` — DeepSeek-V4.1-Flash-1017 CLI for NVIDIA DGX Station GB300.
+//! `ds` — DeepSeek-V4.1-Flash-1017 CLI for server60.
 //!
 //! Subcommands:
 //! - `ds serve`               Start the `OpenAI` Responses API HTTP/SSE server (default port 8002, `-p/--port`)
@@ -87,7 +87,7 @@ const DEFAULT_PORT: u16 = 8002;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum EngineArg {
-    Gb300,
+    Rig,
     Probe,
     Mock,
 }
@@ -95,8 +95,8 @@ enum EngineArg {
 impl From<EngineArg> for EngineMode {
     fn from(a: EngineArg) -> Self {
         match a {
-            EngineArg::Gb300 => EngineMode::Gb300Full,
-            EngineArg::Probe => EngineMode::Gb300Probe,
+            EngineArg::Rig => EngineMode::RigFull,
+            EngineArg::Probe => EngineMode::RigProbe,
             EngineArg::Mock => EngineMode::Mock,
         }
     }
@@ -105,7 +105,7 @@ impl From<EngineArg> for EngineMode {
 #[derive(Debug, Parser)]
 #[command(
     name = "ds",
-    about = "DeepSeek-V4.1-Flash-1017 inference CLI (NVIDIA DGX Station GB300 SM103)",
+    about = "DeepSeek-V4.1-Flash-1017 inference CLI (server60, 4× RTX 3090 sm_86)",
     version
 )]
 struct Cli {
@@ -121,9 +121,9 @@ enum Command {
         host: String,
         #[arg(short = 'p', long, default_value_t = DEFAULT_PORT)]
         port: u16,
-        #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
+        #[arg(long, value_enum, default_value_t = EngineArg::Rig)]
         engine: EngineArg,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = ds_config::hw::MAX_CONCURRENT_SLOTS)]
         max_num_seqs: usize,
         /// Reload an already-running `ds serve` on this port (or start fresh if none is running).
         #[arg(long, default_value_t = false)]
@@ -144,9 +144,9 @@ enum Command {
         /// Always boot a private session-only server instead of reusing an existing server.
         #[arg(long, alias = "self", alias = "new-server", default_value_t = false)]
         local: bool,
-        #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
+        #[arg(long, value_enum, default_value_t = EngineArg::Rig)]
         engine: EngineArg,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = ds_config::hw::MAX_CONCURRENT_SLOTS)]
         max_num_seqs: usize,
         /// Default `OPENAI_MODEL` advertised to the child process.
         #[arg(long, default_value = "current")]
@@ -167,9 +167,9 @@ enum Command {
         /// Always load the model in-process, even if a server is running.
         #[arg(long, alias = "self", alias = "new-server", default_value_t = false)]
         local: bool,
-        #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
+        #[arg(long, value_enum, default_value_t = EngineArg::Rig)]
         engine: EngineArg,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = ds_config::hw::MAX_CONCURRENT_SLOTS)]
         max_num_seqs: usize,
         /// Model ID served by `/v1/models` to select in `pi`.
         #[arg(long, default_value = "current")]
@@ -195,7 +195,7 @@ enum Command {
         /// Force running the engine locally in-process instead of connecting to a server.
         #[arg(long, alias = "self", default_value_t = false, conflicts_with = "url")]
         local: bool,
-        #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
+        #[arg(long, value_enum, default_value_t = EngineArg::Rig)]
         engine: EngineArg,
         /// Max output tokens (default: all remaining context; the KV window is the only limit).
         #[arg(short = 'm', long)]
@@ -224,7 +224,7 @@ enum Command {
         /// Force running the engine locally in-process instead of connecting to a server.
         #[arg(long, alias = "self", default_value_t = false, conflicts_with = "url")]
         local: bool,
-        #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
+        #[arg(long, value_enum, default_value_t = EngineArg::Rig)]
         engine: EngineArg,
         /// Max output tokens (default: all remaining context; the KV window is the only limit).
         #[arg(short = 'm', long)]
@@ -487,6 +487,26 @@ fn main() -> Result<()> {
     }
 }
 
+fn prepare_local_model(mode: EngineMode) -> Result<PathBuf> {
+    let model_dir = ds_config::require_model_dir()?;
+    if mode != EngineMode::Mock && std::env::var_os("CUDA_VISIBLE_DEVICES").is_none() {
+        // The startup UI and tokenizer can start threads before the runner checks the mask.
+        let mut threads = std::fs::read_dir("/proc/self/task")?;
+        anyhow::ensure!(
+            threads.nth(1).is_none(),
+            "set CUDA_VISIBLE_DEVICES to the fixed RTX 3090 UUID list before starting worker threads"
+        );
+        // SAFETY: Local boot runs on the only thread, before starting the UI or tokenizer.
+        unsafe {
+            std::env::set_var(
+                "CUDA_VISIBLE_DEVICES",
+                ds_config::CUDA_VISIBLE_DEVICES_4X3090,
+            )
+        };
+    }
+    Ok(model_dir)
+}
+
 fn boot_local_server(
     title: &str,
     host: &str,
@@ -501,16 +521,22 @@ fn boot_local_server(
     flume::Receiver<RequestStats>,
     Arc<EngineMetrics>,
 )> {
-    let model_dir = ds_config::require_model_dir()?;
-    // Pre-bind the listening port BEFORE loading 475 GiB of model weights so port conflicts
+    let model_dir = prepare_local_model(mode)?;
+    // Pre-bind the listening port BEFORE loading checkpoint weights so port conflicts
     // (e.g., Address already in use) fail in <1ms instead of after boot.
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
-    let (preflight_listener, bound_addr) = preflight_bind_addr(addr)?;
+    let (preflight_listener, bound_addr) = if port == 0 {
+        // Let the serving listener acquire its own ephemeral port in one bind.
+        (None, addr)
+    } else {
+        let (listener, bound) = preflight_bind_addr(addr)?;
+        (Some(listener), bound)
+    };
 
     let startup = StartupSequence::start(
         title,
         format!(
-            "DGX Station GB300 SM103 · mode={mode:?} · port={}",
+            "server60 · 4× RTX 3090 sm_86 · 96 GiB VRAM + 128 GB RAM · mode={mode:?} · port={}",
             bound_addr.port()
         ),
     );
@@ -770,7 +796,7 @@ fn resolve_fresh_exe_path() -> PathBuf {
 
 fn engine_arg_str(a: EngineArg) -> &'static str {
     match a {
-        EngineArg::Gb300 => "gb300",
+        EngineArg::Rig => "rig",
         EngineArg::Probe => "probe",
         EngineArg::Mock => "mock",
     }
@@ -1061,7 +1087,7 @@ fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) ->
         .iter()
         .map(|id| {
             let display_name = if id == "current" {
-                "DeepSeek-V4.1-Flash-1017 (ds GB300)"
+                "DeepSeek-V4.1-Flash-1017 (ds server60)"
             } else {
                 id.as_str()
             };
@@ -1433,7 +1459,7 @@ fn connect_or_boot(
         }
     }
 
-    let model_dir = ds_config::require_model_dir()?;
+    let model_dir = prepare_local_model(mode)?;
     let startup = StartupSequence::start(
         "ds · DeepSeek-V4.1-Flash-1017",
         if force_local {
@@ -1466,7 +1492,7 @@ fn connect_or_boot(
         }
     };
 
-    let _ = startup.finish(Some("In-process engine ready on GB300 SM103"));
+    let _ = startup.finish(Some("In-process engine ready"));
     Ok(Backend::Local {
         engine,
         tokenizer,

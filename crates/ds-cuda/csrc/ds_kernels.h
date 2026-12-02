@@ -9,9 +9,18 @@ extern "C" {
 
 typedef void* ds_stream_t;
 
-// Device & memory management (GB300 SM103 ATS)
-int ds_cuda_init_gb300(int* out_device_id, size_t* out_free_bytes, size_t* out_total_bytes);
+// Device and memory management for four RTX 3090s.
+// Peer mask bit (device * 4 + peer) records direct access from device to peer.
+enum { DS_RIG_GPU_COUNT = 4 };
+int ds_cuda_init_rig4x3090(
+    int* out_num_devices, size_t* out_free_bytes_4, size_t* out_total_bytes_4, int* out_p2p_mask);
+int ds_cuda_get_device(int* out_device_id);
+int ds_cuda_set_device(int device_id);
 int ds_cuda_mem_info(size_t* out_free_bytes, size_t* out_total_bytes);
+int ds_cuda_mem_info_dev(int device_id, size_t* out_free_bytes, size_t* out_total_bytes);
+int ds_cuda_memcpy_peer_async(
+    void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, ds_stream_t stream);
+const char* ds_cuda_error_str(int code);
 int ds_cuda_malloc(void** ptr, size_t bytes);
 int ds_cuda_free(void* ptr);
 int ds_cuda_malloc_uva_pinned(void** ptr, size_t bytes);
@@ -21,6 +30,157 @@ int ds_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes, ds_stream_t str
 int ds_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_default(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memset_async(void* dst, int val, size_t bytes, ds_stream_t stream);
+// Engine ABI IDs, independent of the GGML type numbers in checkpoint metadata.
+typedef enum DsGgufType {
+    DS_GGUF_Q8_0 = 0,
+    DS_GGUF_Q6_K = 1,
+    DS_GGUF_Q5_K = 2,
+    DS_GGUF_Q4_K = 3,
+    DS_GGUF_IQ1_S = 4,
+    DS_GGUF_IQ1_M = 5,
+    DS_GGUF_IQ2_XXS = 6,
+    DS_GGUF_IQ2_S = 7,
+    DS_GGUF_IQ3_XXS = 8,
+    DS_GGUF_IQ3_S = 9,
+    DS_GGUF_MXFP4 = 10,
+} DsGgufType;
+
+typedef struct DsGgufSlicePtrs {
+    const uint8_t* slices[8];
+} DsGgufSlicePtrs;
+
+typedef struct DsGgufExpertPtrs {
+    const uint8_t* w1;
+    const uint8_t* w2;
+    const uint8_t* w3;
+    int32_t dtype_w1;
+    int32_t dtype_w2;
+    int32_t dtype_w3;
+    int32_t is_vram; // 1: local VRAM, 0: GPU-mapped host memory.
+} DsGgufExpertPtrs;
+
+// GGUF weights [N, K] in native blocks, BF16 input [M, K], BF16 output [M, N].
+int ds_gguf_q8_0_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_q6_k_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_q5_k_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_q4_k_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_iq2_xxs_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_iq1_s_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+
+int ds_gguf_iq1_m_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_iq2_s_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_iq3_xxs_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_iq3_s_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_mxfp4_gemv_bf16(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_gemv_bf16(
+    int gguf_type, const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream);
+int ds_gguf_gemv_f32(
+    int gguf_type, const uint16_t* input, const uint8_t* weights, float* output,
+    int m, int n, int k, ds_stream_t stream);
+
+// [n_tokens, hc_mult, dim] with identical copies of each selected vocabulary row.
+int ds_gguf_q4_k_embed_expand_hc_bf16(
+    const uint32_t* token_ids, const uint8_t* embed_q4_k, uint16_t* out_hc,
+    int n_tokens, int dim, int hc_mult, ds_stream_t stream);
+int ds_gguf_embed_expand_hc_bf16(
+    int gguf_type, const uint32_t* token_ids, const uint8_t* embed, uint16_t* out_hc,
+    int n_tokens, int dim, int hc_mult, ds_stream_t stream);
+// Bounded version for callers with a known vocabulary size. Invalid IDs emit zeros.
+int ds_gguf_embed_expand_hc_bf16_checked(
+    int gguf_type, const uint32_t* token_ids, const uint8_t* embed, uint16_t* out_hc,
+    int n_tokens, int dim, int hc_mult, uint64_t vocab_size, ds_stream_t stream);
+
+// Independent equal-size groups with token-major activations and outputs.
+// slice_ptrs points to a device-visible array. The by-value Q5_K path can
+// use FP32-accumulating Tensor Cores for batches of at least 16 rows.
+int ds_gguf_grouped_wo_a_bf16(
+    int gguf_type, const uint16_t* input, const uint8_t* const* slice_ptrs,
+    uint16_t* output, int m, int o_groups, int group_in_dim, int o_lora_rank, ds_stream_t stream);
+int ds_gguf_grouped_wo_a_bf16_by_value(
+    int gguf_type, const uint16_t* input, DsGgufSlicePtrs slice_ptrs,
+    uint16_t* output, int m, int o_groups, int group_in_dim, int o_lora_rank, ds_stream_t stream);
+// Convert native GGUF weights to half for consumers that validate exactness.
+int ds_gguf_dequant_to_f16(
+    int type, const uint8_t* weights, uint16_t* output, int n, int k, ds_stream_t stream);
+
+int ds_gguf_dequant_to_bf16(
+    int gguf_type, const uint8_t* weights, uint16_t* out_bf16, int n, int k, ds_stream_t stream);
+
+// Prefill into row-major BF16 [m, n] with FP32 accumulation. Caller-owned device
+// scratch is sized in uint16_t elements, at least k+1. Unsupported shapes and
+// FP16 overflow use the native FP32 correction path.
+int ds_gguf_gemm_bf16_prefill(
+    int gguf_type, const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    uint16_t* dequant_scratch, size_t scratch_elems, int m, int n, int k, ds_stream_t stream);
+
+// topk_ids indexes a device-visible table. Negative IDs skip the route.
+int ds_gguf_moe_routed_forward(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* experts, uint16_t* inter_scratch, float* out_f32,
+    int m, int top_k, int hidden_size, int moe_inter, float swiglu_limit,
+    float routed_scaling_factor, int zero_out, ds_stream_t stream);
+// Bounded version also skips IDs >= n_experts.
+int ds_gguf_moe_routed_forward_checked(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* experts, uint16_t* inter_scratch, float* out_f32,
+    int m, int top_k, int hidden_size, int moe_inter, float swiglu_limit,
+    float routed_scaling_factor, int zero_out, int n_experts, ds_stream_t stream);
+
+// Caller-owned int32_t route-plan count for batches of 2 through 1024 rows.
+// Zero means use the direct typed kernels.
+size_t ds_gguf_moe_route_plan_elems(int m, int top_k, int n_experts);
+// The entire table must use dtype_w13 for gate/up and dtype_w2 for down.
+// For grouping, pass device scratch for the route plan and FP32 [m, top_k, hidden]
+// partials. The scratch is exclusive to this stream until completion. Null
+// scratch, M=1, or shapes outside the grouping limits use the direct kernels.
+// Compatible groups of four or more routes can use FP32-accumulating Tensor Cores.
+int ds_gguf_moe_routed_forward_typed(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* experts, uint16_t* inter_scratch, float* out_f32,
+    int m, int top_k, int hidden_size, int moe_inter, float swiglu_limit,
+    float routed_scaling_factor, int zero_out, int n_experts, int dtype_w13, int dtype_w2,
+    int32_t* route_plan, float* partials, ds_stream_t stream);
+// Auxiliary stream copies packed weights into banks that the compute stream
+// recycles only after signaling the corresponding consumed event.
+typedef struct DsGgufPrefillTransfer {
+    ds_stream_t stream;
+    void* ready[2];
+    void* consumed[2];
+} DsGgufPrefillTransfer;
+// Eager prefill for a uniform expert table. Host descriptors mirror the device
+// table and point to pinned host or local GPU matrices. Staging, plan and partials
+// must be exclusive to this stream. Unsupported shapes use the native path.
+int ds_gguf_moe_routed_prefill(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* experts, const DsGgufExpertPtrs* host_experts,
+    uint16_t* scratch, float* output, int m, int top_k, int hidden, int inter,
+    float swiglu_limit, int n_experts, int dtype_w13, int dtype_w2,
+    int32_t* route_plan, float* partials, uint16_t* staging, size_t staging_elems,
+    ds_stream_t stream, const DsGgufPrefillTransfer* transfer, int profile);
+
 int ds_zero_u16_strided(
     uint16_t* base,
     size_t slot_stride,
@@ -223,6 +383,10 @@ int ds_engram_gate_bf16(
     int hc_mult,
     float eps,
     ds_stream_t stream);
+
+int ds_engram_gate_folded_f32(
+    uint16_t* x_hc, const uint16_t* kv_proj, const float* folded_weight,
+    int n_tokens, int dim, int hc_mult, float eps, ds_stream_t stream);
 
 int ds_rope_bf16(
     uint16_t* x,           // [N, n_heads, head_dim] (rotates last rope_dim)
@@ -443,7 +607,7 @@ int ds_indexer_score_topk_bf16(
     int index_head_dim,
     ds_stream_t stream);
 
-// Quantized GEMV / GEMM (SM103 FP8 32x32 UE8M0 & MXFP4 1x32 UE8M0 & BF16)
+// Quantized GEMV / GEMM (FP8 32x32 UE8M0 & MXFP4 1x32 UE8M0 & BF16)
 int ds_rmsnorm_fp8_block32_gemm_bf16_strided(
     const uint16_t* a_bf16,
     int in_stride,
@@ -571,16 +735,6 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
     int max_comp_len,
     int topk,
     float softmax_scale,
-    ds_stream_t stream);
-
-int ds_cublaslt_grouped_wo_a_mxfp8_prequant(
-    const uint8_t* wo_a_fp8,
-    const uint8_t* wo_a_scale_swizzled,
-    uint16_t* out_bf16,
-    int m,
-    int o_groups,
-    int o_lora_rank,
-    int group_in_dim,
     ds_stream_t stream);
 
 int ds_sparse_mla_attn_rope_bf16(
@@ -788,19 +942,18 @@ int ds_moe_grouped_mxfp4_forward(
     float swiglu_limit,
     ds_stream_t stream);
 
-// General-M (up to M=4096, all 384 experts, fused W13+SwiGLU Tensor Core MXFP4)
-// routed MoE forward for large-chunk prefill.
+// Grouped MXFP4 MoE prefill with BF16 activations and FP32 accumulation.
 int ds_moe_prefill_mxfp4_forward(
     const uint16_t* a_bf16,              // [M, hidden_dim] BF16
     const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table
     const uint64_t* hbm_mask,            // [6] 384-bit HBM residency mask (or NULL)
     const int32_t* moe_indices,          // [M, topk]
     const float* moe_weights,            // [M, topk]
-    uint16_t* a_f16_ws,                  // [M, hidden_dim] FP16 scratch (caller-owned)
+    uint16_t* a_bf16_ws,                 // unused in the unsplit path (may be NULL)
     uint16_t* w13_bf16_ws,               // unused when fused W13+SwiGLU is used (may be NULL)
-    uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch (caller-owned)
+    uint16_t* moe_act_bf16_ws,           // [M, topk, inter_dim] BF16 scratch (caller-owned)
     float* sub_out_f32,                  // [M, hidden_dim] FP32 output (zeroed internally)
-    int32_t* group_ws,                   // [32768] i32 workspace on GPU
+    int32_t* group_ws,                   // [1 + 3 * 2048 + M * topk] i32 workspace
     int m,
     int topk,
     int n_loaded_experts,
@@ -809,22 +962,20 @@ int ds_moe_prefill_mxfp4_forward(
     float swiglu_limit,
     ds_stream_t stream);
 
-// Split HBM / Cold-UVA prefill MoE Stage 1 (M <= 4096):
-// Converts a_bf16->a_f16, partitions active tiles into [0..n_hbm) and [n_hbm..n_total),
-// writes active cold-expert metadata into ATS-pinned cold_meta_uva ([1 + 3*384]),
-// records routes_ready_ev (so CPU wakes up while HBM MoE runs!), zeroes sub_out_f32,
-// and launches HBM-only fused W13+SwiGLU + W2 on stream.
+// Split prefill MoE, stage 1. Save BF16 input, partition device and cold tiles,
+// write routing metadata to mapped host memory, and record routes_ready_ev.
+// Optionally clear the FP32 output before accumulating the device expert results.
 int ds_moe_prefill_mxfp4_prepare_and_hbm(
     const uint16_t* a_bf16,              // [M, hidden_dim] BF16
     const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table
     const uint64_t* hbm_mask,            // [6] 384-bit HBM residency mask (or NULL)
     const int32_t* moe_indices,          // [M, topk]
     const float* moe_weights,            // [M, topk]
-    uint16_t* a_f16_ws,                  // [M, hidden_dim] FP16 scratch (caller-owned)
-    uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch (caller-owned)
+    uint16_t* a_bf16_ws,                 // [M, hidden_dim] BF16 retained for Stage 2
+    uint16_t* moe_act_bf16_ws,           // [M, topk, inter_dim] BF16 scratch (caller-owned)
     float* sub_out_f32,                  // [M, hidden_dim] FP32 output
-    int32_t* group_ws,                   // [65536] i32 workspace on GPU
-    int32_t* cold_meta_uva,              // [1 + 3*384] ATS-pinned cold metadata
+    int32_t* group_ws,                   // [1 + 3 * 2048 + M * topk] i32 workspace
+    int32_t* cold_meta_uva,              // [1 + 3 * 384] mapped host cold metadata
     ds_event_t routes_ready_ev,          // recorded after routing, before HBM MoE
     int zero_sub_out,                    // 1 to zero sub_out_f32, 0 if pre-seeded with shared expert
     int m,
@@ -835,21 +986,19 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     float swiglu_limit,
     ds_stream_t stream);
 
-// Split HBM / Cold-UVA prefill MoE Stage 2 (M <= 4096):
-// Executes fused W13+SwiGLU + W2 for contiguous cold tile range [tile_start .. tile_end)
-// and accumulates directly into sub_out_f32. When stage_bank_base != NULL, reads MXFP4 weights
-// from the HBM staging bank (4 contiguous EXP_STRIDE slots matched against se0..se3) at 8 TB/s;
-// when stage_bank_base == NULL, reads directly from experts[e].
+// Split prefill MoE, stage 2. Accumulate the contiguous cold tile range.
+// The staging bank has up to 16 contiguous expert slots ordered by se_list.
+// A NULL staging bank reads the original expert pointers.
 int ds_moe_prefill_mxfp4_cold_range(
-    const uint16_t* a_f16_ws,            // [M, hidden_dim] FP16 (from Stage 1)
+    const uint16_t* a_bf16_ws,           // [M, hidden_dim] BF16 (from Stage 1)
     const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table (fallback if stage_bank_base==NULL)
     const uint8_t* stage_bank_base,      // HBM staging bank base (or NULL for direct UVA)
     const int32_t* se_list,
     int n_se,
     const float* moe_weights,            // [M, topk]
-    uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch
+    uint16_t* moe_act_bf16_ws,           // [M, topk, inter_dim] BF16 scratch
     float* sub_out_f32,                  // [M, hidden_dim] FP32 output (accumulated!)
-    const int32_t* group_ws,             // [32768] i32 workspace from Stage 1
+    const int32_t* group_ws,             // routing workspace from Stage 1
     int tile_start,
     int tile_end,
     int m,
@@ -895,15 +1044,7 @@ int ds_bf16_add_inplace(
     int n_elems,
     ds_stream_t stream);
 
-// SM103 cuBLASLt 13.3 tcgen05 MXFP8 (5.7 TB/s) & BF16 (6.5 TB/s) Tensor Core GEMM
-typedef struct {
-    const uint8_t* w13;             // [2 * inter_dim, hidden_dim/2] stacked w1+w3 FP4
-    const uint8_t* w13_scale_ue4m3; // Blackwell 128x4 swizzled shifted UE4M3
-    const uint8_t* w2;              // [hidden_dim, inter_dim/2] FP4
-    const uint8_t* w2_scale_ue4m3;  // Blackwell 128x4 swizzled shifted UE4M3
-    int is_hbm;
-} DsNvfp4ExpertPtrs;
-
+// BF16 Tensor Core GEMMs.
 int ds_swiglu_stacked_bf16(
     const uint16_t* w13_out,
     uint16_t* out_bf16,
@@ -911,82 +1052,15 @@ int ds_swiglu_stacked_bf16(
     int inter_dim,
     float swiglu_limit,
     ds_stream_t stream);
-int ds_swiglu_stacked_mxfp8_aux(
-    const uint16_t* w13_out,
-    int m,
-    int inter_dim,
-    float swiglu_limit,
-    ds_stream_t stream);
 int ds_cublaslt_init(void);
-size_t ds_fp8_swizzled_scale_bytes(int n, int k);
-size_t ds_fp4_ue4m3_swizzled_scale_bytes(int n, int k);
-int ds_swizzle_fp8_blk32_scales(
-    const uint8_t* src_blk32,
-    uint8_t* dst_swizzled,
-    int n,
-    int k,
-    ds_stream_t stream);
-int ds_cublaslt_mxfp8_gemm_bf16(
-    const uint16_t* a_bf16,
-    const uint8_t* b_fp8,
-    const uint8_t* b_scale_swizzled,
-    uint16_t* c_bf16,
-    int m,
-    int n,
-    int k,
-    ds_stream_t stream);
+// Internal legacy activation scratch for the device selected by the caller.
+int ds_cublaslt_get_main_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
+int ds_cublaslt_get_aux_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
+// FP16 inputs, FP32 accumulation and output. Callers round to BF16 after accumulation.
+int ds_cublaslt_f16_gemm_f32(
+    const uint16_t* input, const uint16_t* weights, float* output,
+    int m, int n, int k, ds_stream_t stream);
 
-int ds_cublaslt_mxfp8_gemm_bf16_prequant(
-    const uint8_t* b_fp8,
-    const uint8_t* b_scale_swizzled,
-    uint16_t* c_bf16,
-    int m,
-    int n,
-    int k,
-    ds_stream_t stream);
-
-int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-    const uint16_t* a_bf16,
-    int in_stride,
-    const uint16_t* norm_w,
-    const uint8_t* b_fp8,
-    const uint8_t* b_scale_swizzled,
-    uint16_t* c_bf16,
-    int m,
-    int n,
-    int k,
-    float eps,
-    ds_stream_t stream);
-int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
-    const uint16_t* a_bf16,
-    const uint16_t* norm_w,
-    const uint8_t* b_fp8,
-    const uint8_t* b_scale_swizzled,
-    uint16_t* c_bf16,
-    int m,
-    int n,
-    int k,
-    float eps,
-    ds_stream_t stream);
-
-int ds_cublaslt_mxfp8_gemm_bf16_aux(
-    const uint16_t* a_bf16,
-    const uint8_t* b_fp8,
-    const uint8_t* b_scale_swizzled,
-    uint16_t* c_bf16,
-    int m,
-    int n,
-    int k,
-    ds_stream_t stream);
-
-int ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-    const uint8_t* b_fp8,
-    const uint8_t* b_scale_swizzled,
-    uint16_t* c_bf16,
-    int m,
-    int n,
-    int k,
-    ds_stream_t stream);
 int ds_cublaslt_bf16_gemm_f32(
     const uint16_t* a_bf16,
     const uint16_t* b_bf16,
@@ -995,46 +1069,6 @@ int ds_cublaslt_bf16_gemm_f32(
     int n,
     int k,
     ds_stream_t stream);
-int ds_swizzle_mxfp4_ue8m0_to_ue4m3(
-    const uint8_t* src_ue8m0,
-    uint8_t* dst_swizzled,
-    int n,
-    int k,
-    ds_stream_t stream);
-int ds_cublaslt_nvfp4_gemm_bf16(
-    const uint16_t* a_bf16,
-    const uint8_t* b_fp4,
-    const uint8_t* b_scale_ue4m3_swizzled,
-    uint16_t* c_bf16,
-    int m,
-    int n,
-    int k,
-    ds_stream_t stream);
-int ds_cublaslt_moe_nvfp4_forward(
-    const uint16_t* a_bf16,
-    const DsNvfp4ExpertPtrs* host_experts,
-    const int32_t* host_moe_indices,
-    const float* host_moe_weights,
-    float* sub_out_f32,
-    uint16_t* dst_add_bf16,
-    int m,
-    int topk,
-    int n_loaded_experts,
-    int hidden_dim,
-    int inter_dim,
-    float swiglu_limit,
-    ds_stream_t main_stream);
-int ds_cublaslt_grouped_wo_a_mxfp8(
-    const uint16_t* o_bf16,
-    const uint8_t* wo_a_fp8,
-    const uint8_t* wo_a_scale_swizzled,
-    uint16_t* out_bf16,
-    int m,
-    int o_groups,
-    int o_lora_rank,
-    int group_in_dim,
-    ds_stream_t stream);
-
 int ds_argmax_f32(
     const float* logits, // [M, vocab]
     uint32_t* out_ids,   // [M]
@@ -1063,7 +1097,7 @@ int ds_dspark_markov_add_sample_save_meta_f32(
     uint32_t* out_tok_ptr,       // [1]
     int vocab,
     int rank,
-    int save_meta_slot,          // >= 0 saves DsDistMeta to g_mb_ws->meta[save_meta_slot]
+    int save_meta_slot,          // >= 0 saves DsDistMeta to sampler workspace metadata[save_meta_slot]
     ds_stream_t stream);
 
 int ds_dspark_markov_add_sample_f32(
@@ -1103,7 +1137,7 @@ int ds_dspark_reject_sample_k_reuse_f32(
     uint32_t* out_tokens,        // [k_drafts + 1]
     uint32_t* out_count,         // [1] in 1..=(k_drafts + 1)
     int k_drafts,                // 1..=5
-    int draft_meta_base,         // slot base in g_mb_ws->meta[12..31]
+    int draft_meta_base,         // slot base in sampler workspace metadata[12..31]
     int vocab,
     ds_stream_t stream);
 
@@ -1135,6 +1169,40 @@ int ds_cublaslt_bf16_gemm_bf16(
     int n,
     int k,
     ds_stream_t stream);
+
+// BF16 column tile written to a row-major output with a stride in elements.
+int ds_cublaslt_bf16_gemm_bf16_strided(
+    const uint16_t* input, const uint16_t* weights, uint16_t* output,
+    int m, int n, int k, int output_stride, ds_stream_t stream);
+
+int ds_dfly2_rmsnorm_bf16(
+    const uint16_t* input, int input_stride, const float* weight,
+    uint16_t* output, int output_stride, int rows, int dim, float eps, int round_before_weight,
+    ds_stream_t stream);
+int ds_dfly2_swiglu_bf16(
+    const uint16_t* input, uint16_t* output, int rows, int width, float limit, ds_stream_t stream);
+int ds_dfly2_sparse_mla_bf16(
+    const uint16_t* q, const uint16_t* kv, const float* sink, const int32_t* indices,
+    uint16_t* output, int rows, int topk, ds_stream_t stream);
+int ds_gguf_dfly2_moe(
+    const uint16_t* input, const int32_t* ids, const float* weights,
+    const DsGgufExpertPtrs* experts, uint16_t* intermediate, float* partials, int32_t* plan,
+    uint16_t* shared, int rows, int hidden, int inter, ds_stream_t stream);
+int ds_dfly2_fuse_expand(
+    const uint16_t* embed, const uint16_t* fusion, const float* gate, uint16_t* collapsed,
+    uint16_t* residual, int dim, int copies, ds_stream_t stream);
+int ds_dfly2_prepare_context(
+    const int32_t* source_indices, const uint16_t* local, const uint16_t* compressed,
+    uint16_t* kv, int32_t* indices, int window_capacity, int context_width, ds_stream_t stream);
+int ds_dfly2_capture_indices(
+    const int32_t* input, const int32_t* positions, const int32_t* slots, int32_t* output,
+    int rows, int width, ds_stream_t stream);
+int ds_dfly2_capture_hidden(
+    const uint16_t* input, const int32_t* positions, const int32_t* slots, uint16_t* output,
+    int rows, int width, ds_stream_t stream);
+int ds_dfly2_add_block_attention(
+    const uint16_t* query, const uint16_t* block_kv, const uint16_t* gate, const float* gate_bias,
+    const float* relative_bias, const float* sink, uint16_t* attention, int slot, ds_stream_t stream);
 
 int ds_vision_add_bias_bf16(uint16_t* x, const uint16_t* bias, int n, int d, ds_stream_t stream);
 int ds_vision_add_residual_bf16(uint16_t* dst, const uint16_t* src, int total, ds_stream_t stream);

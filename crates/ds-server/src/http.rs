@@ -3,7 +3,7 @@
 //! Zero Tokio, zero Axum, zero Hyper, zero Tower:
 //! - Spawns `workers` dedicated OS threads (`ds-monoio-0..N`, default 4) using `SO_REUSEPORT` so
 //!   the Linux kernel fans out TCP connections lock-free across independent `io_uring` rings.
-//! - Eliminates Tokio's 72-thread work-stealing pool on 72-core Grace Neoverse-V2.
+//! - Uses four HTTP workers on server60's 12-core/24-thread Zen 2 CPU.
 //! - Writes HTTP/1.1 responses and chunked SSE frames directly via `io_uring` `write_all` with
 //!   zero intermediate SSE channel bounce and immediate TCP-EOF disconnect detection during prefill.
 
@@ -23,7 +23,7 @@ use serde::Serialize;
 
 use crate::{AppState, MAX_REQUEST_BODY_BYTES};
 
-/// Default thread-per-core Monoio `io_uring` HTTP workers on 72-core Grace GB300.
+/// Default number of dedicated Monoio `io_uring` HTTP workers on server60.
 pub const DEFAULT_MONOIO_WORKERS: usize = 4;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;

@@ -1,27 +1,25 @@
----- MODULE Gb300Engine ----
-\* Formal TLA+ model of the GB300 SM103 concurrent prefill/decode engine:
-\*   - Continuous-batching scheduler lane switching (`crates/ds-engine/src/scheduler.rs`, `lane.rs`)
-\*   - Multi-layer M<=8192 async prefill with multi-bank cold-expert Copy-Engine staging
-\*     (`crates/ds-engine/src/model.rs: forward_real_prefill_large`)
-\*   - Batched decode + DSpark-5 + async expert hot-swap (`model.rs: forward_real_step`, `step_async_hot_swap`)
-\*   - ATS-coherent KV demand paging across NUMA Node 1 (HBM3e) vs NUMA Node 0 (Grace RAM)
-\*     (`crates/ds-cuda/src/lib.rs: UvaAtsBuf`, `model.rs: GPU_PREFAULT_TOKS`)
+---- MODULE RigEngine ----
+\* Formal model of the server60 prefill/decode protocol. The target rig uses
+\* four RTX 3090s, PCIe transfers, pinned DDR4 RAM, and NVMe-backed Engram.
+\* This small model abstracts per-device VRAM headroom, cold-expert staging
+\* ownership, and the scheduler's async prefill/decode handoff. Long prefill
+\* represents overflow in the paged KV pool for the target C=1..8 workload.
+\* Engram epoch equality abstracts completion of the NVMe/host staging path.
+\* Legacy identifier spellings preserve compatibility with existing traces.
 \*
-\* Run verified (fixed) config:
-\*   everystate specs/Gb300Engine.tla
-\* Run current-code (main@fb85f9d) config to reproduce counterexamples:
-\*   everystate -config specs/Gb300EngineCurrent.cfg specs/Gb300Engine.tla
+\* Fixed design: everystate -config specs/RigEngine.cfg specs/RigEngine.tla
+\* Broken design: everystate -config specs/RigEngineCurrent.cfg specs/RigEngine.tla
 
 EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
   MaxSlots,             \* Concurrent sequence slots modeled (e.g. 2)
   NumLayers,            \* Transformer layers per prefill chunk (e.g. 2)
-  NumStageBanks,        \* Cold-expert HBM Copy-Engine staging banks (e.g. 2)
-  InitHbmUnits,         \* Free HBM3e headroom units after model load (e.g. 3)
-  MinHbmReserve,        \* Minimum safe HBM3e headroom required (e.g. 1)
-  \* Model switches contrasting main@fb85f9d (FALSE) vs verified fix (TRUE):
-  BindOverflowNode0,    \* TRUE: mbind(MPOL_BIND, node0) on UvaAtsBuf KV tail >= 8192
+  NumStageBanks,        \* Cold-expert VRAM staging banks (e.g. 2)
+  InitHbmUnits,         \* Abstract VRAM headroom units after model load (e.g. 3)
+  MinHbmReserve,        \* Minimum safe VRAM headroom required (e.g. 1)
+  \* Model switches for the broken (FALSE) and fixed (TRUE) designs
+  BindOverflowNode0,    \* TRUE: back overflow KV pages with pinned DDR4
   MonotonicStageBank,   \* TRUE: carry stage_bank_seq monotonically across layers (wait ev_stage_comp_done)
   SyncOnLaneSwitch      \* TRUE: flush async prefill stream/swap before decode/hot-swap/snapshot
 
@@ -32,13 +30,13 @@ Banks == 0..(NumStageBanks - 1)
 
 VARIABLES
   \* Per-slot request phase: "idle" | "prefill_short" | "prefill_long" | "decode"
-  \* ("prefill_long" = prompt exceeds GPU_PREFAULT_TOKS=8192, touching overflow KV pages)
+  \* ("prefill_long" = prompt needs overflow KV pages)
   slotPhase,
   \* Remaining prefill chunks for each slot (0 = final chunk / not prefilling; finite prompt!)
   chunksLeft,
-  \* Free HBM3e units remaining on NUMA Node 1 (0 => HBM exhausted -> GPU stall/deadlock!)
+  \* Abstract free VRAM units. Falling below reserve can wedge the engine.
   hbmFree,
-  \* Whether the engine is wedged due to HBM exhaustion / ATS fault livelock
+  \* Whether VRAM exhaustion wedged the engine
   wedged,
   \* Whether an intermediate `forward_real_prefill_large` chunk is still executing async on main_stream
   prefillAsyncInFlight,
@@ -56,7 +54,7 @@ VARIABLES
   bankOverwrites,
   \* TRUE if `step_async_hot_swap` mutated `expert_ptr_table` / queued `swap_stream` while async prefill was in flight
   hotSwapRace,
-  \* Active Engram UVA epoch counter (models `engram_epoch`, `d_engram_expected`, `d_engram_ready`)
+  \* Engram staging epochs expected by decode and published by the host
   engramExpected,
   engramReady
 
@@ -122,8 +120,8 @@ AdmitLong(s) ==
 \* ---------------------------------------------------------------------------
 \* 2. Large-chunk prefill (`model.rs: forward_real_prefill_large`)
 \* ---------------------------------------------------------------------------
-\* Start a prefill chunk for slot s (layer 1). If prompt is long (>8192) and overflow
-\* KV pages are NOT bound to Grace Node 0, GPU first-touch consumes Node 1 HBM3e!
+\* Start a prefill chunk for slot s. A long prompt consumes device headroom if its
+\* overflow KV pages lack pinned host backing.
 StartPrefillChunk(s) ==
   /\ ~wedged /\ prefillLayer = 0
   /\ slotPhase[s] \in {"prefill_short", "prefill_long"}
@@ -132,7 +130,7 @@ StartPrefillChunk(s) ==
          nextHbm == IF hbmFree >= hbmCost THEN hbmFree - hbmCost ELSE 0
      IN
      /\ hbmFree' = nextHbm
-     \* When HBM3e falls below reserve (e.g. 7 MiB free), ATS migration / CUDA stalls wedge the GPU!
+     \* Model a wedge if the allocation breaches the VRAM reserve.
      /\ wedged' = (nextHbm < MinHbmReserve)
      /\ prefillSlot' = IF nextHbm < MinHbmReserve THEN 0 ELSE s
      /\ prefillLayer' = IF nextHbm < MinHbmReserve THEN 0 ELSE 1
@@ -142,7 +140,7 @@ StartPrefillChunk(s) ==
                     bankOverwrites, hotSwapRace, engramExpected, engramReady>>
 
 \* Inside layer `prefillLayer`: stage one cold-expert bank on `swap_stream` and launch
-\* `ds_moe_prefill_mxfp4_cold_range` on `main_stream`.
+\* quantized expert compute on `main_stream`.
 PrefillColdStageBank ==
   /\ ~wedged /\ prefillLayer \in 1..NumLayers
   /\ stageBankSeq < NumStageBanks
@@ -205,7 +203,7 @@ GpuDrainColdBanks ==
                  stageBankSeq, bankOverwrites, hotSwapRace, engramExpected, engramReady>>
 
 \* ---------------------------------------------------------------------------
-\* 3. Decode + Engram UVA Flag + Async Hot-Swap (`model.rs: forward_real_step`, `step_async_hot_swap`)
+\* 3. Decode + Engram Staging Flag + Async Hot-Swap (`model.rs: forward_real_step`, `step_async_hot_swap`)
 \* ---------------------------------------------------------------------------
 DecodeStep ==
   /\ ~wedged /\ prefillLayer = 0
@@ -252,7 +250,7 @@ LiveSpec ==
   /\ \A s \in Slots : WF_vars(FinishPrefillFinal(s))
 
 \* ---------------------------------------------------------------------------
-\* Safety Invariants (the promises our GB300 engine MUST keep!)
+\* Safety invariants for the server60 engine protocol
 \* ---------------------------------------------------------------------------
 NoHbmExhaustion ==
   hbmFree >= MinHbmReserve /\ ~wedged

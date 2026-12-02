@@ -1,7 +1,7 @@
-//! Native CUDA 13.2 SM103 (`sm_103a`) runtime, GB300 ATS device guard,
-//! NVLink-C2C UVA pinned arena (`std::alloc::Allocator`), and DeepSeek-V4.1 kernel wrappers.
+//! CUDA 12.4 runtime and Ampere kernels for the four RTX 3090 GPUs on server60.
+//! Includes BF16 and GGUF inference, mapped host memory, and peer transfers.
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, OsStr, c_void};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -15,6 +15,34 @@ pub mod ffi {
     pub type DsStream = *mut c_void;
     pub type DsEvent = *mut c_void;
     pub type DsGraphExec = *mut c_void;
+
+    /// Eight group weight pointers passed by value in CUDA launch parameters.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct DsGgufSlicePtrs {
+        /// Device weight pointers in group order.
+        pub slices: [*const u8; 8],
+    }
+
+    /// Native GGUF expert descriptors for the device-side routing table.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct DsGgufExpertPtrs {
+        /// Gate weight pointer.
+        pub w1: *const u8,
+        /// Down weight pointer.
+        pub w2: *const u8,
+        /// Up weight pointer.
+        pub w3: *const u8,
+        /// Gate weight format.
+        pub dtype_w1: i32,
+        /// Down weight format.
+        pub dtype_w2: i32,
+        /// Up weight format.
+        pub dtype_w3: i32,
+        /// 1 for local VRAM, 0 for mapped host memory.
+        pub is_vram: i32,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -51,18 +79,17 @@ pub mod ffi {
     unsafe impl Send for DsMaskPatch {}
     unsafe impl Sync for DsMaskPatch {}
 
+    /// Events and auxiliary stream for ping-pong copies of packed expert weights.
     #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct DsNvfp4ExpertPtrs {
-        pub w13: *const u8,
-        pub w13_scale_ue4m3: *const u8,
-        pub w2: *const u8,
-        pub w2_scale_ue4m3: *const u8,
-        pub is_hbm: i32,
+    #[derive(Debug)]
+    pub struct DsGgufPrefillTransfer {
+        /// Stream that reads the pinned weights.
+        pub stream: DsStream,
+        /// One copy completion event per packed staging bank.
+        pub ready: [DsEvent; 2],
+        /// One compute completion event per packed staging bank.
+        pub consumed: [DsEvent; 2],
     }
-
-    unsafe impl Send for DsNvfp4ExpertPtrs {}
-    unsafe impl Sync for DsNvfp4ExpertPtrs {}
 
     unsafe extern "C" {
         pub fn ds_patch_expert_tables(
@@ -72,11 +99,340 @@ pub mod ffi {
             n_mask: i32,
             stream: DsStream,
         ) -> i32;
-        pub fn ds_cuda_init_gb300(
-            out_device_id: *mut i32,
+        /// Verify the four visible devices, query VRAM, and enable supported peer access.
+        pub fn ds_cuda_init_rig4x3090(
+            out_num_devices: *mut i32,
+            out_free_bytes_4: *mut usize,
+            out_total_bytes_4: *mut usize,
+            out_p2p_mask: *mut i32,
+        ) -> i32;
+        /// Return the calling thread’s selected CUDA device ordinal.
+        pub fn ds_cuda_get_device(out_device_id: *mut i32) -> i32;
+        /// Select a CUDA device on the calling thread.
+        pub fn ds_cuda_set_device(device_id: i32) -> i32;
+        /// Read free and total bytes for a device and restore the previous selection.
+        pub fn ds_cuda_mem_info_dev(
+            device_id: i32,
             out_free_bytes: *mut usize,
             out_total_bytes: *mut usize,
         ) -> i32;
+        /// Queue a raw peer copy between device allocations.
+        pub fn ds_cuda_memcpy_peer_async(
+            dst: *mut c_void,
+            dst_dev: i32,
+            src: *const c_void,
+            src_dev: i32,
+            bytes: usize,
+            stream: DsStream,
+        ) -> i32;
+        /// Return CUDA’s description of a runtime status code.
+        pub fn ds_cuda_error_str(code: i32) -> *const std::ffi::c_char;
+        /// Queue the raw `Q8_0` GGUF GEMV with BF16 activations.
+        pub fn ds_gguf_q8_0_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the raw `Q6_K` GGUF GEMV with BF16 activations.
+        pub fn ds_gguf_q6_k_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the raw `Q5_K` GGUF GEMV with BF16 activations.
+        pub fn ds_gguf_q5_k_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the raw `Q4_K` GGUF GEMV with BF16 activations.
+        pub fn ds_gguf_q4_k_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the raw `IQ2_XXS` GGUF GEMV with BF16 activations.
+        pub fn ds_gguf_iq2_xxs_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the raw `IQ1_S` GGUF GEMV with BF16 activations.
+        pub fn ds_gguf_iq1_s_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the raw GGUF IQ1_M GEMV.
+        pub fn ds_gguf_iq1_m_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the raw GGUF IQ2_S GEMV.
+        pub fn ds_gguf_iq2_s_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the raw GGUF IQ3_XXS GEMV.
+        pub fn ds_gguf_iq3_xxs_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the raw GGUF IQ3_S GEMV.
+        pub fn ds_gguf_iq3_s_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the raw GGUF MXFP4 GEMV.
+        pub fn ds_gguf_mxfp4_gemv_bf16(
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the native GGUF projection with BF16 output.
+        pub fn ds_gguf_gemv_bf16(
+            format: i32,
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue the native GGUF projection with FP32 output.
+        pub fn ds_gguf_gemv_f32(
+            format: i32,
+            input: *const u16,
+            weights: *const u8,
+            output: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Look up and replicate Q4_K embeddings.
+        pub fn ds_gguf_q4_k_embed_expand_hc_bf16(
+            token_ids: *const u32,
+            embed: *const u8,
+            output: *mut u16,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Look up and replicate Q4_K or Q8_0 embeddings.
+        pub fn ds_gguf_embed_expand_hc_bf16(
+            format: i32,
+            token_ids: *const u32,
+            embed: *const u8,
+            output: *mut u16,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Look up and replicate embeddings, with bounds-checked IDs.
+        pub fn ds_gguf_embed_expand_hc_bf16_checked(
+            format: i32,
+            token_ids: *const u32,
+            embed: *const u8,
+            output: *mut u16,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            vocab_size: u64,
+            stream: DsStream,
+        ) -> i32;
+        /// Project independent slices passed in a device pointer array.
+        pub fn ds_gguf_grouped_wo_a_bf16(
+            format: i32,
+            input: *const u16,
+            slices: *const *const u8,
+            output: *mut u16,
+            m: i32,
+            groups: i32,
+            k: i32,
+            rank: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Project up to eight independent slices passed by value.
+        pub fn ds_gguf_grouped_wo_a_bf16_by_value(
+            format: i32,
+            input: *const u16,
+            slices: DsGgufSlicePtrs,
+            output: *mut u16,
+            m: i32,
+            groups: i32,
+            k: i32,
+            rank: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue packed GGUF dequantization to FP16. Consumers must validate exactness.
+        pub fn ds_gguf_dequant_to_f16(
+            dtype: i32,
+            weights: *const u8,
+            output: *mut u16,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Dequantize GGUF matrix rows to BF16.
+        pub fn ds_gguf_dequant_to_bf16(
+            format: i32,
+            weights: *const u8,
+            output: *mut u16,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue BF16 prefill with caller-owned staging and native FP32 weight fallback.
+        pub fn ds_gguf_gemm_bf16_prefill(
+            format: i32,
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            scratch: *mut u16,
+            scratch_elems: usize,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue both routed MoE stages. Nonnegative IDs must index the expert table.
+        pub fn ds_gguf_moe_routed_forward(
+            input: *const u16,
+            topk_ids: *const i32,
+            topk_weights: *const f32,
+            experts: *const DsGgufExpertPtrs,
+            scratch: *mut u16,
+            output: *mut f32,
+            m: i32,
+            top_k: i32,
+            hidden: i32,
+            inter: i32,
+            swiglu_limit: f32,
+            routed_scaling_factor: f32,
+            zero_out: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue both routed MoE stages, with bounds-checked expert IDs.
+        pub fn ds_gguf_moe_routed_forward_checked(
+            input: *const u16,
+            topk_ids: *const i32,
+            topk_weights: *const f32,
+            experts: *const DsGgufExpertPtrs,
+            scratch: *mut u16,
+            output: *mut f32,
+            m: i32,
+            top_k: i32,
+            hidden: i32,
+            inter: i32,
+            swiglu_limit: f32,
+            routed_scaling_factor: f32,
+            zero_out: i32,
+            n_experts: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Count `i32` elements in grouped expert route-plan scratch.
+        pub fn ds_gguf_moe_route_plan_elems(m: i32, top_k: i32, n_experts: i32) -> usize;
+        /// Queue uniform-format routed experts. Non-null plan and partials enable batch grouping.
+        pub fn ds_gguf_moe_routed_forward_typed(
+            input: *const u16,
+            topk_ids: *const i32,
+            topk_weights: *const f32,
+            experts: *const DsGgufExpertPtrs,
+            scratch: *mut u16,
+            output: *mut f32,
+            m: i32,
+            top_k: i32,
+            hidden: i32,
+            inter: i32,
+            swiglu_limit: f32,
+            routed_scaling_factor: f32,
+            zero_out: i32,
+            n_experts: i32,
+            dtype_w13: i32,
+            dtype_w2: i32,
+            route_plan: *mut i32,
+            partials: *mut f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Queue eager grouped MoE prefill with host descriptors and reusable staging.
+        pub fn ds_gguf_moe_routed_prefill(
+            input: *const u16,
+            topk_ids: *const i32,
+            topk_weights: *const f32,
+            experts: *const DsGgufExpertPtrs,
+            host_experts: *const DsGgufExpertPtrs,
+            scratch: *mut u16,
+            output: *mut f32,
+            m: i32,
+            top_k: i32,
+            hidden: i32,
+            inter: i32,
+            swiglu_limit: f32,
+            n_experts: i32,
+            dtype_w13: i32,
+            dtype_w2: i32,
+            route_plan: *mut i32,
+            partials: *mut f32,
+            staging: *mut u16,
+            staging_elems: usize,
+            stream: DsStream,
+            transfer: *const DsGgufPrefillTransfer,
+            profile: i32,
+        ) -> i32;
+        #[link_name = "cudaStreamIsCapturing"]
+        pub(super) fn cuda_stream_is_capturing(stream: DsStream, status: *mut i32) -> i32;
         pub fn ds_cuda_mem_info(out_free_bytes: *mut usize, out_total_bytes: *mut usize) -> i32;
         pub fn ds_cuda_malloc(ptr: *mut *mut c_void, bytes: usize) -> i32;
         pub fn ds_cuda_free(ptr: *mut c_void) -> i32;
@@ -120,7 +476,8 @@ pub mod ffi {
             stream: DsStream,
         ) -> i32;
         pub fn ds_cuda_stream_create(out_stream: *mut DsStream) -> i32;
-        pub fn ds_cuda_stream_create_priority(out_stream: *mut DsStream, high_priority: i32) -> i32;
+        pub fn ds_cuda_stream_create_priority(out_stream: *mut DsStream, high_priority: i32)
+        -> i32;
         pub fn ds_cuda_stream_destroy(stream: DsStream) -> i32;
         pub fn ds_cuda_stream_sync(stream: DsStream) -> i32;
         pub fn ds_cuda_stream_query(stream: DsStream) -> i32;
@@ -304,6 +661,17 @@ pub mod ffi {
             kv_proj: *const u16,
             q_weight: *const u16,
             k_weight: *const u16,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Apply the checkpoint's folded FP32 Engram gate to BF16 activations.
+        pub fn ds_engram_gate_folded_f32(
+            x_hc: *mut u16,
+            kv_proj: *const u16,
+            folded_weight: *const f32,
             n_tokens: i32,
             dim: i32,
             hc_mult: i32,
@@ -651,16 +1019,6 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
-        pub fn ds_cublaslt_grouped_wo_a_mxfp8_prequant(
-            wo_a_fp8: *const u8,
-            wo_a_scale_swizzled: *const u8,
-            out_bf16: *mut u16,
-            m: i32,
-            o_groups: i32,
-            o_lora_rank: i32,
-            group_in_dim: i32,
-            stream: DsStream,
-        ) -> i32;
         pub fn ds_sparse_mla_attn_rope_bf16(
             q_bf16: *const u16,
             kv_bf16: *const u16,
@@ -844,9 +1202,9 @@ pub mod ffi {
             hbm_mask: *const u64,
             moe_indices: *const i32,
             moe_weights: *const f32,
-            a_f16_ws: *mut u16,
+            a_bf16_ws: *mut u16,
             w13_bf16_ws: *mut u16,
-            moe_act_f16_ws: *mut u16,
+            moe_act_bf16_ws: *mut u16,
             sub_out_f32: *mut f32,
             group_ws: *mut i32,
             m: i32,
@@ -863,8 +1221,8 @@ pub mod ffi {
             hbm_mask: *const u64,
             moe_indices: *const i32,
             moe_weights: *const f32,
-            a_f16_ws: *mut u16,
-            moe_act_f16_ws: *mut u16,
+            a_bf16_ws: *mut u16,
+            moe_act_bf16_ws: *mut u16,
             sub_out_f32: *mut f32,
             group_ws: *mut i32,
             cold_meta_uva: *mut i32,
@@ -879,13 +1237,13 @@ pub mod ffi {
             stream: DsStream,
         ) -> i32;
         pub fn ds_moe_prefill_mxfp4_cold_range(
-            a_f16_ws: *const u16,
+            a_bf16_ws: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
             stage_bank_base: *const u8,
             se_list: *const i32,
             n_se: i32,
             moe_weights: *const f32,
-            moe_act_f16_ws: *mut u16,
+            moe_act_bf16_ws: *mut u16,
             sub_out_f32: *mut f32,
             group_ws: *const i32,
             tile_start: i32,
@@ -937,113 +1295,12 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
-        pub fn ds_swiglu_stacked_mxfp8_aux(
-            w13_out: *const u16,
-            m: i32,
-            inter_dim: i32,
-            swiglu_limit: f32,
-            stream: DsStream,
-        ) -> i32;
         pub fn ds_cublaslt_init() -> i32;
-        pub fn ds_fp8_swizzled_scale_bytes(n: i32, k: i32) -> usize;
-        pub fn ds_fp4_ue4m3_swizzled_scale_bytes(n: i32, k: i32) -> usize;
-        pub fn ds_swizzle_mxfp4_ue8m0_to_ue4m3(
-            src_ue8m0: *const u8,
-            dst_swizzled: *mut u8,
-            n: i32,
-            k: i32,
-            stream: DsStream,
-        ) -> i32;
-        pub fn ds_cublaslt_nvfp4_gemm_bf16(
-            a_bf16: *const u16,
-            b_fp4: *const u8,
-            b_scale_ue4m3_swizzled: *const u8,
-            c_bf16: *mut u16,
-            m: i32,
-            n: i32,
-            k: i32,
-            stream: DsStream,
-        ) -> i32;
-        pub fn ds_cublaslt_moe_nvfp4_forward(
-            a_bf16: *const u16,
-            host_experts: *const DsNvfp4ExpertPtrs,
-            host_moe_indices: *const i32,
-            host_moe_weights: *const f32,
-            sub_out_f32: *mut f32,
-            dst_add_bf16: *mut u16,
-            m: i32,
-            topk: i32,
-            n_loaded_experts: i32,
-            hidden_dim: i32,
-            inter_dim: i32,
-            swiglu_limit: f32,
-            main_stream: DsStream,
-        ) -> i32;
-        pub fn ds_swizzle_fp8_blk32_scales(
-            src_blk32: *const u8,
-            dst_swizzled: *mut u8,
-            n: i32,
-            k: i32,
-            stream: DsStream,
-        ) -> i32;
-        pub fn ds_cublaslt_mxfp8_gemm_bf16(
-            a_bf16: *const u16,
-            b_fp8: *const u8,
-            b_scale_swizzled: *const u8,
-            c_bf16: *mut u16,
-            m: i32,
-            n: i32,
-            k: i32,
-            stream: DsStream,
-        ) -> i32;
-        pub fn ds_cublaslt_mxfp8_gemm_bf16_prequant(
-            b_fp8: *const u8,
-            b_scale_swizzled: *const u8,
-            c_bf16: *mut u16,
-            m: i32,
-            n: i32,
-            k: i32,
-            stream: DsStream,
-        ) -> i32;
-        pub fn ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
-            a_bf16: *const u16,
-            in_stride: i32,
-            norm_w: *const u16,
-            b_fp8: *const u8,
-            b_scale_swizzled: *const u8,
-            c_bf16: *mut u16,
-            m: i32,
-            n: i32,
-            k: i32,
-            eps: f32,
-            stream: DsStream,
-        ) -> i32;
-        pub fn ds_cublaslt_rmsnorm_mxfp8_gemm_bf16(
-            a_bf16: *const u16,
-            norm_w: *const u16,
-            b_fp8: *const u8,
-            b_scale_swizzled: *const u8,
-            c_bf16: *mut u16,
-            m: i32,
-            n: i32,
-            k: i32,
-            eps: f32,
-            stream: DsStream,
-        ) -> i32;
-        pub fn ds_cublaslt_mxfp8_gemm_bf16_aux(
-            a_bf16: *const u16,
-            b_fp8: *const u8,
-            b_scale_swizzled: *const u8,
-            c_bf16: *mut u16,
-            m: i32,
-            n: i32,
-            k: i32,
-            stream: DsStream,
-        ) -> i32;
-        pub fn ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-            b_fp8: *const u8,
-            b_scale_swizzled: *const u8,
-            c_bf16: *mut u16,
+        /// Queue FP16 Tensor Core GEMM with FP32 accumulation and output.
+        pub fn ds_cublaslt_f16_gemm_f32(
+            input: *const u16,
+            weights: *const u16,
+            output: *mut f32,
             m: i32,
             n: i32,
             k: i32,
@@ -1056,17 +1313,6 @@ pub mod ffi {
             m: i32,
             n: i32,
             k: i32,
-            stream: DsStream,
-        ) -> i32;
-        pub fn ds_cublaslt_grouped_wo_a_mxfp8(
-            o_bf16: *const u16,
-            wo_a_fp8: *const u8,
-            wo_a_scale_swizzled: *const u8,
-            out_bf16: *mut u16,
-            m: i32,
-            o_groups: i32,
-            o_lora_rank: i32,
-            group_in_dim: i32,
             stream: DsStream,
         ) -> i32;
         pub fn ds_argmax_f32(
@@ -1124,11 +1370,7 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
-        pub fn ds_dspark_stash_draft_meta(
-            dst_base: i32,
-            k_drafts: i32,
-            stream: DsStream,
-        ) -> i32;
+        pub fn ds_dspark_stash_draft_meta(dst_base: i32, k_drafts: i32, stream: DsStream) -> i32;
         pub fn ds_dspark_reject_sample_k_reuse_f32(
             target_logits: *const f32,
             draft_logits: *const f32,
@@ -1168,6 +1410,99 @@ pub mod ffi {
             m: i32,
             n: i32,
             k: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dfly2_rmsnorm_bf16(
+            input: *const u16,
+            input_stride: i32,
+            weight: *const f32,
+            output: *mut u16,
+            output_stride: i32,
+            rows: i32,
+            dim: i32,
+            eps: f32,
+            round_before_weight: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dfly2_swiglu_bf16(
+            input: *const u16,
+            output: *mut u16,
+            rows: i32,
+            width: i32,
+            limit: f32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dfly2_sparse_mla_bf16(
+            q: *const u16,
+            kv: *const u16,
+            sink: *const f32,
+            indices: *const i32,
+            output: *mut u16,
+            rows: i32,
+            topk: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_gguf_dfly2_moe(
+            input: *const u16,
+            ids: *const i32,
+            weights: *const f32,
+            experts: *const DsGgufExpertPtrs,
+            intermediate: *mut u16,
+            partials: *mut f32,
+            plan: *mut i32,
+            shared: *mut u16,
+            rows: i32,
+            hidden: i32,
+            inter: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dfly2_fuse_expand(
+            embed: *const u16,
+            fusion: *const u16,
+            gate: *const f32,
+            collapsed: *mut u16,
+            residual: *mut u16,
+            dim: i32,
+            copies: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dfly2_prepare_context(
+            source_indices: *const i32,
+            local: *const u16,
+            compressed: *const u16,
+            kv: *mut u16,
+            indices: *mut i32,
+            window_capacity: i32,
+            context_width: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dfly2_capture_indices(
+            input: *const i32,
+            positions: *const i32,
+            slots: *const i32,
+            output: *mut i32,
+            rows: i32,
+            width: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dfly2_capture_hidden(
+            input: *const u16,
+            positions: *const i32,
+            slots: *const i32,
+            output: *mut u16,
+            rows: i32,
+            width: i32,
+            stream: DsStream,
+        ) -> i32;
+        pub fn ds_dfly2_add_block_attention(
+            query: *const u16,
+            block_kv: *const u16,
+            gate: *const u16,
+            gate_bias: *const f32,
+            relative_bias: *const f32,
+            sink: *const f32,
+            attention: *mut u16,
+            slot: i32,
             stream: DsStream,
         ) -> i32;
         pub fn ds_vision_add_bias_bf16(
@@ -1248,73 +1583,237 @@ pub mod ffi {
     }
 }
 
+/// Turn a CUDA runtime status into a Rust result with the operation name.
+///
+/// # Errors
+/// Returns an error when the status code is nonzero.
 #[inline]
 pub fn check_cuda(code: i32, op: &str) -> Result<()> {
     if code == 0 {
         return Ok(());
     }
-    let msg = unsafe {
-        let p = ffi::ds_cuda_last_error_str();
-        if p.is_null() {
-            "unknown CUDA error".to_string()
-        } else {
-            CStr::from_ptr(p).to_string_lossy().into_owned()
-        }
-    };
-    bail!("CUDA error in {op}: code={code} ({msg})");
+    // SAFETY: This function takes any status code and returns a static string pointer.
+    let error = unsafe { ffi::ds_cuda_error_str(code) };
+    if error.is_null() {
+        bail!("CUDA error in {op}: code={code}");
+    }
+    // SAFETY: CUDA's non-null error string is NUL-terminated and static.
+    let message = unsafe { CStr::from_ptr(error) }.to_string_lossy();
+    bail!("CUDA error in {op}: code={code} ({message})");
 }
 
-/// Handle proving we have safely bound the SM 10.3 NVIDIA GB300 (isolated from RTX PRO 2000).
+const RIG_GPU_COUNT: usize = ds_config::hw::NUM_GPUS;
+const _: () = assert!(
+    RIG_GPU_COUNT == 4,
+    "the CUDA rig ABI writes four VRAM entries"
+);
+
+fn cuda_device_id(device: usize) -> Result<i32> {
+    if device >= RIG_GPU_COUNT {
+        bail!("RTX 3090 ordinal {device} is outside 0..{RIG_GPU_COUNT}");
+    }
+    Ok(i32::try_from(device)?)
+}
+
+fn current_cuda_device() -> Result<i32> {
+    let mut ordinal = -1;
+    // SAFETY: CUDA writes one int to a live local variable.
+    let status = unsafe { ffi::ds_cuda_get_device(&raw mut ordinal) };
+    check_cuda(status, "cudaGetDevice")?;
+    Ok(ordinal)
+}
+
+fn check_non_ats_modality() -> Result<()> {
+    if std::env::var_os("CUDA_DEVICE_MODALITY").as_deref() == Some(OsStr::new("ATS")) {
+        bail!("CUDA_DEVICE_MODALITY=ATS is incompatible with the RTX 3090 rig");
+    }
+    Ok(())
+}
+
+/// Initialized RTX 3090 rig in the fixed server60 UUID order.
 #[derive(Debug, Clone, Copy)]
-pub struct Gb300Device {
-    pub device_id: i32,
-    pub initial_free_bytes: usize,
-    pub total_bytes: usize,
+#[non_exhaustive]
+pub struct RigCluster {
+    /// Free VRAM snapshot in bytes for each GPU at initialization.
+    pub free_bytes_per_gpu: [usize; RIG_GPU_COUNT],
+    /// Total VRAM in bytes for each GPU.
+    pub total_bytes_per_gpu: [usize; RIG_GPU_COUNT],
+    /// Bit `device * 4 + peer` records direct access from `device` to `peer`.
+    pub p2p_mask: u16,
 }
 
-impl Gb300Device {
-    /// Initialize and exclusively select the NVIDIA GB300 (SM 10.3).
+impl RigCluster {
+    /// Set the fixed CUDA UUID mask if it is absent.
+    ///
+    /// # Errors
+    /// Returns an error for a conflicting UUID mask or ATS modality.
+    ///
+    /// # Safety
+    /// Call at process startup, before CUDA initialization and before any other
+    /// thread can access the process environment.
+    pub unsafe fn configure_visibility() -> Result<()> {
+        check_non_ats_modality()?;
+        let expected = OsStr::new(ds_config::CUDA_VISIBLE_DEVICES_4X3090);
+        match std::env::var_os("CUDA_VISIBLE_DEVICES") {
+            Some(value) if value == expected => Ok(()),
+            Some(value) => {
+                bail!(
+                    "CUDA_VISIBLE_DEVICES={} conflicts with the fixed RTX 3090 UUID mask",
+                    value.to_string_lossy()
+                )
+            }
+            None => {
+                // SAFETY: The caller guarantees there are no concurrent environment accesses.
+                unsafe { std::env::set_var("CUDA_VISIBLE_DEVICES", expected) };
+                Ok(())
+            }
+        }
+    }
+
+    /// Verify the fixed UUID mask, enable supported directed peer links, and select GPU 0.
+    ///
+    /// # Errors
+    /// Returns an error if the UUID mask is absent or invalid, ATS is enabled, or CUDA fails.
     pub fn init() -> Result<Self> {
-        let mut dev = -1i32;
-        let mut free_b = 0usize;
-        let mut total_b = 0usize;
-        let code = unsafe { ffi::ds_cuda_init_gb300(&raw mut dev, &raw mut free_b, &raw mut total_b) };
-        if code == -2 {
+        check_non_ats_modality()?;
+        let expected = OsStr::new(ds_config::CUDA_VISIBLE_DEVICES_4X3090);
+        if std::env::var_os("CUDA_VISIBLE_DEVICES").as_deref() != Some(expected) {
             bail!(
-                "NVIDIA GB300 (SM 10.3) not found! Set CUDA_VISIBLE_DEVICES={} or CUDA_DEVICE_MODALITY=ATS",
-                ds_config::GB300_UUID
+                "CUDA_VISIBLE_DEVICES must be set to the fixed RTX 3090 UUID mask {} before CUDA initialization",
+                ds_config::CUDA_VISIBLE_DEVICES_4X3090
             );
         }
-        check_cuda(code, "ds_cuda_init_gb300")?;
+        let mut count = 0;
+        let mut free = [0; RIG_GPU_COUNT];
+        let mut total = [0; RIG_GPU_COUNT];
+        let mut mask = 0;
+        // SAFETY: Both writable array arguments contain exactly four elements.
+        let status = unsafe {
+            ffi::ds_cuda_init_rig4x3090(
+                &raw mut count,
+                free.as_mut_ptr(),
+                total.as_mut_ptr(),
+                &raw mut mask,
+            )
+        };
+        check_cuda(status, "initialize fixed four-RTX-3090 rig")?;
+        anyhow::ensure!(
+            usize::try_from(count)? == RIG_GPU_COUNT,
+            "unexpected RTX 3090 count {count}"
+        );
         Ok(Self {
-            device_id: dev,
-            initial_free_bytes: free_b,
-            total_bytes: total_b,
+            free_bytes_per_gpu: free,
+            total_bytes_per_gpu: total,
+            p2p_mask: u16::try_from(mask)?,
         })
     }
 
-    pub fn mem_info(&self) -> Result<(usize, usize)> {
-        let mut free_b = 0usize;
-        let mut total_b = 0usize;
-        check_cuda(
-            unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) },
-            "ds_cuda_mem_info",
-        )?;
-        Ok((free_b, total_b))
+    /// Sum the four free VRAM snapshots taken at initialization.
+    pub fn total_free_bytes(&self) -> usize {
+        self.free_bytes_per_gpu.iter().sum()
     }
 
+    /// Test whether `device` can directly access memory on `peer`.
+    pub fn peer_access_enabled(&self, device: usize, peer: usize) -> bool {
+        device < RIG_GPU_COUNT
+            && peer < RIG_GPU_COUNT
+            && (self.p2p_mask & (1 << (device * RIG_GPU_COUNT + peer))) != 0
+    }
+
+    /// Select a GPU for subsequent CUDA work on the calling thread.
+    ///
+    /// # Errors
+    /// Returns an error for an out-of-range ordinal or a CUDA runtime failure.
+    pub fn set_device(&self, device: usize) -> Result<()> {
+        let device = cuda_device_id(device)?;
+        // SAFETY: The device ordinal is in the fixed rig's range.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(device) }, "cudaSetDevice")
+    }
+
+    /// Query current free and total VRAM in bytes for the specified GPU.
+    ///
+    /// # Errors
+    /// Returns an error for an out-of-range ordinal or a CUDA runtime failure.
+    pub fn mem_info_dev(&self, device: usize) -> Result<(usize, usize)> {
+        let device = cuda_device_id(device)?;
+        let mut free = 0;
+        let mut total = 0;
+        // SAFETY: Both output pointers refer to writable size_t-sized locals.
+        let status = unsafe { ffi::ds_cuda_mem_info_dev(device, &raw mut free, &raw mut total) };
+        check_cuda(status, "cudaMemGetInfo for rig device")?;
+        Ok((free, total))
+    }
+
+    /// Query free and total VRAM in bytes on the currently selected GPU.
+    ///
+    /// # Errors
+    /// Returns an error if the CUDA memory query fails.
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        let mut free = 0;
+        let mut total = 0;
+        // SAFETY: Both output pointers refer to writable size_t-sized locals.
+        let status = unsafe { ffi::ds_cuda_mem_info(&raw mut free, &raw mut total) };
+        check_cuda(status, "cudaMemGetInfo")?;
+        Ok((free, total))
+    }
+
+    /// Queue a device-to-device copy on a stream owned by the destination GPU.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid ordinal, a stream/device mismatch, or a CUDA failure.
+    ///
+    /// # Safety
+    /// Both pointers must refer to the indicated GPUs' nonoverlapping device memory
+    /// ranges of at least `bytes` bytes. The caller must keep both ranges alive and
+    /// order other accesses until the copy completes. A cross-device copy may require
+    /// an explicit stream event to order work on the source GPU.
+    pub unsafe fn memcpy_peer_async(
+        &self,
+        dst: *mut c_void,
+        dst_device: usize,
+        src: *const c_void,
+        src_device: usize,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dst_device = cuda_device_id(dst_device)?;
+        let src_device = cuda_device_id(src_device)?;
+        anyhow::ensure!(
+            dst_device == stream.device_id && dst_device == current_cuda_device()?,
+            "peer copy requires the destination GPU selected with a stream on that GPU"
+        );
+        if bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: The caller guarantees the ranges and asynchronous access ordering.
+        let status = unsafe {
+            ffi::ds_cuda_memcpy_peer_async(dst, dst_device, src, src_device, bytes, stream.raw())
+        };
+        check_cuda(status, "cudaMemcpyPeerAsync")
+    }
+
+    /// Create a non-blocking stream on the currently selected GPU.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA cannot create the stream.
     pub fn create_stream(&self) -> Result<CudaStream> {
         CudaStream::new()
     }
 
+    /// Create a non-blocking stream at the requested priority on the selected GPU.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA cannot create the stream.
     pub fn create_stream_with_priority(&self, high_priority: bool) -> Result<CudaStream> {
         CudaStream::new_with_priority(high_priority)
     }
 }
 
 /// RAII non-blocking CUDA stream.
+#[derive(Debug)]
 pub struct CudaStream {
     raw: ffi::DsStream,
+    device_id: i32,
 }
 
 unsafe impl Send for CudaStream {}
@@ -1322,23 +1821,32 @@ unsafe impl Sync for CudaStream {}
 
 impl CudaStream {
     pub fn new() -> Result<Self> {
+        let device_id = current_cuda_device()?;
         let mut raw: ffi::DsStream = std::ptr::null_mut();
-        check_cuda(unsafe { ffi::ds_cuda_stream_create(&raw mut raw) }, "stream_create")?;
-        Ok(Self { raw })
+        // SAFETY: CUDA writes the stream handle to a live local variable.
+        let status = unsafe { ffi::ds_cuda_stream_create(&raw mut raw) };
+        check_cuda(status, "stream_create")?;
+        Ok(Self { raw, device_id })
     }
 
     pub fn new_with_priority(high_priority: bool) -> Result<Self> {
+        let device_id = current_cuda_device()?;
         let mut raw: ffi::DsStream = std::ptr::null_mut();
-        check_cuda(
-            unsafe { ffi::ds_cuda_stream_create_priority(&raw mut raw, i32::from(high_priority)) },
-            "stream_create_priority",
-        )?;
-        Ok(Self { raw })
+        // SAFETY: CUDA writes the stream handle to a live local variable.
+        let status =
+            unsafe { ffi::ds_cuda_stream_create_priority(&raw mut raw, i32::from(high_priority)) };
+        check_cuda(status, "stream_create_priority")?;
+        Ok(Self { raw, device_id })
     }
 
     #[inline]
     pub fn raw(&self) -> ffi::DsStream {
         self.raw
+    }
+
+    /// CUDA device ordinal that owns this stream.
+    pub fn device_id(&self) -> i32 {
+        self.device_id
     }
 
     pub fn sync(&self) -> Result<()> {
@@ -1378,13 +1886,19 @@ unsafe impl Sync for CudaEvent {}
 impl CudaEvent {
     pub fn new() -> Result<Self> {
         let mut raw: ffi::DsEvent = std::ptr::null_mut();
-        check_cuda(unsafe { ffi::ds_cuda_event_create(&raw mut raw) }, "event_create")?;
+        check_cuda(
+            unsafe { ffi::ds_cuda_event_create(&raw mut raw) },
+            "event_create",
+        )?;
         Ok(Self { raw })
     }
 
     #[inline]
     pub fn record(&self, stream: &CudaStream) -> Result<()> {
-        check_cuda(unsafe { ffi::ds_cuda_event_record(self.raw, stream.raw()) }, "event_record")
+        check_cuda(
+            unsafe { ffi::ds_cuda_event_record(self.raw, stream.raw()) },
+            "event_record",
+        )
     }
 
     #[inline]
@@ -1473,10 +1987,12 @@ impl Drop for CudaGraphExec {
     }
 }
 
-/// RAII buffer in GB300 `HBM3e` device memory.
+/// RAII buffer in the selected GPU’s device memory.
+#[derive(Debug)]
 pub struct DeviceBuf<T: Copy> {
     ptr: *mut T,
     len: usize,
+    device_id: i32,
 }
 
 unsafe impl<T: Copy + Send> Send for DeviceBuf<T> {}
@@ -1484,14 +2000,21 @@ unsafe impl<T: Copy + Sync> Sync for DeviceBuf<T> {}
 
 impl<T: Copy> DeviceBuf<T> {
     pub fn alloc(len: usize) -> Result<Self> {
-        let bytes = len.checked_mul(std::mem::size_of::<T>()).expect("overflow");
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| anyhow::anyhow!("device buffer size overflow"))?;
+        let device_id = current_cuda_device()?;
         let mut raw: *mut c_void = std::ptr::null_mut();
         if bytes > 0 {
-            check_cuda(unsafe { ffi::ds_cuda_malloc(&raw mut raw, bytes) }, "cudaMalloc")?;
+            check_cuda(
+                unsafe { ffi::ds_cuda_malloc(&raw mut raw, bytes) },
+                "cudaMalloc",
+            )?;
         }
         Ok(Self {
             ptr: raw.cast::<T>(),
             len,
+            device_id,
         })
     }
 
@@ -1571,6 +2094,11 @@ impl<T: Copy> DeviceBuf<T> {
         self.ptr
     }
 
+    /// CUDA device ordinal that owns this buffer.
+    pub fn device_id(&self) -> i32 {
+        self.device_id
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.len
@@ -1592,19 +2120,785 @@ impl<T: Copy> Drop for DeviceBuf<T> {
     }
 }
 
-/// RAII buffer in Grace `LPDDR5x` coherent NVLink-C2C UVA pinned memory (`cudaHostAllocMapped`).
-/// Directly accessible from both Grace Neoverse-V2 CPU cores AND GB300 SM103 GPU kernels!
-pub struct UvaPinnedBuf<T: Copy> {
+/// Native GGUF block formats supported by the Ampere kernels.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    non_camel_case_types,
+    reason = "variants use the checkpoint's GGUF names"
+)]
+pub enum DsGgufType {
+    /// One FP16 scale and 32 signed bytes.
+    Q8_0 = 0,
+    /// 256 K-quant values at six bits.
+    Q6_K = 1,
+    /// 256 K-quant values at five bits.
+    Q5_K = 2,
+    /// 256 K-quant values at four bits.
+    Q4_K = 3,
+    /// IQ1 codebook with one shift per 32 values.
+    IQ1_S = 4,
+    /// IQ1 codebook with one shift per eight values.
+    IQ1_M = 5,
+    /// Compact IQ2 codebook and parity signs.
+    IQ2_XXS = 6,
+    /// IQ2 codebook with explicit signs.
+    IQ2_S = 7,
+    /// Compact IQ3 codebook and parity signs.
+    IQ3_XXS = 8,
+    /// IQ3 codebook with explicit signs.
+    IQ3_S = 9,
+    /// E8M0 scale and 32 packed E2M1 values.
+    MXFP4 = 10,
+}
+
+impl DsGgufType {
+    /// Number of unpacked weights in one block.
+    pub const fn block_values(self) -> usize {
+        match self {
+            Self::Q8_0 | Self::MXFP4 => 32,
+            _ => 256,
+        }
+    }
+
+    /// Byte length of one packed block.
+    pub const fn block_bytes(self) -> usize {
+        match self {
+            Self::Q8_0 => 34,
+            Self::Q6_K => 210,
+            Self::Q5_K => 176,
+            Self::Q4_K => 144,
+            Self::IQ1_S => 50,
+            Self::IQ1_M => 56,
+            Self::IQ2_XXS => 66,
+            Self::IQ2_S => 82,
+            Self::IQ3_XXS => 98,
+            Self::IQ3_S => 110,
+            Self::MXFP4 => 17,
+        }
+    }
+
+    /// Packed byte length, or `None` if the row is empty, unaligned, or too large.
+    pub fn row_bytes(self, k: usize) -> Option<usize> {
+        let block = self.block_values();
+        if k == 0 || !k.is_multiple_of(block) {
+            return None;
+        }
+        (k / block).checked_mul(self.block_bytes())
+    }
+
+    fn matrix_bytes(self, n: usize, k: usize) -> Option<usize> {
+        self.row_bytes(k)?.checked_mul(n)
+    }
+}
+
+fn check_gguf_device(stream: &CudaStream, devices: &[i32]) -> Result<()> {
+    let device = stream.device_id();
+    anyhow::ensure!(
+        devices.iter().all(|&id| id == device) && current_cuda_device()? == device,
+        "GGUF buffers, stream, and selected device must use the same GPU"
+    );
+    let mut capture_status = 0;
+    // SAFETY: The stream is live and CUDA writes one status enum to the local.
+    let status = unsafe { ffi::cuda_stream_is_capturing(stream.raw(), &raw mut capture_status) };
+    check_cuda(status, "cudaStreamIsCapturing")?;
+    anyhow::ensure!(
+        capture_status == 0,
+        "GGUF buffer borrows cannot outlive graph capture"
+    );
+    Ok(())
+}
+
+fn check_gguf_gemv<T: Copy>(
+    format: DsGgufType,
+    input: &DeviceBuf<u16>,
+    weights: &DeviceBuf<u8>,
+    output: &DeviceBuf<T>,
+    (m, n, k): (usize, usize, usize),
+    stream: &CudaStream,
+) -> Result<(i32, i32, i32)> {
+    anyhow::ensure!(
+        m > 0
+            && n > 0
+            && m.checked_mul(k) == Some(input.len())
+            && m.checked_mul(n) == Some(output.len())
+            && format.matrix_bytes(n, k) == Some(weights.len()),
+        "GGUF GEMV buffers do not match {format:?} M={m}, N={n}, K={k}"
+    );
+    check_gguf_device(
+        stream,
+        &[input.device_id(), weights.device_id(), output.device_id()],
+    )?;
+    Ok((m.try_into()?, n.try_into()?, k.try_into()?))
+}
+
+/// Queue a GGUF matrix projection with BF16 input `[m, k]` and BF16 output `[m, n]`.
+///
+/// Weights are native packed rows `[n, k]`. Order cross-stream consumers with a CUDA event.
+///
+/// # Errors
+/// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+pub fn gguf_gemv_bf16(
+    format: DsGgufType,
+    input: &DeviceBuf<u16>,
+    weights: &DeviceBuf<u8>,
+    output: &mut DeviceBuf<u16>,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let (m, n, k) = check_gguf_gemv(format, input, weights, output, (m, n, k), stream)?;
+    // SAFETY: The live allocations fit the validated shapes and are on this stream's device.
+    check_cuda(
+        unsafe {
+            ffi::ds_gguf_gemv_bf16(
+                format as i32,
+                input.as_ptr(),
+                weights.as_ptr(),
+                output.as_mut_ptr(),
+                m,
+                n,
+                k,
+                stream.raw(),
+            )
+        },
+        "ds_gguf_gemv_bf16",
+    )
+}
+
+/// Queue a GGUF matrix projection with BF16 input `[m, k]` and FP32 output `[m, n]`.
+///
+/// # Errors
+/// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+pub fn gguf_gemv_f32(
+    format: DsGgufType,
+    input: &DeviceBuf<u16>,
+    weights: &DeviceBuf<u8>,
+    output: &mut DeviceBuf<f32>,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let (m, n, k) = check_gguf_gemv(format, input, weights, output, (m, n, k), stream)?;
+    // SAFETY: The live allocations fit the validated shapes and are on this stream's device.
+    check_cuda(
+        unsafe {
+            ffi::ds_gguf_gemv_f32(
+                format as i32,
+                input.as_ptr(),
+                weights.as_ptr(),
+                output.as_mut_ptr(),
+                m,
+                n,
+                k,
+                stream.raw(),
+            )
+        },
+        "ds_gguf_gemv_f32",
+    )
+}
+
+macro_rules! gguf_gemv_wrapper {
+    ($name:ident, $format:ident) => {
+        #[doc = concat!("Queue the BF16 GEMV for native ", stringify!($format), " weights.")]
+        ///
+        /// # Errors
+        /// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+        pub fn $name(
+            input: &DeviceBuf<u16>,
+            weights: &DeviceBuf<u8>,
+            output: &mut DeviceBuf<u16>,
+            m: usize,
+            n: usize,
+            k: usize,
+            stream: &CudaStream,
+        ) -> Result<()> {
+            gguf_gemv_bf16(DsGgufType::$format, input, weights, output, m, n, k, stream)
+        }
+    };
+}
+
+gguf_gemv_wrapper!(gguf_q8_0_gemv_bf16, Q8_0);
+gguf_gemv_wrapper!(gguf_q6_k_gemv_bf16, Q6_K);
+gguf_gemv_wrapper!(gguf_q5_k_gemv_bf16, Q5_K);
+gguf_gemv_wrapper!(gguf_q4_k_gemv_bf16, Q4_K);
+gguf_gemv_wrapper!(gguf_iq1_s_gemv_bf16, IQ1_S);
+gguf_gemv_wrapper!(gguf_iq1_m_gemv_bf16, IQ1_M);
+gguf_gemv_wrapper!(gguf_iq2_xxs_gemv_bf16, IQ2_XXS);
+gguf_gemv_wrapper!(gguf_iq2_s_gemv_bf16, IQ2_S);
+gguf_gemv_wrapper!(gguf_iq3_xxs_gemv_bf16, IQ3_XXS);
+gguf_gemv_wrapper!(gguf_iq3_s_gemv_bf16, IQ3_S);
+gguf_gemv_wrapper!(gguf_mxfp4_gemv_bf16, MXFP4);
+
+/// Queue dequantization of native GGUF rows into row-major BF16 `[n, k]`.
+///
+/// # Errors
+/// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+pub fn gguf_dequant_to_bf16(
+    format: DsGgufType,
+    weights: &DeviceBuf<u8>,
+    output: &mut DeviceBuf<u16>,
+    n: usize,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    anyhow::ensure!(
+        n > 0
+            && format.matrix_bytes(n, k) == Some(weights.len())
+            && n.checked_mul(k) == Some(output.len()),
+        "GGUF dequantization buffers do not match {format:?} N={n}, K={k}"
+    );
+    check_gguf_device(stream, &[weights.device_id(), output.device_id()])?;
+    // SAFETY: The checked buffers are disjoint and sized for all packed and unpacked rows.
+    check_cuda(
+        unsafe {
+            ffi::ds_gguf_dequant_to_bf16(
+                format as i32,
+                weights.as_ptr(),
+                output.as_mut_ptr(),
+                n.try_into()?,
+                k.try_into()?,
+                stream.raw(),
+            )
+        },
+        "ds_gguf_dequant_to_bf16",
+    )
+}
+
+/// Queue GGUF prefill into row-major BF16 output using native quantized weights.
+/// The integer MMA path applies the checkpoint scales in FP32. Other shapes
+/// use the native FP32 decoder where weight staging would round.
+///
+/// # Errors
+/// Returns an error for invalid buffer lengths, devices, graph capture, or a CUDA failure.
+pub fn gguf_gemm_bf16_prefill(
+    format: DsGgufType,
+    input: &DeviceBuf<u16>,
+    weights: &DeviceBuf<u8>,
+    output: &mut DeviceBuf<u16>,
+    scratch: &mut DeviceBuf<u16>,
+    m: usize,
+    n: usize,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let (m, n, k) = check_gguf_gemv(format, input, weights, output, (m, n, k), stream)?;
+    anyhow::ensure!(
+        scratch.len() > usize::try_from(k)? && scratch.device_id() == stream.device_id(),
+        "GGUF prefill scratch must contain at least K+1 elements on the stream's GPU"
+    );
+    // SAFETY: The allocations are disjoint, on the current GPU, and fit the checked shapes.
+    check_cuda(
+        unsafe {
+            ffi::ds_gguf_gemm_bf16_prefill(
+                format as i32,
+                input.as_ptr(),
+                weights.as_ptr(),
+                output.as_mut_ptr(),
+                scratch.as_mut_ptr(),
+                scratch.len(),
+                m,
+                n,
+                k,
+                stream.raw(),
+            )
+        },
+        "ds_gguf_gemm_bf16_prefill",
+    )
+}
+
+/// Queue `Q4_K` or `Q8_0` embedding lookup and replicate rows into `[tokens, hc_mult, dim]`.
+/// Out-of-range token IDs produce zeros.
+///
+/// # Errors
+/// Returns an error for an unsupported format, invalid shapes or devices, graph capture,
+/// or a CUDA failure.
+pub fn gguf_embed_expand_hc_bf16(
+    format: DsGgufType,
+    token_ids: &DeviceBuf<u32>,
+    embed: &DeviceBuf<u8>,
+    output: &mut DeviceBuf<u16>,
+    dim: usize,
+    hc_mult: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    anyhow::ensure!(
+        matches!(format, DsGgufType::Q4_K | DsGgufType::Q8_0),
+        "unsupported GGUF embedding type"
+    );
+    let row = format
+        .row_bytes(dim)
+        .ok_or_else(|| anyhow::anyhow!("invalid GGUF embedding width {dim}"))?;
+    anyhow::ensure!(
+        hc_mult > 0
+            && !embed.is_empty()
+            && embed.len().is_multiple_of(row)
+            && token_ids
+                .len()
+                .checked_mul(hc_mult)
+                .and_then(|n| n.checked_mul(dim))
+                == Some(output.len()),
+        "invalid GGUF embedding buffer lengths"
+    );
+    check_gguf_device(
+        stream,
+        &[token_ids.device_id(), embed.device_id(), output.device_id()],
+    )?;
+    // SAFETY: The checked kernel uses the row count derived from the embedding allocation.
+    check_cuda(
+        unsafe {
+            ffi::ds_gguf_embed_expand_hc_bf16_checked(
+                format as i32,
+                token_ids.as_ptr(),
+                embed.as_ptr(),
+                output.as_mut_ptr(),
+                token_ids.len().try_into()?,
+                dim.try_into()?,
+                hc_mult.try_into()?,
+                (embed.len() / row).try_into()?,
+                stream.raw(),
+            )
+        },
+        "ds_gguf_embed_expand_hc_bf16_checked",
+    )
+}
+
+/// Queue `Q4_K` embedding lookup and replication into `[tokens, hc_mult, dim]`.
+///
+/// # Errors
+/// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+pub fn gguf_q4_k_embed_expand_hc_bf16(
+    token_ids: &DeviceBuf<u32>,
+    embed: &DeviceBuf<u8>,
+    output: &mut DeviceBuf<u16>,
+    dim: usize,
+    hc_mult: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    gguf_embed_expand_hc_bf16(
+        DsGgufType::Q4_K,
+        token_ids,
+        embed,
+        output,
+        dim,
+        hc_mult,
+        stream,
+    )
+}
+
+/// Queue up to eight block-diagonal projections in one launch.
+/// Input is `[m, groups, k]`, slices are `[rank, k]`, and output is `[m, groups, rank]`.
+///
+/// # Errors
+/// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+pub fn gguf_grouped_wo_a_bf16(
+    format: DsGgufType,
+    input: &DeviceBuf<u16>,
+    slices: &[&DeviceBuf<u8>],
+    output: &mut DeviceBuf<u16>,
+    m: usize,
+    k: usize,
+    rank: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    anyhow::ensure!(
+        (1..=8).contains(&slices.len()),
+        "GGUF grouped projection needs 1 to 8 slices"
+    );
+    let jobs = m.checked_mul(slices.len());
+    let slice_bytes = format.matrix_bytes(rank, k);
+    anyhow::ensure!(
+        m > 0
+            && rank > 0
+            && jobs.and_then(|jobs| jobs.checked_mul(k)) == Some(input.len())
+            && jobs.and_then(|jobs| jobs.checked_mul(rank)) == Some(output.len())
+            && slices
+                .iter()
+                .all(|slice| slice_bytes == Some(slice.len())
+                    && slice.device_id() == stream.device_id()),
+        "GGUF grouped projection slice shape or device mismatch"
+    );
+    check_gguf_device(stream, &[input.device_id(), output.device_id()])?;
+    let mut pointers = ffi::DsGgufSlicePtrs {
+        slices: [std::ptr::null(); 8],
+    };
+    for (dst, slice) in pointers.slices.iter_mut().zip(slices) {
+        *dst = slice.as_ptr();
+    }
+    // SAFETY: Each pointer is to a live validated device slice, and CUDA copies the array by value.
+    check_cuda(
+        unsafe {
+            ffi::ds_gguf_grouped_wo_a_bf16_by_value(
+                format as i32,
+                input.as_ptr(),
+                pointers,
+                output.as_mut_ptr(),
+                m.try_into()?,
+                slices.len().try_into()?,
+                k.try_into()?,
+                rank.try_into()?,
+                stream.raw(),
+            )
+        },
+        "ds_gguf_grouped_wo_a_bf16_by_value",
+    )
+}
+
+/// Packed expert weights with their format and storage.
+#[derive(Clone, Copy, Debug)]
+pub enum GgufExpertWeight<'a> {
+    /// Weights on the stream's CUDA device.
+    Device(DsGgufType, &'a DeviceBuf<u8>),
+    /// GPU-mapped, page-locked host weights.
+    Mapped(DsGgufType, &'a PinnedHostBuf<u8>),
+}
+
+impl GgufExpertWeight<'_> {
+    fn checked_ptr(self, n: usize, k: usize, device: i32) -> Result<(i32, *const u8, bool)> {
+        let (format, ptr, len, in_vram) = match self {
+            Self::Device(format, weights) => {
+                anyhow::ensure!(
+                    weights.device_id() == device,
+                    "GGUF expert is on a different GPU"
+                );
+                (format, weights.as_ptr(), weights.len(), true)
+            }
+            Self::Mapped(format, weights) => (format, weights.as_ptr(), weights.len(), false),
+        };
+        anyhow::ensure!(
+            format.matrix_bytes(n, k) == Some(len),
+            "GGUF expert block size mismatch for {format:?} N={n}, K={k}"
+        );
+        Ok((format as i32, ptr, in_vram))
+    }
+}
+
+/// Gate, down, and up matrices for one routed expert.
+#[derive(Clone, Copy, Debug)]
+pub struct GgufExpert<'a> {
+    /// Gate projection `[inter, hidden]`.
+    pub w1: GgufExpertWeight<'a>,
+    /// Down projection `[hidden, inter]`.
+    pub w2: GgufExpertWeight<'a>,
+    /// Up projection `[inter, hidden]`.
+    pub w3: GgufExpertWeight<'a>,
+}
+
+/// Reusable device table borrowing the packed expert allocations.
+#[derive(Debug)]
+pub struct GgufExpertTable<'a> {
+    entries: DeviceBuf<ffi::DsGgufExpertPtrs>,
+    hidden: usize,
+    inter: usize,
+    uniform_formats: Option<(i32, i32)>,
+    weights: PhantomData<&'a GgufExpert<'a>>,
+}
+
+impl<'a> GgufExpertTable<'a> {
+    /// Validate the three matrices per expert and upload their descriptors to the GPU.
+    ///
+    /// # Errors
+    /// Returns an error for empty or mismatched dimensions, invalid devices, graph capture,
+    /// or a CUDA failure.
+    pub fn new(
+        experts: &[GgufExpert<'a>],
+        hidden: usize,
+        inter: usize,
+        stream: &CudaStream,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            !experts.is_empty() && hidden > 0 && inter > 0,
+            "empty GGUF expert table or dimension"
+        );
+        i32::try_from(experts.len())?;
+        i32::try_from(hidden)?;
+        i32::try_from(inter)?;
+        check_gguf_device(stream, &[])?;
+        let device = stream.device_id();
+        let mut descriptors = Vec::with_capacity(experts.len());
+        for expert in experts {
+            let (dtype_w1, w1, gate_vram) = expert.w1.checked_ptr(inter, hidden, device)?;
+            let (dtype_w2, w2, down_vram) = expert.w2.checked_ptr(hidden, inter, device)?;
+            let (dtype_w3, w3, up_vram) = expert.w3.checked_ptr(inter, hidden, device)?;
+            descriptors.push(ffi::DsGgufExpertPtrs {
+                w1,
+                w2,
+                w3,
+                dtype_w1,
+                dtype_w2,
+                dtype_w3,
+                is_vram: i32::from(gate_vram && down_vram && up_vram),
+            });
+        }
+        let uniform_formats = descriptors.first().and_then(|first| {
+            descriptors
+                .iter()
+                .all(|entry| {
+                    entry.dtype_w1 == first.dtype_w1
+                        && entry.dtype_w3 == first.dtype_w1
+                        && entry.dtype_w2 == first.dtype_w2
+                })
+                .then_some((first.dtype_w1, first.dtype_w2))
+        });
+        let entries = DeviceBuf::from_slice(&descriptors, stream)?;
+        stream.sync()?;
+        Ok(Self {
+            entries,
+            hidden,
+            inter,
+            uniform_formats,
+            weights: PhantomData,
+        })
+    }
+}
+
+/// Routing and accumulation settings for a GGUF routed expert pass.
+#[derive(Clone, Copy, Debug)]
+pub struct GgufMoeOptions {
+    /// Entries per token in the routing ID and weight matrices.
+    pub top_k: usize,
+    /// `DeepSeek` `SwiGLU` clamp. Nonpositive values disable the clamp.
+    pub swiglu_limit: f32,
+    /// Scale applied to each routing weight.
+    pub routed_scaling_factor: f32,
+    /// Initialize output from zero. Otherwise add to the existing FP32 output.
+    pub zero_out: bool,
+}
+
+/// Reusable device scratch for expert grouping and FP32 route partials.
+#[derive(Debug)]
+pub struct GgufMoeWorkspace {
+    routes: DeviceBuf<i32>,
+    partials: DeviceBuf<f32>,
+}
+
+impl GgufMoeWorkspace {
+    /// Allocate scratch for a batch shape on the expert table's current device.
+    ///
+    /// # Errors
+    /// Returns an error if the grouping shape or current device is invalid, or allocation fails.
+    pub fn new(experts: &GgufExpertTable<'_>, m: usize, top_k: usize) -> Result<Self> {
+        // SAFETY: This query only uses scalar dimensions.
+        let plan_elems = unsafe {
+            ffi::ds_gguf_moe_route_plan_elems(
+                m.try_into()?,
+                top_k.try_into()?,
+                experts.entries.len().try_into()?,
+            )
+        };
+        anyhow::ensure!(
+            plan_elems > 0,
+            "GGUF MoE batch shape exceeds grouping limits"
+        );
+        let partials = m
+            .checked_mul(top_k)
+            .and_then(|routes| routes.checked_mul(experts.hidden))
+            .ok_or_else(|| anyhow::anyhow!("GGUF MoE partial count overflow"))?;
+        let workspace = Self {
+            routes: DeviceBuf::alloc(plan_elems)?,
+            partials: DeviceBuf::alloc(partials)?,
+        };
+        anyhow::ensure!(
+            workspace.routes.device_id() == experts.entries.device_id(),
+            "GGUF MoE workspace must be allocated on the expert table's GPU"
+        );
+        Ok(workspace)
+    }
+}
+
+/// Run the fused gate/up and deterministic down projections and wait for both.
+/// Input is `[m, hidden]`, scratch is `[m, top_k, inter]`, and output is `[m, hidden]`.
+/// Invalid route IDs contribute zero. Waiting keeps borrowed mapped weights live and
+/// immutable through the `PCIe` reads.
+///
+/// # Errors
+/// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+pub fn gguf_moe_routed_forward(
+    input: &DeviceBuf<u16>,
+    topk_ids: &DeviceBuf<i32>,
+    topk_weights: &DeviceBuf<f32>,
+    experts: &GgufExpertTable<'_>,
+    scratch: &mut DeviceBuf<u16>,
+    output: &mut DeviceBuf<f32>,
+    options: GgufMoeOptions,
+    stream: &CudaStream,
+) -> Result<()> {
+    gguf_moe_forward(
+        input,
+        topk_ids,
+        topk_weights,
+        experts,
+        scratch,
+        output,
+        options,
+        None,
+        stream,
+    )
+}
+
+/// Run expert-grouped `MoE` with reusable caller-owned scratch. Uniform expert
+/// tables share native packed weights across routes and use Tensor Cores
+/// for larger compatible groups. Other tables use the native mixed-format
+/// kernels. Waits for all mapped reads.
+///
+/// # Errors
+/// Returns an error if shapes, scratch, or devices disagree, during graph capture, or if CUDA fails.
+pub fn gguf_moe_routed_forward_grouped(
+    input: &DeviceBuf<u16>,
+    topk_ids: &DeviceBuf<i32>,
+    topk_weights: &DeviceBuf<f32>,
+    experts: &GgufExpertTable<'_>,
+    scratch: &mut DeviceBuf<u16>,
+    output: &mut DeviceBuf<f32>,
+    options: GgufMoeOptions,
+    workspace: &mut GgufMoeWorkspace,
+    stream: &CudaStream,
+) -> Result<()> {
+    gguf_moe_forward(
+        input,
+        topk_ids,
+        topk_weights,
+        experts,
+        scratch,
+        output,
+        options,
+        Some(workspace),
+        stream,
+    )
+}
+
+fn gguf_moe_forward(
+    input: &DeviceBuf<u16>,
+    topk_ids: &DeviceBuf<i32>,
+    topk_weights: &DeviceBuf<f32>,
+    experts: &GgufExpertTable<'_>,
+    scratch: &mut DeviceBuf<u16>,
+    output: &mut DeviceBuf<f32>,
+    options: GgufMoeOptions,
+    workspace: Option<&mut GgufMoeWorkspace>,
+    stream: &CudaStream,
+) -> Result<()> {
+    let m = input.len() / experts.hidden;
+    let routes = m.checked_mul(options.top_k);
+    anyhow::ensure!(
+        m > 0
+            && options.top_k > 0
+            && input.len().is_multiple_of(experts.hidden)
+            && routes == Some(topk_ids.len())
+            && routes == Some(topk_weights.len())
+            && routes.and_then(|routes| routes.checked_mul(experts.inter)) == Some(scratch.len())
+            && input.len() == output.len(),
+        "GGUF routed forward buffer lengths do not match the expert table and routing shape"
+    );
+    check_gguf_device(
+        stream,
+        &[
+            input.device_id(),
+            topk_ids.device_id(),
+            topk_weights.device_id(),
+            experts.entries.device_id(),
+            scratch.device_id(),
+            output.device_id(),
+        ],
+    )?;
+    let m = m.try_into()?;
+    let top_k = options.top_k.try_into()?;
+    let hidden = experts.hidden.try_into()?;
+    let inter = experts.inter.try_into()?;
+    let n_experts = experts.entries.len().try_into()?;
+    let (route_plan, partials) = if let Some(workspace) = workspace {
+        // SAFETY: This query only uses scalar dimensions.
+        let plan = unsafe { ffi::ds_gguf_moe_route_plan_elems(m, top_k, n_experts) };
+        anyhow::ensure!(
+            plan == 0
+                || (workspace.routes.len() >= plan
+                    && topk_ids
+                        .len()
+                        .checked_mul(experts.hidden)
+                        .is_some_and(|required| workspace.partials.len() >= required)),
+            "GGUF MoE grouping workspace is too small"
+        );
+        check_gguf_device(
+            stream,
+            &[workspace.routes.device_id(), workspace.partials.device_id()],
+        )?;
+        (
+            workspace.routes.as_mut_ptr(),
+            workspace.partials.as_mut_ptr(),
+        )
+    } else {
+        (std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    // SAFETY: All buffers have validated shapes and devices. The table owns validated format
+    // metadata. Synchronize even if a later launch fails while earlier work reads pinned weights.
+    let status = unsafe {
+        if let Some((w13, w2)) = experts.uniform_formats {
+            ffi::ds_gguf_moe_routed_forward_typed(
+                input.as_ptr(),
+                topk_ids.as_ptr(),
+                topk_weights.as_ptr(),
+                experts.entries.as_ptr(),
+                scratch.as_mut_ptr(),
+                output.as_mut_ptr(),
+                m,
+                top_k,
+                hidden,
+                inter,
+                options.swiglu_limit,
+                options.routed_scaling_factor,
+                i32::from(options.zero_out),
+                n_experts,
+                w13,
+                w2,
+                route_plan,
+                partials,
+                stream.raw(),
+            )
+        } else {
+            ffi::ds_gguf_moe_routed_forward_checked(
+                input.as_ptr(),
+                topk_ids.as_ptr(),
+                topk_weights.as_ptr(),
+                experts.entries.as_ptr(),
+                scratch.as_mut_ptr(),
+                output.as_mut_ptr(),
+                m,
+                top_k,
+                hidden,
+                inter,
+                options.swiglu_limit,
+                options.routed_scaling_factor,
+                i32::from(options.zero_out),
+                n_experts,
+                stream.raw(),
+            )
+        }
+    };
+    let completed = stream.sync();
+    check_cuda(status, "GGUF routed MoE forward")?;
+    completed
+}
+
+/// Page-locked host memory mapped into all four GPUs' virtual address spaces over `PCIe`.
+#[derive(Debug)]
+pub struct PinnedHostBuf<T: Copy> {
     ptr: *mut T,
     len: usize,
 }
 
-unsafe impl<T: Copy + Send> Send for UvaPinnedBuf<T> {}
-unsafe impl<T: Copy + Sync> Sync for UvaPinnedBuf<T> {}
+// SAFETY: The allocation has a single owner and CUDA host allocations can be freed on other threads.
+unsafe impl<T: Copy + Send> Send for PinnedHostBuf<T> {}
+// SAFETY: Shared Rust borrows expose only immutable data. Writing through CUDA requires unsafe code.
+unsafe impl<T: Copy + Sync> Sync for PinnedHostBuf<T> {}
 
-impl<T: Copy> UvaPinnedBuf<T> {
-    pub fn alloc(len: usize) -> Result<Self> {
-        let bytes = len.checked_mul(std::mem::size_of::<T>()).expect("overflow");
+impl<T: Copy> PinnedHostBuf<T> {
+    fn alloc_uninitialized(len: usize) -> Result<Self> {
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .filter(|&bytes| isize::try_from(bytes).is_ok())
+            .ok_or_else(|| anyhow::anyhow!("pinned host buffer size overflow"))?;
         let mut raw: *mut c_void = std::ptr::null_mut();
         if bytes > 0 {
             check_cuda(
@@ -1612,15 +2906,50 @@ impl<T: Copy> UvaPinnedBuf<T> {
                 "cudaHostAllocMapped",
             )?;
         }
-        Ok(Self {
-            ptr: raw.cast::<T>(),
+        let buf = Self {
+            ptr: if bytes == 0 {
+                NonNull::<T>::dangling().as_ptr()
+            } else {
+                raw.cast::<T>()
+            },
             len,
-        })
+        };
+        anyhow::ensure!(
+            buf.ptr.is_aligned(),
+            "cudaHostAlloc returned a misaligned host allocation"
+        );
+        Ok(buf)
     }
 
+    /// Allocate pinned elements initialized with `T::default()`.
+    ///
+    /// # Errors
+    /// Returns an error when the size is invalid or the CUDA allocation fails.
+    pub fn alloc(len: usize) -> Result<Self>
+    where
+        T: Default,
+    {
+        let buf = Self::alloc_uninitialized(len)?;
+        // SAFETY: This owned allocation fits len elements, and uninitialized elements
+        // can be represented as MaybeUninit<T> until all slots have been written.
+        let slots = unsafe {
+            std::slice::from_raw_parts_mut(buf.ptr.cast::<std::mem::MaybeUninit<T>>(), len)
+        };
+        let value = T::default();
+        for slot in slots {
+            slot.write(value);
+        }
+        Ok(buf)
+    }
+
+    /// Copy initialized host elements into pinned, GPU-mapped memory.
+    ///
+    /// # Errors
+    /// Returns an error when the size is invalid or the CUDA allocation fails.
     pub fn from_slice(src: &[T]) -> Result<Self> {
-        let mut buf = Self::alloc(src.len())?;
-        buf.as_mut_slice().copy_from_slice(src);
+        let buf = Self::alloc_uninitialized(src.len())?;
+        // SAFETY: The allocation fits src, does not alias it, and is initialized by this copy.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), buf.ptr, src.len()) };
         Ok(buf)
     }
 
@@ -1663,9 +2992,9 @@ impl<T: Copy> UvaPinnedBuf<T> {
     }
 }
 
-impl<T: Copy> Drop for UvaPinnedBuf<T> {
+impl<T: Copy> Drop for PinnedHostBuf<T> {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
+        if self.len != 0 && std::mem::size_of::<T>() != 0 {
             unsafe {
                 let _ = ffi::ds_cuda_free_uva_pinned(self.ptr.cast());
             }
@@ -1673,158 +3002,62 @@ impl<T: Copy> Drop for UvaPinnedBuf<T> {
     }
 }
 
-/// RAII demand-paged Grace `LPDDR5x` buffer backed by anonymous `mmap` + `MADV_HUGEPAGE`.
-/// Under `CUDA_DEVICE_MODALITY=ATS` on GB300, Grace CPU and SM103 GPU share unified ATS
-/// hardware page tables over NVLink-C2C: reserving multi-GiB KV virtual address space takes
-/// microseconds, consumes zero physical RAM until touched, and uses zero `HBM3e`.
-pub struct UvaAtsBuf<T: Copy> {
-    ptr: *mut T,
-    len: usize,
-    bytes: usize,
+/// Pageable CPU-only storage for explicit host-to-device staging copies.
+#[derive(Debug)]
+pub struct HostStagingBuf<T: Copy> {
+    elements: Vec<T>,
 }
 
-unsafe impl<T: Copy + Send> Send for UvaAtsBuf<T> {}
-unsafe impl<T: Copy + Sync> Sync for UvaAtsBuf<T> {}
-
-impl<T: Copy> UvaAtsBuf<T> {
-    pub fn alloc(len: usize) -> Result<Self> {
-        let bytes = len
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or_else(|| anyhow::anyhow!("UvaAtsBuf size overflow"))?;
-        if bytes == 0 {
-            return Ok(Self {
-                ptr: std::ptr::null_mut(),
-                len: 0,
-                bytes: 0,
-            });
-        }
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            bail!(
-                "UvaAtsBuf mmap({bytes} bytes) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        unsafe {
-            let _ = libc::madvise(raw, bytes, libc::MADV_HUGEPAGE);
-        }
-        Ok(Self {
-            ptr: raw.cast::<T>(),
-            len,
-            bytes,
-        })
-    }
-
-    /// Bind an element sub-range `[elem_offset .. elem_offset + elem_count)` strictly to Linux
-    /// NUMA Node 0 (Grace `LPDDR5x`) via `mbind(MPOL_BIND)` so ATS GPU first-touch on long contexts
-    /// (`>= 8,192` tokens) demand-pages into 494 GiB Grace RAM instead of draining `HBM3e` (Node 1).
+impl<T: Copy> HostStagingBuf<T> {
+    /// Allocate host storage and initialize it with `T::default()`.
     ///
-    /// Aligns the start UP and end DOWN to the OS page size so adjacent hot pages (e.g. `0..8192`
-    /// prefaulted in `HBM3e`) are never touched or remigrated. No physical pages are faulted.
-    pub fn bind_range_node0(&self, elem_offset: usize, elem_count: usize) -> Result<usize> {
-        if self.ptr.is_null() || elem_count == 0 || elem_offset >= self.len {
-            return Ok(0);
-        }
-        let clamped_count = elem_count.min(self.len - elem_offset);
-        let elem_sz = std::mem::size_of::<T>();
-        let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
-        let base_addr = self.ptr as usize;
-        let raw_start = base_addr + elem_offset * elem_sz;
-        let raw_end = base_addr + (elem_offset + clamped_count) * elem_sz;
-        let aligned_start = raw_start.div_ceil(page_sz) * page_sz;
-        let aligned_end = (raw_end / page_sz) * page_sz;
-        if aligned_end <= aligned_start {
-            return Ok(0);
-        }
-        let bind_len = aligned_end - aligned_start;
-        // Linux MPOL_BIND = 2; nodemask bit 0 = NUMA Node 0 (Grace LPDDR5x).
-        const MPOL_BIND: libc::c_int = 2;
-        let nodemask: libc::c_ulong = 1u64 as libc::c_ulong;
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_mbind,
-                aligned_start as *mut libc::c_void,
-                bind_len,
-                MPOL_BIND,
-                &raw const nodemask,
-                (std::mem::size_of::<libc::c_ulong>() * 8) as libc::c_ulong,
-                0u32,
-            )
-        };
-        if ret != 0 {
-            bail!(
-                "UvaAtsBuf::bind_range_node0 mbind({bind_len} B) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        Ok(bind_len)
+    /// # Errors
+    /// Returns an error if the allocation fails or exceeds Rust's allocation limit.
+    pub fn alloc(len: usize) -> Result<Self>
+    where
+        T: Default,
+    {
+        let mut elements = Vec::new();
+        elements.try_reserve_exact(len)?;
+        elements.resize(len, T::default());
+        Ok(Self { elements })
     }
 
-    #[inline]
+    /// Borrow the pageable buffer's CPU pointer.
     pub fn as_ptr(&self) -> *const T {
-        self.ptr
+        self.elements.as_ptr()
     }
 
-    #[inline]
+    /// Borrow the pageable buffer's mutable CPU pointer.
     pub fn as_mut_ptr(&mut self) -> *mut T {
-        self.ptr
+        self.elements.as_mut_ptr()
     }
 
-    #[inline]
+    /// Borrow the initialized host buffer.
     pub fn as_slice(&self) -> &[T] {
-        if self.len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-        }
+        &self.elements
     }
 
-    #[inline]
+    /// Mutably borrow the initialized host buffer.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        if self.len == 0 {
-            &mut []
-        } else {
-            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
-        }
+        &mut self.elements
     }
 
-    #[inline]
+    /// Return the number of elements in the host allocation.
     pub fn len(&self) -> usize {
-        self.len
+        self.elements.len()
     }
 
-    #[inline]
+    /// Test whether the host buffer contains zero elements.
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.elements.is_empty()
     }
 }
 
-impl<T: Copy> Drop for UvaAtsBuf<T> {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() && self.bytes > 0 {
-            unsafe {
-                let _ = libc::munmap(self.ptr.cast(), self.bytes);
-            }
-        }
-    }
-}
-
-/// A [`BumpArena`] (`std::alloc::Allocator`) backed by coherent Grace-Blackwell NVLink-C2C UVA
-/// pinned memory! Allocations from `&PinnedArena` (`Vec<u16, &BumpArena>`, etc.) can be written by
-/// Grace CPU cores (e.g. Engram gather, `pos_ids`, `topk_idxs`) and passed directly to SM103 GPU kernels
-/// with zero `cudaMemcpy`.
+/// A [`BumpArena`] whose pinned host backing can be read by kernels over `PCIe`.
 pub struct PinnedArena {
     arena: BumpArena,
-    _backing: UvaPinnedBuf<u8>,
+    _backing: PinnedHostBuf<u8>,
     _not_sync: PhantomData<*mut ()>,
 }
 
@@ -1833,7 +3066,7 @@ unsafe impl Send for PinnedArena {}
 impl PinnedArena {
     pub fn new(capacity_bytes: usize) -> Result<Self> {
         let cap = capacity_bytes.max(64 * 1024).next_multiple_of(64 * 1024);
-        let backing = UvaPinnedBuf::<u8>::alloc(cap)?;
+        let backing = PinnedHostBuf::<u8>::alloc(cap)?;
         let base = NonNull::new(backing.ptr).expect("UVA pinned ptr non-null");
         // SAFETY: `backing` stays alive inside `self` and drops AFTER `arena` (field drop order).
         let arena = unsafe { BumpArena::from_raw_parts(base, cap) };
@@ -1865,26 +3098,29 @@ impl DerefMut for PinnedArena {
     }
 }
 
-/// Unified GPU-readable weight pointer living in either GB300 `HBM3e` or Grace `LPDDR5x` NVLink-C2C UVA.
+/// GPU-readable weights in device memory or pinned host memory mapped over `PCIe`.
+#[derive(Debug)]
 pub enum TieredBuf<T: Copy> {
-    Hbm(DeviceBuf<T>),
-    GraceUva(UvaPinnedBuf<T>),
+    /// Weights resident on one GPU.
+    Device(DeviceBuf<T>),
+    /// Weights resident in page-locked host memory.
+    MappedHost(PinnedHostBuf<T>),
 }
 
 impl<T: Copy> TieredBuf<T> {
     #[inline]
     pub fn gpu_ptr(&self) -> *const T {
         match self {
-            Self::Hbm(b) => b.as_ptr(),
-            Self::GraceUva(b) => b.as_ptr(),
+            Self::Device(b) => b.as_ptr(),
+            Self::MappedHost(b) => b.as_ptr(),
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
         match self {
-            Self::Hbm(b) => b.len(),
-            Self::GraceUva(b) => b.len(),
+            Self::Device(b) => b.len(),
+            Self::MappedHost(b) => b.len(),
         }
     }
 
@@ -1893,9 +3129,10 @@ impl<T: Copy> TieredBuf<T> {
         self.len() == 0
     }
 
+    /// Test whether the weights are resident on a GPU.
     #[inline]
-    pub fn is_hbm(&self) -> bool {
-        matches!(self, Self::Hbm(_))
+    pub fn is_device(&self) -> bool {
+        matches!(self, Self::Device(_))
     }
 }
 
@@ -1947,9 +3184,1627 @@ mod tests {
     use super::*;
     use half::bf16;
 
+    const GGUF_TEST_FORMATS: [DsGgufType; 11] = [
+        DsGgufType::Q8_0,
+        DsGgufType::Q6_K,
+        DsGgufType::Q5_K,
+        DsGgufType::Q4_K,
+        DsGgufType::IQ1_S,
+        DsGgufType::IQ1_M,
+        DsGgufType::IQ2_XXS,
+        DsGgufType::IQ2_S,
+        DsGgufType::IQ3_XXS,
+        DsGgufType::IQ3_S,
+        DsGgufType::MXFP4,
+    ];
+
+    fn gguf_test_block(format: DsGgufType, seed: usize) -> (Vec<u8>, Vec<f32>) {
+        use DsGgufType as Ty;
+        // Selected entries from Maya's GGML CPU codebooks. IQ1 uses signed bytes
+        // here, independently of the GPU's biased, nibble-packed representation.
+        const IQ1: [(usize, u64); 4] = [
+            (17, 0xffff_ffff_01ff_ff01),
+            (300, 0xff00_0000_ff00_ff00),
+            (1544, 0x01ff_0001_00ff_ff00),
+            (2047, 0x0101_0101_0101_0101),
+        ];
+        const IQ2_XXS: [(usize, u64); 4] = [
+            (0, 0x0808_0808_0808_0808),
+            (17, 0x0808_0808_2b08_0808),
+            (99, 0x0819_2b08_0808_0819),
+            (255, 0x2b2b_2b19_0808_1908),
+        ];
+        const IQ2_S: [(usize, u64); 4] = [
+            (17, 0x0808_0808_1919_0808),
+            (256, 0x0819_0819_1919_1919),
+            (513, 0x1908_0819_1908_0819),
+            (771, 0x192b_0808_192b_0808),
+        ];
+        const IQ3_XXS: [(usize, u32); 4] = [
+            (0, 0x0404_0404),
+            (7, 0x0404_1414),
+            (127, 0x141c_0c24),
+            (255, 0x3e34_1c04),
+        ];
+        const IQ3_S: [(usize, u32); 4] = [
+            (0, 0x0101_0101),
+            (127, 0x0303_0101),
+            (256, 0x0509_0507),
+            (511, 0x0f0f_0101),
+        ];
+        const MXFP4: [f32; 16] = [
+            0., 0.5, 1., 1.5, 2., 3., 4., 6., 0., -0.5, -1., -1.5, -2., -3., -4., -6.,
+        ];
+        let mut packed = vec![0u8; format.block_bytes()];
+        let mut values = vec![0.0; format.block_values()];
+        let d = [1. / 64., 1. / 32., 3. / 64., 5. / 128.][seed % 4];
+        let d_bits = half::f16::from_f32(d).to_bits();
+        packed[..2].copy_from_slice(&d_bits.to_le_bytes());
+        match format {
+            Ty::Q8_0 => {
+                for (i, value) in values.iter_mut().enumerate() {
+                    let q = ((i * 13 + seed) % 37) as i8 - 18;
+                    packed[2 + i] = q as u8;
+                    *value = d * f32::from(q);
+                }
+            }
+            Ty::MXFP4 => {
+                let exponent = 122 + (seed % 4) as u8;
+                packed[0] = exponent;
+                for (i, value) in values.iter_mut().enumerate() {
+                    let q = (i * 5 + i / 16 * 7 + seed) % 16;
+                    if i < 16 {
+                        packed[1 + i] = q as u8;
+                    } else {
+                        packed[i - 15] |= (q as u8) << 4;
+                    }
+                    *value = 2.0f32.powi(i32::from(exponent) - 127) * MXFP4[q];
+                }
+            }
+            Ty::Q6_K => {
+                packed[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                packed[..2].fill(0);
+                for (i, value) in values.iter_mut().enumerate() {
+                    let q = (i * 11 + seed) % 64;
+                    let quarter = (i % 128) / 32;
+                    let scale = ((i / 16 + seed) % 9) as i8 - 4;
+                    let low = (i / 128) * 64 + i % 64;
+                    packed[low] |= ((q & 15) as u8) << (4 * (quarter / 2));
+                    packed[128 + (i / 128) * 32 + i % 32] |= ((q >> 4) as u8) << (2 * quarter);
+                    packed[192 + i / 16] = scale as u8;
+                    *value = d * f32::from(scale) * (q as f32 - 32.0);
+                }
+            }
+            Ty::Q4_K | Ty::Q5_K => {
+                let min = 1.0 / 128.0;
+                packed[2..4].copy_from_slice(&half::f16::from_f32(min).to_bits().to_le_bytes());
+                for sub in 0..8 {
+                    let scale = ((sub + seed) * 13 % 64) as u8;
+                    let offset = ((sub + seed) * 17 % 64) as u8;
+                    let scales = &mut packed[4..16];
+                    if sub < 4 {
+                        scales[sub] = scale;
+                        scales[sub + 4] = offset;
+                    } else {
+                        scales[sub - 4] |= (scale >> 4) << 6;
+                        scales[sub] |= (offset >> 4) << 6;
+                        scales[sub + 4] = (offset << 4) | (scale & 15);
+                    }
+                    for lane in 0..32 {
+                        let levels = if format == Ty::Q4_K { 16 } else { 32 };
+                        let q = ((lane * 5 + sub * 7 + seed) % levels) as u8;
+                        let bytes = if format == Ty::Q4_K { 16 } else { 48 };
+                        packed[bytes + sub / 2 * 32 + lane] |= (q & 15) << (4 * (sub % 2));
+                        if format == Ty::Q5_K {
+                            packed[16 + lane] |= (q >> 4) << sub;
+                        }
+                        values[sub * 32 + lane] =
+                            d * f32::from(scale) * f32::from(q) - min * f32::from(offset);
+                    }
+                }
+            }
+            Ty::IQ1_S | Ty::IQ1_M => {
+                if format == Ty::IQ1_M {
+                    packed[..2].fill(0);
+                }
+                for chunk in 0..8 {
+                    let mut headers = 0u16;
+                    let mut scales = 0u16;
+                    for group in 0..4 {
+                        let (index, grid) = IQ1[(group + chunk + seed) % IQ1.len()];
+                        let shift = if format == Ty::IQ1_S { 0 } else { group / 2 };
+                        let scale = (chunk + shift + seed) % 8;
+                        let negative =
+                            (chunk + group * usize::from(format == Ty::IQ1_M) + seed) % 2 != 0;
+                        if format == Ty::IQ1_S {
+                            packed[2 + 4 * chunk + group] = index as u8;
+                            headers |= ((index >> 8) as u16) << (3 * group);
+                            headers |= (scale as u16) << 12 | (u16::from(negative) << 15);
+                        } else {
+                            packed[4 * chunk + group] = index as u8;
+                            headers |=
+                                ((index >> 8) as u16 | (u16::from(negative) << 3)) << (4 * group);
+                            scales |= (scale as u16) << (3 * shift);
+                        }
+                        let delta = if negative { -0.125 } else { 0.125 };
+                        for (j, q) in grid.to_le_bytes().into_iter().enumerate() {
+                            values[32 * chunk + 8 * group + j] =
+                                d * (2 * scale + 1) as f32 * (f32::from(q as i8) + delta);
+                        }
+                    }
+                    let header_offset = if format == Ty::IQ1_S { 34 } else { 32 } + 2 * chunk;
+                    packed[header_offset..header_offset + 2]
+                        .copy_from_slice(&headers.to_le_bytes());
+                    if format == Ty::IQ1_M {
+                        let offset = 48 + 2 * (chunk / 2);
+                        let word = u16::from_le_bytes([packed[offset], packed[offset + 1]]);
+                        let base_nibble = ((d_bits >> (4 * (chunk / 2))) & 15) << 12;
+                        let word = word | base_nibble | (scales << (6 * (chunk % 2)));
+                        packed[offset..offset + 2].copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+            }
+            Ty::IQ2_XXS | Ty::IQ2_S | Ty::IQ3_XXS | Ty::IQ3_S => {
+                for chunk in 0..8 {
+                    let primary = (chunk * 3 + seed) % 16;
+                    let secondary = (primary + 7) % 16;
+                    let mut aux = (primary as u32) << 28;
+                    for group in 0..4 {
+                        let sample = (group + chunk + seed) % 4;
+                        let sign = ((sample * 37 + chunk + seed) % 128) as u8;
+                        let (grid, signs, scale) = match format {
+                            Ty::IQ2_XXS => {
+                                let (index, grid) = IQ2_XXS[sample];
+                                packed[2 + chunk * 8 + group] = index as u8;
+                                aux |= u32::from(sign) << (7 * group);
+                                (
+                                    grid.to_le_bytes(),
+                                    sign | ((sign.count_ones() as u8 & 1) << 7),
+                                    d * (primary as f32 + 0.5) / 4.,
+                                )
+                            }
+                            Ty::IQ2_S => {
+                                let (index, grid) = IQ2_S[sample];
+                                packed[2 + chunk * 4 + group] = index as u8;
+                                packed[66 + chunk] |= ((index >> 8) as u8) << (2 * group);
+                                let signs = sign ^ 0xa5;
+                                packed[34 + chunk * 4 + group] = signs;
+                                packed[74 + chunk] = (primary | (secondary << 4)) as u8;
+                                let scale = if group < 2 { primary } else { secondary };
+                                (grid.to_le_bytes(), signs, d * (scale as f32 + 0.5) / 4.)
+                            }
+                            Ty::IQ3_XXS | Ty::IQ3_S => {
+                                let codebook = if format == Ty::IQ3_XXS {
+                                    IQ3_XXS
+                                } else {
+                                    IQ3_S
+                                };
+                                let (lo, grid_lo) = codebook[sample];
+                                let (hi, grid_hi) = codebook[(sample + 2) % 4];
+                                let offset = 2 + 8 * chunk + 2 * group;
+                                packed[offset] = lo as u8;
+                                packed[offset + 1] = hi as u8;
+                                let codes =
+                                    (u64::from(grid_lo) | (u64::from(grid_hi) << 32)).to_le_bytes();
+                                if format == Ty::IQ3_XXS {
+                                    aux |= u32::from(sign) << (7 * group);
+                                    (
+                                        codes,
+                                        sign | ((sign.count_ones() as u8 & 1) << 7),
+                                        d * (primary as f32 + 0.5) / 2.,
+                                    )
+                                } else {
+                                    let signs = sign ^ 0xa5;
+                                    packed[66 + chunk] |=
+                                        (((lo >> 8) | ((hi >> 8) << 1)) as u8) << (2 * group);
+                                    packed[74 + chunk * 4 + group] = signs;
+                                    packed[106 + chunk / 2] |= (primary as u8) << (4 * (chunk % 2));
+                                    (codes, signs, d * (2 * primary + 1) as f32)
+                                }
+                            }
+                            _ => unreachable!("test only packs IQ2 or IQ3 here"),
+                        };
+                        for (j, q) in grid.into_iter().enumerate() {
+                            let polarity = if signs & (1 << j) == 0 { 1.0 } else { -1.0 };
+                            values[chunk * 32 + group * 8 + j] = scale * f32::from(q) * polarity;
+                        }
+                    }
+                    let offset = match format {
+                        Ty::IQ2_XXS => Some(6 + chunk * 8),
+                        Ty::IQ3_XXS => Some(66 + chunk * 4),
+                        _ => None,
+                    };
+                    if let Some(offset) = offset {
+                        packed[offset..offset + 4].copy_from_slice(&aux.to_le_bytes());
+                    }
+                }
+            }
+        }
+        (packed, values)
+    }
+
+    fn gguf_test_matrix(
+        format: DsGgufType,
+        n: usize,
+        k: usize,
+        seed: usize,
+    ) -> (Vec<u8>, Vec<f32>) {
+        let blocks = k / format.block_values();
+        let mut packed = Vec::with_capacity(n * blocks * format.block_bytes());
+        let mut values = Vec::with_capacity(n * k);
+        for i in 0..n * blocks {
+            let (block, decoded) = gguf_test_block(format, seed + i);
+            packed.extend(block);
+            values.extend(decoded);
+        }
+        (packed, values)
+    }
+
+    fn gguf_test_input(n: usize) -> Vec<u16> {
+        (0..n)
+            .map(|i| gguf_test_bf16((((i * 19 + i / 97) % 31) as f32 - 15.0) / 512.0))
+            .collect()
+    }
+
+    fn gguf_test_bf16(value: f32) -> u16 {
+        bf16::from_f32(value).to_bits()
+    }
+
+    fn gguf_test_float(bits: u16) -> f32 {
+        bf16::from_bits(bits).to_f32()
+    }
+
+    fn gguf_cpu_dot(input: &[u16], weights: &[f32]) -> f32 {
+        input
+            .iter()
+            .zip(weights)
+            .fold(0.0, |sum, (&x, &w)| gguf_test_float(x).mul_add(w, sum))
+    }
+
+    fn gguf_max_abs(got: &[f32], expected: &[f32]) -> f32 {
+        assert_eq!(got.len(), expected.len());
+        got.iter()
+            .zip(expected)
+            .fold(0.0, |max, (&got, &expected)| {
+                assert!(
+                    got.is_finite() && expected.is_finite(),
+                    "{got} vs {expected}"
+                );
+                max.max((got - expected).abs())
+            })
+    }
+
     #[test]
-    fn gb300_rmsnorm_rope_sinkhorn_and_mxfp4_hbm_vs_uva() {
-        let dev = Gb300Device::init().expect("init GB300 SM103");
+    fn engram_folded_gate_uses_fp32_checkpoint_weights() -> Result<()> {
+        let rig = RigCluster::init()?;
+        let stream = rig.create_stream()?;
+        let mut hidden = DeviceBuf::from_slice(&[bf16::ONE.to_bits(); 4], &stream)?;
+        let kv = [
+            bf16::ONE.to_bits(),
+            bf16::ONE.to_bits(),
+            bf16::ONE.to_bits(),
+            bf16::ONE.to_bits(),
+            bf16::from_f32(128.0).to_bits(),
+            bf16::from_f32(128.0).to_bits(),
+            bf16::from_f32(128.0).to_bits(),
+            bf16::from_f32(128.0).to_bits(),
+        ];
+        let kv = DeviceBuf::from_slice(&kv, &stream)?;
+        let weights = [1.001_f32, -1.0, 0.0, 0.0];
+        let folded = DeviceBuf::from_slice(&weights, &stream)?;
+        let eps = 1e-6;
+        // SAFETY: The inputs and weights contain one complete four-element row.
+        check_cuda(
+            unsafe {
+                ffi::ds_engram_gate_folded_f32(
+                    hidden.as_mut_ptr(),
+                    kv.as_ptr(),
+                    folded.as_ptr(),
+                    1,
+                    4,
+                    1,
+                    eps,
+                    stream.raw(),
+                )
+            },
+            "folded Engram gate",
+        )?;
+        let mut result = [0; 4];
+        hidden.copy_prefix_to_host(&mut result, &stream)?;
+        let ndot = weights.iter().sum::<f32>() / (2.0 * (1.0 + eps));
+        let expected = bf16::from_f32(1.0 + 128.0 / (1.0 + (-ndot.sqrt()).exp())).to_bits();
+        let rounded_gate = bf16::from_f32(1.0 + 128.0 / (1.0 + (-0.001_f32).exp())).to_bits();
+        assert_ne!(
+            expected, rounded_gate,
+            "the fixture must detect BF16 rounding of the gate"
+        );
+        assert_eq!(result, [expected; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn cublaslt_tensor_types_match_every_gpu_after_device_switch() -> Result<()> {
+        let rig = RigCluster::init()?;
+        const M: usize = 16;
+        const N: usize = 24;
+        const K: usize = 32;
+        for gpu in [0, 1, 2, 3, 0] {
+            rig.set_device(gpu)?;
+            let stream = rig.create_stream()?;
+            let row_value = |row| (row % 7 + gpu + 1) as f32;
+            let col_value = |col| (col % 5 + 1) as f32;
+            let input = (0..M * K)
+                .map(|i| gguf_test_bf16(row_value(i / K)))
+                .collect::<Vec<_>>();
+            let weights = (0..N * K)
+                .map(|i| gguf_test_bf16(col_value(i / K)))
+                .collect::<Vec<_>>();
+            let as_half = |bits| half::f16::from_f32(bf16::from_bits(bits).to_f32()).to_bits();
+            let half_input = DeviceBuf::from_slice(
+                &input.iter().copied().map(as_half).collect::<Vec<_>>(),
+                &stream,
+            )?;
+            let half_weights = DeviceBuf::from_slice(
+                &weights.iter().copied().map(as_half).collect::<Vec<_>>(),
+                &stream,
+            )?;
+            let input = DeviceBuf::from_slice(&input, &stream)?;
+            let weights = DeviceBuf::from_slice(&weights, &stream)?;
+            let mut bf16_out = DeviceBuf::alloc(M * N)?;
+            let mut f32_out = DeviceBuf::alloc(M * N)?;
+            let mut half_out = DeviceBuf::alloc(M * N)?;
+            // SAFETY: All allocations and the stream belong to the selected GPU.
+            unsafe {
+                check_cuda(ffi::ds_cublaslt_init(), "cuBLASLt initialize selected GPU")?;
+                check_cuda(
+                    ffi::ds_cublaslt_bf16_gemm_bf16(
+                        input.as_ptr(),
+                        weights.as_ptr(),
+                        bf16_out.as_mut_ptr(),
+                        M as i32,
+                        N as i32,
+                        K as i32,
+                        stream.raw(),
+                    ),
+                    "cuBLASLt BF16 output on selected GPU",
+                )?;
+                check_cuda(
+                    ffi::ds_cublaslt_bf16_gemm_f32(
+                        input.as_ptr(),
+                        weights.as_ptr(),
+                        f32_out.as_mut_ptr(),
+                        M as i32,
+                        N as i32,
+                        K as i32,
+                        stream.raw(),
+                    ),
+                    "cuBLASLt FP32 output on selected GPU",
+                )?;
+                check_cuda(
+                    ffi::ds_cublaslt_f16_gemm_f32(
+                        half_input.as_ptr(),
+                        half_weights.as_ptr(),
+                        half_out.as_mut_ptr(),
+                        M as i32,
+                        N as i32,
+                        K as i32,
+                        stream.raw(),
+                    ),
+                    "cuBLASLt FP16 input on selected GPU",
+                )?;
+            }
+            let mut bf16_result = vec![0; M * N];
+            let mut f32_result = vec![0.0; M * N];
+            bf16_out.copy_to_host(&mut bf16_result, &stream)?;
+            f32_out.copy_to_host(&mut f32_result, &stream)?;
+            let mut half_result = vec![0.0; M * N];
+            half_out.copy_to_host(&mut half_result, &stream)?;
+            assert_eq!(f32_result, half_result, "GPU {gpu} FP16 input");
+            for (i, (&got_bf16, got_f32)) in bf16_result.iter().zip(f32_result).enumerate() {
+                let expected = row_value(i / N) * col_value(i % N) * K as f32;
+                assert_eq!(got_bf16, gguf_test_bf16(expected), "GPU {gpu}, index {i}");
+                assert_eq!(
+                    got_f32.to_bits(),
+                    expected.to_bits(),
+                    "GPU {gpu}, index {i}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn measure_gguf_test(
+        stream: &CudaStream,
+        mut launch: impl FnMut() -> Result<()>,
+    ) -> Result<f64> {
+        const RUNS: u32 = 24;
+        launch()?;
+        stream.sync()?;
+        let start = std::time::Instant::now();
+        for _ in 0..RUNS {
+            launch()?;
+        }
+        stream.sync()?;
+        Ok(start.elapsed().as_secs_f64() * 1e6 / f64::from(RUNS))
+    }
+
+    #[test]
+    fn gguf_prefill_m64_preserves_tiled_output_and_native_weight_precision() -> Result<()> {
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
+        const M: usize = 64;
+        const N: usize = 2304;
+        const K: usize = 5120;
+        const TILE: usize = 1024;
+        // Q8_0 rows with exactly representable weights, different row scales and
+        // more than one tile. Each row's dot product is exactly representable in FP32.
+        let mut packed = vec![0; N * K / 32 * 34];
+        for (row, blocks) in packed.chunks_exact_mut(K / 32 * 34).enumerate() {
+            for block in blocks.chunks_exact_mut(34) {
+                block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+                block[2..].fill((row % 7 + 1) as u8);
+            }
+        }
+        let input: Vec<_> = (0..M * K)
+            .map(|i| gguf_test_bf16((i / K % 5 + 1) as f32))
+            .collect();
+        let input = DeviceBuf::from_slice(&input, &stream)?;
+        let weights = DeviceBuf::from_slice(&packed, &stream)?;
+        let mut native = DeviceBuf::alloc(M * N)?;
+        let mut staged = DeviceBuf::alloc(M * N)?;
+        let mut scratch = DeviceBuf::alloc(TILE * (K + 1))?;
+        let format = DsGgufType::Q8_0;
+        let native_us = measure_gguf_test(&stream, || {
+            gguf_gemv_bf16(format, &input, &weights, &mut native, M, N, K, &stream)
+        })?;
+        let staged_us = measure_gguf_test(&stream, || {
+            gguf_gemm_bf16_prefill(
+                format,
+                &input,
+                &weights,
+                &mut staged,
+                &mut scratch,
+                M,
+                N,
+                K,
+                &stream,
+            )
+        })?;
+        let mut expected = vec![0; M * N];
+        let mut got = vec![0; M * N];
+        native.copy_to_host(&mut expected, &stream)?;
+        staged.copy_to_host(&mut got, &stream)?;
+        assert_eq!(got, expected);
+        for (i, value) in got.into_iter().enumerate() {
+            let expected = (i / N % 5 + 1) * (i % N % 7 + 1) * K;
+            assert_eq!(value, gguf_test_bf16(expected as f32), "output index {i}");
+        }
+        eprintln!(
+            "GGUF Q8_0 prefill M={M}, N={N}, K={K}: native={native_us:.3} us, tiled={staged_us:.3} us, speedup={:.3}x",
+            native_us / staged_us
+        );
+
+        const SMALL_N: usize = 16;
+        const SMALL_K: usize = 64;
+        let mut mixed_rows = vec![0; SMALL_N * 2 * 34];
+        for (row, blocks) in mixed_rows.chunks_exact_mut(68).enumerate() {
+            let delta: u16 = if row % 2 == 0 { 0x3c00 } else { 0x3c01 };
+            blocks[..2].copy_from_slice(&delta.to_le_bytes());
+            blocks[2] = 1;
+            blocks[34..36].copy_from_slice(&0x3c00u16.to_le_bytes());
+            blocks[36] = (-1i8) as u8;
+        }
+        let input = DeviceBuf::from_slice(&vec![gguf_test_bf16(1.0); M * SMALL_K], &stream)?;
+        let weights = DeviceBuf::from_slice(&mixed_rows, &stream)?;
+        let mut staged = DeviceBuf::alloc(M * SMALL_N)?;
+        let mut scratch = DeviceBuf::alloc(8 * (SMALL_K + 1))?;
+        gguf_gemm_bf16_prefill(
+            format,
+            &input,
+            &weights,
+            &mut staged,
+            &mut scratch,
+            M,
+            SMALL_N,
+            SMALL_K,
+            &stream,
+        )?;
+        let mut got = vec![0; M * SMALL_N];
+        staged.copy_to_host(&mut got, &stream)?;
+        for (i, value) in got.into_iter().enumerate() {
+            let expected = if i % 2 == 0 { 0.0 } else { 1.0 / 1024.0 };
+            assert_eq!(value, gguf_test_bf16(expected), "output index {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_prefill_preserves_weight_residual_and_large_bf16_activations() -> Result<()> {
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
+        const M: usize = 16;
+        const N: usize = 16;
+        const K: usize = 256;
+        let mut packed = vec![0; N * K / 32 * 34];
+        for (row, blocks) in packed.chunks_exact_mut(K / 32 * 34).enumerate() {
+            let scale = if row % 2 == 0 { 0x3c00u16 } else { 0x3c01 };
+            blocks[..2].copy_from_slice(&scale.to_le_bytes());
+            blocks[2] = 3;
+            blocks[34..36].copy_from_slice(&0x3c00u16.to_le_bytes());
+            blocks[36] = (-3i8) as u8;
+        }
+        let input_value = |row| if row % 2 == 0 { 1.0 } else { 131_072.0 };
+        let input = DeviceBuf::from_slice(
+            &(0..M * K)
+                .map(|i| gguf_test_bf16(input_value(i / K)))
+                .collect::<Vec<_>>(),
+            &stream,
+        )?;
+        let weights = DeviceBuf::from_slice(&packed, &stream)?;
+        let mut output = DeviceBuf::alloc(M * N)?;
+        let mut scratch = DeviceBuf::alloc(M * K + M + N * (K + 1 + 2 * M))?;
+        gguf_gemm_bf16_prefill(
+            DsGgufType::Q8_0,
+            &input,
+            &weights,
+            &mut output,
+            &mut scratch,
+            M,
+            N,
+            K,
+            &stream,
+        )?;
+        let mut actual = vec![0; M * N];
+        output.copy_to_host(&mut actual, &stream)?;
+        let fp16 = std::env::var("DS_FP16_PREFILL").as_deref() == Ok("1")
+            && std::env::var("DS_EXACT_FP32_PREFILL").as_deref() != Ok("1");
+        for (i, got) in actual.into_iter().enumerate() {
+            let expected = if i % N % 2 == 0 {
+                0.0
+            } else if fp16 && i / N % 2 == 0 {
+                // FP16 rounds 3 * (1 + 2^-10) to 3 + 2^-8 before cancellation.
+                1.0 / 256.0
+            } else {
+                3.0 / 1024.0 * input_value(i / N)
+            };
+            assert_eq!(got, gguf_test_bf16(expected), "output index {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed Mix-128G checkpoint and an idle GPU rig"]
+    fn gguf_small_batches_match_independent_single_row_projections() -> Result<()> {
+        use anyhow::Context as _;
+        use ds_weights::DType;
+
+        const N: usize = 129; // Exercises an incomplete 16-channel output tile.
+        const ROWS: [usize; 5] = [2, 4, 5, 6, 8];
+        let checkpoint = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/deepseek-4.1-flash-1017");
+        let store = ds_weights::GgufWeightStore::open(checkpoint, 0)?;
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
+        for (dtype, format) in [
+            (DType::Q4_K, DsGgufType::Q4_K),
+            (DType::Q5_K, DsGgufType::Q5_K),
+            (DType::Q6_K, DsGgufType::Q6_K),
+            (DType::Q8_0, DsGgufType::Q8_0),
+            (DType::IQ1_S, DsGgufType::IQ1_S),
+            (DType::IQ1_M, DsGgufType::IQ1_M),
+            (DType::IQ2_XXS, DsGgufType::IQ2_XXS),
+        ] {
+            let tensor = store
+                .iter_metas()
+                .filter(|meta| {
+                    meta.dtype == dtype
+                        && !meta.big_endian
+                        && meta.shape.len() == 2
+                        && meta.shape[0] >= N
+                        && meta.shape[1] >= 512
+                        && meta.shape[1].is_multiple_of(256)
+                        && !meta.name.contains("engram")
+                })
+                .min_by(|a, b| a.name.cmp(&b.name))
+                .with_context(|| format!("Mix-128G fixture for {dtype:?}"))?;
+            let k = tensor.shape[1];
+            let bytes = store.tensor_bytes(&tensor.name)?;
+            let matrix_bytes = format
+                .matrix_bytes(N, k)
+                .context("invalid fixture dimensions")?;
+            let weights = DeviceBuf::from_slice(&bytes[..matrix_bytes], &stream)?;
+            let activations = gguf_test_input(8 * k);
+            let mut reference = vec![0.0_f32; 8 * N];
+            let mut single = DeviceBuf::alloc(N)?;
+            for (row, expected) in activations
+                .chunks_exact(k)
+                .zip(reference.chunks_exact_mut(N))
+            {
+                let single_input = DeviceBuf::from_slice(row, &stream)?;
+                gguf_gemv_f32(
+                    format,
+                    &single_input,
+                    &weights,
+                    &mut single,
+                    1,
+                    N,
+                    k,
+                    &stream,
+                )?;
+                single.copy_to_host(expected, &stream)?;
+            }
+            for m in ROWS {
+                let input = DeviceBuf::from_slice(&activations[..m * k], &stream)?;
+                let mut batch = DeviceBuf::alloc(m * N)?;
+                gguf_gemv_f32(format, &input, &weights, &mut batch, m, N, k, &stream)?;
+                let mut actual = vec![0.0_f32; m * N];
+                batch.copy_to_host(&mut actual, &stream)?;
+                let expected = &reference[..m * N];
+                let error = actual
+                    .iter()
+                    .zip(expected)
+                    .map(|(&a, &b)| f64::from(a - b).powi(2))
+                    .sum::<f64>();
+                let norm = expected.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                let relative_rms = (error / norm).sqrt();
+                eprintln!("{format:?} M={m}, K={k}, relative RMS {relative_rms:.8}");
+                assert!(
+                    relative_rms < 1e-4,
+                    "{format:?} M={m}, K={k}, relative RMS {relative_rms}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the installed Mix-128G checkpoint and an idle GPU rig"]
+    fn gguf_prefill_matches_native_fp32_on_mix_128g() -> Result<()> {
+        use anyhow::Context as _;
+        use ds_weights::DType;
+
+        let checkpoint = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/deepseek-4.1-flash-1017");
+        let store = ds_weights::GgufWeightStore::open(checkpoint, 0)?;
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
+        const ROWS: [usize; 6] = [16, 32, 64, 65, 256, 1024];
+        const MAX_ROWS: usize = 1024;
+        for (dtype, format) in [
+            (DType::Q4_K, DsGgufType::Q4_K),
+            (DType::Q5_K, DsGgufType::Q5_K),
+            (DType::Q6_K, DsGgufType::Q6_K),
+            (DType::Q8_0, DsGgufType::Q8_0),
+            (DType::IQ1_S, DsGgufType::IQ1_S),
+            (DType::IQ1_M, DsGgufType::IQ1_M),
+            (DType::IQ2_XXS, DsGgufType::IQ2_XXS),
+        ] {
+            // Mix-128G uses IQ2_XXS for the transposed down-projection shape.
+            let (n, k) = if format == DsGgufType::IQ2_XXS {
+                (5120, 2304)
+            } else {
+                (2304, 5120)
+            };
+            let tensor = store
+                .iter_metas()
+                .filter(|meta| {
+                    meta.dtype == dtype
+                        && !meta.big_endian
+                        && meta.shape.len() >= 2
+                        && meta.shape.last() == Some(&k)
+                        && meta.shape[..meta.shape.len() - 1].iter().product::<usize>() >= n
+                        && !meta.name.contains("engram")
+                })
+                .min_by(|a, b| a.name.cmp(&b.name))
+                .with_context(|| format!("Mix-128G n={n}, k={k} fixture for {dtype:?}"))?;
+            let bytes = store.tensor_bytes(&tensor.name)?;
+            let matrix_bytes = format
+                .matrix_bytes(n, k)
+                .context("invalid fixture dimensions")?;
+            let weights = DeviceBuf::from_slice(&bytes[..matrix_bytes], &stream)?;
+            let activations = gguf_test_input(MAX_ROWS * k);
+            let full_input = DeviceBuf::from_slice(&activations, &stream)?;
+            let independent = DeviceBuf::<f32>::alloc(MAX_ROWS * n)?;
+            for row in 0..MAX_ROWS {
+                // SAFETY: Each launch uses one full input row and writes a
+                // distinct output row. The full allocations outlive stream sync.
+                check_cuda(
+                    unsafe {
+                        ffi::ds_gguf_gemv_f32(
+                            format as i32,
+                            full_input.as_ptr().add(row * k),
+                            weights.as_ptr(),
+                            independent.as_ptr().cast_mut().add(row * n),
+                            1,
+                            n as i32,
+                            k as i32,
+                            stream.raw(),
+                        )
+                    },
+                    "reference single-row GGUF projection",
+                )?;
+            }
+            let mut reference = vec![0.0; MAX_ROWS * n];
+            independent.copy_to_host(&mut reference, &stream)?;
+            let mut scratch =
+                DeviceBuf::alloc(MAX_ROWS * k + MAX_ROWS + n * (k + 1 + 2 * MAX_ROWS))?;
+
+            for m in ROWS {
+                let expected = &reference[..m * n];
+                let input = DeviceBuf::from_slice(&activations[..m * k], &stream)?;
+                let mut native = DeviceBuf::alloc(m * n)?;
+                let mut staged = DeviceBuf::alloc(m * n)?;
+                gguf_gemv_f32(format, &input, &weights, &mut native, m, n, k, &stream)?;
+                gguf_gemm_bf16_prefill(
+                    format,
+                    &input,
+                    &weights,
+                    &mut staged,
+                    &mut scratch,
+                    m,
+                    n,
+                    k,
+                    &stream,
+                )?;
+                let mut native_result = vec![0.0; m * n];
+                let mut result = vec![0; m * n];
+                native.copy_to_host(&mut native_result, &stream)?;
+                staged.copy_to_host(&mut result, &stream)?;
+                let norm = expected.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>();
+                let relative_rms = |actual: &[f32]| {
+                    (actual
+                        .iter()
+                        .zip(expected)
+                        .map(|(a, b)| f64::from(a - b).powi(2))
+                        .sum::<f64>()
+                        / norm)
+                        .sqrt()
+                };
+                let native_rms = relative_rms(&native_result);
+                let actual: Vec<_> = result.into_iter().map(gguf_test_float).collect();
+                let bf16_rms = relative_rms(&actual);
+                eprintln!(
+                    "{format:?} {}: M={m}, FP32 relative RMS {native_rms:.9}, BF16 relative RMS {bf16_rms:.7}",
+                    tensor.name
+                );
+                assert!(
+                    native_rms < 1e-4,
+                    "{format:?} M={m} FP32 relative RMS {native_rms}"
+                );
+                assert!(
+                    bf16_rms < 0.0035,
+                    "{format:?} M={m} BF16 relative RMS {bf16_rms}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_expert_prefill_handles_busy_mapped_and_sparse_resident_routes() -> Result<()> {
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
+        const M: usize = 16;
+        const TOP_K: usize = 2;
+        const HIDDEN: usize = 512;
+        const INTER: usize = 256;
+        let format = DsGgufType::IQ1_S;
+        let mut cold_matrices = Vec::new();
+        let mut resident_matrices = Vec::new();
+        for (index, (n, k)) in [(INTER, HIDDEN), (HIDDEN, INTER), (INTER, HIDDEN)]
+            .into_iter()
+            .cycle()
+            .take(15)
+            .enumerate()
+        {
+            let (packed, _) = gguf_test_matrix(format, n, k, index + 3);
+            if index < 12 {
+                cold_matrices.push(PinnedHostBuf::from_slice(&packed)?);
+            } else {
+                resident_matrices.push(DeviceBuf::from_slice(&packed, &stream)?);
+                stream.sync()?;
+            }
+        }
+        let experts: [_; 5] = std::array::from_fn(|expert| {
+            let matrix = |i: usize| {
+                if expert < 4 {
+                    GgufExpertWeight::Mapped(format, &cold_matrices[3 * expert + i])
+                } else {
+                    GgufExpertWeight::Device(format, &resident_matrices[i])
+                }
+            };
+            GgufExpert {
+                w1: matrix(0),
+                w2: matrix(1),
+                w3: matrix(2),
+            }
+        });
+        let table = GgufExpertTable::new(&experts, HIDDEN, INTER, &stream)?;
+        let mut descriptors = [ffi::DsGgufExpertPtrs {
+            w1: std::ptr::null(),
+            w2: std::ptr::null(),
+            w3: std::ptr::null(),
+            dtype_w1: 0,
+            dtype_w2: 0,
+            dtype_w3: 0,
+            is_vram: 0,
+        }; 5];
+        table.entries.copy_to_host(&mut descriptors, &stream)?;
+        let mut ids = [0; M * TOP_K];
+        for (index, row) in ids.as_chunks_mut::<TOP_K>().0.iter_mut().enumerate() {
+            *row = [(index / 4) as i32, -1];
+        }
+        ids[1] = 4;
+        let ids = DeviceBuf::from_slice(&ids, &stream)?;
+        let weights = DeviceBuf::from_slice(&[0.75; M * TOP_K], &stream)?;
+        let mut workspace = GgufMoeWorkspace::new(&table, M, TOP_K)?;
+        let mut intermediate = DeviceBuf::alloc(M * TOP_K * INTER)?;
+        let mut staged = DeviceBuf::alloc(M * HIDDEN)?;
+        let mut native = DeviceBuf::alloc(M * HIDDEN)?;
+        let mut staging = DeviceBuf::alloc(1024 * 1024)?;
+        let aux = rig.create_stream()?;
+        let ready = [CudaEvent::new()?, CudaEvent::new()?];
+        let consumed = [CudaEvent::new()?, CudaEvent::new()?];
+        let transfer = ffi::DsGgufPrefillTransfer {
+            stream: aux.raw(),
+            ready: [ready[0].raw(), ready[1].raw()],
+            consumed: [consumed[0].raw(), consumed[1].raw()],
+        };
+        for overflow in [false, true] {
+            let mut input = gguf_test_input(M * HIDDEN);
+            if overflow {
+                input[HIDDEN + 7] = gguf_test_bf16(131_072.0);
+            }
+            let input = DeviceBuf::from_slice(&input, &stream)?;
+            let options = GgufMoeOptions {
+                top_k: TOP_K,
+                swiglu_limit: 7.0,
+                routed_scaling_factor: 1.0,
+                zero_out: true,
+            };
+            gguf_moe_routed_forward_grouped(
+                &input,
+                &ids,
+                &weights,
+                &table,
+                &mut intermediate,
+                &mut native,
+                options,
+                &mut workspace,
+                &stream,
+            )?;
+            // SAFETY: Both descriptors use one format for all matrices, and
+            // their allocations and the workspace remain live through sync.
+            let code = unsafe {
+                ffi::ds_gguf_moe_routed_prefill(
+                    input.as_ptr(),
+                    ids.as_ptr(),
+                    weights.as_ptr(),
+                    table.entries.as_ptr(),
+                    descriptors.as_ptr(),
+                    intermediate.as_mut_ptr(),
+                    staged.as_mut_ptr(),
+                    M as i32,
+                    TOP_K as i32,
+                    HIDDEN as i32,
+                    INTER as i32,
+                    7.0,
+                    experts.len() as i32,
+                    format as i32,
+                    format as i32,
+                    workspace.routes.as_mut_ptr(),
+                    workspace.partials.as_mut_ptr(),
+                    staging.as_mut_ptr(),
+                    staging.len(),
+                    stream.raw(),
+                    &raw const transfer,
+                    0,
+                )
+            };
+            check_cuda(code, "GGUF busy expert prefill")?;
+            let mut expected = vec![0.0; M * HIDDEN];
+            let mut actual = vec![0.0; M * HIDDEN];
+            native.copy_to_host(&mut expected, &stream)?;
+            staged.copy_to_host(&mut actual, &stream)?;
+            if overflow {
+                assert_eq!(actual, expected, "overflow must use native calculation");
+            } else {
+                let error = gguf_max_abs(&actual, &expected);
+                let peak = expected
+                    .iter()
+                    .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+                assert!(peak > 0.0 && error / peak < 0.012, "{error} / {peak}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_grouped_moe_matches_direct_with_device_and_mapped_experts() -> Result<()> {
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
+        const HIDDEN: usize = 5120;
+        const INTER: usize = 2304;
+        const TOP_K: usize = 6;
+        let format = DsGgufType::IQ1_S;
+        let weight_bytes = format.matrix_bytes(INTER, HIDDEN).unwrap();
+        let mut all_device = Vec::new();
+        for i in 0..TOP_K * 3 {
+            // Valid IQ1_S blocks, with a different scale and grid pattern per matrix.
+            let mut bytes = vec![(22 + i) as u8; weight_bytes];
+            for block in bytes.chunks_exact_mut(50) {
+                block[..2].copy_from_slice(&(0x2000 + i as u16 * 48).to_le_bytes());
+            }
+            all_device.push(DeviceBuf::from_slice(&bytes, &stream)?);
+        }
+        let mut mapped = Vec::new();
+        for weight in &all_device[(TOP_K - 1) * 3..] {
+            let mut host = PinnedHostBuf::<u8>::alloc(weight_bytes)?;
+            weight.copy_to_host(host.as_mut_slice(), &stream)?;
+            mapped.push(host);
+        }
+
+        for cold in [false, true] {
+            let experts = (0..TOP_K)
+                .map(|expert| {
+                    let matrix = |role| {
+                        if cold && expert == TOP_K - 1 {
+                            GgufExpertWeight::Mapped(format, &mapped[role])
+                        } else {
+                            GgufExpertWeight::Device(format, &all_device[expert * 3 + role])
+                        }
+                    };
+                    GgufExpert {
+                        w1: matrix(0),
+                        w2: matrix(1),
+                        w3: matrix(2),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let table = GgufExpertTable::new(&experts, HIDDEN, INTER, &stream)?;
+            for m in [1, 2, 4, 8, 64] {
+                let routes = m * TOP_K;
+                let input = DeviceBuf::from_slice(&gguf_test_input(m * HIDDEN), &stream)?;
+                let mut ids = (0..routes)
+                    .map(|i| ((i / TOP_K + i % TOP_K) % TOP_K) as i32)
+                    .collect::<Vec<_>>();
+                let weights = (0..routes)
+                    .map(|i| (i % TOP_K + 1) as f32 / 32.0)
+                    .collect::<Vec<_>>();
+                let mut device_ids = DeviceBuf::from_slice(&ids, &stream)?;
+                let device_weights = DeviceBuf::from_slice(&weights, &stream)?;
+                let mut native_scratch = DeviceBuf::alloc(routes * INTER)?;
+                let mut typed_scratch = DeviceBuf::alloc(routes * INTER)?;
+                let mut native = DeviceBuf::alloc(m * HIDDEN)?;
+                let mut typed = DeviceBuf::alloc(m * HIDDEN)?;
+                let mut workspace = if m > 1 {
+                    Some(GgufMoeWorkspace::new(&table, m, TOP_K)?)
+                } else {
+                    None
+                };
+                // SAFETY: The workspace is exclusive until stream sync. All shapes and types match.
+                let mut run = |native_mode: bool, device_ids: &DeviceBuf<i32>, zero_out: bool| unsafe {
+                    let zero_out = i32::from(zero_out);
+                    let status = if native_mode {
+                        ffi::ds_gguf_moe_routed_forward_checked(
+                            input.as_ptr(),
+                            device_ids.as_ptr(),
+                            device_weights.as_ptr(),
+                            table.entries.as_ptr(),
+                            native_scratch.as_mut_ptr(),
+                            native.as_mut_ptr(),
+                            m as i32,
+                            TOP_K as i32,
+                            HIDDEN as i32,
+                            INTER as i32,
+                            7.0,
+                            1.75,
+                            zero_out,
+                            TOP_K as i32,
+                            stream.raw(),
+                        )
+                    } else {
+                        let (plan, partials) = workspace
+                            .as_mut()
+                            .map_or((std::ptr::null_mut(), std::ptr::null_mut()), |w| {
+                                (w.routes.as_mut_ptr(), w.partials.as_mut_ptr())
+                            });
+                        ffi::ds_gguf_moe_routed_forward_typed(
+                            input.as_ptr(),
+                            device_ids.as_ptr(),
+                            device_weights.as_ptr(),
+                            table.entries.as_ptr(),
+                            typed_scratch.as_mut_ptr(),
+                            typed.as_mut_ptr(),
+                            m as i32,
+                            TOP_K as i32,
+                            HIDDEN as i32,
+                            INTER as i32,
+                            7.0,
+                            1.75,
+                            zero_out,
+                            TOP_K as i32,
+                            format as i32,
+                            format as i32,
+                            plan,
+                            partials,
+                            stream.raw(),
+                        )
+                    };
+                    check_cuda(status, "GGUF direct or expert-grouped test pass")
+                };
+                let baseline = measure_gguf_test(&stream, || run(true, &device_ids, true))?;
+                let candidate = measure_gguf_test(&stream, || run(false, &device_ids, true))?;
+                eprintln!(
+                    "GGUF IQ1_S MoE M={m}, mapped={cold}: direct={baseline:.3} us, typed={candidate:.3} us"
+                );
+
+                ids[0] = -1;
+                ids[routes - 1] = TOP_K as i32;
+                device_ids.copy_from_host(&ids, &stream)?;
+                run(true, &device_ids, false)?;
+                let options = GgufMoeOptions {
+                    top_k: TOP_K,
+                    swiglu_limit: 7.0,
+                    routed_scaling_factor: 1.75,
+                    zero_out: false,
+                };
+                if let Some(workspace) = workspace.as_mut() {
+                    gguf_moe_routed_forward_grouped(
+                        &input,
+                        &device_ids,
+                        &device_weights,
+                        &table,
+                        &mut typed_scratch,
+                        &mut typed,
+                        options,
+                        workspace,
+                        &stream,
+                    )?;
+                } else {
+                    gguf_moe_routed_forward(
+                        &input,
+                        &device_ids,
+                        &device_weights,
+                        &table,
+                        &mut typed_scratch,
+                        &mut typed,
+                        options,
+                        &stream,
+                    )?;
+                }
+                let mut native_got = vec![0.0; m * HIDDEN];
+                let mut typed_got = vec![0.0; m * HIDDEN];
+                native.copy_to_host(&mut native_got, &stream)?;
+                typed.copy_to_host(&mut typed_got, &stream)?;
+                for (i, (native_value, typed_value)) in
+                    native_got.into_iter().zip(typed_got).enumerate()
+                {
+                    if m < 16 {
+                        assert_eq!(
+                            native_value.to_bits(),
+                            typed_value.to_bits(),
+                            "M={m}, mapped={cold}, index={i}"
+                        );
+                    } else {
+                        // Tensor Cores change the FP32 reduction order.
+                        let tolerance = 1e-7 + native_value.abs() * 8e-6;
+                        assert!(
+                            (native_value - typed_value).abs() <= tolerance,
+                            "M={m}, mapped={cold}, index={i}: {native_value} vs {typed_value}"
+                        );
+                    }
+                }
+                let mut native_got = vec![0; routes * INTER];
+                let mut typed_got = vec![0; routes * INTER];
+                native_scratch.copy_to_host(&mut native_got, &stream)?;
+                typed_scratch.copy_to_host(&mut typed_got, &stream)?;
+                assert_eq!(native_got, typed_got, "M={m}, mapped={cold}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_native_formats_dequant_and_gemv_match_scalar() {
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = rig.create_stream().expect("create CUDA stream");
+        const M: usize = 17;
+        const N: usize = 5;
+        const K: usize = 512;
+        let input = gguf_test_input(M * K);
+        let input_dev = DeviceBuf::from_slice(&input, &stream).unwrap();
+        let mut dequant = DeviceBuf::alloc(N * K).unwrap();
+        let mut out_bf16 = DeviceBuf::alloc(M * N).unwrap();
+        let mut out_f32 = DeviceBuf::alloc(M * N).unwrap();
+        for format in GGUF_TEST_FORMATS {
+            let (packed, weights) = gguf_test_matrix(format, N, K, 1);
+            let packed_dev = DeviceBuf::from_slice(&packed, &stream).unwrap();
+            gguf_dequant_to_bf16(format, &packed_dev, &mut dequant, N, K, &stream).unwrap();
+            gguf_gemv_bf16(
+                format,
+                &input_dev,
+                &packed_dev,
+                &mut out_bf16,
+                M,
+                N,
+                K,
+                &stream,
+            )
+            .unwrap();
+            gguf_gemv_f32(
+                format,
+                &input_dev,
+                &packed_dev,
+                &mut out_f32,
+                M,
+                N,
+                K,
+                &stream,
+            )
+            .unwrap();
+
+            let mut got_dequant = vec![0; N * K];
+            let mut got_bf16 = vec![0; M * N];
+            let mut got_f32 = vec![0.0; M * N];
+            dequant.copy_to_host(&mut got_dequant, &stream).unwrap();
+            out_bf16.copy_to_host(&mut got_bf16, &stream).unwrap();
+            out_f32.copy_to_host(&mut got_f32, &stream).unwrap();
+            let expected_dequant: Vec<_> = weights.iter().copied().map(gguf_test_bf16).collect();
+            let expected_f32: Vec<_> = input
+                .chunks_exact(K)
+                .flat_map(|token| {
+                    weights
+                        .chunks_exact(K)
+                        .map(move |row| gguf_cpu_dot(token, row))
+                })
+                .collect();
+            let expected_bf16: Vec<_> = expected_f32.iter().copied().map(gguf_test_bf16).collect();
+            let err = gguf_max_abs(&got_f32, &expected_f32);
+            println!(
+                "{format:?}: max abs error dequant BF16={:.8}, GEMV BF16={:.8}, GEMV FP32={err:.8}",
+                gguf_max_abs(
+                    &got_dequant
+                        .iter()
+                        .copied()
+                        .map(gguf_test_float)
+                        .collect::<Vec<_>>(),
+                    &expected_dequant
+                        .iter()
+                        .copied()
+                        .map(gguf_test_float)
+                        .collect::<Vec<_>>()
+                ),
+                gguf_max_abs(
+                    &got_bf16
+                        .iter()
+                        .copied()
+                        .map(gguf_test_float)
+                        .collect::<Vec<_>>(),
+                    &expected_bf16
+                        .iter()
+                        .copied()
+                        .map(gguf_test_float)
+                        .collect::<Vec<_>>()
+                )
+            );
+            assert_eq!(got_dequant, expected_dequant, "{format:?} BF16 dequant");
+            assert_eq!(got_bf16, expected_bf16, "{format:?} BF16 projection");
+            assert!(err <= 2.0e-6, "{format:?} FP32 projection error {err}");
+        }
+
+        // Exponent bytes 0 and 1 represent the two subnormal FP32 scales.
+        let mut packed = vec![0x11; 2 * 17];
+        packed[0] = 0;
+        packed[17] = 1;
+        let packed_dev = DeviceBuf::from_slice(&packed, &stream).unwrap();
+        let mut subnormals = DeviceBuf::<u16>::alloc(64).unwrap();
+        gguf_dequant_to_bf16(
+            DsGgufType::MXFP4,
+            &packed_dev,
+            &mut subnormals,
+            2,
+            32,
+            &stream,
+        )
+        .unwrap();
+        let mut decoded = [0; 64];
+        subnormals.copy_to_host(&mut decoded, &stream).unwrap();
+        assert_eq!(decoded[..32], [0x20; 32]);
+        assert_eq!(decoded[32..], [0x40; 32]);
+    }
+
+    #[test]
+    fn gguf_batched_gemv_keeps_fp32_dot_products_with_bf16_inputs() -> Result<()> {
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
+        const N: usize = 8;
+        const K: usize = 1280;
+        let input = gguf_test_input(6 * K);
+        for format in GGUF_TEST_FORMATS {
+            let (packed, weight_values) = gguf_test_matrix(format, N, K, 3);
+            let weights = DeviceBuf::from_slice(&packed, &stream)?;
+            for rows in [2, 4, 5, 6] {
+                let device_input = DeviceBuf::from_slice(&input[..rows * K], &stream)?;
+                let mut result = DeviceBuf::alloc(rows * N)?;
+                gguf_gemv_f32(
+                    format,
+                    &device_input,
+                    &weights,
+                    &mut result,
+                    rows,
+                    N,
+                    K,
+                    &stream,
+                )?;
+                let mut actual = vec![0.0; rows * N];
+                result.copy_to_host(&mut actual, &stream)?;
+                let expected: Vec<_> = input[..rows * K]
+                    .chunks_exact(K)
+                    .flat_map(|x| {
+                        weight_values
+                            .chunks_exact(K)
+                            .map(move |w| gguf_cpu_dot(x, w))
+                    })
+                    .collect();
+                let err = gguf_max_abs(&actual, &expected);
+                assert!(err <= 3e-6, "{format:?}, M={rows}, FP32 error {err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_embeddings_expand_hyperconnections() {
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = rig.create_stream().expect("create CUDA stream");
+        const DIM: usize = 5120;
+        const HC: usize = 4;
+        let ids = [2u32, 0, 2, u32::MAX, 1];
+        let ids_dev = DeviceBuf::from_slice(&ids, &stream).unwrap();
+        let mut output = DeviceBuf::alloc(ids.len() * HC * DIM).unwrap();
+        for format in [DsGgufType::Q4_K, DsGgufType::Q8_0] {
+            let (packed, weights) = gguf_test_matrix(format, 3, DIM, 3);
+            let packed_dev = DeviceBuf::from_slice(&packed, &stream).unwrap();
+            gguf_embed_expand_hc_bf16(format, &ids_dev, &packed_dev, &mut output, DIM, HC, &stream)
+                .unwrap();
+            let mut got = vec![0; output.len()];
+            output.copy_to_host(&mut got, &stream).unwrap();
+            let zero = [0.0; DIM];
+            for (token, &id) in got.chunks_exact(HC * DIM).zip(&ids) {
+                let expected = if id < 3 {
+                    &weights[id as usize * DIM..][..DIM]
+                } else {
+                    &zero
+                };
+                for copy in token.chunks_exact(DIM) {
+                    assert!(
+                        copy.iter()
+                            .zip(expected)
+                            .all(|(&bits, &weight)| bits == gguf_test_bf16(weight))
+                    );
+                }
+            }
+            println!("{format:?} embedding: max abs error vs BF16 oracle = 0");
+        }
+    }
+
+    #[test]
+    fn gguf_grouped_wo_a_keeps_groups_and_tokens_independent() {
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = rig.create_stream().expect("create CUDA stream");
+        const GROUPS: usize = 8;
+        const K: usize = 4096;
+        const RANK: usize = 5;
+        for m in [3, 17] {
+            let input = gguf_test_input(m * GROUPS * K);
+            let input_dev = DeviceBuf::from_slice(&input, &stream).unwrap();
+            let mut output = DeviceBuf::alloc(m * GROUPS * RANK).unwrap();
+            for format in [DsGgufType::Q5_K, DsGgufType::Q8_0] {
+                let matrices: Vec<_> = (0..GROUPS)
+                    .map(|g| gguf_test_matrix(format, RANK, K, g))
+                    .collect();
+                let device_slices: Vec<_> = matrices
+                    .iter()
+                    .map(|(packed, _)| DeviceBuf::from_slice(packed, &stream).unwrap())
+                    .collect();
+                let slices: Vec<_> = device_slices.iter().collect();
+                gguf_grouped_wo_a_bf16(
+                    format,
+                    &input_dev,
+                    &slices,
+                    &mut output,
+                    m,
+                    K,
+                    RANK,
+                    &stream,
+                )
+                .unwrap();
+                let mut got = vec![0; output.len()];
+                output.copy_to_host(&mut got, &stream).unwrap();
+                for (job, (x, actual)) in input
+                    .chunks_exact(K)
+                    .zip(got.chunks_exact(RANK))
+                    .enumerate()
+                {
+                    let weights = &matrices[job % GROUPS].1;
+                    let expected: Vec<_> = weights
+                        .chunks_exact(K)
+                        .map(|row| gguf_test_bf16(gguf_cpu_dot(x, row)))
+                        .collect();
+                    assert_eq!(actual, expected, "{format:?} job {job}");
+                }
+                println!("{format:?} grouped wo_a: max abs error vs BF16 oracle = 0");
+            }
+        }
+    }
+
+    #[test]
+    fn gguf_moe_mixed_dtypes_and_mapped_experts_are_deterministic() {
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = rig.create_stream().expect("create CUDA stream");
+        const M: usize = 3;
+        const TOP_K: usize = 3;
+        const HIDDEN: usize = 512;
+        const INTER: usize = 256;
+        const LIMIT: f32 = 0.25;
+        const ROUTING_SCALE: f32 = 1.25;
+        let formats = [
+            [DsGgufType::IQ1_S, DsGgufType::IQ2_XXS, DsGgufType::IQ1_M],
+            [DsGgufType::IQ3_XXS, DsGgufType::MXFP4, DsGgufType::IQ3_S],
+        ];
+        let specs = [(INTER, HIDDEN), (HIDDEN, INTER), (INTER, HIDDEN)];
+        let matrices = formats.map(|formats| {
+            std::array::from_fn::<_, 3, _>(|role| {
+                let (n, k) = specs[role];
+                gguf_test_matrix(formats[role], n, k, role + 1)
+            })
+        });
+        let vram = matrices[0]
+            .each_ref()
+            .map(|(packed, _)| DeviceBuf::from_slice(packed, &stream).unwrap());
+        let mapped = matrices[1]
+            .each_ref()
+            .map(|(packed, _)| PinnedHostBuf::from_slice(packed).unwrap());
+        let weights = [
+            std::array::from_fn::<_, 3, _>(|role| {
+                GgufExpertWeight::Device(formats[0][role], &vram[role])
+            }),
+            std::array::from_fn::<_, 3, _>(|role| {
+                GgufExpertWeight::Mapped(formats[1][role], &mapped[role])
+            }),
+        ];
+        let experts = weights.map(|[w1, w2, w3]| GgufExpert { w1, w2, w3 });
+        let table = GgufExpertTable::new(&experts, HIDDEN, INTER, &stream).unwrap();
+        let input: Vec<_> = gguf_test_input(M * HIDDEN)
+            .into_iter()
+            .map(|x| gguf_test_bf16(gguf_test_float(x) * 12.0))
+            .collect();
+        let ids = [0, 1, 0, 1, 0, -1, 0, 9, 1];
+        let routing = [0.5, 0.25, 0.125, 0.25, 0.75, 1.0, 0.25, 1.0, 0.5];
+        let x_dev = DeviceBuf::from_slice(&input, &stream).unwrap();
+        let ids_dev = DeviceBuf::from_slice(&ids, &stream).unwrap();
+        let routing_dev = DeviceBuf::from_slice(&routing, &stream).unwrap();
+        let mut scratch = DeviceBuf::alloc(M * TOP_K * INTER).unwrap();
+        let mut output = DeviceBuf::alloc(M * HIDDEN).unwrap();
+
+        let mut checked_gate_lower_bound = false;
+        let mut expected_inter = vec![0; scratch.len()];
+        let mut cpu_parts = vec![0.0; M * TOP_K * HIDDEN];
+        for (route, &id) in ids.iter().enumerate() {
+            let Some(matrix) = matrices.get(id as usize) else {
+                continue;
+            };
+            let x = &input[route / TOP_K * HIDDEN..][..HIDDEN];
+            let act = &mut expected_inter[route * INTER..][..INTER];
+            for (row, scratch) in act.iter_mut().enumerate() {
+                let gate = gguf_cpu_dot(x, &matrix[0].1[row * HIDDEN..][..HIDDEN]);
+                let up = gguf_cpu_dot(x, &matrix[2].1[row * HIDDEN..][..HIDDEN]);
+                checked_gate_lower_bound |= gate < -LIMIT && up.abs() > 0.01;
+                let g = gate.min(LIMIT);
+                *scratch = gguf_test_bf16((g / (1.0 + (-g).exp())) * up.clamp(-LIMIT, LIMIT));
+            }
+            for (row, w2) in matrix[1].1.chunks_exact(INTER).enumerate() {
+                cpu_parts[route * HIDDEN + row] = gguf_cpu_dot(act, w2);
+            }
+        }
+        assert!(
+            checked_gate_lower_bound,
+            "fixture must distinguish an upper-only gate clamp"
+        );
+
+        let mut prev = vec![0.0; output.len()];
+        for rep in 0..4 {
+            let zero_out = rep != 3;
+            gguf_moe_routed_forward(
+                &x_dev,
+                &ids_dev,
+                &routing_dev,
+                &table,
+                &mut scratch,
+                &mut output,
+                GgufMoeOptions {
+                    top_k: TOP_K,
+                    swiglu_limit: LIMIT,
+                    routed_scaling_factor: ROUTING_SCALE,
+                    zero_out,
+                },
+                &stream,
+            )
+            .unwrap();
+            let mut got_inter = vec![0; scratch.len()];
+            let mut got = vec![0.0; output.len()];
+            scratch.copy_to_host(&mut got_inter, &stream).unwrap();
+            output.copy_to_host(&mut got, &stream).unwrap();
+            assert_eq!(got_inter, expected_inter, "mixed MoE intermediate");
+            if (1..3).contains(&rep) {
+                assert_eq!(
+                    got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    prev.iter().map(|x: &f32| x.to_bits()).collect::<Vec<_>>(),
+                    "MoE output changed across launches"
+                );
+            }
+            let mut expected = if zero_out {
+                vec![0.0; got.len()]
+            } else {
+                prev.clone()
+            };
+            for (i, sum) in expected.iter_mut().enumerate() {
+                for slot in 0..TOP_K {
+                    let route = i / HIDDEN * TOP_K + slot;
+                    *sum = (routing[route] * ROUTING_SCALE)
+                        .mul_add(cpu_parts[route * HIDDEN + i % HIDDEN], *sum);
+                }
+            }
+            let err = gguf_max_abs(&got, &expected);
+            println!(
+                "mixed GPU/mapped MoE zero_out={zero_out}: max abs error scratch=0, FP32={err:.9e}"
+            );
+            assert!(err <= 1.0e-6, "mixed MoE FP32 error {err}");
+            prev = got;
+        }
+    }
+
+    #[test]
+    fn gguf_gemv_reads_native_blocks_for_each_decode_batch() {
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = rig.create_stream().expect("create CUDA stream");
+        const K: usize = 256;
+        const N: usize = 2;
+        let columns = [0, 1, 7, 31, 32, 85, 160, 255];
+
+        // Each input row isolates one weight. The second output row uses double
+        // the scale to expose errors in the packed row stride or output layout.
+        let unit = bf16::from_f32(1.0).to_bits();
+        let mut input_values = vec![0; columns.len() * K];
+        for (token, col) in columns.into_iter().enumerate() {
+            input_values[token * K + col] = unit;
+        }
+        type Kernel = fn(
+            &DeviceBuf<u16>,
+            &DeviceBuf<u8>,
+            &mut DeviceBuf<u16>,
+            usize,
+            usize,
+            usize,
+            &CudaStream,
+        ) -> Result<()>;
+        let check = |kernel: Kernel, packed: Vec<u8>, expected: [f32; 8]| {
+            let weights = DeviceBuf::from_slice(&packed, &stream).expect("copy packed weights");
+            for m in 1..=columns.len() {
+                let input =
+                    DeviceBuf::from_slice(&input_values[..m * K], &stream).expect("copy input");
+                let mut output = DeviceBuf::alloc(m * N).expect("allocate output");
+                kernel(&input, &weights, &mut output, m, N, K, &stream).expect("launch GGUF GEMV");
+                let mut actual = vec![0; m * N];
+                output
+                    .copy_to_host(&mut actual, &stream)
+                    .expect("copy GEMV output");
+                let expected: Vec<_> = expected[..m]
+                    .iter()
+                    .flat_map(|&value| {
+                        [
+                            bf16::from_f32(value).to_bits(),
+                            bf16::from_f32(value * 2.0).to_bits(),
+                        ]
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "GGUF GEMV result differs for M={m}");
+            }
+        };
+        let set_scale = |block: &mut [u8], offset: usize, bits: u16| {
+            block[offset..offset + 2].copy_from_slice(&bits.to_le_bytes());
+        };
+
+        let mut q8 = [0; 34];
+        set_scale(&mut q8, 0, 0x3c00);
+        q8[2] = 253; // signed -3
+        q8[3] = 5;
+        q8[33] = 7;
+        let mut rows = q8.repeat(8);
+        set_scale(&mut q8, 0, 0x4000);
+        rows.extend(q8.repeat(8));
+        check(
+            gguf_q8_0_gemv_bf16,
+            rows,
+            [-3., 5., 0., 7., -3., 0., -3., 7.],
+        );
+
+        let mut q6 = vec![0x11; 210];
+        q6[31] = 0x19;
+        q6[128..192].fill(0xaa);
+        q6[192..208].fill(1);
+        q6[207] = 254; // signed -2
+        set_scale(&mut q6, 208, 0x3c00);
+        let mut rows = q6.clone();
+        set_scale(&mut q6, 208, 0x4000);
+        rows.extend(q6);
+        check(gguf_q6_k_gemv_bf16, rows, [1., 1., 1., 9., 1., 1., 1., -2.]);
+
+        for (kernel, high_bytes, expected) in [
+            (
+                gguf_q4_k_gemv_bf16 as Kernel,
+                0,
+                [17., 17., 17., 17., 34., 17., 2., 2.],
+            ),
+            (
+                gguf_q5_k_gemv_bf16 as Kernel,
+                32,
+                [17., 17., 17., 17., 306., 17., 2., 18.],
+            ),
+        ] {
+            let mut block = vec![0x32; 144 + high_bytes];
+            set_scale(&mut block, 0, 0x3c00);
+            set_scale(&mut block, 2, 0x3c00);
+            block[4..16].fill(0x11);
+            block[16..16 + high_bytes].fill(0x82);
+            let mut rows = block.clone();
+            set_scale(&mut block, 0, 0x4000);
+            set_scale(&mut block, 2, 0x4000);
+            rows.extend(block);
+            check(kernel, rows, expected);
+        }
+
+        let mut iq2 = vec![0; 66];
+        set_scale(&mut iq2, 0, 0x3c00);
+        iq2[6] = 1; // sign code 1 sets bits 0 and 7
+        iq2[10] = 1; // the next chunk's first grid entry starts at 43
+        iq2[65] = 0xf0;
+        let mut rows = iq2.clone();
+        set_scale(&mut iq2, 0, 0x4000);
+        rows.extend(iq2);
+        check(
+            gguf_iq2_xxs_gemv_bf16,
+            rows,
+            [-1., 1., -1., 1., 5.375, 1., 1., 31.],
+        );
+
+        let mut iq1 = vec![0; 50];
+        set_scale(&mut iq1, 0, 0x3c00);
+        iq1[2] = 1; // grid entry 1 starts at +1
+        set_scale(&mut iq1, 48, 0x9000); // last chunk: scale 3, negative delta
+        let mut rows = iq1.clone();
+        set_scale(&mut iq1, 0, 0x4000);
+        rows.extend(iq1);
+        check(
+            gguf_iq1_s_gemv_bf16,
+            rows,
+            [
+                1.125, -0.875, -0.875, -0.875, -0.875, -0.875, -0.875, -3.375,
+            ],
+        );
+    }
+
+    #[test]
+    fn ampere_rmsnorm_rope_sinkhorn_and_mxfp4_hbm_vs_uva() {
+        let dev = RigCluster::init().expect("initialize RTX 3090 rig");
         let stream = dev.create_stream().expect("stream");
 
         // 1. PinnedArena (NVLink-C2C UVA Allocator) + RMSNorm verification
@@ -1993,14 +4848,18 @@ mod tests {
         for i in 0..16 {
             let expected = bf16::from_bits(x_host[i]).to_f32() * inv_rms;
             let got = bf16::from_bits(y_out[i]).to_f32();
-            assert!((expected - got).abs() < 2e-2, "rmsnorm mismatch at {i}: {expected} vs {got}");
+            assert!(
+                (expected - got).abs() < 2e-2,
+                "rmsnorm mismatch at {i}: {expected} vs {got}"
+            );
         }
 
         // 2. Hyper-Connections Sinkhorn-20 doubly-stochastic verification
         let hc_mult = 4usize;
         let mix_hc = 24usize;
         let hc_dim = hc_mult * dim;
-        let x_hc_dev = DeviceBuf::from_slice(&vec![bf16::from_f32(0.5).to_bits(); hc_dim], &stream).unwrap();
+        let x_hc_dev =
+            DeviceBuf::from_slice(&vec![bf16::from_f32(0.5).to_bits(); hc_dim], &stream).unwrap();
         let fn_dev = DeviceBuf::from_slice(&vec![0.01f32; mix_hc * hc_dim], &stream).unwrap();
         let sc_dev = DeviceBuf::from_slice(&[1.0f32, 1.0, 1.0], &stream).unwrap();
         let base_dev = DeviceBuf::from_slice(&vec![0.1f32; mix_hc], &stream).unwrap();
@@ -2045,12 +4904,14 @@ mod tests {
         let n = 64usize;
         let k = 256usize;
         // Pack all FP4 nibbles as 0x22 -> each nibble is 0b0010 = 1.0
-        let a_uva = pinned.alloc_slice_copy(&vec![bf16::from_f32(1.0).to_bits(); k]).unwrap();
+        let a_uva = pinned
+            .alloc_slice_copy(&vec![bf16::from_f32(1.0).to_bits(); k])
+            .unwrap();
         let b_host = vec![0x22u8; n * (k / 2)];
         // UE8M0 byte 127 => 2^(127-127) = 1.0
         let s_host = vec![127u8; n * (k / 32)];
-        let b_uva = UvaPinnedBuf::from_slice(&b_host).unwrap();
-        let s_uva = UvaPinnedBuf::from_slice(&s_host).unwrap();
+        let b_uva = PinnedHostBuf::from_slice(&b_host).unwrap();
+        let s_uva = PinnedHostBuf::from_slice(&s_host).unwrap();
         let mut c_dev = DeviceBuf::<u16>::alloc(n).unwrap();
         check_cuda(
             unsafe {
@@ -2079,8 +4940,11 @@ mod tests {
         // 4. Sparse MLA Attention verification (H=64, D=512, attn_sink)
         let heads = 64usize;
         let hd = 512usize;
-        let q_dev = DeviceBuf::from_slice(&vec![bf16::from_f32(0.0).to_bits(); heads * hd], &stream).unwrap();
-        let kv_dev = DeviceBuf::from_slice(&vec![bf16::from_f32(2.0).to_bits(); 4 * hd], &stream).unwrap();
+        let q_dev =
+            DeviceBuf::from_slice(&vec![bf16::from_f32(0.0).to_bits(); heads * hd], &stream)
+                .unwrap();
+        let kv_dev =
+            DeviceBuf::from_slice(&vec![bf16::from_f32(2.0).to_bits(); 4 * hd], &stream).unwrap();
         let sink_dev = DeviceBuf::from_slice(&vec![-100.0f32; heads], &stream).unwrap();
         let idxs_dev = DeviceBuf::from_slice(&[0i32, 1, 2, -1], &stream).unwrap();
         let mut o_dev = DeviceBuf::<u16>::alloc(heads * hd).unwrap();
@@ -2121,7 +4985,13 @@ mod tests {
                 .collect();
             let sink_tc: Vec<f32> = (0..h64).map(|h| -1.5 + (h as f32) * 0.05).collect();
             let idxs_tc: Vec<i32> = (0..topk640)
-                .map(|t| if t % 19 == 17 { -1 } else { ((t * 7 + 5) % kv_len) as i32 })
+                .map(|t| {
+                    if t % 19 == 17 {
+                        -1
+                    } else {
+                        ((t * 7 + 5) % kv_len) as i32
+                    }
+                })
                 .collect();
             let q_tc_dev = DeviceBuf::from_slice(&q_tc, &stream).unwrap();
             let kv_tc_dev = DeviceBuf::from_slice(&kv_tc, &stream).unwrap();
@@ -2184,7 +5054,8 @@ mod tests {
                     let mut ref_v = 0.0f32;
                     for (t, &idx) in idxs_tc.iter().enumerate() {
                         if idx >= 0 {
-                            ref_v += probs[t] * bf16::from_bits(kv_tc[(idx as usize) * d512 + d]).to_f32();
+                            ref_v += probs[t]
+                                * bf16::from_bits(kv_tc[(idx as usize) * d512 + d]).to_f32();
                         }
                     }
                     ref_v /= denom;
@@ -2206,7 +5077,8 @@ mod tests {
         let a_m8_dev = DeviceBuf::from_slice(&a_m8, &stream).unwrap();
         // FP8 weights: 0x38 = 1.0 in E4M3FN, scale 127 = 2^0 = 1.0
         let b_fp8_dev = DeviceBuf::from_slice(&vec![0x38u8; n_inter * k_dim], &stream).unwrap();
-        let s_fp8_dev = DeviceBuf::from_slice(&vec![127u8; (n_inter / 32) * (k_dim / 32)], &stream).unwrap();
+        let s_fp8_dev =
+            DeviceBuf::from_slice(&vec![127u8; (n_inter / 32) * (k_dim / 32)], &stream).unwrap();
         let mut c_fp8_dev = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
         check_cuda(
             unsafe {
@@ -2232,12 +5104,17 @@ mod tests {
                 .map(|ki| bf16::from_bits(a_m8[mi * k_dim + ki]).to_f32())
                 .sum();
             let got = bf16::from_bits(c_fp8_out[mi * n_inter]).to_f32();
-            assert!((ref_sum - got).abs() < 0.25, "fp8 M=8 mismatch at m={mi}: ref={ref_sum} got={got}");
+            assert!(
+                (ref_sum - got).abs() < 0.25,
+                "fp8 M=8 mismatch at m={mi}: ref={ref_sum} got={got}"
+            );
         }
 
         // MXFP4 M=8: 0x22 => (1.0, 1.0), scale 127 => 1.0
-        let b_fp4_dev = DeviceBuf::from_slice(&vec![0x22u8; n_inter * (k_dim / 2)], &stream).unwrap();
-        let s_fp4_dev = DeviceBuf::from_slice(&vec![127u8; n_inter * (k_dim / 32)], &stream).unwrap();
+        let b_fp4_dev =
+            DeviceBuf::from_slice(&vec![0x22u8; n_inter * (k_dim / 2)], &stream).unwrap();
+        let s_fp4_dev =
+            DeviceBuf::from_slice(&vec![127u8; n_inter * (k_dim / 32)], &stream).unwrap();
         let mut c_fp4_dev = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
         check_cuda(
             unsafe {
@@ -2263,105 +5140,64 @@ mod tests {
                 .map(|ki| bf16::from_bits(a_m8[mi * k_dim + ki]).to_f32())
                 .sum();
             let got = bf16::from_bits(c_fp4_out[mi * n_inter]).to_f32();
-            assert!((ref_sum - got).abs() < 0.25, "mxfp4 M=8 mismatch at m={mi}: ref={ref_sum} got={got}");
+            assert!(
+                (ref_sum - got).abs() < 0.25,
+                "mxfp4 M=8 mismatch at m={mi}: ref={ref_sum} got={got}"
+            );
         }
 
-        // 6. SM103 cuBLASLt tcgen05 MXFP8 M=8 exact numerical accuracy check!
-        check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init").unwrap();
-        let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(n_inter as i32, k_dim as i32) };
-        let mut s_sw = DeviceBuf::<u8>::alloc(sw_bytes).unwrap();
-        check_cuda(
-            unsafe {
-                ffi::ds_swizzle_fp8_blk32_scales(
-                    s_fp8_dev.as_ptr(),
-                    s_sw.as_mut_ptr(),
-                    n_inter as i32,
-                    k_dim as i32,
-                    stream.raw(),
-                )
-            },
-            "swizzle_test",
+        // BF16 Tensor Core GEMM has the same row-major output as the reference sum.
+        let all_ones = DeviceBuf::from_slice(
+            &vec![bf16::from_f32(1.0).to_bits(); n_inter * k_dim],
+            &stream,
         )
         .unwrap();
-        let mut c_lt_dev = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
+        let mut c_lt_bf16 = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
+        let mut c_lt_f32 = DeviceBuf::<f32>::alloc(m8 * n_inter).unwrap();
         check_cuda(
             unsafe {
-                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                ffi::ds_cublaslt_bf16_gemm_bf16(
                     a_m8_dev.as_ptr(),
-                    b_fp8_dev.as_ptr(),
-                    s_sw.as_ptr(),
-                    c_lt_dev.as_mut_ptr(),
+                    all_ones.as_ptr(),
+                    c_lt_bf16.as_mut_ptr(),
                     m8 as i32,
                     n_inter as i32,
                     k_dim as i32,
                     stream.raw(),
                 )
             },
-            "cublaslt_mxfp8_m8_check",
+            "cublaslt_bf16_gemm_bf16",
         )
         .unwrap();
-        let mut c_lt_out = vec![0u16; m8 * n_inter];
-        c_lt_dev.copy_to_host(&mut c_lt_out, &stream).unwrap();
-        stream.sync().unwrap();
-        for mi in 0..m8 {
-            let ref_sum: f32 = (0..k_dim)
-                .map(|ki| bf16::from_bits(a_m8[mi * k_dim + ki]).to_f32())
-                .sum();
-            let got = bf16::from_bits(c_lt_out[mi * n_inter]).to_f32();
-            assert!((ref_sum - got).abs() < 0.5, "cublaslt mxfp8 M=8 mismatch at m={mi}: ref={ref_sum} got={got}");
-        }
-
-        // 7. SM103 cuBLASLt tcgen05 NVFP4 (lossless shifted UE8M0 -> UE4M3!) exact accuracy check!
-        let nv_sw_bytes = unsafe { ffi::ds_fp4_ue4m3_swizzled_scale_bytes(n_inter as i32, k_dim as i32) };
-        let mut s_fp4_sw = DeviceBuf::<u8>::alloc(nv_sw_bytes).unwrap();
-        // UE8M0 = 123 => 2^(123-127) = 2^-4 = 0.0625 (right in DeepSeek-V4.1's [119..124] real range!)
-        let s_fp4_real = DeviceBuf::from_slice(&vec![123u8; n_inter * (k_dim / 32)], &stream).unwrap();
         check_cuda(
             unsafe {
-                ffi::ds_swizzle_mxfp4_ue8m0_to_ue4m3(
-                    s_fp4_real.as_ptr(),
-                    s_fp4_sw.as_mut_ptr(),
-                    n_inter as i32,
-                    k_dim as i32,
-                    stream.raw(),
-                )
-            },
-            "swizzle_nvfp4_test",
-        )
-        .unwrap();
-        let mut c_nv_dev = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
-        check_cuda(
-            unsafe {
-                ffi::ds_cublaslt_nvfp4_gemm_bf16(
+                ffi::ds_cublaslt_bf16_gemm_f32(
                     a_m8_dev.as_ptr(),
-                    b_fp4_dev.as_ptr(),
-                    s_fp4_sw.as_ptr(),
-                    c_nv_dev.as_mut_ptr(),
+                    all_ones.as_ptr(),
+                    c_lt_f32.as_mut_ptr(),
                     m8 as i32,
                     n_inter as i32,
                     k_dim as i32,
                     stream.raw(),
                 )
             },
-            "cublaslt_nvfp4_m8_check",
+            "cublaslt_bf16_gemm_f32",
         )
         .unwrap();
-        let mut c_nv_out = vec![0u16; m8 * n_inter];
-        c_nv_dev.copy_to_host(&mut c_nv_out, &stream).unwrap();
-        stream.sync().unwrap();
-        for mi in 0..m8 {
-            let ref_sum: f32 = (0..k_dim)
-                .map(|ki| bf16::from_bits(a_m8[mi * k_dim + ki]).to_f32())
-                .sum::<f32>()
-                * 0.0625f32;
-            let got = bf16::from_bits(c_nv_out[mi * n_inter]).to_f32();
-            assert!((ref_sum - got).abs() < 0.35, "cublaslt nvfp4 M=8 mismatch at m={mi}: ref={ref_sum} got={got}");
+        let mut bf16_out = vec![0; m8 * n_inter];
+        let mut f32_out = vec![0.0; m8 * n_inter];
+        c_lt_bf16.copy_to_host(&mut bf16_out, &stream).unwrap();
+        c_lt_f32.copy_to_host(&mut f32_out, &stream).unwrap();
+        for (row, values) in a_m8.chunks_exact(k_dim).enumerate() {
+            let expected: f32 = values.iter().map(|&x| bf16::from_bits(x).to_f32()).sum();
+            assert_eq!(bf16_out[row * n_inter], bf16::from_f32(expected).to_bits());
+            assert!((f32_out[row * n_inter] - expected).abs() < 1e-4);
         }
     }
 
     #[test]
-    fn gb300_deterministic_moe_m1_and_indexer_topk_above_512() {
-        let _dev = Gb300Device::init().expect("GB300 SM103 ATS init");
+    fn ampere_deterministic_moe_m1_and_indexer_topk_above_512() {
+        let _dev = RigCluster::init().expect("initialize RTX 3090 rig");
         let stream = CudaStream::new().unwrap();
 
         // 1. M=1 routed MoE W2 deterministic accumulation (6 experts, caller-owned partial buffer).
@@ -2452,7 +5288,10 @@ mod tests {
                 stream.raw(),
             )
         };
-        assert_ne!(null_rc, 0, "M=1 with null moe_w2_partial_f32 must return error");
+        assert_ne!(
+            null_rc, 0,
+            "M=1 with null moe_w2_partial_f32 must return error"
+        );
 
         let mut first_out = vec![0.0f32; hidden];
         let mut cur_out = vec![0.0f32; hidden];
@@ -2485,7 +5324,9 @@ mod tests {
             .unwrap();
             out_f32_dev.copy_to_host(&mut cur_out, &stream).unwrap();
             if rep == 0 {
-                partial_dev.copy_to_host(&mut partial_host, &stream).unwrap();
+                partial_dev
+                    .copy_to_host(&mut partial_host, &stream)
+                    .unwrap();
             }
             stream.sync().unwrap();
             if rep == 0 {
@@ -2494,8 +5335,12 @@ mod tests {
                 // and that GPU output matches the exact fixed 0..topk sum bit-for-bit!
                 let contribs: Vec<f32> = (0..topk).map(|s| partial_host[s * hidden]).collect();
                 let fwd_sum: f32 = contribs.iter().copied().fold(0.0f32, |acc, v| acc + v);
-                let alt_sum: f32 =
-                    contribs[0] + contribs[2] + contribs[1] + contribs[3] + contribs[4] + contribs[5];
+                let alt_sum: f32 = contribs[0]
+                    + contribs[2]
+                    + contribs[1]
+                    + contribs[3]
+                    + contribs[4]
+                    + contribs[5];
                 assert_ne!(
                     fwd_sum.to_bits(),
                     alt_sum.to_bits(),
@@ -2670,7 +5515,7 @@ mod tests {
 
     #[test]
     fn test_dspark_markov_pruned_argmax_bit_exact() {
-        let dev = Gb300Device::init().expect("GB300 init");
+        let dev = RigCluster::init().expect("initialize RTX 3090 rig");
         let stream = dev.create_stream().expect("stream");
         let vocab = 16_384usize;
         let rank = 256usize;
@@ -2710,9 +5555,17 @@ mod tests {
                 l[15000] = 9.8;
                 l
             }),
-            ("near_tie", (0..vocab).map(|v| ((v * 29) % 100) as f32 * 0.01).collect()),
+            (
+                "near_tie",
+                (0..vocab).map(|v| ((v * 29) % 100) as f32 * 0.01).collect(),
+            ),
             ("all_zero", vec![0.0f32; vocab]),
-            ("all_neg", (0..vocab).map(|v| -500.0 - ((v * 13) % 50) as f32 * 0.1).collect()),
+            (
+                "all_neg",
+                (0..vocab)
+                    .map(|v| -500.0 - ((v * 13) % 50) as f32 * 0.1)
+                    .collect(),
+            ),
         ];
 
         for (name, logits) in cases {
@@ -2779,7 +5632,7 @@ mod tests {
     #[test]
     fn test_argmax_and_dspark_markov_invalid_logits_and_chained_oob_safety() {
         const INVALID_TOKEN_ID: u32 = u32::MAX;
-        let dev = Gb300Device::init().expect("GB300 init");
+        let dev = RigCluster::init().expect("initialize RTX 3090 rig");
         let stream = dev.create_stream().expect("stream");
 
         // 1. ds_argmax_f32 two-stage (vocab >= 4096) & single-stage fallback (vocab < 4096):
@@ -2814,9 +5667,18 @@ mod tests {
             .unwrap();
             let mut out = [0u32; 3];
             d_out.copy_to_host(&mut out, &stream).unwrap();
-            assert_eq!(out[0], INVALID_TOKEN_ID, "vocab={vocab} all-NaN must return INVALID_TOKEN_ID");
-            assert_eq!(out[1], INVALID_TOKEN_ID, "vocab={vocab} all--inf must return INVALID_TOKEN_ID");
-            assert_eq!(out[2], 321, "vocab={vocab} very negative finite logits must return true argmax");
+            assert_eq!(
+                out[0], INVALID_TOKEN_ID,
+                "vocab={vocab} all-NaN must return INVALID_TOKEN_ID"
+            );
+            assert_eq!(
+                out[1], INVALID_TOKEN_ID,
+                "vocab={vocab} all--inf must return INVALID_TOKEN_ID"
+            );
+            assert_eq!(
+                out[2], 321,
+                "vocab={vocab} very negative finite logits must return true argmax"
+            );
         }
 
         // 2. Chained 5-step ds_dspark_markov_add_argmax_f32 (mirrors record_dspark_draft):
@@ -2872,14 +5734,28 @@ mod tests {
             )
             .unwrap();
         }
-        stream.sync().expect("chained markov with NaN step must not trigger CUDA error 700");
+        stream
+            .sync()
+            .expect("chained markov with NaN step must not trigger CUDA error 700");
         let mut chain_out = [0u32; 6];
         d_chain_ids.copy_to_host(&mut chain_out, &stream).unwrap();
         assert_eq!(chain_out[1], 1234, "step 0 valid logits must pick 1234");
-        assert_eq!(chain_out[2], INVALID_TOKEN_ID, "step 1 all-NaN must emit INVALID_TOKEN_ID");
-        assert_eq!(chain_out[3], INVALID_TOKEN_ID, "step 2 with prev_tok=INVALID must propagate INVALID_TOKEN_ID");
-        assert_eq!(chain_out[4], INVALID_TOKEN_ID, "step 3 with prev_tok=INVALID must propagate INVALID_TOKEN_ID");
-        assert_eq!(chain_out[5], INVALID_TOKEN_ID, "step 4 with prev_tok=INVALID must propagate INVALID_TOKEN_ID");
+        assert_eq!(
+            chain_out[2], INVALID_TOKEN_ID,
+            "step 1 all-NaN must emit INVALID_TOKEN_ID"
+        );
+        assert_eq!(
+            chain_out[3], INVALID_TOKEN_ID,
+            "step 2 with prev_tok=INVALID must propagate INVALID_TOKEN_ID"
+        );
+        assert_eq!(
+            chain_out[4], INVALID_TOKEN_ID,
+            "step 3 with prev_tok=INVALID must propagate INVALID_TOKEN_ID"
+        );
+        assert_eq!(
+            chain_out[5], INVALID_TOKEN_ID,
+            "step 4 with prev_tok=INVALID must propagate INVALID_TOKEN_ID"
+        );
 
         // 3. Pruned Markov with invalid prev_tok and invalid v0 must also fail safely without OOB
         //    and leave done_counter clean for a subsequent healthy call.
@@ -2906,7 +5782,10 @@ mod tests {
         .unwrap();
         let mut p_out = [0u32; 1];
         d_pruned_out.copy_to_host(&mut p_out, &stream).unwrap();
-        assert_eq!(p_out[0], INVALID_TOKEN_ID, "pruned markov bad prev_tok must return INVALID_TOKEN_ID");
+        assert_eq!(
+            p_out[0], INVALID_TOKEN_ID,
+            "pruned markov bad prev_tok must return INVALID_TOKEN_ID"
+        );
 
         // Follow-up healthy call proves done_counter was not corrupted by early exits.
         let d_base = DeviceBuf::from_slice(&[1234u32], &stream).unwrap();
@@ -2953,12 +5832,11 @@ mod tests {
     }
 
     #[test]
-    fn test_uva_ats_and_two_level_indexer_candidates_exact() {
-        let dev = Gb300Device::init().expect("GB300 init");
+    fn test_mapped_host_and_two_level_indexer_candidates_exact() {
+        let dev = RigCluster::init().expect("initialize RTX 3090 rig");
         let stream = dev.create_stream().expect("stream");
 
-        // 1. Verify demand-paged ATS Grace memory (UvaAtsBuf) works seamlessly with SM103 GPU
-        //    kernels, ds_cuda_memcpy_default, and CUDA Graph capture/replay!
+        // Exercise the indexer and graph replay with a mapped host KV buffer.
         let n_comp = 24_005usize; // > 2048 * 8 = 16,384 (exercises two-level candidate filtering + partial last block!)
         let max_comp_len = 32_768usize;
         let max_cand_blocks = max_comp_len / 8;
@@ -2969,12 +5847,13 @@ mod tests {
         let d_idx = 128usize;
         let n_heads = 32usize;
 
-        // Allocate 2 slots of ATS-backed index_k [2, max_comp_len, 128]
-        let mut ats_index_k = UvaAtsBuf::<u16>::alloc(2 * max_comp_len * d_idx).expect("UvaAtsBuf");
+        // Allocate 2 slots of mapped host index_k [2, max_comp_len, 128]
+        let mut mapped_index_k =
+            PinnedHostBuf::<u16>::alloc(2 * max_comp_len * d_idx).expect("mapped index cache");
         let slot = 1usize;
         let mut k_scalar = vec![0.0f32; n_comp];
         {
-            let slice = ats_index_k.as_mut_slice();
+            let slice = mapped_index_k.as_mut_slice();
             let base_slot = slot * max_comp_len * d_idx;
             for t in 0..n_comp {
                 // Deterministic varied signal with strong peaks scattered across blocks 0..3000
@@ -2992,24 +5871,27 @@ mod tests {
             }
         }
 
-        // Verify ds_cuda_memcpy_default from ATS -> UvaPinnedBuf round-trip
-        let mut copy_dst = UvaPinnedBuf::<u16>::alloc(d_idx).unwrap();
+        // Verify ds_cuda_memcpy_default between pinned host buffers
+        let mut copy_dst = PinnedHostBuf::<u16>::alloc(d_idx).unwrap();
         check_cuda(
             unsafe {
                 ffi::ds_cuda_memcpy_default(
                     copy_dst.as_mut_ptr().cast(),
-                    ats_index_k.as_ptr().add((slot * max_comp_len + 1234) * d_idx).cast(),
+                    mapped_index_k
+                        .as_ptr()
+                        .add((slot * max_comp_len + 1234) * d_idx)
+                        .cast(),
                     d_idx * 2,
                     stream.raw(),
                 )
             },
-            "memcpy_default_ats",
+            "memcpy_default_mapped_host",
         )
         .unwrap();
         stream.sync().unwrap();
         assert_eq!(
             copy_dst.as_slice()[0],
-            ats_index_k.as_slice()[(slot * max_comp_len + 1234) * d_idx]
+            mapped_index_k.as_slice()[(slot * max_comp_len + 1234) * d_idx]
         );
 
         // Layer-20 query q20: head 0 has dim0 = 1.0, weight[0] = 64.0 (so score20[t] == k_scalar[t])
@@ -3022,7 +5904,7 @@ mod tests {
         // For Layer 24, also put a dim1 signal so Layer 24's ranking differs from Layer 20's!
         let mut k_dim1 = vec![0.0f32; n_comp];
         {
-            let slice = ats_index_k.as_mut_slice();
+            let slice = mapped_index_k.as_mut_slice();
             let base_slot = slot * max_comp_len * d_idx;
             for t in 0..n_comp {
                 // Make partial last block (24000..24005) have HUGE dim1 score so we verify last-block pinning!
@@ -3053,14 +5935,14 @@ mod tests {
         let d_out20 = DeviceBuf::<i32>::alloc(window_size + index_topk).unwrap();
         let d_out24 = DeviceBuf::<i32>::alloc(window_size + index_topk).unwrap();
 
-        // Capture & replay BOTH Level-1 (Layer 20) and Level-2 (Layer 24) inside a CUDA Graph over UvaAtsBuf!
+        // Capture & replay BOTH Level-1 (Layer 20) and Level-2 (Layer 24) inside a CUDA graph over mapped host memory.
         let record_both = |st: &CudaStream| -> Result<()> {
             check_cuda(
                 unsafe {
                     ffi::ds_indexer_score_topk_candidates_ring_bf16(
                         d_q20.as_ptr(),
                         d_w20.as_ptr(),
-                        ats_index_k.as_ptr(),
+                        mapped_index_k.as_ptr(),
                         d_pos.as_ptr(),
                         d_slot.as_ptr(),
                         d_scores.as_ptr().cast_mut(),
@@ -3089,7 +5971,7 @@ mod tests {
                     ffi::ds_indexer_score_topk_candidates_ring_bf16(
                         d_q24.as_ptr(),
                         d_w24.as_ptr(),
-                        ats_index_k.as_ptr(),
+                        mapped_index_k.as_ptr(),
                         d_pos.as_ptr(),
                         d_slot.as_ptr(),
                         d_scores.as_ptr().cast_mut(),
@@ -3115,7 +5997,8 @@ mod tests {
             )?;
             Ok(())
         };
-        let graph = CudaGraphExec::capture(&stream, record_both).expect("capture ATS indexer graph");
+        let graph =
+            CudaGraphExec::capture(&stream, record_both).expect("capture ATS indexer graph");
         graph.launch(&stream).expect("launch ATS indexer graph");
         stream.sync().expect("sync ATS indexer graph");
 
@@ -3148,7 +6031,10 @@ mod tests {
             .map(|&(_, b)| b as i32)
             .collect();
         exp_cands.sort_unstable();
-        assert_eq!(got_cands, exp_cands, "Layer 20 candidate blocks must match model.py bit-for-bit");
+        assert_eq!(
+            got_cands, exp_cands,
+            "Layer 20 candidate blocks must match model.py bit-for-bit"
+        );
         assert!(
             got_cands.contains(&(last_blk as i32)),
             "partial last block {last_blk} must be pinned into candidates"
@@ -3183,25 +6069,9 @@ mod tests {
     }
 
     #[test]
-    fn uva_ats_buf_bind_range_node0_works() {
-        // 8 MiB anonymous ATS mmap: leave first 1 MiB untouched (simulating hot 0..8192 HBM prefix),
-        // bind trailing 7 MiB strictly to NUMA Node 0 (Grace LPDDR5x) without faulting pages.
-        let n_elems = 4 * 1024 * 1024; // 8 MiB of u16
-        let buf = UvaAtsBuf::<u16>::alloc(n_elems).expect("UvaAtsBuf::alloc");
-        let hot_elems = 512 * 1024; // 1 MiB
-        let bound = buf
-            .bind_range_node0(hot_elems, n_elems - hot_elems)
-            .expect("mbind(MPOL_BIND, node0) must succeed on Grace Linux");
-        assert!(
-            bound >= 6 * 1024 * 1024,
-            "expected >= 6 MiB bound to Node 0, got {bound} bytes"
-        );
-    }
-
-    #[test]
     fn test_sample_top_p_f32_exact_and_nan_safe() {
         const INVALID_TOKEN_ID: u32 = u32::MAX;
-        let dev = Gb300Device::init().expect("GB300 init");
+        let dev = RigCluster::init().expect("initialize RTX 3090 rig");
         let stream = dev.create_stream().expect("stream");
         let vocab = 129_280usize;
 
@@ -3223,12 +6093,16 @@ mod tests {
             h_logits[3 * vocab + v] = f32::NAN;
         }
         let d_logits = DeviceBuf::from_slice(&h_logits, &stream).unwrap();
-        let mut d_temps = UvaPinnedBuf::<f32>::alloc(4).unwrap();
-        let mut d_top_ps = UvaPinnedBuf::<f32>::alloc(4).unwrap();
-        let mut d_u = UvaPinnedBuf::<f32>::alloc(4).unwrap();
-        let mut d_out = UvaPinnedBuf::<u32>::alloc(4).unwrap();
-        d_temps.as_mut_slice().copy_from_slice(&[0.0, 1.0, 1.0, 0.8]);
-        d_top_ps.as_mut_slice().copy_from_slice(&[1.0, 0.50, 0.90, 0.95]);
+        let mut d_temps = PinnedHostBuf::<f32>::alloc(4).unwrap();
+        let mut d_top_ps = PinnedHostBuf::<f32>::alloc(4).unwrap();
+        let mut d_u = PinnedHostBuf::<f32>::alloc(4).unwrap();
+        let mut d_out = PinnedHostBuf::<u32>::alloc(4).unwrap();
+        d_temps
+            .as_mut_slice()
+            .copy_from_slice(&[0.0, 1.0, 1.0, 0.8]);
+        d_top_ps
+            .as_mut_slice()
+            .copy_from_slice(&[1.0, 0.50, 0.90, 0.95]);
 
         let mut c100 = 0usize;
         let mut c200 = 0usize;
@@ -3257,11 +6131,16 @@ mod tests {
             let got = d_out.as_slice();
             assert_eq!(got[0], 77_777, "row 0 greedy must pick argmax");
             assert_eq!(got[1], 10, "row 1 narrow top_p=0.50 must pick top token");
-            assert_eq!(got[3], INVALID_TOKEN_ID, "row 3 all-NaN must return INVALID_TOKEN_ID");
+            assert_eq!(
+                got[3], INVALID_TOKEN_ID,
+                "row 3 all-NaN must return INVALID_TOKEN_ID"
+            );
             match got[2] {
                 100 => c100 += 1,
                 200 => c200 += 1,
-                other => panic!("row 2 top_p=0.90 sampled outside exact nucleus {{100,200}}: got {other}"),
+                other => panic!(
+                    "row 2 top_p=0.90 sampled outside exact nucleus {{100,200}}: got {other}"
+                ),
             }
         }
         // Expected conditional probability of 100 in {100, 200}: e^3 / (e^3 + e^2) = 0.73106
@@ -3277,7 +6156,7 @@ mod tests {
         // Verify exact Leviathan/Chen rejection sampling over a 3-token support where
         // target p = [0.60, 0.30, 0.10] and skewed draft q = [0.20, 0.50, 0.30].
         // Regardless of q's mismatch, the emitted token at position 0 MUST match target p!
-        let dev = Gb300Device::init().expect("GB300 init");
+        let dev = RigCluster::init().expect("initialize RTX 3090 rig");
         let stream = dev.create_stream().expect("stream");
         let vocab = 1024usize;
         let p_true = [0.60f64, 0.30, 0.10];
@@ -3297,10 +6176,10 @@ mod tests {
         }
         let d_target = DeviceBuf::from_slice(&h_target, &stream).unwrap();
         let d_draft = DeviceBuf::from_slice(&h_draft, &stream).unwrap();
-        let mut d_ids = UvaPinnedBuf::<u32>::alloc(5).unwrap();
-        let mut d_params = UvaPinnedBuf::<f32>::alloc(8).unwrap();
-        let mut d_out_toks = UvaPinnedBuf::<u32>::alloc(6).unwrap();
-        let mut d_out_cnt = UvaPinnedBuf::<u32>::alloc(1).unwrap();
+        let mut d_ids = PinnedHostBuf::<u32>::alloc(5).unwrap();
+        let mut d_params = PinnedHostBuf::<f32>::alloc(8).unwrap();
+        let mut d_out_toks = PinnedHostBuf::<u32>::alloc(6).unwrap();
+        let mut d_out_cnt = PinnedHostBuf::<u32>::alloc(1).unwrap();
 
         let mut rng: u64 = 0xCAFE_BABE_1234_5678u64;
         let next_u = |s: &mut u64| -> f32 {

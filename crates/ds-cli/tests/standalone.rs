@@ -61,6 +61,28 @@ fn successful_output(output: Output) -> (String, String) {
 }
 
 #[test]
+fn serve_help_lists_server60_engine_modes() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ds"))
+        .args(["serve", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("[default: rig]"), "{help}");
+    assert!(
+        help.contains("[possible values: rig, probe, mock]"),
+        "{help}"
+    );
+    assert!(
+        help.contains(&format!(
+            "[default: {}]",
+            ds_config::hw::MAX_CONCURRENT_SLOTS
+        )),
+        "{help}"
+    );
+}
+
+#[test]
 fn query_streams_in_process_with_reasoning_and_metrics() {
     let model = ModelFixture::new();
     let output = model
@@ -335,7 +357,7 @@ fn invalid_model_entries_fail_before_starting_local_inference() {
             assert!(stderr.contains("symlink"), "{stderr}");
             if matches!(state, "missing" | "broken") {
                 assert!(
-                    stderr.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+                    stderr.contains("Link an existing Project Maya DeepSeek-V4.1-Flash-1017 GGUF directory"),
                     "{stderr}"
                 );
                 assert!(
@@ -343,7 +365,7 @@ fn invalid_model_entries_fail_before_starting_local_inference() {
                     "{stderr}"
                 );
             } else {
-                assert!(!stderr.contains("hf download"), "{stderr}");
+                assert!(!stderr.contains("Link an existing Project Maya"), "{stderr}");
             }
             assert!(!stderr.contains("Loading DeepSeek"), "{stderr}");
         }
@@ -396,8 +418,11 @@ impl MockServer {
                 0,
                 "server exited: {line}"
             );
-            if let Some(endpoint) = line.trim().strip_prefix("Endpoint: http://127.0.0.1:") {
-                break endpoint.split('/').next().unwrap().parse().unwrap();
+            if let Some((label, endpoint)) = line.trim().split_once(" · ")
+                && label.trim() == "Endpoint"
+            {
+                let url = endpoint.strip_prefix("http://127.0.0.1:").unwrap();
+                break url.split('/').next().unwrap().parse().unwrap();
             }
             line.clear();
         };

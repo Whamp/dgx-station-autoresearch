@@ -5,7 +5,6 @@
 
 mod bootstrap;
 mod chat;
-mod d1_proxy;
 pub mod http;
 pub mod sse_fsm;
 
@@ -23,7 +22,6 @@ use serde_json::{Value, json};
 use sse_fsm::{SequencedSsePayload, SseEffect, SseInput, SseMachine, TerminalStatus};
 use uuid::Uuid;
 
-pub use d1_proxy::shutdown_d1_sidecar;
 pub use http::{
     DEFAULT_MONOIO_WORKERS, MonoioServerHandle, preflight_bind_addr, spawn_monoio_server,
 };
@@ -71,12 +69,6 @@ pub(crate) async fn dispatch_request(state: Arc<AppState>, req: HttpRequest) -> 
         }
         ("POST", "/v1/responses") => create_response_route(state, req.body).await,
         ("POST", "/v1/chat/completions") => chat::create_chat_completion_route(state, req.body).await,
-        ("POST", "/v1/decisions" | "/v1/systemone" | "/v1/decisions/batch") => {
-            d1_proxy::forward_decision_route(&req.path, req.body).await
-        }
-        ("POST", "/v1/embeddings") => {
-            d1_proxy::forward_embedding_route(&req.path, req.body).await
-        }
         _ => DispatchResult::Response(error_response(
             404,
             format!("Route {} {} not found", req.method, req.path),
@@ -285,8 +277,8 @@ fn health(state: &AppState) -> HttpResponse {
                 "inflight_ms": flight.inflight_ms,
                 "running": flight.running,
                 "waiting": flight.waiting,
-                "node1_hbm_free_mib": flight.node1_hbm_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0),
-                "node0_ram_free_gib": flight.node0_ram_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
+                "rig_vram_free_mib": flight.rig_vram_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0),
+                "host_ram_available_gib": flight.host_ram_available_bytes.map(|b| (b as f64 / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
             }
         }),
     )
@@ -366,7 +358,7 @@ fn model_card(state: &AppState, id: &str, created: u64) -> Value {
         "id": id,
         "object": "model",
         "created": created,
-        "owned_by": "deepseek-scratch-gb300",
+        "owned_by": "deepseek-server60-4x3090",
         "root": state.engine.model_name,
         "parent": Value::Null,
         "max_model_len": max_model_len,
@@ -931,7 +923,7 @@ pub(crate) fn unix_ts() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ds_engine::{EngineMode, GB300_ACTUAL_MAX_CONTEXT_TOKENS};
+    use ds_engine::{EngineMode, RIG_ACTUAL_MAX_CONTEXT_TOKENS};
     use std::io::{BufRead, BufReader, Write as _};
     use std::net::SocketAddr;
     use std::path::PathBuf;
@@ -979,13 +971,37 @@ mod tests {
     }
 
     #[test]
+    fn removed_sidecar_routes_return_not_found() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let addr = srv.local_addr();
+        for path in [
+            "/v1/decisions",
+            "/v1/systemone",
+            "/v1/decisions/batch",
+            "/v1/embeddings",
+        ] {
+            match agent
+                .post(&format!("http://{addr}{path}"))
+                .send_json(json!({}))
+            {
+                Err(ureq::Error::Status(404, response)) => {
+                    let body: Value = response.into_json().unwrap();
+                    assert_eq!(body["error"]["code"], "not_found", "{path}");
+                }
+                other => panic!("expected 404 for {path}, got {other:?}"),
+            }
+        }
+        srv.shutdown_and_join();
+    }
+
+    #[test]
     fn bootstrap_routes_use_actual_catalog_and_context_without_gpu_allocation() {
-        let (srv, agent) = spawn_test_server(EngineMode::Mock, Some(EngineMode::Gb300Full));
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, Some(EngineMode::RigFull));
         let addr = srv.local_addr();
 
         let resp = agent
             .get(&format!("http://{addr}/pi.sh"))
-            .set("Host", "gb300.example.ts.net:8443")
+            .set("Host", "server60.example.ts.net:8443")
             .set("X-Forwarded-Proto", "https")
             .call()
             .unwrap();
@@ -993,7 +1009,7 @@ mod tests {
         assert_eq!(resp.header("cache-control"), Some("no-store"));
         let script = resp.into_string().unwrap();
         assert!(!script.contains("@@"));
-        assert!(script.contains("https://gb300.example.ts.net:8443/v1"));
+        assert!(script.contains("https://server60.example.ts.net:8443/v1"));
         let embedded = script
             .split("<<'PI_LOCAL_MODELS'\n")
             .nth(1)
@@ -1004,8 +1020,14 @@ mod tests {
         let config: Value = serde_json::from_str(embedded).unwrap();
         let models = config["providers"]["ds-local"]["models"].as_array().unwrap();
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0]["contextWindow"].as_u64().unwrap(), GB300_ACTUAL_MAX_CONTEXT_TOKENS as u64);
-        assert_eq!(models[0]["maxTokens"].as_u64().unwrap(), GB300_ACTUAL_MAX_CONTEXT_TOKENS as u64);
+        assert_eq!(
+            models[0]["contextWindow"].as_u64().unwrap(),
+            RIG_ACTUAL_MAX_CONTEXT_TOKENS as u64
+        );
+        assert_eq!(
+            models[0]["maxTokens"].as_u64().unwrap(),
+            RIG_ACTUAL_MAX_CONTEXT_TOKENS as u64
+        );
 
         let status: Value = agent
             .get(&format!("http://{addr}/pi-status"))
@@ -1014,7 +1036,10 @@ mod tests {
             .into_json()
             .unwrap();
         assert_eq!(status["is_real_model"], true);
-        assert_eq!(status["supported_context"].as_u64().unwrap(), GB300_ACTUAL_MAX_CONTEXT_TOKENS as u64);
+        assert_eq!(
+            status["supported_context"].as_u64().unwrap(),
+            RIG_ACTUAL_MAX_CONTEXT_TOKENS as u64
+        );
 
         srv.shutdown_and_join();
     }
@@ -1099,7 +1124,7 @@ mod tests {
 
     #[test]
     fn create_response_clamps_output_budget_to_the_kv_window() {
-        let (srv, agent) = spawn_test_server(EngineMode::Mock, Some(EngineMode::Gb300Full));
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, Some(EngineMode::RigFull));
         let addr = srv.local_addr();
 
         // Explicit over-window max_output_tokens must clamp cleanly instead of failing.
@@ -1108,7 +1133,7 @@ mod tests {
             .send_json(json!({
                 "model": "current",
                 "input": "hello",
-                "max_output_tokens": GB300_ACTUAL_MAX_CONTEXT_TOKENS + 9999,
+                "max_output_tokens": RIG_ACTUAL_MAX_CONTEXT_TOKENS + 9999,
                 "stream": false
             }))
             .unwrap()

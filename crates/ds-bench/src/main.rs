@@ -1,8 +1,7 @@
-//! 5-minute-capped benchmark & verification harness for `deepseek-scratch` on DGX Station GB300.
+//! 5-minute-capped benchmark and verification harness for server60.
 //!
 //! Measures:
-//! 1. SM103 GB300 kernel microbenchmarks (non-mock modes only: `HBM3e` vs Grace NVLink-C2C UVA
-//!    MXFP4 GEMV, FP8 GEMV, Sparse MLA Attention, and real DeepSeek-V4.1 Layer-0 forward pass).
+//! 1. Ampere SM86 native GGUF GEMV and PCIe Gen4 transfers, plus a DeepSeek-V4.1 layer-0 probe.
 //! 2. `OpenAI` Responses API (`/v1/responses`) single-stream & concurrent agentic coding throughput
 //!    (default C=1, 4, 6, 8 with shared long system+repo prefix + DSML tool calls + `<think>`),
 //!    separating TTFT, ITL, decode TPS, and end-to-end TPS without fabricating absent values.
@@ -17,14 +16,16 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use ds_arena::ArenaPool;
 use ds_config::{ModelConfig, ds41};
-use ds_cuda::{DeviceBuf, Gb300Device, UvaPinnedBuf, check_cuda, ffi};
-use ds_engine::{EngineHandle, EngineMode, Gb300ModelRunner};
+use ds_engine::{EngineHandle, EngineMode, RigModelRunner};
 use ds_frontend::DeepSeekTokenizer;
 use ds_server::{AppState, DEFAULT_MONOIO_WORKERS, spawn_monoio_server};
-use ds_weights::SafetensorsStore;
-use half::bf16;
+use ds_weights::GgufWeightStore;
 use serde::Serialize;
 use serde_json::json;
+
+mod rig_bench;
+
+use rig_bench::{KernelBenchResult, bench_sm86_kernels};
 
 const HARD_MAX_CYCLE_SECONDS: u64 = 300;
 const DEFAULT_CONCURRENCIES: [usize; 4] = [1, 4, 6, 8];
@@ -32,20 +33,20 @@ const DEFAULT_CONCURRENCIES: [usize; 4] = [1, 4, 6, 8];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ModeArg {
     Probe,
-    Gb300,
+    Rig,
     Mock,
 }
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ds-bench",
-    about = "5-minute-capped GB300 SM103 + OpenAI Responses API benchmark"
+    about = "5-minute-capped server60 SM86 and OpenAI Responses API benchmark"
 )]
 struct Args {
     /// Hard wall-clock cap in seconds for ds-bench (must be 1..=300; default: 300s = 5 minutes).
     #[arg(long, default_value_t = HARD_MAX_CYCLE_SECONDS)]
     max_seconds: u64,
-    #[arg(long, value_enum, default_value_t = ModeArg::Probe)]
+    #[arg(long, value_enum, default_value_t = ModeArg::Mock)]
     mode: ModeArg,
     /// Optional external Responses API URL (e.g. <http://127.0.0.1:8080/v1/responses>).
     #[arg(long)]
@@ -57,7 +58,7 @@ struct Args {
     /// Comma-separated Responses API concurrency levels (default: 1,4,6,8).
     #[arg(long, default_value = "1,4,6,8")]
     concurrencies: String,
-    /// Only run SM103 GPU kernel + real Layer-0 probe benchmarks (skip HTTP Responses API sweep).
+    /// Only run SM86 GPU kernel and real Layer-0 probe benchmarks (skip HTTP Responses API sweep).
     #[arg(long, default_value_t = false)]
     gpu_only: bool,
     /// Only run the `OpenAI` Responses API Python script coherence check (AST + execution).
@@ -125,18 +126,30 @@ struct WorkloadInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct GpuVram {
+    uuid: &'static str,
+    free_gib: f64,
+    used_gib: f64,
+    total_gib: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AggregateVram {
+    free: f64,
+    used: f64,
+    total: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct HardwareState {
-    compute_gpu_uuid: &'static str,
-    gb300_free_gib: Option<f64>,
-    gb300_used_gib: Option<f64>,
-    gb300_total_gib: Option<f64>,
-    gpu_state_source: String,
-    nvidia_smi_raw: Option<String>,
+    gpus: Vec<GpuVram>,
+    aggregate_vram_gib: Option<AggregateVram>,
+    gpu_state_source: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct ServiceState {
-    vllm_current_active: Option<String>,
+    project_maya_processes: Option<Vec<String>>,
     live_services_modified: bool,
     note: String,
 }
@@ -178,15 +191,6 @@ struct ValidationStatus {
 #[derive(Debug, Clone, Serialize)]
 struct VerificationNote {
     note: String,
-}
-
-#[derive(Debug, Serialize)]
-struct KernelBenchResult {
-    name: String,
-    tier: &'static str,
-    iters: usize,
-    avg_us: f64,
-    effective_gb_s: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -408,8 +412,6 @@ struct CycleReport {
     timed_out: bool,
     exit_code: i32,
     failure: Option<String>,
-    gb300_free_gib: Option<f64>,
-    gb300_total_gib: Option<f64>,
     context_length: String,
     kv_capacity: String,
     kv_precision: String,
@@ -709,69 +711,114 @@ fn collect_revision_info() -> RevisionInfo {
     }
 }
 
-/// Passive read-only NVML query via `nvidia-smi` (zero CUDA context, zero GPU allocation).
-fn query_gb300_hbm_passive() -> HardwareState {
-    let out = Command::new("timeout")
+/// Query four GPU memory snapshots through NVML, without initializing CUDA.
+fn query_rig_4x3090_vram_passive() -> HardwareState {
+    let output = Command::new("timeout")
         .args([
             "2",
             "nvidia-smi",
             "--id",
-            ds_config::GB300_UUID,
-            "--query-gpu=memory.free,memory.used,memory.total",
+            ds_config::CUDA_VISIBLE_DEVICES_4X3090,
+            "--query-gpu=uuid,memory.free,memory.used,memory.total",
             "--format=csv,noheader,nounits",
         ])
-        .output()
-        .ok();
+        .output();
 
-    if let Some(out) = out
-        && out.status.success() {
-            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let nums: Vec<f64> = raw
-                .split(',')
-                .filter_map(|p| p.trim().parse::<f64>().ok())
-                .collect();
-            if nums.len() >= 3 {
-                return HardwareState {
-                    compute_gpu_uuid: ds_config::GB300_UUID,
-                    gb300_free_gib: Some(nums[0] / 1024.0),
-                    gb300_used_gib: Some(nums[1] / 1024.0),
-                    gb300_total_gib: Some(nums[2] / 1024.0),
-                    gpu_state_source: "nvidia-smi (passive, no CUDA init)".into(),
-                    nvidia_smi_raw: Some(raw),
-                };
-            }
-            return HardwareState {
-                compute_gpu_uuid: ds_config::GB300_UUID,
-                gb300_free_gib: None,
-                gb300_used_gib: None,
-                gb300_total_gib: None,
-                gpu_state_source: "nvidia-smi (unparseable output)".into(),
-                nvidia_smi_raw: if raw.is_empty() { None } else { Some(raw) },
-            };
-        }
+    match output {
+        Ok(out) if out.status.success() => parse_rig_vram(&String::from_utf8_lossy(&out.stdout)),
+        _ => HardwareState {
+            gpus: Vec::new(),
+            aggregate_vram_gib: None,
+            gpu_state_source: "not measured",
+        },
+    }
+}
 
+fn parse_rig_vram(output: &str) -> HardwareState {
+    let rows: Vec<_> = output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',').map(str::trim);
+            let id = fields.next()?;
+            let uuid = ds_config::RTX3090_UUIDS
+                .into_iter()
+                .find(|&uuid| uuid == id)?;
+            let free = fields.next()?.parse::<u64>().ok()?;
+            let used = fields.next()?.parse::<u64>().ok()?;
+            let total = fields.next()?.parse::<u64>().ok()?;
+            fields.next().is_none().then_some(GpuVram {
+                uuid,
+                free_gib: free as f64 / 1024.0,
+                used_gib: used as f64 / 1024.0,
+                total_gib: total as f64 / 1024.0,
+            })
+        })
+        .collect();
+
+    let gpus: Vec<_> = ds_config::RTX3090_UUIDS
+        .iter()
+        .flat_map(|uuid| rows.iter().filter(move |row| row.uuid == *uuid).cloned())
+        .collect();
+    let aggregate_vram_gib = gpus
+        .iter()
+        .map(|gpu| gpu.uuid)
+        .eq(ds_config::RTX3090_UUIDS)
+        .then(|| AggregateVram {
+            free: gpus.iter().map(|gpu| gpu.free_gib).sum(),
+            used: gpus.iter().map(|gpu| gpu.used_gib).sum(),
+            total: gpus.iter().map(|gpu| gpu.total_gib).sum(),
+        });
+    let gpu_state_source = if aggregate_vram_gib.is_some() {
+        "nvidia-smi (passive)"
+    } else {
+        "incomplete nvidia-smi output"
+    };
     HardwareState {
-        compute_gpu_uuid: ds_config::GB300_UUID,
-        gb300_free_gib: None,
-        gb300_used_gib: None,
-        gb300_total_gib: None,
-        gpu_state_source: "not measured (nvidia-smi unavailable)".into(),
-        nvidia_smi_raw: None,
+        gpus,
+        aggregate_vram_gib,
+        gpu_state_source,
     }
 }
 
 fn query_service_state() -> ServiceState {
-    let vllm_current_active = Command::new("timeout")
-        .args(["2", "systemctl", "is-active", "vllm-current.service"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    let output = Command::new("timeout")
+        .args([
+            "2",
+            "pgrep",
+            "-a",
+            "-f",
+            "maya-ds4|project-maya/build/maya|maya-ik2",
+        ])
+        .output();
+
+    let project_maya_processes = output.ok().and_then(|out| match out.status.code() {
+        Some(1) => Some(Vec::new()),
+        Some(0) => {
+            let mut names = Vec::new();
+            // pgrep matches arguments too. Record only known executables and omit command lines.
+            let cmdlines = String::from_utf8_lossy(&out.stdout);
+            for executable in cmdlines
+                .lines()
+                .filter_map(|line| line.split_whitespace().nth(1))
+            {
+                let name = executable.rsplit('/').next().unwrap_or(executable);
+                if matches!(name, "maya-ds4" | "maya-ik2")
+                    || executable.ends_with("project-maya/build/maya")
+                {
+                    names.push(name.to_string());
+                }
+            }
+            names.sort_unstable();
+            names.dedup();
+            Some(names)
+        }
+        _ => None,
+    });
 
     ServiceState {
-        vllm_current_active,
+        project_maya_processes,
         live_services_modified: false,
-        note: "Read-only observation; no live services stopped, restarted, or queried.".into(),
+        note: "Read-only observation of Project Maya processes and GPU memory.".into(),
     }
 }
 
@@ -1107,351 +1154,37 @@ fn run_ruby_gol_longform_check(
     }
 }
 
-fn bench_sm103_kernels(deadline: Instant) -> Result<(f64, f64, Vec<KernelBenchResult>)> {
-    let dev = Gb300Device::init()?;
-    let (free_b, total_b) = dev.mem_info()?;
-    let free_gib = free_b as f64 / (1024.0 * 1024.0 * 1024.0);
-    let total_gib = total_b as f64 / (1024.0 * 1024.0 * 1024.0);
-    let stream = dev.create_stream()?;
-    let mut results = Vec::new();
-
-    // 1. MXFP4 Expert w1 [2304, 5120] GEMV in HBM3e
-    if Instant::now() < deadline {
-        let (m, n, k) = (1usize, ds41::MOE_INTERMEDIATE_SIZE, ds41::HIDDEN_SIZE);
-        let a = DeviceBuf::from_slice(&vec![bf16::from_f32(0.5).to_bits(); m * k], &stream)?;
-        let b_hbm = DeviceBuf::from_slice(&vec![0x22u8; n * (k / 2)], &stream)?;
-        let s_hbm = DeviceBuf::from_slice(&vec![127u8; n * (k / 32)], &stream)?;
-        let mut c = DeviceBuf::<u16>::alloc(m * n)?;
-
-        for _ in 0..10 {
-            check_cuda(
-                unsafe {
-                    ffi::ds_mxfp4_gemm_bf16(
-                        a.as_ptr(),
-                        b_hbm.as_ptr(),
-                        s_hbm.as_ptr(),
-                        c.as_mut_ptr(),
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                },
-                "mxfp4_hbm_warmup",
-            )?;
-        }
-        stream.sync()?;
-
-        let iters = 200usize;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            check_cuda(
-                unsafe {
-                    ffi::ds_mxfp4_gemm_bf16(
-                        a.as_ptr(),
-                        b_hbm.as_ptr(),
-                        s_hbm.as_ptr(),
-                        c.as_mut_ptr(),
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                },
-                "mxfp4_hbm",
-            )?;
-        }
-        stream.sync()?;
-        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        let bytes = (n * (k / 2) + n * (k / 32) + m * k * 2 + m * n * 2) as f64;
-        results.push(KernelBenchResult {
-            name: "mxfp4_expert_w1 (1x2304x5120)".into(),
-            tier: "HBM3e",
-            iters,
-            avg_us,
-            effective_gb_s: Some(bytes / (avg_us * 1e-6) / 1e9),
-        });
-
-        // 2. Same MXFP4 Expert w1 [2304, 5120] GEMV from Grace LPDDR5x NVLink-C2C UVA
-        let b_uva = UvaPinnedBuf::from_slice(&vec![0x22u8; n * (k / 2)])?;
-        let s_uva = UvaPinnedBuf::from_slice(&vec![127u8; n * (k / 32)])?;
-        for _ in 0..10 {
-            check_cuda(
-                unsafe {
-                    ffi::ds_mxfp4_gemm_bf16(
-                        a.as_ptr(),
-                        b_uva.as_ptr(),
-                        s_uva.as_ptr(),
-                        c.as_mut_ptr(),
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                },
-                "mxfp4_uva_warmup",
-            )?;
-        }
-        stream.sync()?;
-        let t1 = Instant::now();
-        for _ in 0..iters {
-            check_cuda(
-                unsafe {
-                    ffi::ds_mxfp4_gemm_bf16(
-                        a.as_ptr(),
-                        b_uva.as_ptr(),
-                        s_uva.as_ptr(),
-                        c.as_mut_ptr(),
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                },
-                "mxfp4_uva",
-            )?;
-        }
-        stream.sync()?;
-        let avg_uva_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        results.push(KernelBenchResult {
-            name: "mxfp4_expert_w1 (1x2304x5120)".into(),
-            tier: "Grace-C2C-UVA",
-            iters,
-            avg_us: avg_uva_us,
-            effective_gb_s: Some(bytes / (avg_uva_us * 1e-6) / 1e9),
-        });
-    }
-
-    // 3. FP8 block-32 UE8M0 wq_b [32768, 1280] via SM103 cuBLASLt tcgen05 MXFP8 in HBM3e
-    if Instant::now() < deadline {
-        check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
-        let (m, n, k) = (8usize, 32_768usize, ds41::Q_LORA_RANK);
-        let a = DeviceBuf::from_slice(&vec![bf16::from_f32(0.5).to_bits(); m * k], &stream)?;
-        let b = DeviceBuf::from_slice(&vec![0x38u8; n * k], &stream)?;
-        let s_raw = DeviceBuf::from_slice(&vec![127u8; (n / 32) * (k / 32)], &stream)?;
-        let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(n as i32, k as i32) };
-        let mut s = DeviceBuf::<u8>::alloc(sw_bytes)?;
-        check_cuda(
-            unsafe {
-                ffi::ds_swizzle_fp8_blk32_scales(
-                    s_raw.as_ptr(),
-                    s.as_mut_ptr(),
-                    n as i32,
-                    k as i32,
-                    stream.raw(),
-                )
-            },
-            "swizzle",
-        )?;
-        let mut c = DeviceBuf::<u16>::alloc(m * n)?;
-        for _ in 0..10 {
-            check_cuda(
-                unsafe {
-                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                        a.as_ptr(),
-                        b.as_ptr(),
-                        s.as_ptr(),
-                        c.as_mut_ptr(),
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                },
-                "fp8_warmup",
-            )?;
-        }
-        stream.sync()?;
-        let iters = 150usize;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            check_cuda(
-                unsafe {
-                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                        a.as_ptr(),
-                        b.as_ptr(),
-                        s.as_ptr(),
-                        c.as_mut_ptr(),
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        stream.raw(),
-                    )
-                },
-                "fp8_gemv",
-            )?;
-        }
-        stream.sync()?;
-        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        let bytes = (n * k + (n / 32) * (k / 32) + m * k * 2 + m * n * 2) as f64;
-        results.push(KernelBenchResult {
-            name: "fp8_block32_wq_b (1x32768x1280)".into(),
-            tier: "HBM3e",
-            iters,
-            avg_us,
-            effective_gb_s: Some(bytes / (avg_us * 1e-6) / 1e9),
-        });
-    }
-
-    // 4. Sparse MLA Attention (H=64, D=512, topk=640 = 128 window + 512 compressed)
-    if Instant::now() < deadline {
-        let (m, h, d, topk) = (1usize, ds41::NUM_ATTENTION_HEADS, ds41::HEAD_DIM, 640usize);
-        let q = DeviceBuf::from_slice(&vec![bf16::from_f32(0.1).to_bits(); m * h * d], &stream)?;
-        let kv = DeviceBuf::from_slice(&vec![bf16::from_f32(0.1).to_bits(); topk * d], &stream)?;
-        let sink = DeviceBuf::from_slice(&vec![0.0f32; h], &stream)?;
-        let idxs_host: Vec<i32> = (0..topk as i32).collect();
-        let idxs = DeviceBuf::from_slice(&idxs_host, &stream)?;
-        let mut o = DeviceBuf::<u16>::alloc(m * h * d)?;
-        for _ in 0..10 {
-            check_cuda(
-                unsafe {
-                    ffi::ds_sparse_mla_attn_bf16(
-                        q.as_ptr(),
-                        kv.as_ptr(),
-                        sink.as_ptr(),
-                        idxs.as_ptr(),
-                        o.as_mut_ptr(),
-                        m as i32,
-                        h as i32,
-                        d as i32,
-                        topk as i32,
-                        (d as f32).sqrt().recip(),
-                        stream.raw(),
-                    )
-                },
-                "mla_warmup",
-            )?;
-        }
-        stream.sync()?;
-        let iters = 150usize;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            check_cuda(
-                unsafe {
-                    ffi::ds_sparse_mla_attn_bf16(
-                        q.as_ptr(),
-                        kv.as_ptr(),
-                        sink.as_ptr(),
-                        idxs.as_ptr(),
-                        o.as_mut_ptr(),
-                        m as i32,
-                        h as i32,
-                        d as i32,
-                        topk as i32,
-                        (d as f32).sqrt().recip(),
-                        stream.raw(),
-                    )
-                },
-                "mla_bench",
-            )?;
-        }
-        stream.sync()?;
-        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        results.push(KernelBenchResult {
-            name: "sparse_mla_attn (B=1, H=64, D=512, topk=640)".into(),
-            tier: "HBM3e",
-            iters,
-            avg_us,
-            effective_gb_s: None,
-        });
-    }
-
-    Ok((free_gib, total_gib, results))
-}
-
 fn bench_real_layer0_probe(deadline: Instant) -> Result<Vec<LayerProbeResult>> {
-    if Instant::now() >= deadline {
-        return Ok(vec![]);
-    }
+    ensure!(Instant::now() < deadline, "Layer-0 probe deadline exceeded");
     let dir = ds_config::require_model_dir()?;
-    let dev = Gb300Device::init()?;
-    let (free_b, total_b) = dev.mem_info()?;
-    let free_gib = free_b as f64 / (1024.0 * 1024.0 * 1024.0);
-    let full_40_mode = free_gib >= 220.0;
-
-    let mut runner = if full_40_mode {
-        let t_load = Instant::now();
-        let store = SafetensorsStore::open(&dir, ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER)?;
-        let r = Gb300ModelRunner::load_full(&store, 16)?;
-        let (f2, t2) = dev.mem_info()?;
-        let used_gib = (t2.saturating_sub(f2)) as f64 / (1024.0 * 1024.0 * 1024.0);
-        let free2_gib = f2 as f64 / (1024.0 * 1024.0 * 1024.0);
-        println!(
-            "\n### Full 40-Layer DeepSeek-V4.1-Flash-1017 Loaded on GB300 in {:.1}s ({} HBM experts / {} UVA experts)",
-            t_load.elapsed().as_secs_f32(),
-            r.loaded_hbm_experts,
-            r.loaded_uva_experts
-        );
-        println!(
-            "- **Live GB300 HBM3e Used**: {used_gib:.2} GiB / {:.2} GiB ({free2_gib:.2} GiB free for MLA KV cache)",
-            total_b as f64 / (1024.0 * 1024.0 * 1024.0)
-        );
-        if let Ok(smi) = std::process::Command::new("timeout")
-            .args([
-                "2",
-                "nvidia-smi",
-                "--id",
-                ds_config::GB300_UUID,
-                "--query-gpu=name,memory.used,memory.free,memory.total,utilization.gpu",
-                "--format=csv",
-            ])
-            .output()
-        {
-            println!("{}", String::from_utf8_lossy(&smi.stdout));
-        }
-        r
-    } else {
-        let store = SafetensorsStore::open(&dir, 12)?;
-        Gb300ModelRunner::load_single_layer_probe(&store, 16)?
-    };
-    let mut out = Vec::new();
-
-    for &bsz in &[1usize, 4, 6, 8, 16] {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let tids: Vec<u32> = (0..bsz).map(|i| 100 + (i as u32) * 37).collect();
-        let pos: Vec<i32> = (0..bsz).map(|i| 64 + i as i32).collect();
+    let store = GgufWeightStore::open(&dir, 12)?;
+    let max_batch = ds_config::hw::MAX_CONCURRENT_SLOTS;
+    let mut runner = RigModelRunner::load_single_layer_probe(&store, max_batch)?;
+    let mut results = Vec::new();
+    for batch_size in DEFAULT_CONCURRENCIES {
+        ensure!(Instant::now() < deadline, "Layer-0 probe deadline exceeded");
+        let token_ids = vec![100; batch_size];
+        let positions = vec![0; batch_size];
         for _ in 0..3 {
-            let _ = runner.forward_step(&tids, &pos)?;
+            runner.forward_step(&token_ids, &positions)?;
         }
-        let iters = if full_40_mode { 15usize } else { 30usize };
-        let t0 = Instant::now();
-        let mut last_toks = Vec::new();
-        for _ in 0..iters {
-            last_toks = runner.forward_step(&tids, &pos)?;
+        const ITERS: usize = 30;
+        let start = Instant::now();
+        for _ in 0..ITERS {
+            runner.forward_step(&token_ids, &positions)?;
         }
-        let step_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
-        let (layer0_ms, total_40_ms) = if full_40_mode {
-            println!(
-                "  [FULL 40L B={bsz}] step={step_ms:.3} ms ({:.1} us/layer) sample_out={last_toks:?}",
-                step_ms * 1000.0 / 40.0
-            );
-            (step_ms / ds41::NUM_HIDDEN_LAYERS as f64, step_ms)
-        } else {
-            (step_ms, step_ms * ds41::NUM_HIDDEN_LAYERS as f64)
-        };
-        let tps_per = 1000.0 / total_40_ms;
-        out.push(LayerProbeResult {
-            batch_size: bsz,
+        let layer0_ms = start.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
+        let projected_40_layer_ms = layer0_ms * ds41::NUM_HIDDEN_LAYERS as f64;
+        let projected_tps_per_stream = 1000.0 / projected_40_layer_ms;
+        results.push(LayerProbeResult {
+            batch_size,
             layer0_ms,
-            projected_40_layer_ms: total_40_ms,
-            projected_tps_per_stream: tps_per,
-            projected_aggregate_tps: tps_per * bsz as f64,
+            projected_40_layer_ms,
+            projected_tps_per_stream,
+            projected_aggregate_tps: projected_tps_per_stream * batch_size as f64,
         });
     }
-    if let Ok(prof1) = runner.profile_layer0(1) {
-        println!("\n### Layer-0 Per-Op Profile (B=1 vs B=8)");
-        let prof8 = runner.profile_layer0(8).unwrap_or_default();
-        println!("| Op | B=1 (us) | B=8 (us) |");
-        println!("|----|---------:|---------:|");
-        for (idx, (name, u1)) in prof1.iter().enumerate() {
-            let u8 = prof8.get(idx).map_or(0.0, |x| x.1);
-            println!("| `{name}` | {u1:.1} | {u8:.1} |");
-        }
-        println!();
-    }
-    Ok(out)
+    Ok(results)
 }
 
 fn run_responses_concurrency(
@@ -1461,11 +1194,11 @@ fn run_responses_concurrency(
     deadline: Instant,
 ) -> Result<(ConcurrencyResult, Vec<String>)> {
     use std::io::{BufRead, BufReader};
-    let shared_repo_ctx = "You are an expert Rust + CUDA systems coding agent working on `deepseek-scratch` on DGX Station GB300.\n\
+    let shared_repo_ctx = "You are an expert Rust + CUDA systems coding agent working on `deepseek-scratch` on server60 (4× RTX 3090).\n\
 Repository summary:\n\
 - crates/ds-arena: BumpArena implementing Rust 1.100 std::alloc::Allocator\n\
-- crates/ds-cuda: SM103 CUDA kernels for MXFP4, FP8 UE8M0, Sparse MLA, HC Sinkhorn-20\n\
-- crates/ds-engram: Grace Neoverse-V2 parallel Engram lookup tables\n\
+- crates/ds-cuda: SM86 CUDA kernels for native GGUF GEMV, sparse MLA, and PCIe transfers\n\
+- crates/ds-engram: Zen 2 Engram lookup with bounded NVMe staging\n\
 - crates/ds-engine: Continuous-batching scheduler + prefix-cached paged MLA KV\n\
 - crates/ds-server: OpenAI Responses API SSE server\n"
         .repeat(12);
@@ -1487,7 +1220,7 @@ Repository summary:\n\
             let mut body = json!({
                 "model": "current",
                 "instructions": instructions,
-                "input": format!("Agent task #{idx}: Optimize the MXFP4 SM103 kernel for higher HBM3e and Grace C2C UVA throughput and verify arena lifetimes."),
+                "input": format!("Agent task #{idx}: Optimize the native GGUF GEMV on SM86, measure PCIe transfer costs, and verify arena lifetimes."),
                 "stream": true,
                 "max_output_tokens": max_output_tokens,
                 "temperature": 0.0,
@@ -1563,7 +1296,7 @@ fn fmt_opt_usize(v: Option<usize>) -> String {
 
 fn render_markdown(report: &CycleReport) -> String {
     let mut md = String::new();
-    md.push_str("# deepseek-scratch Test & Benchmark Cycle Results\n\n");
+    md.push_str("# server60-autoresearch Test & Benchmark Cycle Results\n\n");
     md.push_str(&format!(
         "- **Mode**: `{}` (`engine_mode={}`, `is_real_model={}`) | **Elapsed**: `{:.2}s` (bench `{:.2}s`) / `{}s` cap (timed_out=`{}`, exit=`{}`)\n",
         report.mode,
@@ -1575,16 +1308,24 @@ fn render_markdown(report: &CycleReport) -> String {
         report.timed_out,
         report.exit_code
     ));
-    let hbm_str = match (report.gb300_free_gib, report.gb300_total_gib) {
-        (Some(free), Some(total)) => {
-            format!(
-                "`{free:.2} GiB` free / `{total:.2} GiB` total ({})",
-                report.hardware.gpu_state_source
-            )
-        }
-        _ => format!("`not measured` ({})", report.hardware.gpu_state_source),
-    };
-    md.push_str(&format!("- **GB300 HBM3e**: {hbm_str}\n"));
+    md.push_str(&format!(
+        "- **RTX 3090 VRAM** ({})\n",
+        report.hardware.gpu_state_source
+    ));
+    if let Some(aggregate) = &report.hardware.aggregate_vram_gib {
+        md.push_str(&format!(
+            "  - Aggregate GiB: {:.2} free / {:.2} used / {:.2} total\n",
+            aggregate.free, aggregate.used, aggregate.total
+        ));
+    } else {
+        md.push_str("  - Aggregate GiB: unavailable\n");
+    }
+    for gpu in &report.hardware.gpus {
+        md.push_str(&format!(
+            "  - {}: {:.2} free / {:.2} used / {:.2} total GiB\n",
+            gpu.uuid, gpu.free_gib, gpu.used_gib, gpu.total_gib
+        ));
+    }
     let dirty_str = match report.revision.git_dirty {
         Some(true) => "true",
         Some(false) => "false",
@@ -1607,13 +1348,13 @@ fn render_markdown(report: &CycleReport) -> String {
         report.stages.cuda_kernels.status,
         report.stages.benchmark.status
     ));
+    let maya_processes = match report.service_state.project_maya_processes.as_deref() {
+        None => "unknown".into(),
+        Some([]) => "none observed".into(),
+        Some(names) => names.join(", "),
+    };
     md.push_str(&format!(
-        "- **Live Services**: `vllm-current.service={}` (modified=`{}`)\n",
-        report
-            .service_state
-            .vllm_current_active
-            .as_deref()
-            .unwrap_or("unknown"),
+        "- **Project Maya processes**: {maya_processes} (modified=`{}`)\n",
         report.service_state.live_services_modified
     ));
     if let Some(ref note) = report.verification {
@@ -1673,16 +1414,26 @@ fn render_markdown(report: &CycleReport) -> String {
         report.validation.kernel_profiling.status, report.validation.kernel_profiling.note
     ));
 
+    md.push_str(concat!(
+        "## Project Maya baselines and server60 targets\n\n",
+        "Numbers below are repository baselines. Checkpoint, context, draft mode, and cache state must match for an A/B result.\n\n",
+        "| Workload | Project Maya baseline | server60 target |\n",
+        "| --- | --- | --- |\n",
+        "| Mix-128G C=1, draft off | ~37.9 tok/s | Higher decode TPS and lower ITL |\n",
+        "| Mix-128G C=1, DSpark-5 | ~48.1 tok/s at 131K, ~63.4 tok/s on calibration | Higher decode TPS and lower ITL |\n",
+        "| Maya-S C=1 | ~35.4 tok/s draft off, ~42.4 tok/s with DSpark-5 | Higher decode TPS and lower ITL in both modes |\n",
+        "| Mix-128G 131K prefill | 1,821 tok/s | Measure prefill and TTFT separately |\n",
+        "| Concurrent coding | Four configured slots, matched TPS and latency pending | Scale at C=4 and test up to C=8 |\n",
+        "| Context and KV | 512K or 1M tokens per request × four configured slots | Preserve 512K–1M including generation, with exact 16-token prefix sharing |\n\n",
+    ));
     if !report.kernels.is_empty() {
-        md.push_str("## SM103 Kernel Microbenchmarks\n\n");
+        md.push_str("## SM86 GGUF GEMV and PCIe Gen4 Microbenchmarks\n\n");
         md.push_str("| Kernel | Tier | Avg Latency (us) | Effective BW (GB/s) |\n");
         md.push_str("|--------|------|-----------------:|--------------------:|\n");
         for k in &report.kernels {
-            let bw = k
-                .effective_gb_s.map_or_else(|| "not measured".into(), |v| format!("{v:.1}"));
             md.push_str(&format!(
-                "| `{}` | {} | {:.1} | {} |\n",
-                k.name, k.tier, k.avg_us, bw
+                "| `{}` | {} | {:.1} | {:.1} |\n",
+                k.name, k.tier, k.avg_us, k.effective_gb_s
             ));
         }
         md.push('\n');
@@ -1799,14 +1550,14 @@ fn run_main() -> Result<u8> {
     let is_external = args.url.is_some();
     // Never promote an unverified external --url to real-model evidence solely from local flags.
     let is_real_model =
-        args.mode == ModeArg::Gb300 && !args.gpu_only && !args.coherence_only && !is_external;
+        args.mode == ModeArg::Rig && !args.gpu_only && !args.coherence_only && !is_external;
     let engine_mode_str = if is_external {
         "external".to_string()
     } else {
         match args.mode {
             ModeArg::Mock => "mock".to_string(),
-            ModeArg::Probe => "gb300_probe".to_string(),
-            ModeArg::Gb300 => "gb300_full".to_string(),
+            ModeArg::Probe => "probe".to_string(),
+            ModeArg::Rig => "rig".to_string(),
         }
     };
 
@@ -1814,24 +1565,28 @@ fn run_main() -> Result<u8> {
     let service_state = query_service_state();
     let native_context_length = read_native_context_length();
 
-    // 1. SM103 kernel microbenchmarks (NEVER run CUDA in mock or coherence-only modes!)
-    let (hardware, kernels) = if is_mock || args.coherence_only {
-        (query_gb300_hbm_passive(), Vec::new())
+    let hardware = query_rig_4x3090_vram_passive();
+    let run_gpu_benchmarks = !is_mock && !is_external && !args.coherence_only;
+    let kernels = if run_gpu_benchmarks {
+        ensure!(
+            service_state.project_maya_processes.as_deref() == Some(&[]),
+            "SM86 benchmarks require an operator-approved GPU window with Project Maya idle"
+        );
+        const REQUIRED_FREE_MIB: usize = ds_config::hw::VRAM_SAFETY_RESERVE_MIB + 64;
+        ensure!(
+            hardware.aggregate_vram_gib.is_some()
+                && hardware
+                    .gpus
+                    .iter()
+                    .all(|gpu| gpu.free_gib * 1024.0 >= REQUIRED_FREE_MIB as f64),
+            "SM86 benchmarks require at least {REQUIRED_FREE_MIB} MiB free per RTX 3090"
+        );
+        bench_sm86_kernels(deadline)?
     } else {
-        let (free_gib, total_gib, ks) = bench_sm103_kernels(deadline)?;
-        let hw = HardwareState {
-            compute_gpu_uuid: ds_config::GB300_UUID,
-            gb300_free_gib: Some(free_gib),
-            gb300_used_gib: Some((total_gib - free_gib).max(0.0)),
-            gb300_total_gib: Some(total_gib),
-            gpu_state_source: "cudaMemGetInfo (GB300 ATS)".into(),
-            nvidia_smi_raw: None,
-        };
-        (hw, ks)
+        Vec::new()
     };
 
-    // 2. Real Layer-0 DeepSeek-V4.1 checkpoint probe (Probe mode only, skipped in coherence-only)
-    let layer0_probe = if args.mode == ModeArg::Probe && !args.coherence_only {
+    let layer0_probe = if run_gpu_benchmarks && args.mode == ModeArg::Probe {
         bench_real_layer0_probe(deadline)?
     } else {
         Vec::new()
@@ -1857,8 +1612,8 @@ fn run_main() -> Result<u8> {
             let model_dir = ds_config::require_model_dir()?;
             let tokenizer = DeepSeekTokenizer::from_model_dir(&model_dir)?;
             let engine_mode = match args.mode {
-                ModeArg::Gb300 => EngineMode::Gb300Full,
-                ModeArg::Probe => EngineMode::Gb300Probe,
+                ModeArg::Rig => EngineMode::RigFull,
+                ModeArg::Probe => EngineMode::RigProbe,
                 ModeArg::Mock => EngineMode::Mock,
             };
             let engine = EngineHandle::spawn(engine_mode, model_dir, max_c, Some(tokenizer.clone()))?;
@@ -1879,7 +1634,7 @@ fn run_main() -> Result<u8> {
         };
 
         // Run Python coherence check in non-mock modes, or when explicitly requested via --coherence-only.
-        if !is_mock || args.coherence_only {
+        if !is_mock || is_external || args.coherence_only {
             match run_python_coherence_check(&url, deadline) {
                 Ok(coh) => {
                     println!(
@@ -2012,7 +1767,7 @@ fn run_main() -> Result<u8> {
 
     let validation = ValidationStatus {
         native_precision: "NOT VALIDATED",
-        native_precision_detail: if is_mock {
+        native_precision_detail: if is_mock && !is_external {
             "Mock mode: no real model weights or kernels executed.".into()
         } else {
             "Numerical parity against reference model not validated in this cycle.".into()
@@ -2021,38 +1776,23 @@ fn run_main() -> Result<u8> {
         native_context_length,
         tested_context_lengths: Vec::new(),
         quality: "NOT VALIDATED",
-        quality_detail: if is_mock {
+        quality_detail: if is_mock && !is_external {
             "Mock mode: scripted responses only; not real-model output quality.".into()
         } else {
             "Short smoke/coherence check does not validate full output quality, long-context retrieval, or multi-turn tool use.".into()
         },
-        kv_capacity: if is_real_model {
-            let max_slots = requested_concurrencies.iter().copied().max().unwrap_or(16).max(16);
-            let ctx = ds_engine::GB300_ACTUAL_MAX_CONTEXT_TOKENS;
-            let bytes_per_slot = (ctx / 2 * 3 + ctx) * (512 + 128) * 2; // 4-source BF16 compress_kv + index_k
-            KvCapacityStatus {
-                status: "BUDGETED (demand-paged ATS Grace-C2C UVA; full-1M runtime NOT YET VALIDATED)",
-                reserved_kv_bytes: Some((max_slots * bytes_per_slot) as u64),
-                usable_kv_tokens: Some((max_slots * ctx) as u64),
-                prefix_cache_allowance: Some("16 GiB Grace UVA LRU cap (max 16 snapshots)".into()),
-                runtime_safety_headroom_bytes: hardware
-                    .gb300_free_gib
-                    .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64),
-                note: format!(
-                    "Supported context={ctx} tokens/req across {max_slots} slots ({} total tokens) in native BF16 ATS Grace UVA ({:.2} GiB/1M-req, 0 HBM); full-1M execution not yet validated in this cycle.",
-                    max_slots * ctx,
-                    bytes_per_slot as f64 / (1024.0 * 1024.0 * 1024.0)
-                ),
-            }
-        } else {
-            KvCapacityStatus {
-                status: "NOT MEASURED",
-                reserved_kv_bytes: None,
-                usable_kv_tokens: None,
-                prefix_cache_allowance: None,
-                runtime_safety_headroom_bytes: None,
-                note: "KV budget and full-context token capacity not measured in this cycle.".into(),
-            }
+        kv_capacity: KvCapacityStatus {
+            status: "NOT MEASURED",
+            reserved_kv_bytes: None,
+            usable_kv_tokens: None,
+            prefix_cache_allowance: None,
+            runtime_safety_headroom_bytes: None,
+            note: format!(
+                "Target {}–{} tokens per request including generation, with up to {} configured slots. Actual KV reservation, capacity, and prefix allowance were not measured.",
+                ds_config::hw::DEFAULT_CONTEXT_TOKENS,
+                ds_config::hw::MAX_CONTEXT_TOKENS,
+                ds_config::hw::MAX_CONCURRENT_SLOTS
+            ),
         },
         kernel_profiling: KernelProfilingStatus {
             status: "NOT MEASURED",
@@ -2061,7 +1801,7 @@ fn run_main() -> Result<u8> {
             spills_local_mem: None,
             shared_mem_bytes: None,
             dominant_stalls: None,
-            note: "SM103 compiler register/spill reports and hardware stall counters not collected in this cycle.".into(),
+            note: "SM86 compiler register/spill reports and hardware stall counters not collected in this cycle.".into(),
         },
     };
 
@@ -2088,7 +1828,7 @@ fn run_main() -> Result<u8> {
     };
 
     let report = CycleReport {
-        schema_version: 2,
+        schema_version: 3,
         timestamp: cycle_stamp,
         timestamp_unix: now_unix,
         mode: format!("{:?}", args.mode),
@@ -2100,12 +1840,10 @@ fn run_main() -> Result<u8> {
         timed_out,
         exit_code,
         failure: failure.clone(),
-        gb300_free_gib: hardware.gb300_free_gib,
-        gb300_total_gib: hardware.gb300_total_gib,
         context_length: if is_real_model {
             format!(
-                "{} supported (native={}, full-1M quality NOT YET VALIDATED)",
-                ds_engine::GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+                "{} configured limit (native={}, full context NOT VALIDATED)",
+                ds_engine::RIG_ACTUAL_MAX_CONTEXT_TOKENS,
                 native_context_length.map_or_else(|| "unknown".into(), |n| n.to_string())
             )
         } else {
@@ -2114,16 +1852,8 @@ fn run_main() -> Result<u8> {
                 native_context_length.map_or_else(|| "unknown".into(), |n| n.to_string())
             )
         },
-        kv_capacity: if is_real_model {
-            "16 x 1,048,576 = 16,777,216 tokens native BF16 ATS Grace-C2C UVA (3.125 GiB/1M-req, 0 HBM)".into()
-        } else {
-            "NOT MEASURED".into()
-        },
-        kv_precision: if is_real_model {
-            "native BF16 (window_kv + 4-source compress_kv + 4-source index_k)".into()
-        } else {
-            "NOT VALIDATED".into()
-        },
+        kv_capacity: "NOT MEASURED".into(),
+        kv_precision: "NOT VALIDATED".into(),
         revision,
         stages: CycleStages {
             build: StageStatus {
@@ -2172,47 +1902,16 @@ fn run_main() -> Result<u8> {
     println!("{md}");
 
     // Emit structured METRIC lines for autoresearch (only for measured values)
-    if let Some(p1) = report.layer0_probe.iter().find(|p| p.batch_size == 1) {
-        println!("METRIC proj_c1_ar1_tps={:.3}", p1.projected_tps_per_stream);
-        println!("METRIC layer0_b1_us={:.2}", p1.layer0_ms * 1000.0);
+    for probe in &report.layer0_probe {
+        println!(
+            "METRIC layer0_b{}_us={:.2}",
+            probe.batch_size,
+            probe.layer0_ms * 1000.0
+        );
     }
-    if let Some(p4) = report.layer0_probe.iter().find(|p| p.batch_size == 4) {
-        println!("METRIC layer0_b4_us={:.2}", p4.layer0_ms * 1000.0);
-        println!("METRIC proj_c4_agg_tps={:.3}", p4.projected_aggregate_tps);
-    }
-    if let Some(p6) = report.layer0_probe.iter().find(|p| p.batch_size == 6) {
-        let step_ms = p6.projected_40_layer_ms * 1.10;
-        let dspark5_tps = (3.8 * 1000.0) / step_ms;
-        println!("METRIC layer0_b6_us={:.2}", p6.layer0_ms * 1000.0);
-        println!("METRIC proj_c1_dspark5_tps={dspark5_tps:.3}");
-    }
-    if let Some(p8) = report.layer0_probe.iter().find(|p| p.batch_size == 8) {
-        println!("METRIC layer0_b8_us={:.2}", p8.layer0_ms * 1000.0);
-        println!("METRIC proj_c8_agg_tps={:.3}", p8.projected_aggregate_tps);
-    }
-    if let Some(p16) = report.layer0_probe.iter().find(|p| p.batch_size == 16) {
-        println!("METRIC layer0_b16_us={:.2}", p16.layer0_ms * 1000.0);
-        println!("METRIC proj_c16_agg_tps={:.3}", p16.projected_aggregate_tps);
-    }
-    for k in &report.kernels {
-        if k.name.starts_with("mxfp4_expert_w1") && k.tier == "HBM3e" {
-            if let Some(bw) = k.effective_gb_s {
-                println!("METRIC mxfp4_hbm_gbs={bw:.2}");
-            }
-            println!("METRIC mxfp4_hbm_us={:.2}", k.avg_us);
-        } else if k.name.starts_with("mxfp4_expert_w1") && k.tier == "Grace-C2C-UVA" {
-            if let Some(bw) = k.effective_gb_s {
-                println!("METRIC mxfp4_uva_gbs={bw:.2}");
-            }
-            println!("METRIC mxfp4_uva_us={:.2}", k.avg_us);
-        } else if k.name.starts_with("fp8_block32_wq_b") {
-            if let Some(bw) = k.effective_gb_s {
-                println!("METRIC fp8_wqb_gbs={bw:.2}");
-            }
-            println!("METRIC fp8_wqb_us={:.2}", k.avg_us);
-        } else if k.name.starts_with("sparse_mla_attn") {
-            println!("METRIC mla_640_us={:.2}", k.avg_us);
-        }
+    for kernel in &report.kernels {
+        println!("METRIC {}_us={:.2}", kernel.name, kernel.avg_us);
+        println!("METRIC {}_gbs={:.2}", kernel.name, kernel.effective_gb_s);
     }
 
     println!("Wrote {} and {}", json_path.display(), md_path.display());
@@ -2233,6 +1932,7 @@ mod tests {
     #[test]
     fn default_concurrencies_are_1_4_6_8_and_custom_parsing_works() {
         let args = Args::parse_from(["ds-bench"]);
+        assert_eq!(args.mode, ModeArg::Mock);
         let parsed = parse_concurrencies(&args.concurrencies).unwrap();
         assert_eq!(parsed, vec![1, 4, 6, 8]);
 
@@ -2307,6 +2007,28 @@ mod tests {
             sanitize_url_for_receipt("http://127.0.0.1:8080/v1/responses"),
             "http://127.0.0.1:8080/v1/responses"
         );
+    }
+
+    #[test]
+    fn passive_vram_aggregates_only_a_complete_set_in_fixed_gpu_order() {
+        let ids = ds_config::RTX3090_UUIDS;
+        let rows = format!(
+            "{}, 1024, 23552, 24576\n{}, 4096, 20480, 24576\n{}, 2048, 22528, 24576\n{}, 8192, 16384, 24576",
+            ids[2], ids[0], ids[3], ids[1]
+        );
+        let hardware = parse_rig_vram(&rows);
+        let free_gib: Vec<_> = hardware.gpus.iter().map(|gpu| gpu.free_gib).collect();
+        assert_eq!(free_gib, [4.0, 8.0, 1.0, 2.0]);
+        let aggregate = hardware.aggregate_vram_gib.unwrap();
+        assert_eq!(
+            (aggregate.free, aggregate.used, aggregate.total),
+            (15.0, 81.0, 96.0)
+        );
+
+        let (_, missing_first) = rows.split_once('\n').unwrap();
+        assert!(parse_rig_vram(missing_first).aggregate_vram_gib.is_none());
+        let duplicate = format!("{rows}\n{}, 1024, 23552, 24576", ids[2]);
+        assert!(parse_rig_vram(&duplicate).aggregate_vram_gib.is_none());
     }
 
     #[test]

@@ -281,8 +281,8 @@ __global__ void argmax_f32_stage2_kernel(
     }
 }
 
-static float* g_argmax_part_val = nullptr;
-static uint32_t* g_argmax_part_idx = nullptr;
+static DsDeviceWorkspace<float> argmax_part_values;
+static DsDeviceWorkspace<uint32_t> argmax_part_indices;
 static constexpr int ARGMAX_MAX_M = 64;
 static constexpr int ARGMAX_BLOCKS = 32;
 
@@ -810,15 +810,18 @@ int ds_argmax_f32(
     if (m <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (m <= ARGMAX_MAX_M && vocab >= 4096) {
-        if (!g_argmax_part_val) {
-            cudaMalloc(&g_argmax_part_val, ARGMAX_MAX_M * ARGMAX_BLOCKS * sizeof(float));
-            cudaMalloc(&g_argmax_part_idx, ARGMAX_MAX_M * ARGMAX_BLOCKS * sizeof(uint32_t));
-        }
+        float* part_values;
+        uint32_t* part_indices;
+        const int count = ARGMAX_MAX_M * ARGMAX_BLOCKS;
+        cudaError_t status = argmax_part_values.get(count, &part_values);
+        if (status != cudaSuccess) return status;
+        status = argmax_part_indices.get(count, &part_indices);
+        if (status != cudaSuccess) return status;
         dim3 g1(ARGMAX_BLOCKS, m);
         argmax_f32_stage1_kernel<<<g1, 256, 0, st>>>(
-            logits, g_argmax_part_val, g_argmax_part_idx, vocab, ARGMAX_BLOCKS);
+            logits, part_values, part_indices, vocab, ARGMAX_BLOCKS);
         argmax_f32_stage2_kernel<<<m, 32, 0, st>>>(
-            g_argmax_part_val, g_argmax_part_idx, out_ids, ARGMAX_BLOCKS);
+            part_values, part_indices, out_ids, ARGMAX_BLOCKS);
         return static_cast<int>(cudaGetLastError());
     }
     argmax_f32_kernel<<<m, 256, 0, st>>>(logits, out_ids, vocab);

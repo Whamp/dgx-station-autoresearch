@@ -4,23 +4,22 @@ This directory holds executable TLA+ specifications verified with
 [`everystate`](https://github.com/mattzcarey/everystate) (`cargo install everystate`),
 covering the core concurrent GPU, scheduling, streaming-API, and CLI state machines.
 
-## Quick Run
+## Run the checks
 
 ```bash
-# Exhaustively verify all 4 specs + liveness + 5 bug-catching mutations (< 1s):
-./scripts/verify_specs.sh
-# or via Just:
+# Check 13 modules, 4 liveness configurations, and 20 broken mutations:
 just verify-specs
 
 # Run Rust trace-conformance tests (`everystate conform` inside `cargo test`):
 just test-conform
 ```
 
-## Specs & Code Mapping
+## Specs and code mapping
 
 | Spec | Rust implementation | Promises verified | Broken-mutation check |
 | --- | --- | --- | --- |
-| `Gb300Engine.tla` | `crates/ds-cuda/src/lib.rs` (`UvaAtsBuf::bind_range_node0`), `crates/ds-engine/src/model.rs` (`forward_real_prefill_large`, `flush_async_prefill`, `stage_bank_cursor`/`stage_bank_used`) | `NoHbmExhaustion`, `NoColdStageOverwrite`, `NoAsyncPrefillDecodeRace`, `NoEngramSpinDeadlock`, deadlock-freedom (29,120 states at 3 slots × 3 layers), plus `PrefillChunkAlwaysCompletes` & `AsyncPrefillAlwaysDrains` liveness | `Gb300EngineDeadlock.cfg` (exit 11 deadlock: ATS overflow draining Node 1 HBM3e), `Gb300EngineCurrent.cfg` (exit 12: cross-layer `bi=0` cold-stage bank clobber) |
+| `RigEngine.tla` | `crates/ds-engine/src/model.rs` (prefill, staging banks, lane handoff) | VRAM reserve, safe cold-expert staging, race-free lane switching, Engram epoch agreement, prefill and drain liveness | `RigEngineDeadlock.cfg` (exit 11, unbacked KV overflow exhausts VRAM), `RigEngineCurrent.cfg` (exit 12, early bank reuse violates an invariant) |
+| `GgufPrefillHandoff.tla` | `crates/ds-engine/src/model.rs` (CUDA prefill wave schedule) | Causal stage input and exclusive reuse of the source output until its peer copy completes | `GgufPrefillHandoffBrokenOverwrite.cfg` (exit 12) |
 | `SchedulerLane.tla` | `crates/ds-engine/src/lane.rs`, `crates/ds-engine/src/scheduler.rs`, `crates/ds-engine/src/kv_block.rs` | `KvAccountingExact`, `NoDecodeStarvation`, `DsparkSyncSoundness`, `CleanIdleSlots`, deadlock-freedom | `SchedulerLaneBroken.cfg` (exit 12: KV reservation leak on abort) |
 | `ResponsesSse.tla` | `crates/ds-server/src/sse_fsm.rs`, `crates/ds-server/src/lib.rs` (`stream_responses_sse`) | `SingleOpenItem`, `NoEmitAfterTerminal`, `AllItemsClosedOnTerminal`, `IndexAccounting`, exact wire `seqNum`, deadlock-freedom | `ResponsesSseBroken.cfg` (exit 12: legacy dual-open reasoning + message item bug) |
 | `StreamPrinter.tla` | `crates/ds-cli/src/ui.rs` (`printer_fsm`, `StreamPrinter`) | `NoFormatViolation`, `NoRailOpenDuringAnswerOrFinish`, `HiddenThinkingNeverOpensRail`, deadlock-freedom | `StreamPrinterBroken.cfg` (exit 12: legacy `think_started` blocking second thinking rail) |
@@ -31,17 +30,18 @@ just test-conform
 | `ExpertHotSwap.tla` | `crates/ds-engine/src/model.rs` (`step_async_hot_swap`, `commit_completed_hot_swaps`, `ds_patch_expert_tables`, lazy spare UVA packing) | `EveryExpertAlwaysValidPtr`, `EvictedExpertAlwaysBackedInUva`, `SpareUvaSlotsNeverOverflow`, `HbmMaskMatchesTable`, `WarmupNeverSwaps`, plus `PendingSwapAlwaysCommits` liveness | `ExpertHotSwapBrokenPatchOrder.cfg` (exit 12: starting H2D DMA before patching evicted expert to UVA), `ExpertHotSwapBrokenNoLazyBack.cfg` (exit 12: evicting unbacked hot expert without lazy UVA pack) |
 | `DsmlParser.tla` | `crates/ds-frontend/src/parser.rs` (`DeepSeekV41OutputParser`) | `ReasoningClosedBeforeTextOrTool`, `ChatModeNeverEmitsReasoning`, `NoDroppedInvokeAtEof`, `CleanTerminalBuffer`, deadlock-freedom | `DsmlParserBrokenEof.cfg` (exit 12: dropping final `<｜DSML｜ invoke>` at EOF without `</｜DSML｜ calls>`) |
 | `IdleWarmup.tla` | `crates/ds-engine/src/{scheduler,model}.rs` (`idle_warmup_queue`, `warmup_next_idle_task`, `in_warmup`) | `RequestPreemptsWarmup`, `Slot0CleanBeforeServe`, `WarmupQueueBounded`, plus `AllRequestsAlwaysComplete` & `WarmupDrainsWhenIdle` liveness | `IdleWarmupBrokenNoPreempt.cfg` (exit 12: running warmup ahead of waiting requests), `IdleWarmupBrokenDirtySlot0.cfg` (exit 12: serving real request with dirty warmup slot 0) |
-| `DecisionEndpoint.tla` | `crates/d1-decision/src/server.rs` (`ds-d1` `/v1/decisions` admission & bounded concurrency) | `InvalidNeverAdmitted`, `InFlightBounded`, plus liveness | `DecisionEndpointBrokenValidation.cfg`, `DecisionEndpointBrokenCapacity.cfg` |
-| `D1Sidecar.tla` | `crates/ds-server/src/d1_proxy.rs` + `crates/d1-decision/src/server.rs` (lazy RTX PRO 2000 sidecar spawn, GPU isolation, 15m idle VRAM unload) | `ZeroVramUntilDemand`, `StrictGpuIsolation`, `IdleUnloadOnlyWhenQuiescent`, `VramMatchesSidecarState`, plus `RequestAlwaysCompletes` & `IdleEventuallyUnloadsVram` liveness | `D1SidecarBrokenGpuMix.cfg` (exit 12: inheriting GB300 ATS modality), `D1SidecarBrokenUnloadBusy.cfg` (exit 12: idle-exiting while `inFlight > 0`) |
-| `RtxSidecarMux.tla` | `crates/ds-server/src/d1_proxy.rs` (`RtxSidecarMux` mutually-exclusive `ds-d1` ↔ `ds-embed` sidecar swap on 16 GiB RTX PRO 2000) | `MutualExclusionNoOom`, `SwapDrainsBeforeUnload`, `ZeroVramUntilDemand`, `StrictGpuIsolation`, plus `AllDecisionReqsComplete`, `AllEmbedReqsComplete`, `IdleEventuallyUnloadsBoth` liveness | `RtxSidecarMuxBrokenOom.cfg`, `RtxSidecarMuxBrokenKillBusy.cfg`, `RtxSidecarMuxBrokenGpuMix.cfg` |
+| `VisionCache.tla` | `crates/ds-engine/src/vision.rs` (scratch arena and encoded-image cache) | Bounded cache, unique keys, exclusive/reset scratch arena, valid pinned image handles | `VisionCacheBrokenCap.cfg` and `VisionCacheBrokenArena.cfg` (exit 12) |
 
 ## Trace Conformance (`everystate conform`)
 
-Every protocol state machine has a live Rust trace-conformance test (`just test-conform`)
-checking emitted JSONL traces directly against its `.tla` spec using `everystate conform`:
+Run the Rust trace-conformance tests with `just test-conform`. The tests feed JSONL traces to
+`everystate conform` and check the transitions against their specs.
 
 - `ds-frontend`: `template::tests::everystate_conform_prefix_cache_thinking_trace` → `specs/PrefixCacheThinking.tla`
 - `ds-frontend`: `parser::tests::everystate_conform_dsml_parser_trace` → `specs/DsmlParser.tla`
+- `ds-engine`: `model::tests::everystate_conform_rig_engine` → `specs/RigEngine.tla`
+- `ds-engine`: `model::tests::everystate_conform_gguf_prefill_handoff` → `specs/GgufPrefillHandoff.tla`
+- `ds-engine`: `vision::tests::everystate_conform_vision_cache_trace` → `specs/VisionCache.tla`
 - `ds-engine`: `lane::tests::everystate_conform_scheduler_lane_trace` → `specs/SchedulerLane.tla`
 - `ds-engine`: `kv_cache::tests::everystate_conform_kv_cache_pool_trace` → `specs/KvCachePool.tla`
 - `ds-engine`: `scheduler::tests::everystate_conform_expert_hot_swap_trace` → `specs/ExpertHotSwap.tla`
@@ -49,12 +49,13 @@ checking emitted JSONL traces directly against its `.tla` spec using `everystate
 - `ds-server`: `sse_fsm::tests::everystate_conform_responses_sse_trace` → `specs/ResponsesSse.tla`
 - `ds-server`: `tests::everystate_conform_chat_completions_sse_trace` → `specs/ChatCompletionsSse.tla`
 - `ds-server`: `tests::everystate_conform_http_api_surface_trace` → `specs/HttpApiSurface.tla`
-- `ds-server`: `d1_proxy::tests::everystate_conform_rtx_sidecar_mux_trace` → `specs/RtxSidecarMux.tla`
 - `ds-cli`: `ui::printer_fsm_tests::everystate_conform_stream_printer_trace` → `specs/StreamPrinter.tla`
 
-## Bounds & Scope
+## Bounds and scope
 
-Exhaustive verification covers finite small-model bounds (2–3 slots, 2–3 layers, 2 staging
-banks, 4–6 KV blocks, up to 4 SSE output items per stream). Model checking proves design-level
-interleaving safety and liveness within those bounds; numerical kernel parity and full-scale
-GPU behavior are still gated separately by `./scripts/run_test_cycle.sh` and `evals/`.
+Exhaustive verification covers finite small-model bounds (2–3 engine slots, 2–3 layers,
+and 2 staging banks). `RigEngine` represents the four GPUs through abstract VRAM
+headroom and models pinned DDR4 as backing for overflow KV. The Engram epoch models
+the completion signal from the NVMe/host staging path. This model checks the protocol
+within those bounds. PCIe transfer behavior, numerical kernel parity, full-length KV,
+and C=8 throughput require real execution through `./scripts/run_test_cycle.sh` and `evals/`.

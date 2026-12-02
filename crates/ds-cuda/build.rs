@@ -1,12 +1,27 @@
+//! Build the CUDA 12.4 kernel archive for the fixed RTX 3090 rig.
+
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
-    let nvcc = PathBuf::from(&cuda_home).join("bin/nvcc");
-    let cuda_inc = PathBuf::from(&cuda_home).join("include");
-    let cuda_lib = PathBuf::from(&cuda_home).join("lib64");
+    let cuda_home = env::var_os("CUDA_HOME").map_or_else(|| PathBuf::from("/usr"), PathBuf::from);
+    let nvcc = cuda_home.join("bin/nvcc");
+    let cuda_inc = cuda_home.join("include");
+    let mut cuda_lib = cuda_home.join("lib/x86_64-linux-gnu");
+    if !cuda_lib.join("libcudart.so").is_file() {
+        cuda_lib = cuda_home.join("lib64");
+    }
+    assert!(
+        nvcc.is_file(),
+        "CUDA compiler missing at {}",
+        nvcc.display()
+    );
+    assert!(
+        cuda_lib.join("libcudart.so").is_file(),
+        "CUDA runtime library missing at {}",
+        cuda_lib.display()
+    );
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
 
     let cu_files = [
@@ -17,10 +32,14 @@ fn main() {
         "csrc/ds_cublaslt.cu",
         "csrc/ds_megakernel.cu",
         "csrc/ds_vision.cu",
+        "csrc/ds_gguf_gemm.cu",
+        "csrc/ds_dfly2.cu",
     ];
 
     println!("cargo:rerun-if-changed=csrc/ds_kernels.h");
     println!("cargo:rerun-if-changed=csrc/ds_common.cuh");
+    println!("cargo:rerun-if-changed=csrc/ds_gguf_tables.cuh");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
     for f in &cu_files {
         println!("cargo:rerun-if-changed={f}");
     }
@@ -35,23 +54,21 @@ fn main() {
             .to_string();
         let obj = out_dir.join(format!("{stem}.o"));
         let output = Command::new(&nvcc)
+            .args(["-c", f, "-o"])
+            .arg(&obj)
             .args([
-                "-c",
-                f,
-                "-o",
-                obj.to_str().unwrap(),
-                "-gencode=arch=compute_103a,code=sm_103a",
+                "-gencode=arch=compute_86,code=sm_86",
                 "-O3",
                 "--use_fast_math",
                 "-Xptxas=-v",
                 "-std=c++20",
                 "-Xcompiler",
-                "-fPIC,-O3,-mcpu=neoverse-v2",
+                "-fPIC,-O3,-march=znver2",
                 "-I",
                 "csrc",
                 "-I",
-                cuda_inc.to_str().unwrap(),
             ])
+            .arg(&cuda_inc)
             .output()
             .expect("failed to invoke nvcc");
         if !output.status.success() {
@@ -62,8 +79,10 @@ fn main() {
         ptxas_report.push_str(&String::from_utf8_lossy(&output.stderr));
         objs.push(obj);
     }
-    let _ = std::fs::write(out_dir.join("ptxas_sm103.log"), &ptxas_report);
-    let _ = std::fs::write("/tmp/ds_ptxas_sm103.log", &ptxas_report);
+    std::fs::write(out_dir.join("ptxas_sm86.log"), &ptxas_report)
+        .expect("write CUDA ptxas build report");
+    std::fs::write("/tmp/ds_ptxas_sm86.log", &ptxas_report)
+        .expect("write CUDA ptxas report to /tmp");
 
     let lib_path = out_dir.join("libds_kernels.a");
     let mut ar = Command::new("ar");
@@ -79,5 +98,6 @@ fn main() {
     println!("cargo:rustc-link-lib=static=ds_kernels");
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cublasLt");
+    println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=stdc++");
 }

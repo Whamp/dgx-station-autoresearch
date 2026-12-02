@@ -16,7 +16,7 @@ try {
   const fake = join(temp, 'fake-bin');
   mkdirSync(home); mkdirSync(fake);
   const env = { ...process.env, HOME: home, PATH: `${fake}:/usr/bin:/bin`, ZDOTDIR: join(home, 'zsh'), XDG_CONFIG_HOME: join(home, 'config'), TEST_LOG: join(temp, 'commands.log') };
-  const models = {providers:{'ds-local':{baseUrl:'https://gb300.example.ts.net:8443/v1',api:'openai-responses',apiKey:'ds-local',models:[{id:'current',contextWindow:8192,maxTokens:4096}]}}};
+  const models = {providers:{'ds-local':{baseUrl:'https://server60.example.ts.net:8443/v1',api:'openai-responses',apiKey:'ds-local',models:[{id:'current',contextWindow:8192,maxTokens:4096}]}}};
   const defaults = {defaultProvider:'ds-local',defaultModel:'current',enabledModels:['ds-local/current']};
   const script = readFileSync(join(repo, 'crates/ds-server/web/pi.sh'), 'utf8')
     .replaceAll('@@PI_VERSION@@', '1.6.1').replaceAll('@@BUN_VERSION@@', '1.4.5')

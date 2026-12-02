@@ -12,7 +12,7 @@ use ds_arena::BumpArena;
 use ds_config::ds41;
 use ds_engram::EngramHasher;
 use ds_frontend::DeepSeekTokenizer;
-use ds_weights::SafetensorsStore;
+use ds_weights::GgufWeightStore;
 use tracing::{error, info};
 
 /// Runtime-agnostic stats fanout built on `flume` (zero Tokio dependency).
@@ -41,8 +41,8 @@ use crate::kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
 use crate::lane::{self, Lane, SeqPhase, seq_phase};
 use crate::metrics::EngineMetrics;
 use crate::model::{
-    DsparkBatchItem, GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS,
-    WINDOW_RING_CAP, init_rng_state, prefill_block_has_dspark_seed,
+    DsparkBatchItem, GgufDecodeRow, MAX_RUNNER_TOKENS, RIG_ACTUAL_MAX_CONTEXT_TOKENS,
+    RigModelRunner, WINDOW_RING_CAP, init_rng_state, prefill_block_has_dspark_seed,
 };
 
 static NEXT_UNSEEDED_RNG: AtomicU64 = AtomicU64::new(0xD1B5_4A32_D192_ED03u64);
@@ -59,10 +59,10 @@ fn seed_sequence_rng(seed: Option<u64>) -> u64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineMode {
-    /// Full 40-layer DeepSeek-V4.1-Flash-1017 on GB300 `HBM3e` + Grace C2C UVA.
-    Gb300Full,
-    /// Real Layer-0 DeepSeek-V4.1 SM103 GPU execution (<1.2 GiB HBM, safe alongside vllm-current).
-    Gb300Probe,
+    /// Full 40-layer DeepSeek-V4.1-Flash-1017 on server60.
+    RigFull,
+    /// Real layer-0 execution for profiling during an idle GPU window.
+    RigProbe,
     /// Deterministic coding-agent mock stream (zero GPU memory; tests Responses API + concurrency).
     Mock,
 }
@@ -83,7 +83,7 @@ pub struct GenerationRequest {
 
 /// Native checkpoint context window (`config.json` `max_position_embeddings`).
 /// Reported for diagnostics only; the enforced bound is
-/// `GB300_ACTUAL_MAX_CONTEXT_TOKENS`, which now equals it. The retired Stage 1 8K
+/// `RIG_ACTUAL_MAX_CONTEXT_TOKENS`, which now equals it. The retired Stage 1 8K
 /// admission bound no longer exists anywhere in this crate.
 const NATIVE_CHECKPOINT_CONTEXT_TOKENS: usize = 1_048_576;
 
@@ -92,7 +92,7 @@ const NATIVE_CHECKPOINT_CONTEXT_TOKENS: usize = 1_048_576;
 #[inline]
 pub fn actual_max_context_tokens(mode: EngineMode) -> Option<usize> {
     match mode {
-        EngineMode::Gb300Full | EngineMode::Gb300Probe => Some(GB300_ACTUAL_MAX_CONTEXT_TOKENS),
+        EngineMode::RigFull | EngineMode::RigProbe => Some(RIG_ACTUAL_MAX_CONTEXT_TOKENS),
         EngineMode::Mock => None,
     }
 }
@@ -114,7 +114,7 @@ pub fn available_output_tokens(mode: EngineMode, prompt_tokens: usize) -> usize 
 }
 
 /// Overflow-safe admission check for `prompt_tokens + max_output_tokens` against the
-/// GB300 real-engine context capacity (`1_048_576` tokens, full native checkpoint context).
+/// server60 real-engine context capacity (`1_048_576` tokens, full native checkpoint context).
 /// Preserves `Mock` mode where no GPU KV buffers are allocated.
 pub fn validate_admission_bounds(
     mode: EngineMode,
@@ -148,18 +148,12 @@ pub(crate) fn effective_cached_tokens(mode: EngineMode, matched_cached_tokens: u
 /// This is an explicit policy, not an invariant. Two facts conflict today and the
 /// code cannot decide them by itself:
 ///
-/// - `Gb300Full` does not pass `kv_blocks` into `Gb300ModelRunner`, and the runner
+/// - `RigFull` does not pass `kv_blocks` into `RigModelRunner`, and the runner
 ///   starts each sequence at `pos = 0` / `prefill_idx = 0`, so prefill is recomputed
 ///   from the first token even when `match_prefix` matched blocks. Reporting the
 ///   matched count would then claim GPU prefix reuse that this path does not do.
-/// - Measured against a live `Gb300Full` server (2026-11-29), an identical repeat of a
-///   5,726-token prompt returned `cached_tokens = 5,725` with TTFT `5,844 ms -> 151 ms`
-///   (`evals/cache_eval.py`, `exact_repeat_hit`), so *some* reuse demonstrably happens
-///   in the served build. That eval is the gate that decides this: it fails
-///   `exact_repeat_hit` if a hit is repported without a matching TTFT drop.
-///
-/// Until that contradiction is resolved, keep the conservative `Withold` for
-/// `Gb300Full` (previous behavior unchanged) rather than inventing a policy.
+/// Keep the reported token count at zero until admission can verify that the
+/// full runner restored the corresponding KV state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachedTokenReporting {
     /// Report the matched cached token count in API `usage`.
@@ -171,8 +165,8 @@ pub enum CachedTokenReporting {
 #[inline]
 pub fn cached_token_reporting(mode: EngineMode) -> CachedTokenReporting {
     match mode {
-        EngineMode::Gb300Full => CachedTokenReporting::Withold,
-        EngineMode::Gb300Probe | EngineMode::Mock => CachedTokenReporting::Report,
+        EngineMode::RigFull => CachedTokenReporting::Withold,
+        EngineMode::RigProbe | EngineMode::Mock => CachedTokenReporting::Report,
     }
 }
 
@@ -316,41 +310,38 @@ impl EngineHandle {
         let metrics = Arc::new(EngineMetrics::new());
         let metrics_thread = Arc::clone(&metrics);
         let max_batch = max_num_seqs.max(1);
-        if matches!(mode, EngineMode::Gb300Full | EngineMode::Gb300Probe) {
+        if matches!(mode, EngineMode::RigFull | EngineMode::RigProbe) {
             ensure!(
-                max_batch <= MAX_RUNNER_TOKENS,
-                "real-engine max_num_seqs ({max_batch}) exceeds SM103 kernel bound ({MAX_RUNNER_TOKENS})"
+                max_batch <= ds_config::hw::MAX_CONCURRENT_SLOTS,
+                "real-engine max_num_seqs ({max_batch}) exceeds the rig limit ({})",
+                ds_config::hw::MAX_CONCURRENT_SLOTS
             );
         }
 
         // Initialize GPU model synchronously before serving requests so startup errors fail fast.
         let mut runner = match mode {
-            EngineMode::Gb300Full => {
-                on_phase("Opening 48 safetensors shards (475 GiB zero-copy mmap)");
-                let store = Arc::new(SafetensorsStore::open(
+            EngineMode::RigFull => {
+                on_phase("Opening Project Maya GGUF tensors");
+                let store = Arc::new(GgufWeightStore::open(
                     &model_dir,
-                    ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8),
+                    ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER,
                 )?);
-                let engram_hasher = if let Some(ref tok) = tokenizer {
-                    on_phase("Building Engram 99K compressed-vocab hasher (Grace CPU, 0 HBM)");
-                    Some(Arc::new(EngramHasher::from_tokenizer(tok.inner())))
-                } else {
-                    None
-                };
-                let mut r = Gb300ModelRunner::load_full_with_engram(
+                on_phase("Reading the Project Maya Engram vocabulary map");
+                let engram_hasher = Some(Arc::new(EngramHasher::from_model_dir(&model_dir)?));
+                let mut r = RigModelRunner::load_full_with_engram(
                     store,
                     engram_hasher,
                     max_batch,
                     &mut on_phase,
                 )?;
-                on_phase("Warming SM103 B=1..16 real-KV + Engram CUDA Graphs");
+                on_phase("Warming rig decode");
                 r.warmup_real_b1()?;
                 Some(r)
             }
-            EngineMode::Gb300Probe => {
-                on_phase("Loading Layer-0 SM103 probe weights (<2 GiB HBM)");
-                let store = SafetensorsStore::open(&model_dir, 12)?;
-                Some(Gb300ModelRunner::load_single_layer_probe(&store, max_batch)?)
+            EngineMode::RigProbe => {
+                on_phase("Loading layer 0 probe weights");
+                let store = GgufWeightStore::open(&model_dir, 12)?;
+                Some(RigModelRunner::load_single_layer_probe(&store, max_batch)?)
             }
             EngineMode::Mock => {
                 on_phase("Initializing mock streaming backend");
@@ -362,31 +353,18 @@ impl EngineHandle {
             r.set_metrics(Arc::clone(&metrics_thread));
         }
 
-        // Background 5-second stall & low-HBM watchdog (zero CUDA calls; exits via Weak drop).
-        if matches!(mode, EngineMode::Gb300Full | EngineMode::Gb300Probe) {
+        // Background stall watchdog and passive VRAM sampling (zero CUDA calls; exits via Weak drop).
+        if matches!(mode, EngineMode::RigFull | EngineMode::RigProbe) {
             let weak_metrics = Arc::downgrade(&metrics);
             let _ = thread::Builder::new()
                 .name("ds-watchdog".to_string())
                 .spawn(move || {
                     let mut last_alert_seq = 0u64;
-                    let mut low_hbm_warned = false;
                     while let Some(m) = weak_metrics.upgrade() {
+                        m.refresh_rig_vram();
                         let snap = m.flight_snapshot();
-                        let hbm_mib = snap.node1_hbm_free_bytes.map(|b| b as f64 / (1024.0 * 1024.0));
-                        let ram_gib = snap.node0_ram_free_bytes.map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
-                        if let Some(mib) = hbm_mib {
-                            if mib < 128.0 && !low_hbm_warned {
-                                low_hbm_warned = true;
-                                tracing::warn!(
-                                    node1_hbm_free_mib = format_args!("{mib:.1}"),
-                                    running = snap.running,
-                                    phase = snap.phase.as_str(),
-                                    "Low GB300 HBM3e free memory detected (<128 MiB)"
-                                );
-                            } else if mib >= 256.0 {
-                                low_hbm_warned = false;
-                            }
-                        }
+                        let vram_mib = snap.rig_vram_free_bytes.map(|b| b as f64 / (1024.0 * 1024.0));
+                        let ram_gib = snap.host_ram_available_bytes.map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
                         if snap.inflight_ms > 60_000 && snap.step_seq != last_alert_seq {
                             last_alert_seq = snap.step_seq;
                             m.watchdog_stalls_total
@@ -400,8 +378,8 @@ impl EngineHandle {
                                 inflight_ms = snap.inflight_ms,
                                 running = snap.running,
                                 waiting = snap.waiting,
-                                node1_hbm_free_mib = ?hbm_mib,
-                                node0_ram_free_gib = ?ram_gib,
+                                rig_vram_free_mib = ?vram_mib,
+                                host_ram_available_gib = ?ram_gib,
                                 "WATCHDOG: ds-engine-core step stalled >60s"
                             );
                             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -412,7 +390,7 @@ impl EngineHandle {
                                 use std::io::Write as _;
                                 let _ = writeln!(
                                     f,
-                                    "{{\"phase\":\"{}\",\"layer\":{},\"subop\":\"{}\",\"batch\":{},\"step_seq\":{},\"inflight_ms\":{},\"running\":{},\"waiting\":{},\"node1_hbm_free_bytes\":{}}}",
+                                    "{{\"phase\":\"{}\",\"layer\":{},\"subop\":\"{}\",\"batch\":{},\"step_seq\":{},\"inflight_ms\":{},\"running\":{},\"waiting\":{},\"rig_vram_free_bytes\":{}}}",
                                     snap.phase.as_str(),
                                     snap.layer.map_or_else(|| "null".into(), |l| l.to_string()),
                                     snap.subop.as_str(),
@@ -421,7 +399,7 @@ impl EngineHandle {
                                     snap.inflight_ms,
                                     snap.running,
                                     snap.waiting,
-                                    snap.node1_hbm_free_bytes.map_or_else(|| "null".into(), |b| b.to_string()),
+                                    snap.rig_vram_free_bytes.map_or_else(|| "null".into(), |b| b.to_string()),
                                 );
                             }
                         }
@@ -438,7 +416,7 @@ impl EngineHandle {
             .name("ds-engine-core".to_string())
             .spawn(move || {
                 let kv_blocks = max_batch.max(1)
-                    * (GB300_ACTUAL_MAX_CONTEXT_TOKENS / KV_BLOCK_TOKENS);
+                    * (RIG_ACTUAL_MAX_CONTEXT_TOKENS / KV_BLOCK_TOKENS);
                 let mut kv = PagedKvAllocator::new(kv_blocks);
                 let mut waiting: VecDeque<PendingJob> = VecDeque::new();
                 let mut active: Vec<ActiveSeq> = Vec::with_capacity(max_batch);
@@ -457,7 +435,7 @@ impl EngineHandle {
                 info!(?mode, max_batch, "ds-engine continuous-batching scheduler started");
 
                 loop {
-                    let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
+                    let snaps = runner.as_ref().map_or(0, super::model::RigModelRunner::prefix_cache_len);
                     metrics_thread.update_scheduler_gauges(
                         active.len(),
                         waiting.len(),
@@ -532,7 +510,7 @@ impl EngineHandle {
                             dspark_skip_reason: None,
                             draft_us: 0,
                             verify_us: 0,
-                            node1_hbm_free_mib: None,
+                            rig_vram_free_mib: None,
                         });
                     }
 
@@ -544,7 +522,7 @@ impl EngineHandle {
                         &mut reserved_decode_blocks,
                     );
 
-                    let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
+                    let snaps = runner.as_ref().map_or(0, super::model::RigModelRunner::prefix_cache_len);
                     metrics_thread.update_scheduler_gauges(
                         active.len(),
                         waiting.len(),
@@ -557,12 +535,12 @@ impl EngineHandle {
                         continue;
                     }
 
-                    // Full GB300 fast path: Grace-UVA prefix snapshot reuse + power-of-2 causal
+                    // Full server60 fast path: host prefix snapshot reuse + power-of-2 causal
                     // chunked prefill (<=16 tokens/step) + lossless greedy DSpark-5 speculative
                     // decode at B=1 + interleaved batched decode for continuous batching!
-                    if mode == EngineMode::Gb300Full
+                    if mode == EngineMode::RigFull
                         && let Some(ref mut r) = runner {
-                            // 1. Try restoring any newly admitted sequence (prefill_idx == 0) from Grace-UVA prefix cache
+                            // 1. Try restoring any newly admitted sequence (prefill_idx == 0) from host prefix cache
                             for seq in &mut active {
                                 if seq.prefill_idx == 0 && seq.pos == 0 {
                                     slot_dspark_synced[seq.seq_slot] = false;
@@ -602,7 +580,7 @@ impl EngineHandle {
                                                     dspark_skip_reason: None,
                                                     draft_us: 0,
                                                     verify_us: 0,
-                                                    node1_hbm_free_mib: None,
+                                                    rig_vram_free_mib: None,
                                                 },
                                             );
                                         }
@@ -651,25 +629,32 @@ impl EngineHandle {
                                 let seq = &active[p_idx];
                                 let plen = seq.req.prompt_tokens.len();
                                 let cur = seq.prefill_idx;
-                                let max_prefill_chunk = r.max_prefill_chunk();
+                                let max_prefill_chunk = r.scheduled_prefill_chunk(has_decode);
+                                let captures_inline = r.captures_prefill_windows_inline();
                                 let mut stop_at = target.unwrap_or(plen);
-                                // When using the small-chunk (k<=16) path, stop on 128-token
-                                // boundaries so `capture_prefill_window_block` snapshots cleanly.
-                                // Large-chunk prefill (k>=32) captures all crossed 128-token
-                                // WindowBlocks internally from its 1024-slot per-layer ring.
-                                if max_prefill_chunk <= 16 || stop_at.saturating_sub(cur) < 64 {
+                                // Stop at a window block boundary when the runner leaves
+                                // capture to the scheduler. The large prefill path captures
+                                // crossed blocks internally.
+                                if !captures_inline || stop_at.saturating_sub(cur) < 64 {
                                     let next_128 = ((cur / 128) + 1) * 128;
                                     if next_128 < plen && next_128 < stop_at {
                                         stop_at = next_128;
                                     }
                                 }
-                                let k = choose_prefill_chunk(stop_at - cur, max_prefill_chunk);
+                                let remaining = stop_at - cur;
+                                let k = if r.supports_ragged_prefill()
+                                    || (!captures_inline && max_prefill_chunk >= 64)
+                                {
+                                    remaining.min(max_prefill_chunk)
+                                } else {
+                                    choose_prefill_chunk(remaining, max_prefill_chunk)
+                                };
                                 let is_final = cur + k >= plen;
                                 let next_tokens = if is_final {
                                     None
                                 } else {
                                     let rem_after = stop_at.saturating_sub(cur + k);
-                                    if rem_after >= 64 && max_prefill_chunk >= 64 {
+                                    if captures_inline && rem_after >= 64 && max_prefill_chunk >= 64 {
                                         let next_k = choose_prefill_chunk(rem_after, max_prefill_chunk);
                                         Some(&seq.req.prompt_tokens[cur + k..cur + k + next_k])
                                     } else {
@@ -732,8 +717,7 @@ impl EngineHandle {
                                             dspark_skip_reason: None,
                                             draft_us: 0,
                                             verify_us: 0,
-                                            node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
-                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                            rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(|mib| mib as f64),
                                         },
                                     );
                                 }
@@ -744,7 +728,8 @@ impl EngineHandle {
                                         active[p_idx].prefill_idx = new_pos;
                                         active[p_idx].pos = new_pos;
                                         active[p_idx].engram_hist = new_hist;
-                                        if k <= 16 && new_pos.is_multiple_of(128) && new_pos < plen {
+                                        if (!captures_inline || k <= 16)
+                                            && new_pos.is_multiple_of(128) && new_pos < plen {
                                             let capture_mtp = prefill_block_has_dspark_seed(
                                                 new_pos,
                                                 plen,
@@ -795,7 +780,7 @@ impl EngineHandle {
                                                         dspark_skip_reason: None,
                                                         draft_us: 0,
                                                         verify_us: 0,
-                                                        node1_hbm_free_mib: None,
+                                                        rig_vram_free_mib: None,
                                                     },
                                                 );
                                             }
@@ -832,7 +817,7 @@ impl EngineHandle {
                                                 || active[p_idx].cached_tokens == 0
                                                 || plen.saturating_sub(active[p_idx].cached_tokens)
                                                     >= ds41::SLIDING_WINDOW;
-                                            emit_gb300_tokens_and_retire(
+                                            emit_rig_tokens_and_retire(
                                                 &mut active,
                                                 p_idx,
                                                 &[pred_tok],
@@ -873,18 +858,18 @@ impl EngineHandle {
                                     .map(|(i, _)| i)
                                     .collect();
 
-                                // Exact distribution-preserving DSpark-5 fast path for single decoding stream
+                                // Exact distribution-preserving fast path for one decoding stream
                                 // (greedy when temperature <= 1e-4; probabilistic drafting + exact rejection
                                 // sampling when temperature > 1e-4 per J-M-Recipes Card BR4!).
-                                if decode_indices.len() == 1 && r.has_dspark() && max_batch >= 6 {
+                                if decode_indices.len() == 1 && (r.has_dspark() || r.has_dfly2()) {
                                     let d_idx = decode_indices[0];
                                     let seq = &active[d_idx];
                                     let max_emit =
                                         seq.req.max_output_tokens.saturating_sub(seq.generated);
-                                    if slot_dspark_synced[seq.seq_slot]
+                                    if (slot_dspark_synced[seq.seq_slot] || r.has_dfly2())
                                         && max_emit >= 2
                                         && seq.pos > 0
-                                        && seq.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
+                                        && seq.pos + 6 < RIG_ACTUAL_MAX_CONTEXT_TOKENS
                                     {
                                         let slot_u = seq.seq_slot;
                                         let trace_t0 = if crate::trace_dump::is_trace_active() {
@@ -915,7 +900,7 @@ impl EngineHandle {
                                                     crate::trace_dump::record_engine_step(
                                                         crate::trace_dump::StepTraceEvent {
                                                             dur_us: t0.elapsed().as_micros() as u64,
-                                                            kind: "decode_dspark_b1",
+                                                            kind: if r.has_dfly2() { "decode_dfly2_b1" } else { "decode_dspark_b1" },
                                                             active: active.len(),
                                                             waiting: waiting.len(),
                                                             decode_ready: 1,
@@ -931,8 +916,7 @@ impl EngineHandle {
                                                             dspark_skip_reason: None,
                                                             draft_us: step_us[0],
                                                             verify_us: step_us[1],
-                                                            node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
-                                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                                            rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(|mib| mib as f64),
                                                         },
                                                     );
                                                 }
@@ -943,7 +927,7 @@ impl EngineHandle {
                                                 slot_dspark_us[slot_u][0] += step_us[0];
                                                 slot_dspark_us[slot_u][1] += step_us[1];
                                                 slot_dspark_us[slot_u][2] += step_us[2];
-                                                emit_gb300_tokens_and_retire(
+                                                emit_rig_tokens_and_retire(
                                                     &mut active,
                                                     d_idx,
                                                     &emitted,
@@ -959,7 +943,7 @@ impl EngineHandle {
                                             }
                                             Err(e) => {
                                                 let msg = format!("{e:#}");
-                                                error!(error = %msg, "GPU DSpark-5 decode step failed");
+                                                error!(error = %msg, "GPU speculative decode step failed");
                                                 for seq in active.drain(..) {
                                                     kv.release_blocks(&seq.kv_blocks);
                                                     reserved_decode_blocks = reserved_decode_blocks
@@ -971,6 +955,96 @@ impl EngineHandle {
                                         }
                                         continue;
                                     }
+                                }
+
+                                if (2..=8).contains(&decode_indices.len()) {
+                                    let prefill_ready = active.len() - decode_indices.len();
+                                    let rows = decode_indices.iter().map(|&idx| {
+                                        let seq = &active[idx];
+                                        GgufDecodeRow {
+                                            token: seq.last_token,
+                                            position: seq.pos as i32,
+                                            slot: seq.seq_slot,
+                                            history: seq.engram_hist,
+                                            temperature: seq.req.temperature,
+                                            top_p: seq.req.top_p,
+                                            rng_state: seq.rng_state,
+                                        }
+                                    }).collect();
+                                    let trace_on = crate::trace_dump::is_trace_active();
+                                    let mut last_completion = Instant::now();
+                                    let result = r.run_gguf_decode_microbatches(rows, |batch, output| {
+                                        if trace_on {
+                                            crate::trace_dump::record_engine_step(
+                                                crate::trace_dump::StepTraceEvent {
+                                                    dur_us: last_completion.elapsed().as_micros() as u64,
+                                                    kind: "decode_pipelined",
+                                                    active: active.len(),
+                                                    waiting: waiting.len(),
+                                                    decode_ready: active.len() - prefill_ready,
+                                                    prefill_ready,
+                                                    batch: batch.len(),
+                                                    pos_max: batch.iter().map(|row| row.position as usize).max().unwrap_or(0),
+                                                    prompt_tokens: 0,
+                                                    cached_tokens: 0,
+                                                    temps: batch.iter().map(|row| row.temperature).collect(),
+                                                    dspark_synced: 0,
+                                                    dspark_emitted: 0,
+                                                    dspark_accepted: 0,
+                                                    dspark_skip_reason: Some("pipelined"),
+                                                    draft_us: 0,
+                                                    verify_us: 0,
+                                                    rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(|mib| mib as f64),
+                                                },
+                                            );
+                                            last_completion = Instant::now();
+                                        }
+                                        let before = active.len();
+                                        for (row, &token) in batch.iter_mut().zip(output) {
+                                            let idx = active.iter().position(|seq| seq.seq_slot == row.slot)
+                                                .expect("decode slot remains active until its microbatch finishes");
+                                            let cid = engram_hasher_for_thread.as_deref()
+                                                .map_or(pad_cid, |hasher| hasher.compress_id(row.token));
+                                            row.history.rotate_left(1);
+                                            row.history[2] = cid;
+                                            row.position += 1;
+                                            row.token = token;
+                                            let seq = &mut active[idx];
+                                            seq.engram_hist = row.history;
+                                            seq.pos = row.position as usize;
+                                            seq.rng_state = row.rng_state;
+                                            emit_rig_tokens_and_retire(
+                                                &mut active,
+                                                idx,
+                                                &[token],
+                                                &mut kv,
+                                                &mut free_slots,
+                                                &mut reserved_decode_blocks,
+                                                &slot_dspark_steps,
+                                                &slot_dspark_accepted,
+                                                &slot_dspark_us,
+                                                &stats_tx_thread,
+                                                &metrics_thread,
+                                            );
+                                        }
+                                        !has_prefill
+                                            && active.len() == before
+                                            && submit_rx.is_empty()
+                                            && !submit_rx.is_disconnected()
+                                            && active.iter().all(|seq| !seq.tx.is_disconnected())
+                                    });
+                                    if let Err(err) = result {
+                                        let msg = format!("{err:#}");
+                                        error!(error = %msg, "GPU pipelined decode failed");
+                                        for seq in active.drain(..) {
+                                            kv.release_blocks(&seq.kv_blocks);
+                                            reserved_decode_blocks = reserved_decode_blocks
+                                                .saturating_sub(seq.reserved_decode_blocks);
+                                            free_slots.push_back(seq.seq_slot);
+                                            let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                        }
+                                    }
+                                    continue;
                                 }
 
                                 // Batched multi-stream exact DSpark speculative decode for `B in 2..=6`
@@ -994,7 +1068,7 @@ impl EngineHandle {
                                         slot_dspark_synced[s.seq_slot]
                                             && me >= 2
                                             && s.pos > 0
-                                            && s.pos + k_drafts + 1 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
+                                            && s.pos + k_drafts + 1 < RIG_ACTUAL_MAX_CONTEXT_TOKENS
                                     });
                                     if all_eligible {
                                         let mut batch_items: Vec<DsparkBatchItem> = decode_indices
@@ -1065,8 +1139,7 @@ impl EngineHandle {
                                                             dspark_skip_reason: None,
                                                             draft_us: d_us,
                                                             verify_us: v_us,
-                                                            node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
-                                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                                            rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(|mib| mib as f64),
                                                         },
                                                     );
                                                 }
@@ -1083,7 +1156,7 @@ impl EngineHandle {
                                                     slot_dspark_us[slot_u][0] += step_us[0];
                                                     slot_dspark_us[slot_u][1] += step_us[1];
                                                     slot_dspark_us[slot_u][2] += step_us[2];
-                                                    emit_gb300_tokens_and_retire(
+                                                    emit_rig_tokens_and_retire(
                                                         &mut active,
                                                         d_idx,
                                                         emitted,
@@ -1188,8 +1261,7 @@ impl EngineHandle {
                                             dspark_skip_reason: trace_skip_reason,
                                             draft_us: 0,
                                             verify_us: 0,
-                                            node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
-                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                            rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(|mib| mib as f64),
                                         },
                                     );
                                 }
@@ -1217,7 +1289,7 @@ impl EngineHandle {
                                         step_arena.reset();
                                         // Emit & retire in reverse active index order so swap_remove is safe!
                                         for (bi, &idx) in decode_indices.iter().enumerate().rev() {
-                                            emit_gb300_tokens_and_retire(
+                                            emit_rig_tokens_and_retire(
                                                 &mut active,
                                                 idx,
                                                 &[toks[bi]],
@@ -1265,7 +1337,7 @@ impl EngineHandle {
                     let mut batch_top_ps = step_arena.new_vec_with_capacity::<f32>(active.len());
                     let mut batch_rngs = step_arena.new_vec_with_capacity::<u64>(active.len());
                     for seq in &active {
-                        let tok = if mode == EngineMode::Gb300Full
+                        let tok = if mode == EngineMode::RigFull
                             && seq_phase(seq.prefill_idx, seq.req.prompt_tokens.len())
                                 == SeqPhase::Prefilling
                         {
@@ -1287,9 +1359,9 @@ impl EngineHandle {
                         }
                     }
 
-                    // Run real SM103 GPU step when runner is loaded!
+                    // Run real sm_86 GPU step when runner is loaded!
                     let gpu_tokens = if let Some(ref mut r) = runner {
-                        let res = if mode == EngineMode::Gb300Full {
+                        let res = if mode == EngineMode::RigFull {
                             r.forward_real_step_per_seq_rng(
                                 &batch_tids,
                                 &batch_pos,
@@ -1331,7 +1403,7 @@ impl EngineHandle {
 
                     // Update Engram compressed lookback histories + per-seq RNG states
                     for (idx, seq) in active.iter_mut().enumerate() {
-                        if mode == EngineMode::Gb300Full {
+                        if mode == EngineMode::RigFull {
                             let consumed_tok = batch_tids[idx];
                             let cid = engram_hasher_for_thread
                                 .as_deref()
@@ -1426,7 +1498,7 @@ fn build_coding_agent_chunks(
 ) -> VecDeque<String> {
     let mut chunks = VecDeque::new();
     if thinking_enabled {
-        chunks.push_back("Analyzing the Rust workspace and GB300 SM103 kernel layout. ".into());
+        chunks.push_back("Analyzing the Rust workspace and server60 kernel layout. ".into());
         chunks.push_back("Verifying arena allocator lifetimes and zero-copy UVA staging.\n".into());
         chunks.push_back("</think>".into());
     }
@@ -1478,7 +1550,7 @@ fn effective_output_budget(mode: EngineMode, req: &GenerationRequest) -> usize {
             .len();
             scripted_len.min(req.max_output_tokens)
         }
-        EngineMode::Gb300Full | EngineMode::Gb300Probe => req.max_output_tokens,
+        EngineMode::RigFull | EngineMode::RigProbe => req.max_output_tokens,
     }
 }
 
@@ -1617,7 +1689,7 @@ fn admit_waiting_sequences(
 
         *reserved_decode_blocks += decode_blocks_needed;
         let last_tok = *job.req.prompt_tokens.first().unwrap_or(&ds41::BOS_TOKEN_ID);
-        let scripted = if matches!(mode, EngineMode::Mock | EngineMode::Gb300Probe) {
+        let scripted = if matches!(mode, EngineMode::Mock | EngineMode::RigProbe) {
             Some(build_coding_agent_chunks(
                 job.req.has_tools,
                 job.req.thinking_enabled,
@@ -1627,7 +1699,7 @@ fn admit_waiting_sequences(
             None
         };
 
-        let init_pos = if mode == EngineMode::Gb300Full {
+        let init_pos = if mode == EngineMode::RigFull {
             0
         } else {
             job.req.prompt_tokens.len()
@@ -1905,7 +1977,7 @@ fn highest_pow2_chunk(rem: usize, max_chunk: usize) -> usize {
 
 /// Select the next prefill chunk length:
 /// - For `rem >= 64` when large-chunk prefill (`max_prefill_chunk >= 64`) is enabled, take the
-///   largest multiple of 64 up to `max_prefill_chunk` (up to `2048`), minimizing cold Grace-C2C
+///   largest multiple of 64 up to `max_prefill_chunk` (up to `2048`), minimizing cold host-resident
 ///   expert sweeps while `forward_real_prefill_large` runs dense/attention ops in pre-warmed
 ///   power-of-2 strips `<= 512`.
 /// - For `rem < 64` (short prompts / final tails), stay on the warm `B <= 16` CUDA-Graph path!
@@ -1952,7 +2024,7 @@ fn compute_shared_prefix_target(
 }
 
 #[expect(clippy::too_many_arguments)]
-fn emit_gb300_tokens_and_retire(
+fn emit_rig_tokens_and_retire(
     active: &mut Vec<ActiveSeq>,
     idx: usize,
     emitted_tokens: &[u32],
@@ -2135,26 +2207,137 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    #[ignore = "requires an operator-approved four-GPU window and the Maya checkpoint"]
+    fn rig_microbatches_keep_greedy_streams_coherent_through_cancellation() -> Result<()> {
+        ensure!(
+            std::env::var_os("DS_DISABLE_DSPARK").as_deref() == Some(std::ffi::OsStr::new("1")),
+            "run greedy pipeline parity with DS_DISABLE_DSPARK=1"
+        );
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(ds_config::DEFAULT_MODEL_DIR);
+        let tokenizer = DeepSeekTokenizer::from_model_dir(&dir)?;
+        let engine = EngineHandle::spawn(EngineMode::RigFull, dir, 8, Some(tokenizer.clone()))?;
+        let requests = (11..19)
+            .map(|first| {
+                let prompt = format!(
+                    "Starting with {first}, keep counting upward by one for 100 numbers. Separate the numbers with commas."
+                );
+                let prompt = format!("<｜begin▁of▁sentence｜><｜User｜>{prompt}<｜Assistant｜></think>");
+                Ok(GenerationRequest {
+                    request_id: format!("microbatch-parity-{first}"),
+                    prompt_tokens: tokenizer.encode(&prompt)?,
+                    max_output_tokens: 64,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    seed: Some(0),
+                    ignore_eos: true,
+                    has_tools: false,
+                    thinking_enabled: false,
+                    images: Vec::new(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let collect = |rx: flume::Receiver<StreamEvent>| -> Result<Vec<u32>> {
+            let mut ids = Vec::with_capacity(64);
+            loop {
+                match rx.recv_timeout(Duration::from_secs(30))? {
+                    StreamEvent::Token { token_id, .. } => ids.push(token_id),
+                    StreamEvent::Finished {
+                        finish_reason: "length",
+                        output_tokens: 64,
+                        ..
+                    } => {
+                        assert_eq!(ids.len(), 64);
+                        return Ok(ids);
+                    }
+                    StreamEvent::PromptStats { .. } => {}
+                    event => anyhow::bail!("unexpected event in greedy decode parity: {event:?}"),
+                }
+            }
+        };
+        let baseline = requests
+            .iter()
+            .cloned()
+            .map(|req| collect(engine.submit(req)?))
+            .collect::<Result<Vec<_>>>()?;
+        let check_counting = |ids: &[u32], stream: usize| -> Result<()> {
+            let first = 11 + stream;
+            let sequence = (first..first + 6)
+                .map(|word| word.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let text = tokenizer.decode_all(ids, true)?;
+            assert!(text.contains(&sequence), "stream {stream}: {text:?}");
+            Ok(())
+        };
+        for index in [1, 3, 6] {
+            assert_eq!(
+                collect(engine.submit(requests[index].clone())?)?,
+                baseline[index],
+                "repeated C=1 stream {index}"
+            );
+        }
+        for concurrency in 2..=8 {
+            let batch = requests[..concurrency]
+                .iter()
+                .cloned()
+                .map(|req| engine.submit(req))
+                .collect::<Result<Vec<_>>>()?;
+            for (stream, rx) in batch.into_iter().enumerate() {
+                let actual = collect(rx)?;
+                check_counting(&actual, stream)?;
+                if concurrency <= 4 {
+                    assert_eq!(actual, baseline[stream], "C={concurrency} stream {stream}");
+                }
+            }
+            println!("C={concurrency}: each 64-token stream counts from its assigned start");
+        }
+        let mut running = requests[..7]
+            .iter()
+            .cloned()
+            .map(|req| engine.submit(req))
+            .collect::<Result<Vec<_>>>()?;
+        let cancel = running.remove(0);
+        let mut received = 0;
+        while received < 8 {
+            match cancel.recv_timeout(Duration::from_secs(30))? {
+                StreamEvent::Token { .. } => received += 1,
+                StreamEvent::PromptStats { .. } => {}
+                event => anyhow::bail!("unexpected event before cancellation: {event:?}"),
+            }
+        }
+        drop(cancel);
+        let replacement = engine.submit(requests[7].clone())?;
+        for (index, rx) in running.into_iter().enumerate() {
+            check_counting(&collect(rx)?, index + 1)?;
+        }
+        check_counting(&collect(replacement)?, 7)?;
+        println!("cancellation and new prefill preserve surviving and replacement streams");
+        Ok(())
+    }
+
+    #[test]
     fn available_output_tokens_is_the_only_output_limit() {
         // The whole native window is available to a prompt-less request: no magic default cap.
         assert_eq!(
-            available_output_tokens(EngineMode::Gb300Full, 0),
-            GB300_ACTUAL_MAX_CONTEXT_TOKENS
+            available_output_tokens(EngineMode::RigFull, 0),
+            RIG_ACTUAL_MAX_CONTEXT_TOKENS
         );
         assert_eq!(
-            available_output_tokens(EngineMode::Gb300Probe, 1_048_576 - 131_072),
+            available_output_tokens(EngineMode::RigProbe, 1_048_576 - 131_072),
             131_072
         );
         // A prompt that fills (or somehow exceeds) the window leaves nothing and saturates to 0.
-        assert_eq!(available_output_tokens(EngineMode::Gb300Full, 1_048_576), 0);
-        assert_eq!(available_output_tokens(EngineMode::Gb300Full, 1_048_577), 0);
+        assert_eq!(available_output_tokens(EngineMode::RigFull, 1_048_576), 0);
+        assert_eq!(available_output_tokens(EngineMode::RigFull, 1_048_577), 0);
         // Mock allocates no KV buffers; its scripted completion is bounted by the script.
         assert_eq!(available_output_tokens(EngineMode::Mock, 999_999), usize::MAX);
     }
 
     #[test]
-    fn effective_cached_tokens_is_zero_for_gb300_full_and_matches_in_mock() {
-        assert_eq!(effective_cached_tokens(EngineMode::Gb300Full, 64), 0);
+    fn full_mode_withholds_cached_tokens_and_mock_reports_hits() {
+        assert_eq!(effective_cached_tokens(EngineMode::RigFull, 64), 0);
         assert_eq!(effective_cached_tokens(EngineMode::Mock, 64), 64);
 
         let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 1, None)
@@ -2415,7 +2598,7 @@ mod tests {
 
     #[test]
     fn admission_bounds_enforce_1m_and_overflow_for_real_engines_and_preserve_mock() {
-        for mode in [EngineMode::Gb300Full, EngineMode::Gb300Probe] {
+        for mode in [EngineMode::RigFull, EngineMode::RigProbe] {
             assert_eq!(actual_max_context_tokens(mode), Some(1_048_576));
             // Real coding-agent workload (11,272 prompt + 131,072 output = 142,344) and 500k+/1M boundaries allowed
             assert!(validate_admission_bounds(mode, 11_272, 131_072).is_ok());
@@ -2492,7 +2675,7 @@ mod tests {
             &mut free_slots,
             &mut reserved_decode_blocks,
             2,
-            EngineMode::Gb300Full,
+            EngineMode::RigFull,
             2,
         );
 
@@ -2547,7 +2730,7 @@ mod tests {
             &mut free_slots,
             &mut reserved_decode_blocks,
             2,
-            EngineMode::Gb300Full,
+            EngineMode::RigFull,
             2,
         );
         assert!(waiting.is_empty());
@@ -2688,7 +2871,7 @@ mod tests {
             &mut free_slots,
             &mut reserved_decode_blocks,
             2,
-            EngineMode::Gb300Probe,
+            EngineMode::RigProbe,
             2,
         );
 
@@ -2703,7 +2886,7 @@ mod tests {
         ));
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].req.request_id, "live-peer");
-        assert!(active[0].pos < GB300_ACTUAL_MAX_CONTEXT_TOKENS);
+        assert!(active[0].pos < RIG_ACTUAL_MAX_CONTEXT_TOKENS);
     }
 
     #[test]
@@ -2759,7 +2942,7 @@ mod tests {
             &mut free_slots,
             &mut reserved_decode_blocks,
             3,
-            EngineMode::Gb300Full,
+            EngineMode::RigFull,
             2,
         );
 

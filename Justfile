@@ -6,22 +6,18 @@ build:
 install:
     cargo install --profile release --locked --path crates/ds-cli --bin ds --force
 
-# Exhaustively model-check all TLA+ state machines + broken-mutation checks via everystate (~0.7s).
+# Check 13 TLA+ modules, 4 liveness configs and 20 broken mutations on the CPU.
 verify-specs:
-    ./scripts/verify_specs.sh
+    @command -v everystate >/dev/null || { echo 'everystate is required on PATH. Install it with cargo install everystate.' >&2; exit 127; }
+    ./scripts/run_test_cycle.sh --command ./scripts/verify_specs.sh
 
-# Run Rust trace-conformance tests (`everystate conform`) across frontend, engine, server, and CLI.
-test-conform:
-    cargo test --release -p ds-frontend everystate_conform_ -- --nocapture
-    cargo test --release -p ds-engine everystate_conform_ -- --nocapture
-    cargo test --release -p ds-server everystate_conform_ -- --nocapture
-    cargo test --release -p ds-cli --bin ds printer_fsm_tests -- --nocapture
+# Run the CPU-only Rust trace-conformance tests.
+test-conform: verify-specs
+    ./scripts/run_test_cycle.sh --command cargo test --release -p ds-frontend -p ds-engine -p ds-server -p ds-cli everystate_conform_ -- --skip rig_ --nocapture
 
-# Run all 17 TLA+ specs + 19 mutations + workspace CPU & conform tests (safe alongside live server).
+# Run the formal checks and workspace CPU tests alongside live Project Maya.
 test: verify-specs
-    cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -- --skip gb300_
-    cargo test --release -p d1-decision -- --skip rtx2000_
-    cargo test --release -p ds-cli --bin ds -- --skip gb300_
+    ./scripts/run_test_cycle.sh --command cargo test --release --workspace --exclude ds-cuda -- --skip rig_
 
 # Measure max C=1 & C=4 TPS on a 3-turn shared-prefix coding task against live ds serve (<=300s).
 bench url="http://127.0.0.1:8002":
@@ -31,10 +27,6 @@ bench url="http://127.0.0.1:8002":
 bench-pi url="http://127.0.0.1:8002":
     cd benchmarks/pi-coding-bench && ([ -x dist/pi-coding-bench ] || bun run build)
     ./scripts/run_test_cycle.sh --command benchmarks/pi-coding-bench/dist/pi-coding-bench --url {{url}} --thinking medium --greedy --emit-metrics
-
-# Benchmark live ds-d1 decision endpoint on RTX PRO 2000 Blackwell (C=1 & C=4, <=300s).
-bench-d1 url="http://127.0.0.1:8003/v1/decisions":
-    ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/bench_d1.py --url {{url}}
 
 # Run ~10 minutes of stratified MMLU-Pro (100 cases across 2x <=300s bounded cycles at C=4).
 bench-mmlu url="http://127.0.0.1:8002/v1":
@@ -64,30 +56,10 @@ bench-mmlu-full url="http://127.0.0.1:8002/v1":
     done
     echo "MMLU-Pro (full 200/200) logs: $LOG_DIR"
 
-# Run ~10 minutes of Terminal-Bench (12 trials = 3x C=4 batches, each strictly <=300s).
+# Run 12 Terminal-Bench trials at C=4 in bounded cycles.
 bench-terminal url="http://127.0.0.1:8002/v1":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    IMG_ARGS=()
-    MANIFEST="$(ls -1t evals/logs/terminal-arm64-*/images.json 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$MANIFEST" ]]; then
-      IMG_ARGS=(--terminal-images "$MANIFEST" --ready-images-only)
-    fi
-    uv run --project evals python evals/terminal_campaign.py \
-      --trials 12 --concurrency 4 --base-url "{{url}}" \
-      --continue-task-errors "${IMG_ARGS[@]}"
+    uv run --project evals python evals/terminal_campaign.py --trials 12 --concurrency 4 --base-url "{{url}}" --continue-task-errors
 
-# Run the full Terminal-Bench suite (all unique tasks at C=4, each batch strictly <=300s).
+# Run the full Terminal-Bench suite at C=4 in bounded cycles.
 bench-terminal-full url="http://127.0.0.1:8002/v1":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    IMG_ARGS=()
-    TRIALS=89
-    MANIFEST="$(ls -1t evals/logs/terminal-arm64-*/images.json 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$MANIFEST" ]]; then
-      IMG_ARGS=(--terminal-images "$MANIFEST" --ready-images-only)
-      TRIALS="$(uv run --quiet python -c 'import json,sys; d=json.load(open(sys.argv[1]))["tasks"]; print(sum(1 for v in d.values() if v.get("status")=="ready"))' "$MANIFEST")"
-    fi
-    uv run --project evals python evals/terminal_campaign.py \
-      --trials "$TRIALS" --concurrency 4 --base-url "{{url}}" \
-      --continue-task-errors "${IMG_ARGS[@]}"
+    uv run --project evals python evals/terminal_campaign.py --trials 89 --concurrency 4 --base-url "{{url}}" --continue-task-errors

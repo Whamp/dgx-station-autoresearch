@@ -1,7 +1,7 @@
-//! Native GB300 SM103 DeepSeek-V4.1 `ViT` + 3x3 Aligner vision encoder.
+//! Native server60 DeepSeek-V4.1 `ViT` + 3x3 Aligner vision encoder.
 //!
-//! All 259 BF16 weights (~0.95 GiB) live in ATS-coherent Grace UVA (`UvaPinnedBuf<u16>`),
-//! costing **0 bytes of GB300 `HBM3e`** when idle and leaving hot-expert residency untouched.
+//! All 259 BF16 weights (~0.95 GiB) live in mapped pinned DDR4 (`PinnedHostBuf<u16>`),
+//! costing **0 bytes of server60 `VRAM`** when idle and leaving hot-expert residency untouched.
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -9,32 +9,32 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use ds_config::ds41;
-use ds_cuda::{CudaStream, UvaPinnedBuf, check_cuda, ffi};
+use ds_cuda::{CudaStream, PinnedHostBuf, check_cuda, ffi};
 use ds_frontend::PreparedImage;
-use ds_weights::SafetensorsStore;
+use ds_weights::{DType, GgufWeightStore};
 
 struct VisionBlockWeights {
-    norm1: UvaPinnedBuf<u16>,
-    wqkv_w: UvaPinnedBuf<u16>,
-    wqkv_b: UvaPinnedBuf<u16>,
-    wo_w: UvaPinnedBuf<u16>,
-    wo_b: UvaPinnedBuf<u16>,
-    norm2: UvaPinnedBuf<u16>,
-    mlp_w1: UvaPinnedBuf<u16>,
-    mlp_w2: UvaPinnedBuf<u16>,
+    norm1: PinnedHostBuf<u16>,
+    wqkv_w: PinnedHostBuf<u16>,
+    wqkv_b: PinnedHostBuf<u16>,
+    wo_w: PinnedHostBuf<u16>,
+    wo_b: PinnedHostBuf<u16>,
+    norm2: PinnedHostBuf<u16>,
+    mlp_w1: PinnedHostBuf<u16>,
+    mlp_w2: PinnedHostBuf<u16>,
 }
 
-/// Reusable Grace-UVA bump arena for transient `ViT` + Aligner activations (0 bytes `HBM3e`, 0 per-image cudaMalloc!).
+/// Reusable pinned DDR4 bump arena for transient `ViT` + Aligner activations (0 bytes `VRAM`, 0 per-image cudaMalloc!).
 struct VisionScratchArena {
-    slab: UvaPinnedBuf<u16>,
+    slab: PinnedHostBuf<u16>,
     cursor: usize,
 }
 
 impl VisionScratchArena {
-    /// 160 MiB Grace UVA slab covers max 1024-token images (~9216 `ViT` patches) with zero HBM cost.
+    /// 160 MiB pinned DDR4 slab covers max 1024-token images (~9216 `ViT` patches) with zero HBM cost.
     fn alloc() -> Result<Self> {
         Ok(Self {
-            slab: UvaPinnedBuf::<u16>::alloc(80 * 1024 * 1024)?, // 160 MiB
+            slab: PinnedHostBuf::<u16>::alloc(80 * 1024 * 1024)?, // 160 MiB
             cursor: 0,
         })
     }
@@ -59,30 +59,30 @@ impl VisionScratchArena {
     }
 }
 
-/// Grace-UVA-resident DeepSeek-V4.1 `ViT` (32 layers, D=1024) + 3x3 Aligner (9216->5120->5120).
+/// pinned DDR4-resident DeepSeek-V4.1 `ViT` (32 layers, D=1024) + 3x3 Aligner (9216->5120->5120).
 pub struct VisionState {
-    patch_w: UvaPinnedBuf<u16>,
-    patch_b: UvaPinnedBuf<u16>,
+    patch_w: PinnedHostBuf<u16>,
+    patch_b: PinnedHostBuf<u16>,
     blocks: Vec<VisionBlockWeights>,
-    norm: UvaPinnedBuf<u16>,
-    aligner_w1_w: UvaPinnedBuf<u16>,
-    aligner_w1_b: UvaPinnedBuf<u16>,
-    aligner_w2_w: UvaPinnedBuf<u16>,
-    aligner_w2_b: UvaPinnedBuf<u16>,
-    pub image_start: UvaPinnedBuf<u16>,
-    pub image_end: UvaPinnedBuf<u16>,
-    pub image_newline: UvaPinnedBuf<u16>,
+    norm: PinnedHostBuf<u16>,
+    aligner_w1_w: PinnedHostBuf<u16>,
+    aligner_w1_b: PinnedHostBuf<u16>,
+    aligner_w2_w: PinnedHostBuf<u16>,
+    aligner_w2_b: PinnedHostBuf<u16>,
+    pub image_start: PinnedHostBuf<u16>,
+    pub image_end: PinnedHostBuf<u16>,
+    pub image_newline: PinnedHostBuf<u16>,
     arena: parking_lot::Mutex<VisionScratchArena>,
-    /// Bounded 16-entry LRU cache of encoded image embeddings in Grace UVA (0ms hit on multi-turn!).
+    /// Bounded 16-entry LRU cache of encoded image embeddings in pinned DDR4 (0ms hit on multi-turn!).
     cache: parking_lot::Mutex<VecDeque<(u64, Arc<EncodedImageData>)>>,
 }
 
-/// Shared Grace-UVA backing for one encoded image (reusable across turns via `Arc`).
+/// Shared pinned DDR4 backing for one encoded image (reusable across turns via `Arc`).
 pub struct EncodedImageData {
     pub span_len: usize,
-    pub aligner_uva: UvaPinnedBuf<u16>, // [n_llm_h * n_llm_w, 5120] BF16
-    pub types_uva: UvaPinnedBuf<u8>,    // [span_len]
-    pub img_idxs_uva: UvaPinnedBuf<i32>,// [span_len]
+    pub aligner_uva: PinnedHostBuf<u16>, // [n_llm_h * n_llm_w, 5120] BF16
+    pub types_uva: PinnedHostBuf<u8>,    // [span_len]
+    pub img_idxs_uva: PinnedHostBuf<i32>, // [span_len]
 }
 
 /// Positioned reference to an encoded image ready for Layer-0 `h_hc` injection during prefill.
@@ -100,48 +100,84 @@ fn hash_prepared_image(img: &PreparedImage) -> u64 {
     h.finish()
 }
 
-fn load_bf16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u16>> {
+fn load_bf16_pinned(store: &GgufWeightStore, name: &str) -> Result<PinnedHostBuf<u16>> {
     let raw = store
         .tensor_bytes(name)
         .with_context(|| format!("missing vision tensor {name}"))?;
-    let n = raw.len() / 2;
-    let mut buf = UvaPinnedBuf::<u16>::alloc(n)?;
-    unsafe {
-        std::ptr::copy_nonoverlapping(raw.as_ptr(), buf.as_mut_ptr().cast::<u8>(), raw.len());
-    }
-    Ok(buf)
+    let values: Vec<_> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect();
+    PinnedHostBuf::from_slice(&values)
 }
 
 impl VisionState {
-    /// Load all 259 BF16 vision + aligner + delimiter tensors into Grace UVA (0 bytes `HBM3e`).
-    pub fn load(store: &SafetensorsStore) -> Result<Option<Self>> {
-        if store.tensor_bytes("vision.patch_embed.proj.weight").is_err() {
+    /// Load all 259 BF16 vision + aligner + delimiter tensors into pinned DDR4 (0 bytes `VRAM`).
+    pub fn load(store: &GgufWeightStore) -> Result<Option<Self>> {
+        const GLOBALS: &[&str] = &[
+            "vision.patch_embed.proj.weight",
+            "vision.patch_embed.proj.bias",
+            "vision.norm.weight",
+            "aligner.w1.weight",
+            "aligner.w1.bias",
+            "aligner.w2.weight",
+            "aligner.w2.bias",
+            "image_start",
+            "image_end",
+            "image_newline",
+        ];
+        const BLOCK: &[&str] = &[
+            "norm1.weight",
+            "attn.wqkv.weight",
+            "attn.wqkv.bias",
+            "attn.wo.weight",
+            "attn.wo.bias",
+            "norm2.weight",
+            "mlp.w1.weight",
+            "mlp.w2.weight",
+        ];
+        let is_bf16 = |name: &str| {
+            store
+                .get_meta(name)
+                .is_some_and(|m| m.dtype == DType::BF16 && !m.big_endian)
+        };
+        if !GLOBALS.iter().copied().all(is_bf16) {
             return Ok(None);
         }
-        let patch_w = load_bf16_uva(store, "vision.patch_embed.proj.weight")?;
-        let patch_b = load_bf16_uva(store, "vision.patch_embed.proj.bias")?;
+        for i in 0..ds41::VISION_NUM_LAYERS {
+            for suffix in BLOCK {
+                if !is_bf16(&format!("vision.blocks.{i}.{suffix}")) {
+                    return Ok(None);
+                }
+            }
+        }
+        let patch_w = load_bf16_pinned(store, "vision.patch_embed.proj.weight")?;
+        let patch_b = load_bf16_pinned(store, "vision.patch_embed.proj.bias")?;
         let mut blocks = Vec::with_capacity(ds41::VISION_NUM_LAYERS);
         for i in 0..ds41::VISION_NUM_LAYERS {
             let p = format!("vision.blocks.{i}");
             blocks.push(VisionBlockWeights {
-                norm1: load_bf16_uva(store, &format!("{p}.norm1.weight"))?,
-                wqkv_w: load_bf16_uva(store, &format!("{p}.attn.wqkv.weight"))?,
-                wqkv_b: load_bf16_uva(store, &format!("{p}.attn.wqkv.bias"))?,
-                wo_w: load_bf16_uva(store, &format!("{p}.attn.wo.weight"))?,
-                wo_b: load_bf16_uva(store, &format!("{p}.attn.wo.bias"))?,
-                norm2: load_bf16_uva(store, &format!("{p}.norm2.weight"))?,
-                mlp_w1: load_bf16_uva(store, &format!("{p}.mlp.w1.weight"))?,
-                mlp_w2: load_bf16_uva(store, &format!("{p}.mlp.w2.weight"))?,
+                norm1: load_bf16_pinned(store, &format!("{p}.norm1.weight"))?,
+                wqkv_w: load_bf16_pinned(store, &format!("{p}.attn.wqkv.weight"))?,
+                wqkv_b: load_bf16_pinned(store, &format!("{p}.attn.wqkv.bias"))?,
+                wo_w: load_bf16_pinned(store, &format!("{p}.attn.wo.weight"))?,
+                wo_b: load_bf16_pinned(store, &format!("{p}.attn.wo.bias"))?,
+                norm2: load_bf16_pinned(store, &format!("{p}.norm2.weight"))?,
+                mlp_w1: load_bf16_pinned(store, &format!("{p}.mlp.w1.weight"))?,
+                mlp_w2: load_bf16_pinned(store, &format!("{p}.mlp.w2.weight"))?,
             });
         }
-        let norm = load_bf16_uva(store, "vision.norm.weight")?;
-        let aligner_w1_w = load_bf16_uva(store, "aligner.w1.weight")?;
-        let aligner_w1_b = load_bf16_uva(store, "aligner.w1.bias")?;
-        let aligner_w2_w = load_bf16_uva(store, "aligner.w2.weight")?;
-        let aligner_w2_b = load_bf16_uva(store, "aligner.w2.bias")?;
-        let image_start = load_bf16_uva(store, "image_start")?;
-        let image_end = load_bf16_uva(store, "image_end")?;
-        let image_newline = load_bf16_uva(store, "image_newline")?;
+        let norm = load_bf16_pinned(store, "vision.norm.weight")?;
+        let aligner_w1_w = load_bf16_pinned(store, "aligner.w1.weight")?;
+        let aligner_w1_b = load_bf16_pinned(store, "aligner.w1.bias")?;
+        let aligner_w2_w = load_bf16_pinned(store, "aligner.w2.weight")?;
+        let aligner_w2_b = load_bf16_pinned(store, "aligner.w2.bias")?;
+        let image_start = load_bf16_pinned(store, "image_start")?;
+        let image_end = load_bf16_pinned(store, "image_end")?;
+        let image_newline = load_bf16_pinned(store, "image_newline")?;
 
         Ok(Some(Self {
             patch_w,
@@ -160,7 +196,7 @@ impl VisionState {
         }))
     }
 
-    /// Encode one `PreparedImage` through the 32-layer `ViT` + 3x3 Aligner on GB300 SM103
+    /// Encode one `PreparedImage` through the 32-layer `ViT` + 3x3 Aligner on server60
     /// (returns an `Arc`-shared cached entry in 0ms if the same image was already encoded).
     pub fn encode_image(&self, img: &PreparedImage, stream: &CudaStream) -> Result<EncodedImage> {
         let key = hash_prepared_image(img);
@@ -187,8 +223,8 @@ impl VisionState {
         let n_llm = img.n_llm_h * img.n_llm_w;
         let s = stream.raw();
 
-        // O(1) bump-allocate all transient ViT + Aligner buffers from reusable Grace-UVA VisionScratchArena
-        // (0 bytes GB300 HBM3e, 0 per-image cudaMalloc/cudaFree!).
+        // O(1) bump-allocate all transient ViT + Aligner buffers from reusable pinned DDR4 VisionScratchArena
+        // (0 bytes server60 VRAM, 0 per-image cudaMalloc/cudaFree!).
         let mut arena = self.arena.lock();
         arena.reset();
         let patches_ptr = arena.bump(img.patches_bf16.len())?;
@@ -438,7 +474,7 @@ impl VisionState {
         // 4. 3x3 Aligner: unfold [n_h, n_w, 1024] -> [n_llm, 9216] -> w1 + bias -> GELU -> w2 + bias -> [n_llm, 5120]
         let unfold_ptr = arena.bump(n_llm * ds41::VISION_ALIGNER_IN_DIM)?;
         let align1_ptr = arena.bump(n_llm * llm_d)?;
-        let mut aligner_uva = UvaPinnedBuf::<u16>::alloc(n_llm * llm_d)?;
+        let mut aligner_uva = PinnedHostBuf::<u16>::alloc(n_llm * llm_d)?;
 
         check_cuda(
             unsafe {
@@ -520,9 +556,9 @@ impl VisionState {
         drop(arena);
 
         let span_len = img.types.len();
-        let mut types_uva = UvaPinnedBuf::<u8>::alloc(span_len)?;
+        let mut types_uva = PinnedHostBuf::<u8>::alloc(span_len)?;
         types_uva.as_mut_slice().copy_from_slice(&img.types);
-        let mut img_idxs_uva = UvaPinnedBuf::<i32>::alloc(span_len)?;
+        let mut img_idxs_uva = PinnedHostBuf::<i32>::alloc(span_len)?;
         img_idxs_uva.as_mut_slice().copy_from_slice(&img.img_idxs);
 
         let data = Arc::new(EncodedImageData {

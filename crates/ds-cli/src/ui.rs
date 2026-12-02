@@ -229,8 +229,8 @@ fn render_startup(frame: &mut ratatui::Frame, st: &StartupState, tick: usize) {
 }
 
 // Group detailed boot phase callbacks into 4 strictly monotonic top-to-bottom branches:
-//   0 = Init    (tokenizer, safetensors mmap, Engram hasher, GB300 SM103 init)
-//   1 = Weights (embed/head, 40-layer HBM+UVA slabs/transfers/tables, DSpark-5 MTP)
+//   0 = Init    (tokenizer, Maya GGUF files, Engram vocabulary, RTX 3090 checks)
+//   1 = Weights (embeddings, GPU and host weights, DSpark-5)
 //   2 = Memory  (dual 1M YaRN RoPE, 1M MLA KV & scratch, hot/overflow placement, M=8192 prefill)
 //   3 = Warmup  (CUDA Graphs, API router)
 fn startup_branch(label: &str) -> usize {
@@ -238,7 +238,8 @@ fn startup_branch(label: &str) -> usize {
         3
     } else if label.contains("tokenizer")
         || label.starts_with("Opening")
-        || label.starts_with("Building Engram")
+        || label.starts_with("Reading the Project Maya Engram")
+        || label.starts_with("Checking the four RTX 3090s")
         || label.starts_with("Initializing")
     {
         0
@@ -246,10 +247,9 @@ fn startup_branch(label: &str) -> usize {
         || label.starts_with("Loading")
         || label.starts_with("Preparing 40-layer")
         || label.starts_with("Ranking experts")
-        || label.starts_with("Allocating HBM")
-        || label.starts_with("Allocating Grace")
-        || label.starts_with("Waiting for HBM")
-        || label.starts_with("Copying hot-expert")
+        || (label.starts_with("Allocating") && label.contains("weight"))
+        || label.contains("expert pointer tables")
+        || label.starts_with("Finishing layer transfers")
     {
         1
     } else {
@@ -261,17 +261,17 @@ fn startup_branch(label: &str) -> usize {
 /// without wrapping or scrolling.
 fn phase_chip(label: &str) -> Option<&'static str> {
     if label.starts_with("Warming") {
-        Some("B=1,6 + DSpark graphs")
+        Some("CUDA graphs")
     } else if label.starts_with("Starting OpenAI") {
         Some("API router")
     } else if label.contains("tokenizer") {
         Some("129k vocab")
-    } else if label.contains("safetensors") {
-        Some("48 shards (475G)")
-    } else if label.starts_with("Building Engram") {
+    } else if label.contains("GGUF") {
+        Some("Maya GGUF")
+    } else if label.starts_with("Reading the Project Maya Engram") {
         Some("Engram")
-    } else if label.contains("GB300") {
-        Some("GB300 SM103")
+    } else if label.contains("RTX 3090") {
+        Some("4× RTX 3090 sm_86")
     } else if label.contains("mock") {
         Some("mock backend")
     } else if label.contains("embeddings") {
@@ -282,7 +282,7 @@ fn phase_chip(label: &str) -> Option<&'static str> {
         || label.contains("cold checkpoint")
         || label.contains("dense checkpoint")
     {
-        Some("40 layers (HBM+UVA)")
+        Some("40 layers (VRAM + RAM)")
     } else if label.contains("DSpark-5") {
         Some("DSpark-5")
     } else if label.contains("RoPE") {
@@ -1034,9 +1034,7 @@ impl Drop for ServeStatsPanel {
     }
 }
 
-/// One-line live bottleneck diagnostics strip for `ServeStatsPanel`:
-///   `prefill X.Xk/s  ttft XXXms  dspark XX%  hbm XXXM  [stalls N]`
-/// Surfaces prefill throughput, TTFT, `DSpark` coverage (catches AR=1 fallback!), and HBM headroom.
+/// Live prefill rate, TTFT, DSpark coverage, aggregate free VRAM, and available host RAM.
 fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
     let prompt_tot = metrics.prompt_tokens_total.load(Ordering::Relaxed);
     let cache_hits = metrics.prefix_cache_hits_total.load(Ordering::Relaxed);
@@ -1095,19 +1093,11 @@ fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
     };
 
     let flight = metrics.flight_snapshot();
-    let (hbm_str, hbm_color) = match flight.node1_hbm_free_bytes {
-        Some(b) => {
-            let mib = b as f64 / (1024.0 * 1024.0);
-            let c = if mib >= 256.0 {
-                Color::LightGreen
-            } else if mib >= 64.0 {
-                Color::Yellow
-            } else {
-                Color::LightRed
-            };
-            (format!("{mib:.0}M"), c)
-        }
-        None => ("—".to_string(), Color::DarkGray),
+    let format_gib = |bytes: Option<u64>| {
+        bytes.map_or_else(
+            || "—".into(),
+            |bytes| format!("{:.1} GiB", bytes as f64 / 1024_f64.powi(3)),
+        )
     };
 
     let stalls = metrics.watchdog_stalls_total.load(Ordering::Relaxed);
@@ -1118,8 +1108,10 @@ fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
         Span::styled(ttft_str, Style::default().fg(ttft_color)),
         Span::styled("  dspark ", Style::default().fg(Color::DarkGray)),
         Span::styled(dspark_str, Style::default().fg(dspark_color)),
-        Span::styled("  hbm ", Style::default().fg(Color::DarkGray)),
-        Span::styled(hbm_str, Style::default().fg(hbm_color)),
+        Span::styled("  VRAM free ", Style::default().fg(Color::DarkGray)),
+        Span::raw(format_gib(flight.rig_vram_free_bytes)),
+        Span::styled("  RAM available ", Style::default().fg(Color::DarkGray)),
+        Span::raw(format_gib(flight.host_ram_available_bytes)),
     ];
     if stalls > 0 {
         spans.push(Span::styled("  stalls ", Style::default().fg(Color::DarkGray)));
@@ -1557,17 +1549,14 @@ mod startup_ui_tests {
         let mut st = state(now);
         st.advance_phase("Loading DeepSeek-V4.1 tokenizer (129,280 vocab)".into(), now);
         st.advance_phase(
-            "Loading 40-layer slabs (HBM3e + Grace UVA)".into(),
+            "Preparing 40-layer weight staging".into(),
             now + Duration::from_secs(1),
         );
         st.advance_phase(
-            "Allocating MLA KV caches & SM103 scratch buffers".into(),
+            "Allocating MLA KV caches & sm_86 scratch buffers".into(),
             now + Duration::from_secs(5),
         );
-        st.advance_phase(
-            "Warming SM103 B=1..16 real-KV + Engram CUDA Graphs".into(),
-            now + Duration::from_secs(6),
-        );
+        st.advance_phase("Warming rig decode".into(), now + Duration::from_secs(6));
         st.seal_phase(now + Duration::from_secs(8));
         st.done = true;
         st.total_done = Some(Duration::from_millis(7900));
@@ -1585,9 +1574,9 @@ mod startup_ui_tests {
             .collect();
         assert!(rows[0].starts_with("✓ ds · 7.9s"), "row0={:?}", rows[0]);
         assert!(rows[1].contains("Init") && rows[1].contains("129k vocab"));
-        assert!(rows[2].contains("Weights") && rows[2].contains("40 layers (HBM+UVA)"));
+        assert!(rows[2].contains("Weights") && rows[2].contains("40 layers (VRAM + RAM)"));
         assert!(rows[3].contains("Memory") && rows[3].contains("1M MLA KV"));
-        assert!(rows[4].contains("Warmup") && rows[4].contains("B=1,6 + DSpark graphs"));
+        assert!(rows[4].contains("Warmup") && rows[4].contains("CUDA graphs"));
     }
 
     #[test]
@@ -1615,26 +1604,23 @@ mod startup_ui_tests {
     fn internal_steps_roll_up_into_four_stable_tree_branches() {
         let now = Instant::now();
         let mut st = state(now);
-        st.advance_phase("Opening 48 safetensors shards".into(), now);
+        st.advance_phase("Opening Project Maya GGUF tensors".into(), now);
         st.advance_phase(
-            "Reading / packing hot checkpoint weights (Grace staging)".into(),
+            "Reading / packing hot checkpoint weights (host staging)".into(),
             now + Duration::from_secs(1),
         );
         st.advance_phase(
-            "Allocating MLA KV caches & SM103 scratch buffers".into(),
+            "Allocating MLA KV caches & sm_86 scratch buffers".into(),
             now + Duration::from_secs(5),
         );
-        st.advance_phase(
-            "Warming SM103 CUDA Graphs".into(),
-            now + Duration::from_secs(6),
-        );
+        st.advance_phase("Warming rig decode".into(), now + Duration::from_secs(6));
         let lines = startup_tree(&st, 0, now + Duration::from_secs(8));
         assert_eq!(lines.len(), 5);
         assert_eq!(startup_branch("Loading DeepSeek-V4.1 tokenizer"), 0);
-        assert_eq!(startup_branch("Opening 48 safetensors shards"), 0);
+        assert_eq!(startup_branch("Opening Project Maya GGUF tensors"), 0);
         assert_eq!(startup_branch("Loading 40-layer slabs"), 1);
         assert_eq!(startup_branch("Allocating MLA KV caches"), 2);
-        assert_eq!(startup_branch("Warming SM103 CUDA Graphs"), 3);
+        assert_eq!(startup_branch("Warming rig decode"), 3);
         let text: Vec<_> = lines.iter().map(Line::to_string).collect();
         assert!(text[1].contains("Init") && text[1].contains("1.0s"));
         assert!(text[2].contains("Weights") && text[2].contains("4.0s"));
@@ -1645,14 +1631,14 @@ mod startup_ui_tests {
     #[test]
     fn metadata_aligns_labels_and_has_one_blank_line_before_and_after() {
         let entries = vec![
-            ("Engine".into(), "gb300".into()),
+            ("Engine".into(), "rig".into()),
             ("URL".into(), "localhost".into()),
         ];
         let lines = metadata_lines("Ready", &entries, Color::Cyan);
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0].to_string(), "");
         assert_eq!(lines[1].to_string(), "◆ Ready");
-        assert_eq!(lines[2].to_string(), "  Engine · gb300");
+        assert_eq!(lines[2].to_string(), "  Engine · rig");
         assert_eq!(lines[3].to_string(), "  URL    · localhost");
         assert_eq!(lines[4].to_string(), "");
         assert!(lines.iter().all(|line| line.width() < 30));

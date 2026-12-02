@@ -65,8 +65,9 @@ check_expected_fail() {
 }
 
 # 1. Fixed designs must pass safety, deadlock-freedom, and temporal liveness.
-check_pass "Gb300Engine (3-slot)"     specs/Gb300Engine.cfg         specs/Gb300Engine.tla   auto
-check_pass "Gb300Engine (liveness)"   specs/Gb300EngineLiveness.cfg specs/Gb300Engine.tla   1
+check_pass "RigEngine (3-slot)"     specs/RigEngine.cfg         specs/RigEngine.tla   auto
+check_pass "RigEngine (liveness)"   specs/RigEngineLiveness.cfg specs/RigEngine.tla   1
+check_pass "GgufPrefillHandoff"     specs/GgufPrefillHandoff.cfg specs/GgufPrefillHandoff.tla auto
 check_pass "SchedulerLane (3-slot)"   specs/SchedulerLane.cfg       specs/SchedulerLane.tla auto
 check_pass "ResponsesSse"             specs/ResponsesSse.cfg        specs/ResponsesSse.tla  auto
 check_pass "StreamPrinter"            specs/StreamPrinter.cfg          specs/StreamPrinter.tla       auto
@@ -80,17 +81,12 @@ check_pass "ExpertHotSwap (liveness)" specs/ExpertHotSwapLiveness.cfg  specs/Exp
 check_pass "DsmlParser"               specs/DsmlParser.cfg             specs/DsmlParser.tla          auto
 check_pass "IdleWarmup"               specs/IdleWarmup.cfg             specs/IdleWarmup.tla          auto
 check_pass "IdleWarmup (liveness)"    specs/IdleWarmupLiveness.cfg     specs/IdleWarmup.tla          1
-check_pass "DecisionEndpoint"         specs/DecisionEndpoint.cfg       specs/DecisionEndpoint.tla    auto
-check_pass "DecisionEndpoint (live)"  specs/DecisionEndpointLiveness.cfg specs/DecisionEndpoint.tla  1
-check_pass "D1Sidecar"                specs/D1Sidecar.cfg              specs/D1Sidecar.tla           auto
-check_pass "D1Sidecar (liveness)"     specs/D1SidecarLiveness.cfg      specs/D1Sidecar.tla           1
-check_pass "RtxSidecarMux"            specs/RtxSidecarMux.cfg          specs/RtxSidecarMux.tla       auto
-check_pass "RtxSidecarMux (liveness)" specs/RtxSidecarMuxLiveness.cfg  specs/RtxSidecarMux.tla       1
 check_pass "VisionCache"              specs/VisionCache.cfg            specs/VisionCache.tla         auto
 
 # 2. Broken-mutation configs must keep catching their exact real-world bugs.
-check_expected_fail "Gb300EngineDeadlock"            specs/Gb300EngineDeadlock.cfg            specs/Gb300Engine.tla         11 deadlock
-check_expected_fail "Gb300EngineCurrent"             specs/Gb300EngineCurrent.cfg             specs/Gb300Engine.tla         12 invariant
+check_expected_fail "RigEngineDeadlock"            specs/RigEngineDeadlock.cfg            specs/RigEngine.tla         11 deadlock
+check_expected_fail "RigEngineCurrent"             specs/RigEngineCurrent.cfg             specs/RigEngine.tla         12 invariant
+check_expected_fail "GgufPrefillHandoffBrokenOverwrite" specs/GgufPrefillHandoffBrokenOverwrite.cfg specs/GgufPrefillHandoff.tla 12 invariant
 check_expected_fail "SchedulerLaneBroken"            specs/SchedulerLaneBroken.cfg            specs/SchedulerLane.tla       12 invariant
 check_expected_fail "ResponsesSseBroken"             specs/ResponsesSseBroken.cfg             specs/ResponsesSse.tla        12 invariant
 check_expected_fail "StreamPrinterBroken"            specs/StreamPrinterBroken.cfg            specs/StreamPrinter.tla       12 invariant
@@ -106,14 +102,7 @@ check_expected_fail "ExpertHotSwapBrokenNoLazyBack"  specs/ExpertHotSwapBrokenNo
 check_expected_fail "DsmlParserBrokenEof"            specs/DsmlParserBrokenEof.cfg            specs/DsmlParser.tla          12 invariant
 check_expected_fail "IdleWarmupBrokenNoPreempt"      specs/IdleWarmupBrokenNoPreempt.cfg      specs/IdleWarmup.tla          12 invariant
 check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirtySlot0.cfg     specs/IdleWarmup.tla          12 invariant
-check_expected_fail "DecisionEndpointBrokenVal"      specs/DecisionEndpointBrokenValidation.cfg specs/DecisionEndpoint.tla    12 invariant
-check_expected_fail "DecisionEndpointBrokenCap"      specs/DecisionEndpointBrokenCapacity.cfg   specs/DecisionEndpoint.tla    12 invariant
-check_expected_fail "D1SidecarBrokenGpuMix"          specs/D1SidecarBrokenGpuMix.cfg            specs/D1Sidecar.tla           12 invariant
-check_expected_fail "D1SidecarBrokenUnloadBusy"      specs/D1SidecarBrokenUnloadBusy.cfg        specs/D1Sidecar.tla           12 invariant
-check_expected_fail "RtxSidecarMuxBrokenOom"         specs/RtxSidecarMuxBrokenOom.cfg           specs/RtxSidecarMux.tla       12 invariant
-check_expected_fail "RtxSidecarMuxBrokenKillBusy"    specs/RtxSidecarMuxBrokenKillBusy.cfg      specs/RtxSidecarMux.tla       12 invariant
-check_expected_fail "RtxSidecarMuxBrokenGpuMix"      specs/RtxSidecarMuxBrokenGpuMix.cfg        specs/RtxSidecarMux.tla       12 invariant
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
 
-echo "=== All 22 specs (15 modules + 7 liveness) + 26 mutation checks verified ==="
+echo "=== All 17 specs (13 modules + 4 liveness) + 20 mutation checks verified ==="

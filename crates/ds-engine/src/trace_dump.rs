@@ -5,7 +5,7 @@
 //!   - `requests.jsonl`: exact incoming HTTP API queries (`/v1/responses`, `/v1/chat/completions`)
 //!     with relative arrival offsets, timings, and token counts for faithful replay (`scripts/replay_trace.py`).
 //!   - `steps.jsonl`: per-step GPU scheduler trace (prefill/decode/DSpark timings, temperatures,
-//!     active concurrency, `DSpark` skip reasons, and free `HBM3e`).
+//!     active concurrency, `DSpark` skip reasons, and free VRAM).
 //!   - `summary.md`: human-readable latency & bottleneck summary written automatically on stop.
 //!   - `/tmp/ds-trace-latest` symlink pointing to the active/most recent trace directory.
 
@@ -68,7 +68,7 @@ pub struct StepTraceEvent {
     pub dspark_skip_reason: Option<&'static str>,
     pub draft_us: u64,
     pub verify_us: u64,
-    pub node1_hbm_free_mib: Option<f64>,
+    pub rig_vram_free_mib: Option<f64>,
 }
 
 struct KindStats {
@@ -359,13 +359,13 @@ pub fn record_engine_step(ev: StepTraceEvent) {
         Some(r) => format!("\"{r}\""),
         None => "null".to_string(),
     };
-    let hbm_json = match ev.node1_hbm_free_mib {
+    let vram_json = match ev.rig_vram_free_mib {
         Some(v) => format!("{v:.1}"),
         None => "null".to_string(),
     };
     let _ = writeln!(
         tr.steps_file,
-        "{{\"ts_us\":{ts_us},\"dur_us\":{},\"kind\":\"{}\",\"active\":{},\"waiting\":{},\"decode_ready\":{},\"prefill_ready\":{},\"batch\":{},\"pos_max\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"temps\":[{temps_json}],\"dspark_synced\":{},\"dspark_emitted\":{},\"dspark_accepted\":{},\"dspark_skip\":{skip_json},\"draft_us\":{},\"verify_us\":{},\"hbm_free_mib\":{hbm_json}}}",
+        "{{\"ts_us\":{ts_us},\"dur_us\":{},\"kind\":\"{}\",\"active\":{},\"waiting\":{},\"decode_ready\":{},\"prefill_ready\":{},\"batch\":{},\"pos_max\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"temps\":[{temps_json}],\"dspark_synced\":{},\"dspark_emitted\":{},\"dspark_accepted\":{},\"dspark_skip\":{skip_json},\"draft_us\":{},\"verify_us\":{},\"rig_vram_free_mib\":{vram_json}}}",
         ev.dur_us,
         ev.kind,
         ev.active,

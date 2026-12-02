@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bounded GB300 SM103 Prefill Autoresearch Benchmark & Correctness Gate (<=285s, <300s cap).
+# Bounded server60 (4x RTX 3090 sm_86) Prefill Autoresearch Benchmark & Correctness Gate (<=285s, <300s cap).
 #
 # Measures real cold prefill throughput across 2k, 8k, and 32k prompts on DeepSeek-V4.1-Flash-1017
 # with embedded deep-needle retrieval verification at 8k & 32k, shared-prefix partial reuse check,
@@ -22,8 +22,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-export CUDA_VISIBLE_DEVICES="GPU-266a22fe-380a-3200-afa4-40faf996ff4a"
-export CUDA_DEVICE_MODALITY="ATS"
+export CUDA_VISIBLE_DEVICES="GPU-b7d91730-fe96-db79-403e-14436f8d5a4e,GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017,GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d,GPU-4ac7d064-93e5-eca1-73b7-1062935863e8"
+export CUDA_HOME="/usr"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 mkdir -p results
@@ -42,23 +42,29 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "[1/4] Building release workspace..."
   cargo build --release --workspace
   echo "[2/4] Running CPU/mock workspace unit tests..."
-  cargo test --release --workspace --exclude ds-cuda
+  cargo test --release --workspace --exclude ds-cuda -- --skip rig_
 else
   echo "[1-2/4] Skipping build/unit tests (--skip-build)"
 fi
 
-# 2. Passive GB300 HBM preflight check (never kill live services!)
-FREE_MIB=$(nvidia-smi --query-gpu=uuid,memory.free --format=csv,noheader,nounits | awk -F', ' '/GPU-266a22fe-380a-3200-afa4-40faf996ff4a/{print $2}')
-FREE_GIB=$(awk -v m="${FREE_MIB:-0}" 'BEGIN{printf "%.2f", m/1024.0}')
-echo "[3/4] GB300 free HBM3e: ${FREE_GIB} GiB"
-if [[ "${FREE_MIB:-0}" -lt 225280 ]]; then
-  echo "ERROR: HBM_UNAVAILABLE (${FREE_GIB} GiB free < 220 GiB required on GB300)" >&2
+# 2. Passive 4x RTX 3090 VRAM preflight check (never stop live Project Maya!)
+MIN_FREE_MIB=999999
+for uuid in GPU-b7d91730-fe96-db79-403e-14436f8d5a4e GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017 GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d GPU-4ac7d064-93e5-eca1-73b7-1062935863e8; do
+  FREE_MIB=$(nvidia-smi --id="$uuid" --query-gpu=memory.free --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')
+  FREE_GIB=$(awk -v m="${FREE_MIB:-0}" 'BEGIN{printf "%.2f", m/1024.0}')
+  echo "[3/4] ${uuid} free VRAM: ${FREE_GIB} GiB"
+  if [[ "${FREE_MIB:-0}" -lt "$MIN_FREE_MIB" ]]; then
+    MIN_FREE_MIB="${FREE_MIB:-0}"
+  fi
+done
+if [[ "$MIN_FREE_MIB" -lt 18432 ]]; then
+  echo "ERROR: VRAM_UNAVAILABLE (min per-GPU free ${MIN_FREE_MIB} MiB < 18432 MiB required across 4x RTX 3090; check live project-maya)" >&2
   exit 3
 fi
 
 # 3. Boot freshly built ds serve on ephemeral port
-echo "[4/4] Launching ./target/release/ds serve --engine gb300 --port ${PORT}..."
-./target/release/ds serve --engine gb300 --port "$PORT" >"${SRV_LOG}.out" 2>"${SRV_LOG}.err" &
+echo "[4/4] Launching ./target/release/ds serve --engine rig --port ${PORT}..."
+./target/release/ds serve --engine rig --port "$PORT" >"${SRV_LOG}.out" 2>"${SRV_LOG}.err" &
 SRV_PID=$!
 cleanup() {
   if kill -0 "$SRV_PID" 2>/dev/null; then

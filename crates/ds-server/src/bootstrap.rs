@@ -140,7 +140,7 @@ pub(crate) fn status(state: &Arc<AppState>) -> HttpResponse {
             "model": state.engine.model_name,
             "models": state.served_models,
             "engine_mode": format!("{:?}", state.engine.mode()),
-            "is_real_model": matches!(state.engine.mode(), ds_engine::EngineMode::Gb300Full),
+            "is_real_model": matches!(state.engine.mode(), ds_engine::EngineMode::RigFull),
             "native_context": 1_048_576,
             "supported_context": actual,
             "context_note": if actual.is_some() { "Temporary safety guard; full-context goal not validated" } else { "Mock engine; no real model loaded" },
@@ -157,7 +157,7 @@ mod tests {
     #[test]
     fn origin_accepts_proxy_https_and_rejects_shell_injection() {
         for host in [
-            "gb300.example.ts.net:8443",
+            "server60.example.ts.net:8443",
             "localhost:8000",
             "[::1]:8000",
         ] {

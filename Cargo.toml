@@ -10,8 +10,6 @@ members = [
     "crates/ds-server",
     "crates/ds-cli",
     "crates/ds-bench",
-    "crates/d1-decision",
-    "crates/qwen3-embed",
 ]
 resolver = "3"
 

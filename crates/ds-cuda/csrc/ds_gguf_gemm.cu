@@ -1,0 +1,3108 @@
+#include "ds_common.cuh"
+#include "ds_gguf_tables.cuh"
+
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <cstdio>
+#include <tuple>
+#include <limits.h>
+#include <mma.h>
+#include <type_traits>
+
+namespace {
+
+constexpr int kWarpSize = 32;
+constexpr int kWarpsPerBlock = 4;
+constexpr int kThreads = kWarpSize * kWarpsPerBlock;
+constexpr int kMaxGridY = 65535;
+constexpr int kBatch = 8;
+constexpr int kMaxStagedK = 8192;
+constexpr int kMaxGroupedExperts = 384;
+constexpr int kMaxGroupedRows = 2048;
+constexpr int kMaxGroupedRoutes = kMaxGroupedRows * 8;
+constexpr int kRuntimeFormat = -1;
+constexpr int kTensorRows = 16;
+constexpr int kTensorK = 256;
+constexpr int kTensorMinRoutes = 4;
+
+template <DsGgufType Format>
+constexpr int block_values = Format == DS_GGUF_Q8_0 || Format == DS_GGUF_MXFP4 ? 32 : 256;
+
+template <DsGgufType Format>
+constexpr int block_bytes = [] {
+    constexpr int sizes[] = {34, 210, 176, 144, 50, 56, 66, 82, 98, 110, 17};
+    return sizes[Format];
+}();
+
+// GGUF blocks are byte-packed. Even the 32-bit IQ fields can be unaligned.
+__device__ __forceinline__ unsigned load_le16(const uint8_t* p) {
+    return static_cast<unsigned>(p[0]) | (static_cast<unsigned>(p[1]) << 8);
+}
+
+__device__ __forceinline__ unsigned load_le32(const uint8_t* p) {
+    return load_le16(p) | (load_le16(p + 2) << 16);
+}
+
+__device__ __forceinline__ float half_bits_to_float(unsigned bits) {
+    return __half2float(__ushort_as_half(bits));
+}
+
+__device__ __forceinline__ float load_f16(const uint8_t* p) {
+    return half_bits_to_float(load_le16(p));
+}
+
+struct KQuantScales {
+    float delta;
+    float minimum;
+};
+
+__device__ __forceinline__ KQuantScales k_quant_scales(const uint8_t* block, int subblock) {
+    const uint8_t* packed = block + 4;
+    int scale, minimum;
+    if (subblock < 4) {
+        scale = packed[subblock] & 63;
+        minimum = packed[subblock + 4] & 63;
+    } else {
+        scale = (packed[subblock + 4] & 15) | ((packed[subblock - 4] >> 6) << 4);
+        minimum = (packed[subblock + 4] >> 4) | ((packed[subblock] >> 6) << 4);
+    }
+    return {load_f16(block) * scale, load_f16(block + 2) * minimum};
+}
+
+__device__ __forceinline__ float decode_mxfp4(const uint8_t* block, int lane) {
+    // Low nibbles encode values 0..15, high nibbles encode values 16..31.
+    const int code = (block[1 + (lane & 15)] >> (4 * (lane >> 4))) & 15;
+    const float quant = mxfp4_values[code];
+    const unsigned exponent = block[0];
+    const unsigned scale_bits = exponent < 2 ? 0x00200000u << exponent : (exponent - 1) << 23;
+    // Keep the two subnormal E8M0 scales even when NVCC uses flush-to-zero.
+    float value;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(value) : "f"(quant), "f"(__uint_as_float(scale_bits)));
+    return value;
+}
+
+struct IqGrid {
+    uint64_t codes;
+    unsigned signs;
+    float scale;
+};
+
+template <DsGgufType Format, bool Aligned>
+__device__ __forceinline__ IqGrid decode_iq_grid(const uint8_t* block, int lane) {
+    const int chunk = lane >> 2;
+    const int group = lane & 3;
+    if constexpr (Format == DS_GGUF_IQ1_S) {
+        unsigned d, index, header;
+        if constexpr (Aligned) {
+            // Use one coalesced halfword load for the entire 50-byte IQ1_S block.
+            const unsigned word = lane < 25 ? __ldg(reinterpret_cast<const uint16_t*>(block) + lane) : 0;
+            d = __shfl_sync(0xffffffffu, word, 0);
+            const unsigned qs = __shfl_sync(0xffffffffu, word, 1 + (lane >> 1));
+            header = __shfl_sync(0xffffffffu, word, 17 + chunk);
+            index = (qs >> (8 * (lane & 1))) & 255;
+        } else {
+            header = load_le16(block + 34 + 2 * chunk);
+            d = load_le16(block);
+            index = block[2 + lane];
+        }
+        index |= ((header >> (3 * group)) & 7) << 8;
+        return {index, header >> 15,
+                half_bits_to_float(d) * (2 * ((header >> 12) & 7) + 1)};
+    } else if constexpr (Format == DS_GGUF_IQ1_M) {
+        unsigned header, low, scale0, scale1, scale2, scale3;
+        if constexpr (Aligned) {
+            // IQ1_M has 14 aligned words, or 28 halfwords if only the
+            // underlying checkpoint slice has two-byte alignment.
+            const bool word_aligned = reinterpret_cast<uintptr_t>(block) % 4 == 0;
+            if (word_aligned) {
+                const unsigned word = lane < 14 ? __ldg(reinterpret_cast<const unsigned*>(block) + lane) : 0;
+                low = (__shfl_sync(0xffffffffu, word, lane >> 2) >> (8 * (lane & 3))) & 255;
+                header = __shfl_sync(0xffffffffu, word, 8 + (lane >> 3)) >> (4 * (lane & 7));
+                const unsigned lo = __shfl_sync(0xffffffffu, word, 12);
+                const unsigned hi = __shfl_sync(0xffffffffu, word, 13);
+                scale0 = lo & 65535;
+                scale1 = lo >> 16;
+                scale2 = hi & 65535;
+                scale3 = hi >> 16;
+            } else {
+                const unsigned word = lane < 28 ? __ldg(reinterpret_cast<const uint16_t*>(block) + lane) : 0;
+                low = (__shfl_sync(0xffffffffu, word, lane >> 1) >> (8 * (lane & 1))) & 255;
+                header = __shfl_sync(0xffffffffu, word, 16 + (lane >> 2)) >> (4 * (lane & 3));
+                scale0 = __shfl_sync(0xffffffffu, word, 24);
+                scale1 = __shfl_sync(0xffffffffu, word, 25);
+                scale2 = __shfl_sync(0xffffffffu, word, 26);
+                scale3 = __shfl_sync(0xffffffffu, word, 27);
+            }
+        } else {
+            low = block[lane];
+            header = block[32 + (lane >> 1)] >> (4 * (lane & 1));
+            scale0 = load_le16(block + 48);
+            scale1 = load_le16(block + 50);
+            scale2 = load_le16(block + 52);
+            scale3 = load_le16(block + 54);
+        }
+        header &= 15;
+        const unsigned index = low | ((header & 7) << 8);
+        const unsigned base_scale = (scale0 >> 12) | ((scale1 >> 8) & 0xf0) |
+                                    ((scale2 >> 4) & 0xf00) | (scale3 & 0xf000);
+        const unsigned quartile = lane >> 3;
+        const unsigned scales = quartile < 2 ? (quartile == 0 ? scale0 : scale1) :
+                                              (quartile == 2 ? scale2 : scale3);
+        const unsigned subscale = (scales >> (3 * ((lane >> 1) & 3))) & 7;
+        return {index, header >> 3, half_bits_to_float(base_scale) * (2 * subscale + 1)};
+    } else if constexpr (Format == DS_GGUF_IQ2_XXS) {
+        unsigned index, aux, delta;
+        if constexpr (Aligned) {
+            const auto* words = reinterpret_cast<const uint16_t*>(block);
+            const unsigned word = __ldg(words + lane);
+            const unsigned last = lane == 0 ? __ldg(words + 32) : 0;
+            const unsigned indices = __shfl_sync(0xffffffffu, word, 1 + 4 * chunk + (group >> 1));
+            index = (indices >> (8 * (group & 1))) & 255;
+            const unsigned aux_lo = __shfl_sync(0xffffffffu, word, 3 + 4 * chunk);
+            const unsigned aux_hi = __shfl_sync(0xffffffffu, word, (4 + 4 * chunk) & 31);
+            const unsigned last_word = __shfl_sync(0xffffffffu, last, 0);
+            aux = aux_lo | ((chunk == 7 ? last_word : aux_hi) << 16);
+            delta = __shfl_sync(0xffffffffu, word, 0);
+        } else {
+            const uint8_t* packed = block + 2 + 8 * chunk;
+            index = packed[group];
+            aux = load_le32(packed + 4);
+            delta = load_le16(block);
+        }
+        return {iq2xxs_grid[index], ksigns_iq2xs[(aux >> (7 * group)) & 127],
+                half_bits_to_float(delta) * (0.5f + (aux >> 28)) * 0.25f};
+    } else if constexpr (Format == DS_GGUF_IQ2_S) {
+        const unsigned hi = (block[66 + chunk] >> (2 * group)) & 3;
+        const unsigned index = block[2 + lane] | (hi << 8);
+        const unsigned subscale = (block[74 + chunk] >> (4 * (group >> 1))) & 15;
+        return {iq2s_grid[index], block[34 + lane], load_f16(block) * (0.5f + subscale) * 0.25f};
+    } else {
+        unsigned index0 = block[2 + 2 * lane];
+        unsigned index1 = block[3 + 2 * lane];
+        uint32_t grid0, grid1;
+        unsigned signs;
+        float scale;
+        if constexpr (Format == DS_GGUF_IQ3_XXS) {
+            const unsigned aux = load_le32(block + 66 + 4 * chunk);
+            grid0 = iq3xxs_grid[index0];
+            grid1 = iq3xxs_grid[index1];
+            signs = ksigns_iq2xs[(aux >> (7 * group)) & 127];
+            scale = load_f16(block) * (0.5f + (aux >> 28)) * 0.5f;
+        } else {
+            const unsigned high = block[66 + chunk] >> (2 * group);
+            grid0 = iq3s_grid[index0 | ((high & 1) << 8)];
+            grid1 = iq3s_grid[index1 | ((high & 2) << 7)];
+            signs = block[74 + lane];
+            const unsigned subscale = (block[106 + (chunk >> 1)] >> (4 * (chunk & 1))) & 15;
+            scale = load_f16(block) * (2 * subscale + 1);
+        }
+        return {static_cast<uint64_t>(grid0) | (static_cast<uint64_t>(grid1) << 32), signs, scale};
+    }
+}
+
+// Q4_K and Q5_K put the two FP16 deltas and all eight scale pairs in
+// the first 16 bytes of each aligned block.
+__device__ __forceinline__ KQuantScales aligned_k_quant_scales(uint4 header, int subblock) {
+    const int shift = 8 * (subblock & 3);
+    const auto d = half_bits_to_float(header.x & 65535);
+    const auto dmin = half_bits_to_float(header.x >> 16);
+    if (subblock < 4) {
+        return {d * ((header.y >> shift) & 63), dmin * ((header.z >> shift) & 63)};
+    }
+    const unsigned scale = ((header.w >> shift) & 15) | (((header.y >> (shift + 6)) & 3) << 4);
+    const unsigned minimum = ((header.w >> (shift + 4)) & 15) | (((header.z >> (shift + 6)) & 3) << 4);
+    return {d * scale, dmin * minimum};
+}
+
+__device__ __forceinline__ float unpack_iq_activation(uint4 values, int j) {
+    const unsigned words[] = {values.x, values.y, values.z, values.w};
+    const unsigned bits = words[j >> 1];
+    return __uint_as_float((j & 1) ? bits & 0xffff0000u : bits << 16);
+}
+
+__device__ __forceinline__ uint4 load_iq1_dot_values(const IqGrid& grid) {
+    const auto* packed = reinterpret_cast<const uint4*>(iq1_dot_lut.pairs[grid.signs][grid.codes]);
+    return __ldg(packed);
+}
+
+// Share the native decoder between fused projections and standalone dequantization.
+// IQ lanes each own a contiguous grid, while K-quant lanes follow the packed stripes.
+template <DsGgufType Format, bool Aligned = false, typename Consume>
+__device__ __forceinline__ void decode_lane(const uint8_t* block, int lane, Consume consume) {
+    if constexpr (Format == DS_GGUF_Q8_0) {
+        consume(lane, load_f16(block) * static_cast<int8_t>(block[2 + lane]));
+    } else if constexpr (Format == DS_GGUF_MXFP4) {
+        consume(lane, decode_mxfp4(block, lane));
+    } else if constexpr (Format == DS_GGUF_Q6_K || Format == DS_GGUF_Q5_K || Format == DS_GGUF_Q4_K) {
+        uint4 header;
+        if constexpr (Aligned && Format != DS_GGUF_Q6_K) {
+            header = __ldg(reinterpret_cast<const uint4*>(block));
+        }
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            if constexpr (Format == DS_GGUF_Q6_K) {
+                const unsigned low0 = block[64 * half + lane];
+                const unsigned low1 = block[64 * half + 32 + lane];
+                const unsigned high = block[128 + 32 * half + lane];
+                const float delta = Aligned ?
+                    half_bits_to_float(__ldg(reinterpret_cast<const uint16_t*>(block + 208))) :
+                    load_f16(block + 208);
+#pragma unroll
+                for (int stripe = 0; stripe < 4; ++stripe) {
+                    const int subblock = half * 4 + stripe;
+                    const unsigned low = (stripe & 1) ? low1 : low0;
+                    const int quant = ((low >> (4 * (stripe >> 1))) & 15) |
+                                      (((high >> (2 * stripe)) & 3) << 4);
+                    const int scale = static_cast<int8_t>(block[192 + 2 * subblock + (lane >> 4)]);
+                    consume(32 * subblock + lane, __fmul_rn(__fmul_rn(delta, scale), quant - 32));
+                }
+            } else {
+                constexpr int nibble_offset = Format == DS_GGUF_Q5_K ? 48 : 16;
+                const unsigned high = Format == DS_GGUF_Q5_K ? block[16 + lane] : 0;
+#pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    const unsigned low = block[nibble_offset + 32 * (2 * half + pair) + lane];
+#pragma unroll
+                    for (int nibble = 0; nibble < 2; ++nibble) {
+                        const int subblock = 4 * half + 2 * pair + nibble;
+                        const int quant = ((low >> (4 * nibble)) & 15) | (((high >> subblock) & 1) << 4);
+                        const auto scales = Aligned ? aligned_k_quant_scales(header, subblock) :
+                            k_quant_scales(block, subblock);
+                        consume(32 * subblock + lane,
+                                __fsub_rn(__fmul_rn(scales.delta, quant), scales.minimum));
+                    }
+                }
+            }
+        }
+    } else {
+        const IqGrid grid = decode_iq_grid<Format, Aligned>(block, lane);
+        if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M) {
+            const uint4 quants = load_iq1_dot_values(grid);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                consume(8 * lane + j, grid.scale * unpack_iq_activation(quants, j));
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int magnitude = (grid.codes >> (8 * j)) & 255;
+                const float quant = (grid.signs >> j) & 1 ? -magnitude : magnitude;
+                consume(8 * lane + j, grid.scale * quant);
+            }
+        }
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ const uint8_t* weight_row(const uint8_t* weights, int row, int k) {
+    return weights + static_cast<size_t>(row) * (k / block_values<Format>) * block_bytes<Format>;
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ int activation_index(int offset) {
+    if constexpr (Format >= DS_GGUF_IQ1_S && Format <= DS_GGUF_IQ3_S) {
+        // IQ lanes read eight consecutive values. Transpose each 256-value block
+        // so reading the same grid element in all 32 lanes uses distinct banks.
+        return (offset & ~255) | ((offset & 7) << 5) | ((offset & 255) >> 3);
+    } else if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
+        return (offset & ~255) | ((offset & 3) << 6) | (offset & 32) |
+               ((offset & 192) >> 3) | ((offset & 28) >> 2);
+    } else if constexpr (Format == DS_GGUF_Q8_0) {
+        return (offset & ~127) | ((offset & 3) << 5) | ((offset & 124) >> 2);
+    } else if constexpr (Format == DS_GGUF_Q6_K) {
+        return (offset & ~255) | ((offset & 3) << 6) | ((offset & 64) >> 1) |
+               ((offset & 128) >> 3) | ((offset & 60) >> 2);
+    } else {
+        return offset;
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ void stage_activation(
+    const uint16_t* input, float* staged, int k, float* subblock_sums = nullptr) {
+    if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
+        if (subblock_sums) {
+            // Four threads stage one 32-value sub-block and publish its sum.
+            for (int first = threadIdx.x * 8; first < k; first += blockDim.x * 8) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float value = bf16_to_f32(input[first + j]);
+                    staged[activation_index<Format>(first + j)] = value;
+                    sum += value;
+                }
+                sum += __shfl_xor_sync(__activemask(), sum, 1);
+                sum += __shfl_xor_sync(__activemask(), sum, 2);
+                if ((threadIdx.x & 3) == 0) subblock_sums[first / 32] = sum;
+            }
+            return;
+        }
+    }
+    if (reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0) {
+        for (int i = threadIdx.x; i < k / 8; i += blockDim.x) {
+            const uint4 bits = reinterpret_cast<const uint4*>(input)[i];
+            const unsigned pairs[] = {bits.x, bits.y, bits.z, bits.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                staged[activation_index<Format>(8 * i + 2 * j)] = __uint_as_float(pairs[j] << 16);
+                staged[activation_index<Format>(8 * i + 2 * j + 1)] =
+                    __uint_as_float(pairs[j] & 0xffff0000u);
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < k; i += blockDim.x) {
+            staged[activation_index<Format>(i)] = bf16_to_f32(input[i]);
+        }
+    }
+}
+
+template <DsGgufType Format, typename Activation>
+__device__ __forceinline__ float read_activation(const Activation* input, int offset) {
+    if constexpr (std::is_same_v<Activation, float>) {
+        return input[activation_index<Format>(offset)];
+    } else {
+        return bf16_to_f32(input[offset]);
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ float gguf_fma(float x, float weight, float sum) {
+    // Explicit RN FMA without FTZ preserves the low MXFP4 exponent encodings.
+    if constexpr (Format == DS_GGUF_MXFP4) {
+        asm("fma.rn.f32 %0, %1, %2, %0;" : "+f"(sum) : "f"(x), "f"(weight));
+        return sum;
+    } else {
+        return __fmaf_rn(x, weight, sum);
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ float reduce_gguf_dot(float sum) {
+    if constexpr (Format == DS_GGUF_MXFP4) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float peer = __shfl_down_sync(0xffffffffu, sum, offset);
+            asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(peer));
+        }
+        return sum;
+    } else {
+        return warp_reduce_sum(sum);
+    }
+}
+
+template <DsGgufType Format>
+constexpr bool iq_format = Format >= DS_GGUF_IQ1_S && Format <= DS_GGUF_IQ3_S;
+
+// Insert two unsigned bytes into FP16 mantissas. In this exponent range
+// adjacent FP16 values are one apart, so the subtraction is exact.
+template <unsigned Zero>
+__device__ __forceinline__ float4 expand_quant_bytes(unsigned bytes) {
+    constexpr unsigned mantissas = 0x00ff00ffu;
+    constexpr unsigned exponent = 0x64006400u; // 1024 in each half
+    constexpr unsigned bias = exponent + Zero * 0x00010001u;
+    const auto as_half2 = [](unsigned bits) {
+        return __halves2half2(__ushort_as_half(bits), __ushort_as_half(bits >> 16));
+    };
+    const __half2 zero = as_half2(bias);
+    const float2 even = __half22float2(__hsub2(as_half2((bytes & mantissas) | exponent), zero));
+    const float2 odd = __half22float2(__hsub2(as_half2(((bytes >> 8) & mantissas) | exponent), zero));
+    return make_float4(even.x, odd.x, even.y, odd.y);
+}
+
+template <typename Read>
+__device__ __forceinline__ float quant_dot4(float4 q, Read read, float sum = 0.0f) {
+    sum = __fmaf_rn(read(0), q.x, sum);
+    sum = __fmaf_rn(read(1), q.y, sum);
+    sum = __fmaf_rn(read(2), q.z, sum);
+    return __fmaf_rn(read(3), q.w, sum);
+}
+
+template <DsGgufType Format, typename Read>
+__device__ __forceinline__ float accumulate_iq_grid(const IqGrid& grid, Read read, float sum) {
+    if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M) {
+        const uint4 values = load_iq1_dot_values(grid);
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            dot = __fmaf_rn(read(j), unpack_iq_activation(values, j), dot);
+        }
+        return __fmaf_rn(grid.scale, dot, sum);
+    } else if constexpr (Format == DS_GGUF_IQ2_XXS) {
+        float dot = 0.0f;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const float4 decoded = expand_quant_bytes<0>(grid.codes >> (32 * half));
+            const float values[] = {decoded.x, decoded.y, decoded.z, decoded.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int index = 4 * half + j;
+                const unsigned sign = ((grid.signs >> index) & 1u) << 31;
+                const float quant = __uint_as_float(__float_as_uint(values[j]) ^ sign);
+                dot = __fmaf_rn(read(index), quant, dot);
+            }
+        }
+        return __fmaf_rn(grid.scale, dot, sum);
+    } else {
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int magnitude = (grid.codes >> (8 * j)) & 255;
+            const int quant = ((grid.signs >> j) & 1) ? -magnitude : magnitude;
+            dot = __fmaf_rn(read(j), static_cast<float>(quant), dot);
+        }
+        return __fmaf_rn(grid.scale, dot, sum);
+    }
+}
+
+template <bool Aligned>
+__device__ __forceinline__ unsigned load_k_quant_word(const uint8_t* p) {
+    if constexpr (Aligned) return __ldg(reinterpret_cast<const unsigned*>(p));
+    return load_le32(p);
+}
+
+template <bool Aligned>
+__device__ __forceinline__ unsigned load_packed_halfwords(const uint8_t* p) {
+    if constexpr (Aligned) {
+        // Q6_K has a 210-byte block stride, so alternate blocks may only
+        // have halfword alignment even in a CUDA allocation.
+        const auto* halfwords = reinterpret_cast<const uint16_t*>(p);
+        return __ldg(halfwords) | (static_cast<unsigned>(__ldg(halfwords + 1)) << 16);
+    }
+    return load_le32(p);
+}
+
+struct GgufPackedActivation {
+    const uint16_t* values;
+
+    __device__ __forceinline__ float4 load4(int offset) const {
+        const auto pair = __ldg(reinterpret_cast<const uint2*>(values + offset));
+        return make_float4(__uint_as_float(pair.x << 16), __uint_as_float(pair.x & 0xffff0000u),
+                           __uint_as_float(pair.y << 16), __uint_as_float(pair.y & 0xffff0000u));
+    }
+};
+
+template <DsGgufType Format, int Batch, bool Aligned, bool Exact, typename Read, typename SubblockSum>
+__device__ __forceinline__ void accumulate_gguf_block(
+    const uint8_t* block, int lane, int batch, Read read, SubblockSum staged_sum, float (&sums)[Batch]) {
+    if constexpr (iq_format<Format>) {
+        const auto grid = decode_iq_grid<Format, Aligned>(block, lane);
+#pragma unroll
+        for (int token = 0; token < Batch; ++token) {
+            if (Exact || token < batch) {
+                sums[token] = accumulate_iq_grid<Format>(grid, [&](int j) {
+                    return read(token, 8 * lane + j);
+                }, sums[token]);
+            }
+        }
+    } else if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
+        const int word = lane & 7;
+        const int pair = lane >> 3;
+        constexpr int nibble_offset = Format == DS_GGUF_Q5_K ? 48 : 16;
+        const unsigned low = load_k_quant_word<Aligned>(block + nibble_offset + 32 * pair + 4 * word);
+        const unsigned high = Format == DS_GGUF_Q5_K ? load_k_quant_word<Aligned>(block + 16 + 4 * word) : 0;
+        uint4 header;
+        if constexpr (Aligned) {
+            const unsigned value = lane < 4 ? __ldg(reinterpret_cast<const unsigned*>(block) + lane) : 0;
+            header = make_uint4(__shfl_sync(0xffffffffu, value, 0), __shfl_sync(0xffffffffu, value, 1),
+                                __shfl_sync(0xffffffffu, value, 2), __shfl_sync(0xffffffffu, value, 3));
+        }
+#pragma unroll
+        for (int nibble = 0; nibble < 2; ++nibble) {
+            const int subblock = 2 * pair + nibble;
+            const auto scales = Aligned ? aligned_k_quant_scales(header, subblock) : k_quant_scales(block, subblock);
+            const unsigned quants = ((low >> (4 * nibble)) & 0x0f0f0f0fu) |
+                                    (((high >> subblock) & 0x01010101u) << 4);
+            const float4 q = expand_quant_bytes<0>(quants);
+#pragma unroll
+            for (int token = 0; token < Batch; ++token) {
+                if (Exact || token < batch) {
+                    float activation_sum = 0.0f;
+                    const int col = 32 * subblock + 4 * word;
+                    const auto x = [&](int j) {
+                        if constexpr (std::is_same_v<Read, GgufPackedActivation>) {
+                            const auto packed = read.load4(col);
+                            const float values[] = {packed.x, packed.y, packed.z, packed.w};
+                            return values[j];
+                        } else {
+                            return read(token, col + j);
+                        }
+                    };
+                    const float dot = quant_dot4(q, x);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) activation_sum += x(j);
+                    const float x_sum = staged_sum(token, subblock, word, activation_sum);
+                    sums[token] = __fmaf_rn(scales.delta, dot,
+                                           __fmaf_rn(-scales.minimum, x_sum, sums[token]));
+                }
+            }
+        }
+    } else if constexpr (Format == DS_GGUF_Q6_K) {
+        const int half = lane >> 4;
+        const int parity = (lane >> 3) & 1;
+        const int word = lane & 7;
+        const unsigned low = load_packed_halfwords<Aligned>(block + 64 * half + 32 * parity + 4 * word);
+        const unsigned high = load_packed_halfwords<Aligned>(block + 128 + 32 * half + 4 * word);
+        const unsigned d = lane == 0 ? (Aligned ? __ldg(reinterpret_cast<const uint16_t*>(block + 208)) :
+                                                   load_le16(block + 208)) : 0;
+        const float delta = half_bits_to_float(__shfl_sync(0xffffffffu, d, 0));
+#pragma unroll
+        for (int nibble = 0; nibble < 2; ++nibble) {
+            const int subblock = 4 * half + parity + 2 * nibble;
+            const float scale = delta * static_cast<int8_t>(block[192 + 2 * subblock + (word >> 2)]);
+            const unsigned quants = ((low >> (4 * nibble)) & 0x0f0f0f0fu) |
+                                    (((high >> (2 * parity + 4 * nibble)) & 0x03030303u) << 4);
+            const float4 q = expand_quant_bytes<32>(quants);
+#pragma unroll
+            for (int token = 0; token < Batch; ++token) {
+                if (Exact || token < batch) {
+                    const float dot = quant_dot4(q, [&](int j) {
+                        return read(token, 32 * subblock + 4 * word + j);
+                    });
+                    sums[token] = __fmaf_rn(scale, dot, sums[token]);
+                }
+            }
+        }
+    } else {
+        decode_lane<Format, Aligned>(block, lane, [&](int offset, float weight) {
+#pragma unroll
+            for (int token = 0; token < Batch; ++token) {
+                if (Exact || token < batch) {
+                    sums[token] = gguf_fma<Format>(read(token, offset), weight, sums[token]);
+                }
+            }
+        });
+    }
+}
+
+// Four adjacent Q8_0 blocks share a warp. Each eight-lane group reads
+// the packed quants in four-byte chunks and keeps its dot in FP32.
+template <int Batch, bool Aligned, bool Exact, typename Read>
+__device__ __forceinline__ void accumulate_q8_blocks(
+    const uint8_t* packed, int lane, int batch, Read read, float (&sums)[Batch]) {
+    constexpr int size = block_bytes<DS_GGUF_Q8_0>;
+    const int group = lane >> 3;
+    const int first = (lane & 7) * 4;
+    const uint8_t* block = packed + size * group;
+    const unsigned quant = load_packed_halfwords<Aligned>(block + 2 + first);
+    unsigned scale_bits = 0;
+    if ((lane & 7) == 0) {
+        if constexpr (Aligned) scale_bits = __ldg(reinterpret_cast<const uint16_t*>(block));
+        else scale_bits = load_le16(block);
+    }
+    const float scale = half_bits_to_float(__shfl_sync(0xffffffffu, scale_bits, 0, 8));
+#pragma unroll
+    for (int token = 0; token < Batch; ++token) {
+        if (Exact || token < batch) {
+            float dot = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float q = static_cast<int8_t>(quant >> (8 * j));
+                dot = __fmaf_rn(read(token, 32 * group + first + j), q, dot);
+            }
+            sums[token] = __fmaf_rn(scale, dot, sums[token]);
+        }
+    }
+}
+
+struct LaneActivationSum {
+    __device__ __forceinline__ float operator()(int, int, int, float sum) const { return sum; }
+};
+
+template <DsGgufType Format, int Batch, bool Aligned = false, typename Activation, bool Packed = false>
+__device__ __forceinline__ void dot_row(
+    const Activation* input, const uint8_t* weights, int row, int k, int batch, int lane,
+    float (&sums)[Batch]) {
+    const uint8_t* block = weight_row<Format>(weights, row, k);
+    int first = 0;
+    if constexpr (Format == DS_GGUF_Q8_0) {
+        for (; first + 128 <= k; first += 128, block += 4 * block_bytes<Format>) {
+            accumulate_q8_blocks<Batch, Aligned, Batch == 1>(block, lane, batch, [&](int token, int col) {
+                return read_activation<Format>(input + static_cast<size_t>(token) * k, first + col);
+            }, sums);
+        }
+    }
+    for (; first < k; first += block_values<Format>, block += block_bytes<Format>) {
+        if constexpr (Packed) {
+            static_assert(Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K);
+            accumulate_gguf_block<Format, Batch, Aligned, true>(
+                block, lane, batch, GgufPackedActivation{input + first}, LaneActivationSum{}, sums);
+        } else if constexpr (Aligned && Batch == 1 && std::is_same_v<Activation, uint16_t> && iq_format<Format>) {
+            const auto values = __ldg(reinterpret_cast<const uint4*>(input + first) + lane);
+            sums[0] = accumulate_iq_grid<Format>(decode_iq_grid<Format, true>(block, lane), [&](int j) {
+                return unpack_iq_activation(values, j);
+            }, sums[0]);
+        } else {
+            accumulate_gguf_block<Format, Batch, Aligned, Batch == 1>(block, lane, batch,
+                [&](int token, int offset) {
+                    return read_activation<Format>(input + static_cast<size_t>(token) * k, first + offset);
+                }, LaneActivationSum{}, sums);
+        }
+    }
+#pragma unroll
+    for (int token = 0; token < Batch; ++token) {
+        sums[token] = reduce_gguf_dot<Format>(sums[token]);
+    }
+}
+
+template <DsGgufType Format, int Warps, typename Output, bool Stage, bool Compact = false>
+__global__ void gguf_staged_gemv_kernel(
+    const uint16_t* __restrict__ input, const uint8_t* __restrict__ weights,
+    Output* __restrict__ output, int n, int k) {
+    extern __shared__ float activation[];
+    if constexpr (Stage) {
+        // One token favors the native stripe order and a single staging pass.
+        stage_activation<DS_GGUF_MXFP4>(input, activation, k);
+        __syncthreads();
+    }
+
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * Warps + (threadIdx.x >> 5);
+    if (row >= n) return;
+    float sum[1] = {};
+    if constexpr (Stage) {
+        const uint8_t* block = weight_row<Format>(weights, row, k);
+        for (int first = 0; first < k; first += block_values<Format>, block += block_bytes<Format>) {
+            decode_lane<Format, true>(block, lane, [&](int offset, float weight) {
+                sum[0] = __fmaf_rn(activation[first + offset], weight, sum[0]);
+            });
+        }
+        sum[0] = warp_reduce_sum(sum[0]);
+    } else {
+        dot_row<Format, 1, true, uint16_t, Compact>(input, weights, row, k, 1, lane, sum);
+    }
+    if (lane == 0) {
+        if constexpr (std::is_same_v<Output, float>) {
+            output[row] = sum[0];
+        } else {
+            output[row] = f32_to_bf16(sum[0]);
+        }
+    }
+}
+
+// Four output rows per CTA. A warp reuses each decoded weight across up to eight tokens.
+template <DsGgufType Format, int Batch, typename Output, bool Strided = false>
+__global__ void gguf_gemv_kernel(
+    const uint16_t* __restrict__ input, const uint8_t* __restrict__ weights,
+    Output* __restrict__ output, int m, int n, int k,
+    int output_stride, const uint16_t* rounded_rows) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+    if (row >= n) return;
+    if constexpr (Strided) {
+        if (rounded_rows && !rounded_rows[row]) return;
+    }
+
+    const int first = blockIdx.y * Batch;
+    const int batch = min(Batch, m - first);
+    float sums[Batch] = {};
+    dot_row<Format>(input + static_cast<size_t>(first) * k, weights, row, k, batch, lane, sums);
+    if (lane == 0) {
+#pragma unroll
+        for (int token = 0; token < Batch; ++token) {
+            if (token < batch) {
+                const size_t index = static_cast<size_t>(first + token) * (Strided ? output_stride : n) + row;
+                if constexpr (std::is_same_v<Output, float>) {
+                    output[index] = sums[token];
+                } else {
+                    output[index] = f32_to_bf16(sums[token]);
+                }
+            }
+        }
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ void stage_compact_activation(
+    const uint16_t* input, uint16_t* staged, int length, float* sums) {
+    constexpr bool k_min = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K;
+    const bool aligned = reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0;
+    for (int first = threadIdx.x * 8; first < length; first += blockDim.x * 8) {
+        uint4 packed{};
+        if (aligned) packed = reinterpret_cast<const uint4*>(input + first)[0];
+        const unsigned words[] = {packed.x, packed.y, packed.z, packed.w};
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint16_t value = aligned ? words[j / 2] >> (16 * (j % 2)) : input[first + j];
+            staged[activation_index<Format>(first + j)] = value;
+            if constexpr (k_min) sum += bf16_to_f32(value);
+        }
+        if constexpr (k_min) {
+            sum += __shfl_xor_sync(__activemask(), sum, 1);
+            sum += __shfl_xor_sync(__activemask(), sum, 2);
+            if ((threadIdx.x & 3) == 0) sums[first / 32] = sum;
+        }
+    }
+}
+
+// Dense projections use one slice. Grouped attention uses one slice per head
+// group with token strides that skip the other groups' inputs and outputs.
+template <DsGgufType Format, int Batch, int TileK, int Warps, bool Exact, typename Output, typename Slices>
+__global__ void gguf_tiled_gemv_kernel(
+    const uint16_t* input, const __grid_constant__ Slices slices, Output* output,
+    int m, int n, int k, int groups) {
+    extern __shared__ float activation[];
+    const int row = blockIdx.x * Warps + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int group = blockIdx.y;
+    const int first_token = blockIdx.z * Batch;
+    const int batch = Exact ? Batch : min(Batch, m - first_token);
+    const uint8_t* weights;
+    if constexpr (std::is_same_v<Slices, const uint8_t*>) {
+        weights = slices;
+    } else if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs>) {
+        weights = slices.slices[group];
+    } else {
+        weights = slices[group];
+    }
+    constexpr bool k_min = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K;
+    constexpr int alignment = k_min ? 16 : 2;
+    constexpr int stride = TileK + (k_min ? TileK / 32 : 0);
+    constexpr bool compact = Batch == 5 || Batch == 6;
+    auto* staged_bf16 = reinterpret_cast<uint16_t*>(activation);
+    auto* compact_sums = activation + Batch * TileK / 2;
+    const auto read = [&](int token, int col) {
+        const int index = activation_index<Format>(col);
+        if constexpr (compact) return bf16_to_f32(staged_bf16[token * TileK + index]);
+        else return activation[token * stride + index];
+    };
+    const bool aligned = reinterpret_cast<uintptr_t>(weights) % alignment == 0;
+    float sums[Batch] = {};
+    for (int tile = 0; tile < k; tile += TileK) {
+        const int length = min(TileK, k - tile);
+        for (int token = 0; token < batch; ++token) {
+            const size_t job = static_cast<size_t>(first_token + token) * groups + group;
+            const auto* source = input + job * k + tile;
+            if constexpr (compact) {
+                stage_compact_activation<Format>(source, staged_bf16 + token * TileK, length,
+                    k_min ? compact_sums + token * (TileK / 32) : nullptr);
+            } else {
+                auto* staged = activation + token * stride;
+                stage_activation<Format>(source, staged, length, k_min ? staged + TileK : nullptr);
+            }
+        }
+        __syncthreads();
+        if (row < n) {
+            const uint8_t* block = weight_row<Format>(weights, row, k) +
+                static_cast<size_t>(tile / block_values<Format>) * block_bytes<Format>;
+            const auto accumulate_tile = [&]<bool Aligned>() {
+                int offset = 0;
+                if constexpr (Format == DS_GGUF_Q8_0) {
+                    for (; offset + 128 <= length; offset += 128, block += 4 * block_bytes<Format>) {
+                        accumulate_q8_blocks<Batch, Aligned, Exact>(block, lane, batch, [&](int token, int col) {
+                            return read(token, offset + col);
+                        }, sums);
+                    }
+                }
+                for (; offset < length; offset += block_values<Format>, block += block_bytes<Format>) {
+                    accumulate_gguf_block<Format, Batch, Aligned, Exact>(block, lane, batch,
+                        [&](int token, int col) {
+                            return read(token, offset + col);
+                        }, [&](int token, int subblock, int word, float) {
+                            if (word != 0) return 0.0f;
+                            const int sub = offset / 32 + subblock;
+                            if constexpr (compact) return compact_sums[token * (TileK / 32) + sub];
+                            else return activation[token * stride + TileK + sub];
+                        }, sums);
+                }
+            };
+            if (aligned) accumulate_tile.template operator()<true>();
+            else accumulate_tile.template operator()<false>();
+        }
+        __syncthreads();
+    }
+    if (row >= n) return;
+#pragma unroll
+    for (int token = 0; token < Batch; ++token) {
+        if (Exact || token < batch) {
+            const float sum = reduce_gguf_dot<Format>(sums[token]);
+            const size_t job = static_cast<size_t>(first_token + token) * groups + group;
+            if (lane == 0) {
+                if constexpr (std::is_same_v<Output, float>) {
+                    output[job * n + row] = sum;
+                } else {
+                    output[job * n + row] = f32_to_bf16(sum);
+                }
+            }
+        }
+    }
+}
+
+template <DsGgufType Format, typename Output, typename Slices>
+int launch_tiled_gemv(
+    const uint16_t* input, Slices slices, Output* output, int m, int n, int k, int groups, cudaStream_t stream) {
+    if (groups > kMaxGridY) return cudaErrorInvalidValue;
+    for (int first = 0; first < m;) {
+        const int count = min(m - first, kMaxGridY * kBatch);
+        const auto* batch_input = input + static_cast<size_t>(first) * groups * k;
+        auto* batch_output = output + static_cast<size_t>(first) * groups * n;
+        const auto launch = [&]<int Batch, int Warps, bool Exact>() {
+            constexpr bool compact = Batch == 5 || Batch == 6;
+            constexpr int tile_k = Batch >= 5 && !compact ? 512 : 1024;
+            const dim3 grid((static_cast<unsigned>(n) + Warps - 1) / Warps, groups,
+                            (count + Batch - 1) / Batch);
+            constexpr bool k_min = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K;
+            constexpr size_t shared = Batch * (tile_k * (compact ? sizeof(uint16_t) : sizeof(float))
+                + (k_min ? tile_k / 32 * sizeof(float) : 0));
+            gguf_tiled_gemv_kernel<Format, Batch, tile_k, Warps, Exact>
+                <<<grid, Warps * kWarpSize, shared, stream>>>(
+                    batch_input, slices, batch_output, count, n, k, groups);
+        };
+        const auto launch_batch = [&]<int Warps>() {
+            if (count == 1) launch.template operator()<1, Warps, true>();
+            else if (count == 2) launch.template operator()<2, Warps, true>();
+            else if (count == 4) launch.template operator()<4, Warps, true>();
+            else if (count == 5) launch.template operator()<5, Warps, true>();
+            else if (count == 6) launch.template operator()<6, Warps, true>();
+            else if (count % 8 == 0) launch.template operator()<8, Warps, true>();
+            else if (count == 3) launch.template operator()<4, Warps, false>();
+            else launch.template operator()<8, Warps, false>();
+        };
+        if (n >= 2048) launch_batch.template operator()<8>();
+        else launch_batch.template operator()<4>();
+        const auto status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        first += count;
+    }
+    return cudaSuccess;
+}
+
+template <DsGgufType Format>
+constexpr bool small_batch_mma_format = Format == DS_GGUF_Q8_0 || Format == DS_GGUF_Q6_K ||
+    Format == DS_GGUF_Q5_K || Format == DS_GGUF_Q4_K || Format == DS_GGUF_IQ1_S ||
+    Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS;
+
+// Six-row Q5_K grouped attention needs the scalar path on the 3090.
+template <DsGgufType Format>
+constexpr int mma_min_rows = Format == DS_GGUF_IQ1_S || Format == DS_GGUF_Q4_K ? 4 :
+    Format == DS_GGUF_IQ1_M ? 6 : 8;
+
+template <DsGgufType Format>
+constexpr int mma_scale_span =
+    Format == DS_GGUF_Q6_K || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_S ? 16 : 32;
+
+__device__ __forceinline__ unsigned pack_bf16_pair(float x, float y) {
+    unsigned packed;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(packed) : "f"(y), "f"(x));
+    return packed;
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ KQuantScales mma_quant_scales(const uint8_t* block, int col) {
+    if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
+        return k_quant_scales(block, col / 32);
+    } else if constexpr (Format == DS_GGUF_Q6_K) {
+        return {load_f16(block + 208) * static_cast<int8_t>(block[192 + col / 16]), 0.0f};
+    } else if constexpr (Format == DS_GGUF_Q8_0) {
+        return {load_f16(block), 0.0f};
+    } else {
+        const auto grid = decode_iq_grid<Format, false>(block, col / 8);
+        constexpr bool iq1 = Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M;
+        constexpr float factor = iq1 ? 0.125f : 1.0f;
+        return {grid.scale * factor, 0.0f};
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ unsigned mma_quant_pair(const uint8_t* block, int col) {
+    int q0, q1;
+    if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
+        constexpr int offset = Format == DS_GGUF_Q5_K ? 48 : 16;
+        const int stripe = col / 32;
+        const int low = load_le16(block + offset + 32 * (stripe / 2) + (col & 31));
+        const int high = Format == DS_GGUF_Q5_K ? load_le16(block + 16 + (col & 31)) : 0;
+        const int pair = ((low >> (4 * (stripe & 1))) & 0x0f0f) |
+                         (((high >> stripe) & 0x0101) << 4);
+        q0 = pair & 255;
+        q1 = pair >> 8;
+    } else if constexpr (Format == DS_GGUF_Q6_K) {
+        const int stripe = col / 32;
+        const int low = load_le16(block + 64 * (stripe / 4) + 32 * (stripe & 1) + (col & 31));
+        const int high = load_le16(block + 128 + 32 * (stripe / 4) + (col & 31));
+        const int pair = ((low >> (4 * ((stripe >> 1) & 1))) & 0x0f0f) |
+                         (((high >> (2 * (stripe & 3))) & 0x0303) << 4);
+        q0 = (pair & 255) - 32;
+        q1 = (pair >> 8) - 32;
+    } else if constexpr (Format == DS_GGUF_Q8_0) {
+        const int pair = load_le16(block + 2 + col);
+        q0 = static_cast<int8_t>(pair);
+        q1 = static_cast<int8_t>(pair >> 8);
+    } else {
+        const auto grid = decode_iq_grid<Format, false>(block, col / 8);
+        const int index = col & 7;
+        if constexpr (Format != DS_GGUF_IQ1_S && Format != DS_GGUF_IQ1_M) {
+            q0 = (grid.codes >> (8 * index)) & 255;
+            q1 = (grid.codes >> (8 * (index + 1))) & 255;
+            if ((grid.signs >> index) & 1) q0 = -q0;
+            if ((grid.signs >> (index + 1)) & 1) q1 = -q1;
+        } else {
+            // Absorb the exact +/-1/8 offset into the integer fragment.
+            const unsigned codes = iq1_ternary_lut.codes[grid.codes];
+            const int bias = grid.signs ? -9 : -7;
+            q0 = 8 * static_cast<int>((codes >> (2 * index)) & 3) + bias;
+            q1 = 8 * static_cast<int>((codes >> (2 * (index + 1))) & 3) + bias;
+        }
+    }
+    return pack_bf16_pair(static_cast<float>(q0), static_cast<float>(q1));
+}
+
+// The integer quants fit in BF16. Apply the checkpoint scales to each
+// subblock's FP32 dot so tensor-core inputs never round a scaled weight.
+template <DsGgufType Format>
+__device__ __forceinline__ float4 gguf_small_batch_mma_dot(
+    const uint16_t* token_input, const uint8_t* weights, int row, int n, int k,
+    int begin, int end, int lane) {
+    constexpr int span = mma_scale_span<Format>;
+    constexpr bool k_min = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K;
+    const int token = 2 * (lane & 3);
+    const int col = token;
+    const int upper = min(row + 8, n - 1);
+    const auto* w0 = weight_row<Format>(weights, min(row, n - 1), k);
+    const auto* w1 = weight_row<Format>(weights, upper, k);
+    float4 result{};
+    for (int base = begin; base < end; base += span) {
+        const int offset = base % block_values<Format>;
+        const int packed = base / block_values<Format> * block_bytes<Format>;
+        const auto* p0 = w0 + packed;
+        const auto* p1 = w1 + packed;
+        const auto s0 = mma_quant_scales<Format>(p0, offset);
+        const auto s1 = mma_quant_scales<Format>(p1, offset);
+        float4 dot{};
+        float x_sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < span; j += 16) {
+            unsigned b0 = 0, b1 = 0;
+            if (token_input) {
+                const auto* x = reinterpret_cast<const unsigned*>(token_input + base + j + col);
+                b0 = __ldg(x);
+                b1 = __ldg(x + 4);
+            }
+            const unsigned a0 = mma_quant_pair<Format>(p0, offset + j + col);
+            const unsigned a1 = mma_quant_pair<Format>(p1, offset + j + col);
+            const unsigned a2 = mma_quant_pair<Format>(p0, offset + j + col + 8);
+            const unsigned a3 = mma_quant_pair<Format>(p1, offset + j + col + 8);
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(dot.x), "+f"(dot.y), "+f"(dot.z), "+f"(dot.w)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            if constexpr (k_min) {
+                x_sum += __uint_as_float(b0 << 16) + __uint_as_float(b0 & 0xffff0000u) +
+                         __uint_as_float(b1 << 16) + __uint_as_float(b1 & 0xffff0000u);
+            }
+        }
+        if constexpr (k_min) {
+            x_sum += __shfl_xor_sync(0xffffffffu, x_sum, 1);
+            x_sum += __shfl_xor_sync(0xffffffffu, x_sum, 2);
+            const float x0 = __shfl_sync(0xffffffffu, x_sum, 4 * token);
+            const float x1 = __shfl_sync(0xffffffffu, x_sum, 4 * (token + 1));
+            result.x = __fmaf_rn(-s0.minimum, x0, result.x);
+            result.y = __fmaf_rn(-s0.minimum, x1, result.y);
+            result.z = __fmaf_rn(-s1.minimum, x0, result.z);
+            result.w = __fmaf_rn(-s1.minimum, x1, result.w);
+        }
+        result.x = __fmaf_rn(s0.delta, dot.x, result.x);
+        result.y = __fmaf_rn(s0.delta, dot.y, result.y);
+        result.z = __fmaf_rn(s1.delta, dot.z, result.z);
+        result.w = __fmaf_rn(s1.delta, dot.w, result.w);
+    }
+    return result;
+}
+
+// Four warps share the input panel, with a separate 16-channel weight tile
+// per warp. Every packed weight fragment serves Tiles independent MMA calls.
+constexpr int kMmaPanelK = 128;
+constexpr int kMmaPanelStride = kMmaPanelK + 8;
+constexpr int kMmaChannels = 16;
+
+template <int Tiles>
+struct GgufMmaPanel {
+    alignas(16) uint16_t activation[Tiles * 8 * kMmaPanelStride];
+};
+
+template <DsGgufType Format, int Tiles, typename Read, typename Finish>
+__device__ __forceinline__ void gguf_prefill_mma_dot(
+    GgufMmaPanel<Tiles>& panel, const uint8_t* weights, int first_row, int n, int k,
+    int count, Read read, Finish finish) {
+    constexpr int span = mma_scale_span<Format>;
+    constexpr bool k_min = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K;
+    const int lane = threadIdx.x & 31;
+    const int row = first_row + (lane >> 2);
+    const int token = 2 * (lane & 3);
+    const auto* w0 = weight_row<Format>(weights, min(row, n - 1), k);
+    const auto* w1 = weight_row<Format>(weights, min(row + 8, n - 1), k);
+    float4 result[Tiles]{};
+
+    for (int panel_k = 0; panel_k < k; panel_k += kMmaPanelK) {
+        for (int i = threadIdx.x; i < Tiles * 8 * (kMmaPanelK / 8); i += kThreads) {
+            const int t = i / (kMmaPanelK / 8);
+            const int col = (i % (kMmaPanelK / 8)) * 8;
+            const uint4 value = t < count ?
+                *reinterpret_cast<const uint4*>(read(t) + panel_k + col) : uint4{};
+            *reinterpret_cast<uint4*>(panel.activation + t * kMmaPanelStride + col) = value;
+        }
+        __syncthreads();
+        for (int base = 0; base < kMmaPanelK; base += span) {
+            const int offset = (panel_k + base) % block_values<Format>;
+            const int packed = (panel_k + base) / block_values<Format> * block_bytes<Format>;
+            const auto* p0 = w0 + packed;
+            const auto* p1 = w1 + packed;
+            const auto s0 = mma_quant_scales<Format>(p0, offset);
+            const auto s1 = mma_quant_scales<Format>(p1, offset);
+            float4 dot[Tiles]{};
+            float x_sum[Tiles]{};
+#pragma unroll
+            for (int j = 0; j < span; j += 16) {
+                const unsigned a0 = mma_quant_pair<Format>(p0, offset + j + token);
+                const unsigned a1 = mma_quant_pair<Format>(p1, offset + j + token);
+                const unsigned a2 = mma_quant_pair<Format>(p0, offset + j + token + 8);
+                const unsigned a3 = mma_quant_pair<Format>(p1, offset + j + token + 8);
+#pragma unroll
+                for (int t = 0; t < Tiles; ++t) {
+                    const auto* x = reinterpret_cast<const unsigned*>(panel.activation +
+                        ((lane >> 2) + 8 * t) * kMmaPanelStride + base + j + token);
+                    const unsigned b0 = x[0];
+                    const unsigned b1 = x[4];
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(dot[t].x), "+f"(dot[t].y), "+f"(dot[t].z), "+f"(dot[t].w)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    if constexpr (k_min) {
+                        x_sum[t] += __uint_as_float(b0 << 16) + __uint_as_float(b0 & 0xffff0000u) +
+                                    __uint_as_float(b1 << 16) + __uint_as_float(b1 & 0xffff0000u);
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < Tiles; ++t) {
+                auto& sum = result[t];
+                if constexpr (k_min) {
+                    float x = x_sum[t];
+                    x += __shfl_xor_sync(0xffffffffu, x, 1);
+                    x += __shfl_xor_sync(0xffffffffu, x, 2);
+                    const float x0 = __shfl_sync(0xffffffffu, x, 4 * token);
+                    const float x1 = __shfl_sync(0xffffffffu, x, 4 * (token + 1));
+                    sum.x = __fmaf_rn(-s0.minimum, x0, sum.x);
+                    sum.y = __fmaf_rn(-s0.minimum, x1, sum.y);
+                    sum.z = __fmaf_rn(-s1.minimum, x0, sum.z);
+                    sum.w = __fmaf_rn(-s1.minimum, x1, sum.w);
+                }
+                sum.x = __fmaf_rn(s0.delta, dot[t].x, sum.x);
+                sum.y = __fmaf_rn(s0.delta, dot[t].y, sum.y);
+                sum.z = __fmaf_rn(s1.delta, dot[t].z, sum.z);
+                sum.w = __fmaf_rn(s1.delta, dot[t].w, sum.w);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int t = 0; t < Tiles; ++t) {
+        finish(8 * t + token, row, result[t].x);
+        finish(8 * t + token + 1, row, result[t].y);
+        finish(8 * t + token, row + 8, result[t].z);
+        finish(8 * t + token + 1, row + 8, result[t].w);
+    }
+}
+
+template <DsGgufType Format, typename Output, typename Slices>
+__global__ void gguf_prefill_mma_kernel(
+    const uint16_t* input, const __grid_constant__ Slices slices,
+    Output* output, int m, int n, int k, int groups) {
+    constexpr int tiles = 4;
+    __shared__ GgufMmaPanel<tiles> panel;
+    const int group = blockIdx.z;
+    const int first_token = blockIdx.y * 8 * tiles;
+    const int count = min(m - first_token, 8 * tiles);
+    const int row = (blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5)) * kMmaChannels;
+    const uint8_t* weights;
+    if constexpr (std::is_same_v<Slices, const uint8_t*>) weights = slices;
+    else weights = slices.slices[group];
+    gguf_prefill_mma_dot<Format>(panel, weights, row, n, k, count,
+        [&](int token) { return input + (static_cast<size_t>(first_token + token) * groups + group) * k; },
+        [&](int token, int channel, float value) {
+            if (token >= count || channel >= n) return;
+            const size_t i = (static_cast<size_t>(first_token + token) * groups + group) * n + channel;
+            if constexpr (std::is_same_v<Output, float>) output[i] = value;
+            else output[i] = f32_to_bf16(value);
+        });
+}
+
+bool prefill_mma_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("DS_GGUF_PREFILL_MMA");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+template <DsGgufType Format, typename Output, typename Slices>
+int launch_prefill_mma(const uint16_t* input, Slices slices, Output* output,
+                       int m, int n, int k, int groups, ds_stream_t stream) {
+    constexpr unsigned channels = kWarpsPerBlock * kMmaChannels;
+    const dim3 grid((static_cast<unsigned>(n) + channels - 1) / channels, (m + 31) / 32, groups);
+    gguf_prefill_mma_kernel<Format><<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        input, slices, output, m, n, k, groups);
+    return cudaGetLastError();
+}
+
+template <DsGgufType Format>
+bool prefill_mma_shape(const uint16_t* input, int m, int k) {
+    constexpr int min_rows = Format == DS_GGUF_Q5_K || Format == DS_GGUF_Q6_K ? 32 : 16;
+    return m >= min_rows && m <= kMaxGridY * 32 && k % kMmaPanelK == 0 &&
+           reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0;
+}
+
+template <DsGgufType Format, typename Output, typename Slices>
+__global__ void gguf_small_batch_mma_kernel(
+    const uint16_t* input, const __grid_constant__ Slices slices,
+    Output* output, int m, int n, int k, int groups) {
+    constexpr int span = mma_scale_span<Format>;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 16 + (lane >> 2);
+    const int group = blockIdx.y;
+    const int input_token = lane >> 2;
+    const uint8_t* weights;
+    if constexpr (std::is_same_v<Slices, const uint8_t*>) {
+        weights = slices;
+    } else if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs>) {
+        weights = slices.slices[group];
+    } else {
+        weights = slices[group];
+    }
+    const auto* source = input_token < m ?
+        input + (static_cast<size_t>(input_token) * groups + group) * k : nullptr;
+    const int tiles = k / span;
+    const float4 result = gguf_small_batch_mma_dot<Format>(source, weights, row, n, k,
+        (tiles * warp / kWarpsPerBlock) * span, (tiles * (warp + 1) / kWarpsPerBlock) * span, lane);
+    __shared__ float4 partials[kWarpsPerBlock][kWarpSize];
+    partials[warp][lane] = result;
+    __syncthreads();
+    if (warp != 0) return;
+    float4 sums = result;
+#pragma unroll
+    for (int i = 1; i < kWarpsPerBlock; ++i) {
+        const auto p = partials[i][lane];
+        sums.x += p.x;
+        sums.y += p.y;
+        sums.z += p.z;
+        sums.w += p.w;
+    }
+    const int token = 2 * (lane & 3);
+    const auto store = [&](int t, int r, float value) {
+        if (t >= m || r >= n) return;
+        const size_t index = (static_cast<size_t>(t) * groups + group) * n + r;
+        if constexpr (std::is_same_v<Output, float>) output[index] = value;
+        else output[index] = f32_to_bf16(value);
+    };
+    store(token, row, sums.x);
+    store(token + 1, row, sums.y);
+    store(token, row + 8, sums.z);
+    store(token + 1, row + 8, sums.w);
+}
+
+template <DsGgufType Format>
+bool small_batch_mma_enabled(int rows) {
+    enum class Dispatch { scalar, tuned, all };
+    static const Dispatch mode = [] {
+        const char* value = std::getenv("DS_SMALL_BATCH_MMA");
+        if (value && std::strcmp(value, "all") == 0) return Dispatch::all;
+        if (value && std::strcmp(value, "0") == 0) return Dispatch::scalar;
+        return Dispatch::tuned;
+    }();
+    return mode == Dispatch::all || (mode == Dispatch::tuned && rows >= mma_min_rows<Format>);
+}
+
+bool compact_gemv_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("DS_GGUF_M1_PACKED");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+template <DsGgufType Format, typename Output>
+int launch_gemv(
+    const uint16_t* input, const uint8_t* weights, Output* output,
+    int m, int n, int k, ds_stream_t stream) {
+    if (m <= 0 || n <= 0 || k <= 0 || k % block_values<Format> || !input || !weights || !output) {
+        return cudaErrorInvalidValue;
+    }
+    const unsigned rows = (static_cast<unsigned>(n) + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const auto st = static_cast<cudaStream_t>(stream);
+    constexpr size_t align = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K ? 16 : 2;
+    if (m == 1 && k <= kMaxStagedK && reinterpret_cast<uintptr_t>(weights) % align == 0 &&
+        reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0) {
+        if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
+            // On sm_86 the packed FP32 dot wins on the wider input rows.
+            // Narrow input rows such as wq_b still favor striped staging.
+            if (k < 4096) {
+                const size_t shared_bytes = k * sizeof(float);
+                if (n > 1280) {
+                    gguf_staged_gemv_kernel<Format, 8, Output, true><<<(n + 7u) / 8, 256, shared_bytes, st>>>(
+                        input, weights, output, n, k);
+                } else {
+                    gguf_staged_gemv_kernel<Format, 4, Output, true><<<rows, kThreads, shared_bytes, st>>>(
+                        input, weights, output, n, k);
+                }
+                return cudaGetLastError();
+            }
+        }
+        if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
+            if (compact_gemv_enabled()) {
+                gguf_staged_gemv_kernel<Format, 4, Output, false, true><<<rows, kThreads, 0, st>>>(
+                    input, weights, output, n, k);
+                return cudaGetLastError();
+            }
+        }
+        gguf_staged_gemv_kernel<Format, 4, Output, false><<<rows, kThreads, 0, st>>>(
+            input, weights, output, n, k);
+        return cudaGetLastError();
+    }
+    if constexpr (small_batch_mma_format<Format>) {
+        if (m >= 2 && m <= 8 && k >= 512 && n >= 128 &&
+            reinterpret_cast<uintptr_t>(input) % sizeof(unsigned) == 0 && small_batch_mma_enabled<Format>(m)) {
+            const dim3 grid((static_cast<unsigned>(n) + 15) / 16);
+            gguf_small_batch_mma_kernel<Format><<<grid, kThreads, 0, st>>>(input, weights, output, m, n, k, 1);
+            return cudaGetLastError();
+        }
+    }
+    if (k >= 512) return launch_tiled_gemv<Format>(input, weights, output, m, n, k, 1, st);
+    if (m == 1) {
+        gguf_gemv_kernel<Format, 1><<<rows, kThreads, 0, st>>>(input, weights, output, m, n, k, n, nullptr);
+        return cudaGetLastError();
+    }
+    for (int first = 0; first < m;) {
+        const int count = min(m - first, kMaxGridY * kBatch);
+        const dim3 grid(rows, (count + kBatch - 1) / kBatch);
+        const auto* batch_input = input + static_cast<size_t>(first) * k;
+        auto* batch_output = output + static_cast<size_t>(first) * n;
+        gguf_gemv_kernel<Format, kBatch><<<grid, kThreads, 0, st>>>(
+            batch_input, weights, batch_output, count, n, k, n, nullptr);
+        const auto status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        first += count;
+    }
+    return cudaSuccess;
+}
+
+bool exact_fp16_prefill_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("DS_EXACT_FP16_PREFILL");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+bool fp16_prefill_enabled() {
+    static const bool enabled = [] {
+        const char* fast = std::getenv("DS_FP16_PREFILL");
+        const char* exact = std::getenv("DS_EXACT_FP32_PREFILL");
+        return fast && std::strcmp(fast, "1") == 0 && (!exact || std::strcmp(exact, "1") != 0);
+    }();
+    return enabled;
+}
+
+bool expert_lt_prefill_enabled() {
+    static const bool enabled = [] {
+        const char* fast = std::getenv("DS_FP16_EXPERT_PREFILL");
+        const char* exact = std::getenv("DS_EXACT_FP32_PREFILL");
+        return fast && std::strcmp(fast, "1") == 0 && (!exact || std::strcmp(exact, "1") != 0);
+    }();
+    return enabled;
+}
+
+__device__ __forceinline__ bool stage_half(float value, __half& dest) {
+    const bool in_range = fabsf(value) <= 65504.0f;
+    dest = __float2half_rn(in_range ? value : 0.0f);
+    return in_range;
+}
+
+__device__ __forceinline__ bool stage_exact_half(float value, __half& dest) {
+    const __half converted = __float2half_rn(value);
+    const bool exact = isfinite(value) && __half2float(converted) == value;
+    dest = exact ? converted : __float2half_rn(0.0f);
+    return exact;
+}
+
+template <DsGgufType Format, bool Half = false>
+__global__ void gguf_dequant_kernel(const uint8_t* weights, uint16_t* output, size_t blocks) {
+    const int lane = threadIdx.x & 31;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * kWarpsPerBlock + (threadIdx.x >> 5);
+         i < blocks; i += static_cast<size_t>(gridDim.x) * kWarpsPerBlock) {
+        decode_lane<Format>(weights + i * block_bytes<Format>, lane, [&](int offset, float value) {
+            output[i * block_values<Format> + offset] =
+                Half ? __half_as_ushort(__float2half_rn(value)) : f32_to_bf16(value);
+        });
+    }
+}
+
+template <DsGgufType Format>
+__global__ void gguf_expert_decode_half(
+    const uint8_t* packed, __half* weights, size_t blocks, unsigned* out_of_range) {
+    const int lane = threadIdx.x & 31;
+    bool overflow = false;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * kWarpsPerBlock + (threadIdx.x >> 5);
+         i < blocks; i += static_cast<size_t>(gridDim.x) * kWarpsPerBlock) {
+        decode_lane<Format>(packed + i * block_bytes<Format>, lane, [&](int offset, float value) {
+            overflow |= !stage_half(value, weights[i * block_values<Format> + offset]);
+        });
+    }
+    if (__syncthreads_or(overflow) && threadIdx.x == 0) atomicOr(out_of_range, 1);
+}
+
+// Mark weight rows that need the native correction path. FP16 staging only
+// marks out-of-range values. BF16 staging in exact mode also marks rounding.
+template <DsGgufType Format, bool Half = false>
+__global__ void gguf_stage_prefill_weights(
+    const uint8_t* weights, uint16_t* output, uint16_t* rounded_rows, int k) {
+    const unsigned row = blockIdx.x;
+    const int blocks = k / block_values<Format>;
+    const uint8_t* packed = weights + static_cast<size_t>(row) * blocks * block_bytes<Format>;
+    uint16_t* staged = output + static_cast<size_t>(row) * k;
+    bool rounded = false;
+    for (int block = threadIdx.x >> 5; block < blocks; block += kWarpsPerBlock) {
+        decode_lane<Format>(packed + static_cast<size_t>(block) * block_bytes<Format>,
+                            threadIdx.x & 31, [&](int offset, float value) {
+            const int index = block * block_values<Format> + offset;
+            if constexpr (Half) {
+                __half staged_half;
+                rounded |= !stage_half(value, staged_half);
+                staged[index] = __half_as_ushort(staged_half);
+            } else {
+                const uint16_t bits = f32_to_bf16(value);
+                staged[index] = bits;
+                rounded |= (__float_as_uint(value) != static_cast<unsigned>(bits) << 16);
+            }
+        });
+    }
+    const bool row_rounded = __syncthreads_or(rounded);
+    if (threadIdx.x == 0) rounded_rows[row] = row_rounded;
+}
+
+template <DsGgufType Format>
+__global__ void gguf_tensor_prefill_correction(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    const uint16_t* rounded_weights, const uint16_t* rounded_input,
+    int m, int n, int k, int output_stride);
+
+__global__ void gguf_stage_half_activations(
+    const uint16_t* input, __half* output, uint16_t* rounded, int k) {
+    const size_t first = static_cast<size_t>(blockIdx.x) * k;
+    bool inexact = false;
+    for (int col = threadIdx.x; col < k; col += blockDim.x) {
+        const size_t i = first + col;
+        inexact |= !stage_half(bf16_to_f32(input[i]), output[i]);
+    }
+    const bool row_inexact = __syncthreads_or(inexact);
+    if (threadIdx.x == 0) rounded[blockIdx.x] = row_inexact;
+}
+
+__global__ void gguf_finish_half_prefill(
+    const float* results, uint16_t* output, const uint16_t* rounded_weights,
+    const uint16_t* rounded_input, int n, int output_stride) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t row = blockIdx.y;
+    if (col < n && !rounded_weights[col] && !rounded_input[row]) {
+        output[row * output_stride + col] = f32_to_bf16(results[row * n + col]);
+    }
+}
+
+template <DsGgufType Format>
+int launch_half_prefill(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    uint16_t* scratch, size_t scratch_elems, int m, int n, int k, ds_stream_t stream) {
+    // cuBLASLt 12.4 does not offer FP16 input with BF16 output. Keep the
+    // accumulator in FP32 until the final native BF16 write.
+    const size_t input_elems = static_cast<size_t>(m) * k;
+    const size_t input_flags = (static_cast<size_t>(m) + 7) & ~size_t{7};
+    if (scratch_elems <= input_elems + input_flags) return cudaErrorNotSupported;
+    auto* rounded_input = scratch + input_elems;
+    auto* tile_weights = rounded_input + input_flags;
+    const size_t scratch_left = scratch_elems - input_elems - input_flags;
+    const size_t row_elems = static_cast<size_t>(k) + 1 + 2 * static_cast<size_t>(m);
+    const int max_rows = static_cast<int>(min(static_cast<size_t>(n), scratch_left / row_elems));
+    const int tile = max_rows - max_rows % 8;
+    if (tile < 8) return cudaErrorNotSupported;
+
+    const auto st = static_cast<cudaStream_t>(stream);
+    gguf_stage_half_activations<<<m, kThreads, 0, st>>>(
+        input, reinterpret_cast<__half*>(scratch), rounded_input, k);
+    auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    const size_t weight_row_bytes = static_cast<size_t>(k / block_values<Format>) * block_bytes<Format>;
+    for (int first_row = 0; first_row < n;) {
+        const int rows = min(n - first_row, tile);
+        const uint8_t* packed = weights + static_cast<size_t>(first_row) * weight_row_bytes;
+        auto* rounded_weights = tile_weights + static_cast<size_t>(rows) * k;
+        auto* results = reinterpret_cast<float*>(rounded_weights + rows);
+        gguf_stage_prefill_weights<Format, true><<<rows, kThreads, 0, st>>>(
+            packed, tile_weights, rounded_weights, k);
+        status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        const int gemm_status =
+            ds_cublaslt_f16_gemm_f32(scratch, tile_weights, results, m, rows, k, stream);
+        if (gemm_status != cudaSuccess) return gemm_status;
+        const dim3 write_grid((rows + kThreads - 1) / kThreads, m);
+        gguf_finish_half_prefill<<<write_grid, kThreads, 0, st>>>(
+            results, output + first_row, rounded_weights, rounded_input, rows, n);
+        status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        const dim3 fallback_grid((rows + kTensorRows - 1) / kTensorRows,
+                                 (m + kTensorRows - 1) / kTensorRows);
+        gguf_tensor_prefill_correction<Format><<<fallback_grid, kThreads, 0, st>>>(
+            input, packed, output + first_row, rounded_weights, rounded_input, m, rows, k, n);
+        status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        first_row += rows;
+    }
+    return cudaSuccess;
+}
+
+template <DsGgufType Format>
+int launch_prefill(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    uint16_t* scratch, size_t scratch_elems, int m, int n, int k, ds_stream_t stream) {
+    if (k % block_values<Format>) return cudaErrorInvalidValue;
+    // Tensor Core algorithms expect sufficient alignment on both the tile
+    // columns and the row strides into the full output.
+    const auto addresses = reinterpret_cast<uintptr_t>(input) |
+        reinterpret_cast<uintptr_t>(output) | reinterpret_cast<uintptr_t>(scratch);
+    const int tile_rows = static_cast<int>(min(static_cast<size_t>(n), scratch_elems / (k + size_t{1})));
+    if (m == 1 || tile_rows < 8 || n % 8 != 0 || addresses % 16 != 0) {
+        return launch_gemv<Format>(input, weights, output, m, n, k, stream);
+    }
+
+    if constexpr (Format != DS_GGUF_MXFP4) {
+        if (m >= kTensorRows && m <= kMaxGridY && k % kTensorK == 0 && fp16_prefill_enabled()) {
+            const int status = launch_half_prefill<Format>(
+                input, weights, output, scratch, scratch_elems, m, n, k, stream);
+            if (status != cudaErrorNotSupported) return status;
+        }
+    }
+    if constexpr (Format != DS_GGUF_MXFP4) {
+        if (prefill_mma_enabled() && prefill_mma_shape<Format>(input, m, k)) {
+            return launch_prefill_mma<Format>(input, weights, output, m, n, k, 1, stream);
+        }
+    }
+    const int tile = tile_rows - tile_rows % 8;
+    const size_t weight_row_bytes = static_cast<size_t>(k / block_values<Format>) * block_bytes<Format>;
+    const auto st = static_cast<cudaStream_t>(stream);
+    for (int first_row = 0; first_row < n;) {
+        const int rows = min(n - first_row, tile);
+        const uint8_t* packed = weights + static_cast<size_t>(first_row) * weight_row_bytes;
+        uint16_t* rounded = scratch + static_cast<size_t>(rows) * k;
+        gguf_stage_prefill_weights<Format><<<rows, kThreads, 0, st>>>(packed, scratch, rounded, k);
+        auto status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        const int gemm_status = ds_cublaslt_bf16_gemm_bf16_strided(
+            input, scratch, output + first_row, m, rows, k, n, stream);
+        if (gemm_status != cudaSuccess && gemm_status != cudaErrorNotSupported) return gemm_status;
+
+        // Recompute rows with weights that do not fit BF16 using the native
+        // decoder and FP32 accumulation. Also cover shapes without an LT plan.
+        const uint16_t* correction = gemm_status == cudaSuccess ? rounded : nullptr;
+        if constexpr (Format != DS_GGUF_MXFP4) {
+            if (m >= kTensorRows && m <= kMaxGridY * kTensorRows && k % kTensorK == 0) {
+                const dim3 grid((rows + kTensorRows - 1) / kTensorRows,
+                                (m + kTensorRows - 1) / kTensorRows);
+                gguf_tensor_prefill_correction<Format><<<grid, kThreads, 0, st>>>(
+                    input, packed, output + first_row, correction, nullptr, m, rows, k, n);
+                status = cudaGetLastError();
+                if (status != cudaSuccess) return status;
+                first_row += rows;
+                continue;
+            }
+        }
+        for (int first_token = 0; first_token < m;) {
+            const int count = min(m - first_token, kMaxGridY * kBatch);
+            const dim3 grid((static_cast<unsigned>(rows) + kWarpsPerBlock - 1) / kWarpsPerBlock, (count + kBatch - 1) / kBatch);
+            gguf_gemv_kernel<Format, kBatch, uint16_t, true><<<grid, kThreads, 0, st>>>(
+                input + static_cast<size_t>(first_token) * k, packed,
+                output + static_cast<size_t>(first_token) * n + first_row, count, rows, k, n, correction);
+            status = cudaGetLastError();
+            if (status != cudaSuccess) return status;
+            first_token += count;
+        }
+        first_row += rows;
+    }
+    return cudaSuccess;
+}
+
+template <DsGgufType Format>
+__global__ void gguf_embed_kernel(
+    const uint32_t* token_ids, const uint8_t* embed, uint16_t* output,
+    int dim, int hc_mult, uint64_t vocab_size) {
+    const uint32_t id = token_ids[blockIdx.x];
+    const int blocks = dim / block_values<Format>;
+    uint16_t* token = output + static_cast<size_t>(blockIdx.x) * dim * hc_mult;
+    if (id >= vocab_size) {
+        for (size_t i = threadIdx.x; i < static_cast<size_t>(dim) * hc_mult; i += blockDim.x) {
+            token[i] = 0;
+        }
+        return;
+    }
+
+    const uint8_t* row = embed + static_cast<size_t>(id) * blocks * block_bytes<Format>;
+    for (int block = threadIdx.x >> 5; block < blocks; block += blockDim.x >> 5) {
+        decode_lane<Format>(row + static_cast<size_t>(block) * block_bytes<Format>, threadIdx.x & 31, [&](int offset, float value) {
+            const uint16_t bits = f32_to_bf16(value);
+            const int column = block * block_values<Format> + offset;
+            for (int hc = 0; hc < hc_mult; ++hc) token[static_cast<size_t>(hc) * dim + column] = bits;
+        });
+    }
+}
+
+// Mixed expert dtypes are uniform within a warp but can differ between routed slots.
+#define DS_GGUF_FORMAT_CASES(CASE) \
+    CASE(Q8_0) CASE(Q6_K) CASE(Q5_K) CASE(Q4_K) CASE(IQ1_S) CASE(IQ1_M) \
+    CASE(IQ2_XXS) CASE(IQ2_S) CASE(IQ3_XXS) CASE(IQ3_S) CASE(MXFP4)
+
+template <typename Launch>
+int dispatch_gguf(int type, Launch launch) {
+    switch (type) {
+#define DS_CASE(FORMAT) case DS_GGUF_##FORMAT: return launch.template operator()<DS_GGUF_##FORMAT>();
+        DS_GGUF_FORMAT_CASES(DS_CASE)
+#undef DS_CASE
+        default: return cudaErrorInvalidValue;
+    }
+}
+
+__device__ __forceinline__ float expert_dot(
+    int type, const uint16_t* input, const uint8_t* weights, int row, int k, int lane) {
+    float sum[1] = {};
+    switch (type) {
+#define DS_CASE(FORMAT) \
+    case DS_GGUF_##FORMAT: \
+        if (k % block_values<DS_GGUF_##FORMAT> == 0) \
+            dot_row<DS_GGUF_##FORMAT>(input, weights, row, k, 1, lane, sum); \
+        break;
+        DS_GGUF_FORMAT_CASES(DS_CASE)
+#undef DS_CASE
+    }
+    return sum[0];
+}
+
+#undef DS_GGUF_FORMAT_CASES
+
+__device__ __forceinline__ float gguf_swiglu(float gate, float up, float limit) {
+    // DeepSeek bounds gate only above, and up on both sides.
+    if (limit > 0.0f) {
+        gate = fminf(gate, limit);
+        up = fminf(fmaxf(up, -limit), limit);
+    }
+    return (gate * __frcp_rn(1.0f + __expf(-gate))) * up;
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ float typed_expert_dot(
+    const uint16_t* input, const uint8_t* weights, int row, int k, int lane) {
+    float sum[1] = {};
+    constexpr size_t weight_alignment = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K ? 16 : 2;
+    if (reinterpret_cast<uintptr_t>(weights) % weight_alignment == 0 &&
+        reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0) {
+        dot_row<Format, 1, true>(input, weights, row, k, 1, lane, sum);
+    } else {
+        dot_row<Format>(input, weights, row, k, 1, lane, sum);
+    }
+    return sum[0];
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ void iq_gate_up_dot(
+    const uint16_t* input, const uint8_t* gate_weights, const uint8_t* up_weights,
+    int row, int k, int lane, float& gate, float& up) {
+    const auto* gate_block = weight_row<Format>(gate_weights, row, k);
+    const auto* up_block = weight_row<Format>(up_weights, row, k);
+    for (int first = 0; first < k; first += block_values<Format>,
+             gate_block += block_bytes<Format>, up_block += block_bytes<Format>) {
+        const auto values = __ldg(reinterpret_cast<const uint4*>(input + first) + lane);
+        const auto read = [&](int j) { return unpack_iq_activation(values, j); };
+        gate = accumulate_iq_grid<Format>(decode_iq_grid<Format, true>(gate_block, lane), read, gate);
+        up = accumulate_iq_grid<Format>(decode_iq_grid<Format, true>(up_block, lane), read, up);
+    }
+    gate = reduce_gguf_dot<Format>(gate);
+    up = reduce_gguf_dot<Format>(up);
+}
+
+template <int Format, bool Stage = false>
+__global__ void gguf_moe_w13_kernel(
+    const uint16_t* input, const int32_t* topk_ids, const DsGgufExpertPtrs* experts,
+    uint16_t* scratch, size_t routes, int top_k, int hidden, int inter, int n_experts, float limit) {
+    const int row = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+    if (!Stage && row >= inter) return;
+    const int lane = threadIdx.x & 31;
+    extern __shared__ float activation[];
+
+    for (size_t route = blockIdx.y; route < routes; route += gridDim.y) {
+        const int id = topk_ids[route];
+        float gate[1] = {}, up[1] = {};
+        if (id >= 0 && id < n_experts) {
+            const auto& expert = experts[id];
+            const uint16_t* token = input + (route / top_k) * hidden;
+            if constexpr (Format == kRuntimeFormat) {
+                gate[0] = expert_dot(expert.dtype_w1, token, expert.w1, row, hidden, lane);
+                up[0] = expert_dot(expert.dtype_w3, token, expert.w3, row, hidden, lane);
+            } else {
+                constexpr auto type = static_cast<DsGgufType>(Format);
+                if constexpr (Stage) {
+                    stage_activation<type>(token, activation, hidden);
+                    __syncthreads();
+                    if (row < inter) {
+                        dot_row<type>(activation, expert.w1, row, hidden, 1, lane, gate);
+                        dot_row<type>(activation, expert.w3, row, hidden, 1, lane, up);
+                    }
+                    __syncthreads();
+                } else if constexpr (type >= DS_GGUF_IQ1_S && type <= DS_GGUF_IQ3_S) {
+                    const auto weight_addresses = reinterpret_cast<uintptr_t>(expert.w1) |
+                                                  reinterpret_cast<uintptr_t>(expert.w3);
+                    if (expert.is_vram && reinterpret_cast<uintptr_t>(token) % alignof(uint4) == 0 &&
+                        weight_addresses % 2 == 0) {
+                        iq_gate_up_dot<type>(token, expert.w1, expert.w3, row, hidden, lane, gate[0], up[0]);
+                    } else {
+                        // Separate passes sustain more PCIe throughput for mapped weights.
+                        gate[0] = typed_expert_dot<type>(token, expert.w1, row, hidden, lane);
+                        up[0] = typed_expert_dot<type>(token, expert.w3, row, hidden, lane);
+                    }
+                } else {
+                    gate[0] = typed_expert_dot<type>(token, expert.w1, row, hidden, lane);
+                    up[0] = typed_expert_dot<type>(token, expert.w3, row, hidden, lane);
+                }
+            }
+        }
+        if (lane == 0 && row < inter) {
+            scratch[route * inter + row] = f32_to_bf16(gguf_swiglu(gate[0], up[0], limit));
+        }
+    }
+}
+
+template <int Format>
+__global__ void gguf_moe_w2_kernel(
+    const int32_t* topk_ids, const float* topk_weights, const DsGgufExpertPtrs* experts,
+    const uint16_t* scratch, float* output, int m, int top_k, int hidden, int inter,
+    int n_experts, float routing_scale, bool zero_out) {
+    const int row = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+    if (row >= hidden) return;
+    const int lane = threadIdx.x & 31;
+
+    for (size_t token = blockIdx.y; token < static_cast<size_t>(m); token += gridDim.y) {
+        float* dest = output + token * hidden + row;
+        float sum = (lane == 0 && !zero_out) ? *dest : 0.0f;
+        for (int slot = 0; slot < top_k; ++slot) {
+            const size_t route = token * top_k + slot;
+            const int id = topk_ids[route];
+            if (id < 0 || id >= n_experts) continue;
+            const auto& expert = experts[id];
+            const auto* input = scratch + route * inter;
+            float dot;
+            if constexpr (Format == kRuntimeFormat) {
+                dot = expert_dot(expert.dtype_w2, input, expert.w2, row, inter, lane);
+            } else {
+                dot = typed_expert_dot<static_cast<DsGgufType>(Format)>(input, expert.w2, row, inter, lane);
+            }
+            if (lane == 0) sum = __fmaf_rn(topk_weights[route] * routing_scale, dot, sum);
+        }
+        if (lane == 0) *dest = sum;
+    }
+}
+
+struct ExpertGroup {
+    int expert;
+    int start;
+    int count;
+};
+
+// Workspace is [group count, route indices, group descriptors]. There can be at
+// most one group per route. Group order does not affect output accumulation.
+__device__ __forceinline__ ExpertGroup* expert_groups(int32_t* plan, int routes) {
+    return reinterpret_cast<ExpertGroup*>(plan + 1 + routes);
+}
+
+__global__ void gguf_bucket_expert_routes(
+    const int32_t* topk_ids, int32_t* plan, int routes, int n_experts, int group_size) {
+    __shared__ int counts[kMaxGroupedExperts];
+    __shared__ int offsets[kMaxGroupedExperts];
+    __shared__ int starts[kMaxGroupedExperts];
+    __shared__ int next_route, next_group;
+    const int thread = threadIdx.x;
+    if (thread < n_experts) counts[thread] = 0;
+    if (thread == 0) {
+        next_route = 0;
+        next_group = 0;
+    }
+    __syncthreads();
+
+    for (int route = thread; route < routes; route += blockDim.x) {
+        const int expert = topk_ids[route];
+        if (expert >= 0 && expert < n_experts) atomicAdd(&counts[expert], 1);
+    }
+    __syncthreads();
+
+    if (thread < n_experts && counts[thread] > 0) {
+        const int count = counts[thread];
+        const int start = atomicAdd(&next_route, count);
+        starts[thread] = start;
+        offsets[thread] = 0;
+        const int groups = (count + group_size - 1) / group_size;
+        const int first = atomicAdd(&next_group, groups);
+        auto* descriptors = expert_groups(plan, routes);
+        for (int i = 0; i < groups; ++i) {
+            descriptors[first + i] = {thread, start + group_size * i, min(group_size, count - group_size * i)};
+        }
+    }
+    __syncthreads();
+
+    for (int route = thread; route < routes; route += blockDim.x) {
+        const int expert = topk_ids[route];
+        if (expert >= 0 && expert < n_experts && counts[expert] <= group_size) {
+            const int position = atomicAdd(&offsets[expert], 1);
+            plan[1 + starts[expert] + position] = route;
+        }
+    }
+
+    // Assign split groups in token order. A short final group can use a
+    // different dot kernel, so atomic ordering could change a token's math.
+    if (thread < n_experts && counts[thread] > group_size) {
+        int dst = 1 + starts[thread];
+        for (int route = 0; route < routes; ++route) {
+            if (topk_ids[route] == thread) plan[dst++] = route;
+        }
+    }
+    if (thread == 0) plan[0] = next_group;
+}
+
+// Each group has at most sixteen routes. Four warps split the K dimension,
+// then combine their FP32 accumulators before the existing output conversion.
+namespace wmma = nvcuda::wmma;
+using TensorAccumulator = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
+
+struct TensorGgufTile {
+    union {
+        struct {
+            __nv_bfloat16 input[kTensorRows * kTensorK];
+            __nv_bfloat16 weight[3][kTensorRows * kTensorK];
+        };
+        float partial[kWarpsPerBlock][kTensorRows * kTensorRows];
+    };
+};
+
+template <DsGgufType Format>
+__device__ __forceinline__ void stage_tensor_weights(
+    TensorGgufTile& tile, const uint8_t* weights, int first_row, int n, int k, int first_k) {
+    const int lane = threadIdx.x & 31;
+    for (int r = threadIdx.x >> 5; r < kTensorRows; r += kWarpsPerBlock) {
+        const int row = first_row + r;
+        for (int offset = 0; offset < kTensorK; offset += block_values<Format>) {
+            const auto* block = row < n ? weight_row<Format>(weights, row, k) +
+                (first_k + offset) / block_values<Format> * block_bytes<Format> : nullptr;
+            const auto store = [&](int col, float value) {
+                const int index = r * kTensorK + offset + col;
+                // Truncation retains the sign and leading eight significant
+                // bits. Two residuals retain the remaining FP32 mantissa bits.
+                const unsigned hi = __float_as_uint(value) & 0xffff0000u;
+                const float remainder = __fsub_rn(value, __uint_as_float(hi));
+                const unsigned mid = __float_as_uint(remainder) & 0xffff0000u;
+                const float low = __fsub_rn(remainder, __uint_as_float(mid));
+                tile.weight[0][index] = __ushort_as_bfloat16(hi >> 16);
+                tile.weight[1][index] = __ushort_as_bfloat16(mid >> 16);
+                tile.weight[2][index] = __float2bfloat16_rn(low);
+            };
+            if (block) {
+                decode_lane<Format>(block, lane, store);
+            } else if constexpr (block_values<Format> == 256) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) store(lane + 32 * j, 0.0f);
+            } else {
+                store(lane, 0.0f);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void tensor_tile_dot(const TensorGgufTile& tile, TensorAccumulator& sum) {
+    const int warp = threadIdx.x >> 5;
+    for (int k = warp * (kTensorK / kWarpsPerBlock);
+         k < (warp + 1) * (kTensorK / kWarpsPerBlock); k += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a;
+        wmma::load_matrix_sync(a, tile.input + k, kTensorK);
+#pragma unroll
+        for (int part = 0; part < 3; ++part) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b;
+            wmma::load_matrix_sync(b, tile.weight[part] + k, kTensorK);
+            wmma::mma_sync(sum, a, b, sum);
+        }
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ bool stage_half_tensor_weights(
+    TensorGgufTile& tile, const uint8_t* weights, int first_row, int n, int k, int first_k) {
+    auto* half_weights = reinterpret_cast<__half*>(tile.weight[0]);
+    const int lane = threadIdx.x & 31;
+    bool inexact = false;
+    for (int r = threadIdx.x >> 5; r < kTensorRows; r += kWarpsPerBlock) {
+        const int row = first_row + r;
+        for (int offset = 0; offset < kTensorK; offset += block_values<Format>) {
+            const auto store = [&](int col, float value) {
+                inexact |= !stage_exact_half(value, half_weights[r * kTensorK + offset + col]);
+            };
+            if (row < n) {
+                const auto* block = weight_row<Format>(weights, row, k) +
+                    (first_k + offset) / block_values<Format> * block_bytes<Format>;
+                decode_lane<Format>(block, lane, store);
+            } else {
+#pragma unroll
+                for (int col = lane; col < block_values<Format>; col += kWarpSize) store(col, 0.0f);
+            }
+        }
+    }
+    return __syncthreads_or(inexact) == 0;
+}
+
+__device__ __forceinline__ void half_tensor_tile_dot(
+    const TensorGgufTile& tile, TensorAccumulator& sum) {
+    const int warp = threadIdx.x >> 5;
+    const auto* input = reinterpret_cast<const __half*>(tile.weight[2]);
+    const auto* weights = reinterpret_cast<const __half*>(tile.weight[0]);
+    for (int k = warp * (kTensorK / kWarpsPerBlock);
+         k < (warp + 1) * (kTensorK / kWarpsPerBlock); k += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+        wmma::load_matrix_sync(a, input + k, kTensorK);
+        wmma::load_matrix_sync(b, weights + k, kTensorK);
+        wmma::mma_sync(sum, a, b, sum);
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ void gguf_tensor_weight_tile(
+    TensorGgufTile& tile, const uint8_t* weights, int first_row, int n, int k, int first_k,
+    bool try_half, TensorAccumulator& sum) {
+    if (try_half) {
+        auto* half_input = reinterpret_cast<__half*>(tile.weight[2]);
+        bool inexact = false;
+        for (int i = threadIdx.x; i < kTensorRows * kTensorK; i += blockDim.x) {
+            inexact |= !stage_exact_half(__bfloat162float(tile.input[i]), half_input[i]);
+        }
+        if (!__syncthreads_or(inexact)
+            && stage_half_tensor_weights<Format>(tile, weights, first_row, n, k, first_k)) {
+            half_tensor_tile_dot(tile, sum);
+            __syncthreads();
+            return;
+        }
+    }
+    stage_tensor_weights<Format>(tile, weights, first_row, n, k, first_k);
+    __syncthreads();
+    tensor_tile_dot(tile, sum);
+    __syncthreads();
+}
+
+template <DsGgufType Format, bool GateUp, typename InputRow, typename Write>
+__device__ __forceinline__ void gguf_tensor_dot(
+    TensorGgufTile& tile, const uint8_t* weights, const uint8_t* up_weights,
+    int first_row, int n, int k, int count, InputRow input_row, Write write, float limit,
+    bool try_half = false) {
+    TensorAccumulator dot, up;
+    wmma::fill_fragment(dot, 0.0f);
+    if constexpr (GateUp) wmma::fill_fragment(up, 0.0f);
+    for (int first_k = 0; first_k < k; first_k += kTensorK) {
+        auto* packed = reinterpret_cast<uint4*>(tile.input);
+        for (int item = threadIdx.x; item < kTensorRows * (kTensorK / 8); item += blockDim.x) {
+            const int token = item / (kTensorK / 8);
+            const int offset = (item % (kTensorK / 8)) * 8;
+            packed[item] = token < count ?
+                reinterpret_cast<const uint4*>(input_row(token) + first_k + offset)[0] : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        gguf_tensor_weight_tile<Format>(tile, weights, first_row, n, k, first_k, try_half, dot);
+        if constexpr (GateUp) {
+            gguf_tensor_weight_tile<Format>(tile, up_weights, first_row, n, k, first_k, try_half, up);
+        }
+    }
+
+    const int warp = threadIdx.x >> 5;
+    wmma::store_matrix_sync(tile.partial[warp], dot, kTensorRows, wmma::mem_row_major);
+    __syncthreads();
+    constexpr int outputs_per_thread = kTensorRows * kTensorRows / kThreads;
+    float reduced[outputs_per_thread];
+#pragma unroll
+    for (int output = 0; output < outputs_per_thread; ++output) {
+        const int i = threadIdx.x + output * kThreads;
+        reduced[output] = tile.partial[0][i] + tile.partial[1][i] +
+                          tile.partial[2][i] + tile.partial[3][i];
+    }
+    if constexpr (GateUp) {
+        __syncthreads();
+        wmma::store_matrix_sync(tile.partial[warp], up, kTensorRows, wmma::mem_row_major);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int output = 0; output < outputs_per_thread; ++output) {
+        const int i = threadIdx.x + output * kThreads;
+        const int token = i / kTensorRows;
+        const int row = first_row + i % kTensorRows;
+        if (token >= count || row >= n) continue;
+        float value = reduced[output];
+        if constexpr (GateUp) {
+            const float upward = tile.partial[0][i] + tile.partial[1][i] + tile.partial[2][i] + tile.partial[3][i];
+            value = gguf_swiglu(value, upward, limit);
+        }
+        write(token, row, value);
+    }
+    __syncthreads();
+}
+
+template <DsGgufType Format>
+__global__ void gguf_tensor_prefill_correction(
+    const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    const uint16_t* rounded_weights, const uint16_t* rounded_input, int m, int n, int k, int output_stride) {
+    __shared__ __align__(32) TensorGgufTile tile;
+    const int first_row = blockIdx.x * kTensorRows;
+    const int first_token = blockIdx.y * kTensorRows;
+    const int row = first_row + threadIdx.x;
+    const int token = first_token + threadIdx.x;
+    const bool inexact = threadIdx.x < kTensorRows &&
+        ((row < n && rounded_weights && rounded_weights[row]) ||
+         (token < m && rounded_input && rounded_input[token]));
+    if (rounded_weights && !__syncthreads_or(inexact)) return;
+    gguf_tensor_dot<Format, false>(
+        tile, weights, nullptr, first_row, n, k, min(kTensorRows, m - first_token),
+        [&](int token) { return input + static_cast<size_t>(first_token + token) * k; },
+        [&](int token, int col, float value) {
+            if (!rounded_weights || rounded_weights[col] ||
+                (rounded_input && rounded_input[first_token + token])) {
+                output[static_cast<size_t>(first_token + token) * output_stride + col] = f32_to_bf16(value);
+            }
+        }, 0.0f);
+}
+
+template <DsGgufType Format, bool Down>
+__global__ void gguf_tensor_expert_kernel(
+    const uint16_t* input, const DsGgufExpertPtrs* experts, int32_t* plan, void* output,
+    int routes, int top_k, int n, int k, float limit, bool try_half) {
+    __shared__ __align__(32) TensorGgufTile tile;
+    __shared__ int route[kTensorRows];
+    const auto* descriptors = expert_groups(plan, routes);
+    for (int job = blockIdx.y; job < plan[0]; job += gridDim.y) {
+        const auto group = descriptors[job];
+        if (group.count < kTensorMinRoutes) continue;
+        if (threadIdx.x < group.count) route[threadIdx.x] = plan[1 + group.start + threadIdx.x];
+        __syncthreads();
+        const auto& expert = experts[group.expert];
+        gguf_tensor_dot<Format, !Down>(tile, Down ? expert.w2 : expert.w1, expert.w3,
+            blockIdx.x * kTensorRows, n, k, group.count,
+            [&](int token) { return input + static_cast<size_t>(Down ? route[token] : route[token] / top_k) * k; },
+            [&](int token, int row, float value) {
+                const size_t index = static_cast<size_t>(route[token]) * n + row;
+                if constexpr (Down) static_cast<float*>(output)[index] = value;
+                else static_cast<uint16_t*>(output)[index] = f32_to_bf16(value);
+            }, limit, try_half);
+    }
+}
+
+constexpr int kMoeMmaTiles = 2;
+constexpr int kMoeMmaRows = 8 * kMoeMmaTiles;
+
+template <DsGgufType Format, bool Down>
+__global__ void gguf_moe_mma_kernel(
+    const uint16_t* input, const DsGgufExpertPtrs* experts, int32_t* plan, void* output,
+    int routes, int top_k, int n, int k, float limit,
+    bool resident_only, DsGgufExpertPtrs staged, ExpertGroup staged_group) {
+    constexpr int channels = kMmaChannels * (Down ? kWarpsPerBlock : kWarpsPerBlock / 2);
+    __shared__ GgufMmaPanel<kMoeMmaTiles> panel;
+    __shared__ int route[kMoeMmaRows];
+    __shared__ float gate_up[Down ? 1 : 2][Down ? 1 : kMoeMmaRows * channels];
+    const int thread = threadIdx.x;
+    const int warp = thread >> 5;
+    const int first_channel = blockIdx.x * channels;
+    const int row = first_channel + (Down ? warp : warp % (kWarpsPerBlock / 2)) * kMmaChannels;
+    const auto* descriptors = expert_groups(plan, routes);
+    const bool use_staged = staged_group.count > 0;
+    const int jobs = use_staged ? (staged_group.count + kMoeMmaRows - 1) / kMoeMmaRows : plan[0];
+    for (int job = blockIdx.y; job < jobs; job += gridDim.y) {
+        const int first = job * kMoeMmaRows;
+        const auto group = use_staged
+            ? ExpertGroup{staged_group.expert, staged_group.start + first,
+                          min(kMoeMmaRows, staged_group.count - first)}
+            : descriptors[job];
+        const auto& expert = use_staged ? staged : experts[group.expert];
+        if (group.count < kTensorMinRoutes || (resident_only && !expert.is_vram)) continue;
+        if (thread < group.count) route[thread] = plan[1 + group.start + thread];
+        __syncthreads();
+        const int projection = warp / (kWarpsPerBlock / 2);
+        const auto* weights = Down ? expert.w2 : projection == 0 ? expert.w1 : expert.w3;
+        gguf_prefill_mma_dot<Format>(panel, weights, row, n, k, group.count,
+            [&](int token) {
+                return input + static_cast<size_t>(Down ? route[token] : route[token] / top_k) * k;
+            },
+            [&](int token, int channel, float value) {
+                if (token >= group.count || channel >= n) return;
+                if constexpr (Down) {
+                    static_cast<float*>(output)[static_cast<size_t>(route[token]) * n + channel] = value;
+                } else {
+                    gate_up[projection][token * channels + channel - first_channel] = value;
+                }
+            });
+        if constexpr (!Down) {
+            __syncthreads();
+            for (int i = thread; i < group.count * channels; i += kThreads) {
+                const int channel = first_channel + i % channels;
+                if (channel >= n) continue;
+                const size_t dest = static_cast<size_t>(route[i / channels]) * n + channel;
+                static_cast<uint16_t*>(output)[dest] =
+                    f32_to_bf16(gguf_swiglu(gate_up[0][i], gate_up[1][i], limit));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+bool moe_mma_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("DS_GGUF_MOE_MMA");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+template <DsGgufType Format>
+__global__ void gguf_tensor_grouped_wo_a_kernel(
+    const uint16_t* input, const __grid_constant__ DsGgufSlicePtrs slices,
+    uint16_t* output, int m, int groups, int rank, int k) {
+    __shared__ __align__(32) TensorGgufTile tile;
+    const int group = blockIdx.y;
+    const int first_token = blockIdx.z * kTensorRows;
+    gguf_tensor_dot<Format, false>(tile, slices.slices[group], nullptr,
+        blockIdx.x * kTensorRows, rank, k, min(kTensorRows, m - first_token),
+        [&](int token) {
+            return input + (static_cast<size_t>(first_token + token) * groups + group) * k;
+        }, [&](int token, int row, float value) {
+            output[(static_cast<size_t>(first_token + token) * groups + group) * rank + row] = f32_to_bf16(value);
+        }, 0.0f);
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ void gguf_iq_group_dot(
+    const uint16_t* const (&activations)[kBatch], const uint8_t* block,
+    int count, int k, int lane, float (&sums)[kBatch]) {
+    for (int first = 0; first < k; first += block_values<Format>, block += block_bytes<Format>) {
+        const auto grid = decode_iq_grid<Format, true>(block, lane);
+#pragma unroll
+        for (int i = 0; i < kBatch; ++i) {
+            if (i < count) {
+                const auto* packed = reinterpret_cast<const uint4*>(activations[i] + first) + lane;
+                const uint4 values = __ldg(packed);
+                sums[i] = accumulate_iq_grid<Format>(grid, [&](int j) {
+                    return unpack_iq_activation(values, j);
+                }, sums[i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < kBatch; ++i) {
+        if (i < count) sums[i] = reduce_gguf_dot<Format>(sums[i]);
+    }
+}
+
+template <DsGgufType Format, bool Down>
+__device__ __forceinline__ void gguf_group_dot(
+    const uint16_t* input, const uint8_t* weights, const int (&routes)[kBatch],
+    int count, int top_k, int row, int k, int lane, float (&sums)[kBatch]) {
+    if (count == 1) {
+        const int input_row = Down ? routes[0] : routes[0] / top_k;
+        sums[0] = typed_expert_dot<Format>(
+            input + static_cast<size_t>(input_row) * k, weights, row, k, lane);
+        return;
+    }
+    const uint8_t* block = weight_row<Format>(weights, row, k);
+    const uint16_t* activations[kBatch];
+#pragma unroll
+    for (int i = 0; i < kBatch; ++i) {
+        const int input_row = Down ? routes[i] : routes[i] / top_k;
+        activations[i] = input + static_cast<size_t>(input_row) * k;
+    }
+    if constexpr (Format >= DS_GGUF_IQ1_S && Format <= DS_GGUF_IQ3_S) {
+        if (reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0 &&
+            reinterpret_cast<uintptr_t>(weights) % 2 == 0) {
+            gguf_iq_group_dot<Format>(activations, block, count, k, lane, sums);
+            return;
+        }
+    }
+    for (int first = 0; first < k; first += block_values<Format>, block += block_bytes<Format>) {
+        accumulate_gguf_block<Format, kBatch, false, false>(block, lane, count,
+            [&](int token, int offset) { return bf16_to_f32(activations[token][first + offset]); },
+            LaneActivationSum{}, sums);
+    }
+#pragma unroll
+    for (int i = 0; i < kBatch; ++i) {
+        if (i < count) sums[i] = reduce_gguf_dot<Format>(sums[i]);
+    }
+}
+
+template <DsGgufType Format, bool Down, bool Dfly2 = false>
+__global__ void gguf_grouped_expert_kernel(
+    const uint16_t* input, const DsGgufExpertPtrs* experts, int32_t* plan, void* output,
+    int routes, int top_k, int n, int k, float limit, bool tensor) {
+    const int row = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+    if (row >= n) return;
+    const int lane = threadIdx.x & 31;
+    const auto* descriptors = expert_groups(plan, routes);
+    for (int job = blockIdx.y; job < plan[0]; job += gridDim.y) {
+        const auto group = descriptors[job];
+        if (tensor && group.count >= kTensorMinRoutes) continue;
+        int route[kBatch] = {};
+#pragma unroll
+        for (int i = 0; i < kBatch; ++i) {
+            if (i < group.count) route[i] = plan[1 + group.start + i];
+        }
+
+        const auto& expert = experts[group.expert];
+        float dots[kBatch] = {};
+        if constexpr (Down) {
+            gguf_group_dot<Format, Down>(input, expert.w2, route, group.count, top_k, row, k, lane, dots);
+            if (lane == 0) {
+#pragma unroll
+                for (int i = 0; i < kBatch; ++i) {
+                    if (i < group.count) static_cast<float*>(output)[static_cast<size_t>(route[i]) * n + row] = dots[i];
+                }
+            }
+        } else {
+            float up[kBatch] = {};
+            if constexpr (iq_format<Format>) {
+                const auto* token = input + static_cast<size_t>(route[0] / top_k) * k;
+                const auto weight_addresses = reinterpret_cast<uintptr_t>(expert.w1) |
+                                              reinterpret_cast<uintptr_t>(expert.w3);
+                if (group.count == 1 && expert.is_vram && weight_addresses % 2 == 0 &&
+                    reinterpret_cast<uintptr_t>(token) % alignof(uint4) == 0) {
+                    iq_gate_up_dot<Format>(token, expert.w1, expert.w3, row, k, lane, dots[0], up[0]);
+                    if (lane == 0) {
+                        static_cast<uint16_t*>(output)[static_cast<size_t>(route[0]) * n + row] =
+                            f32_to_bf16(gguf_swiglu(dots[0], up[0], limit));
+                    }
+                    continue;
+                }
+            }
+            gguf_group_dot<Format, Down>(input, expert.w1, route, group.count, top_k, row, k, lane, dots);
+            gguf_group_dot<Format, Down>(input, expert.w3, route, group.count, top_k, row, k, lane, up);
+            if (lane == 0) {
+#pragma unroll
+                for (int i = 0; i < kBatch; ++i) {
+                    if (i < group.count) {
+                        const auto value = Dfly2 ? dfly2_swiglu(dots[i], up[i], limit) :
+                            f32_to_bf16(gguf_swiglu(dots[i], up[i], limit));
+                        static_cast<uint16_t*>(output)[static_cast<size_t>(route[i]) * n + row] =
+                            value;
+                    }
+                }
+            }
+        }
+    }
+}
+
+__global__ void dfly2_add_expert_routes(
+    const int32_t* topk_ids, const float* topk_weights, const float* partials,
+    uint16_t* shared, int hidden) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= hidden) return;
+    constexpr int topk = 3;
+    const int first = blockIdx.y * topk;
+    int a = 0, b = 1, c = 2;
+    // AngelSpec accumulates its BF16 contributions in expert-ID order.
+    const auto order = [&](int& earlier, int& later) {
+        if (topk_ids[first + later] < topk_ids[first + earlier]) {
+            const int saved = earlier;
+            earlier = later;
+            later = saved;
+        }
+    };
+    order(a, b);
+    order(b, c);
+    order(a, b);
+    const auto weighted = [&](int slot) {
+        const int route = first + slot;
+        const float projected = round_to_bf16(partials[static_cast<size_t>(route) * hidden + row]);
+        return round_to_bf16(projected * round_to_bf16(topk_weights[route]));
+    };
+    const float routed = round_to_bf16(round_to_bf16(weighted(a) + weighted(b)) + weighted(c));
+    const size_t index = static_cast<size_t>(blockIdx.y) * hidden + row;
+    shared[index] = f32_to_bf16(bf16_to_f32(shared[index]) + routed);
+}
+
+__global__ void gguf_reduce_expert_routes(
+    const int32_t* topk_ids, const float* topk_weights, const float* partials,
+    uint16_t* scratch, float* output, int top_k, int hidden, int inter, int n_experts,
+    float routing_scale, bool zero_out) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t token = blockIdx.y;
+    const size_t out_index = token * hidden + row;
+    float sum = (row < hidden && !zero_out) ? output[out_index] : 0.0f;
+    for (int slot = 0; slot < top_k; ++slot) {
+        const size_t route = token * top_k + slot;
+        if (topk_ids[route] >= 0 && topk_ids[route] < n_experts) {
+            if (row < hidden) {
+                sum = __fmaf_rn(topk_weights[route] * routing_scale, partials[route * hidden + row], sum);
+            }
+        } else if (row < inter) {
+            scratch[route * inter + row] = 0;
+        }
+    }
+    if (row < hidden) output[out_index] = sum;
+}
+
+__global__ void gguf_expert_gather_half(
+    const uint16_t* input, const int32_t* routes, __half* staged,
+    int count, int top_k, int width, unsigned* out_of_range) {
+    const size_t row = blockIdx.x;
+    auto* dest = staged + row * width;
+    if (row >= count) {
+        for (int col = threadIdx.x; col < width; col += blockDim.x) dest[col] = __float2half_rn(0.0f);
+        return;
+    }
+    const auto* source = input + static_cast<size_t>(routes[row] / top_k) * width;
+    bool overflow = false;
+    for (int col = threadIdx.x; col < width; col += blockDim.x) {
+        overflow |= !stage_half(bf16_to_f32(source[col]), dest[col]);
+    }
+    if (__syncthreads_or(overflow) && threadIdx.x == 0) atomicOr(out_of_range, 1);
+}
+
+__global__ void gguf_expert_half_swiglu(
+    const float* gate_up, const int32_t* routes, uint16_t* intermediate, int inter, float limit) {
+    const size_t row = blockIdx.x;
+    const auto* gate = gate_up + row * 2 * inter;
+    auto* native = intermediate + static_cast<size_t>(routes[row]) * inter;
+    for (int col = threadIdx.x; col < inter; col += blockDim.x) {
+        native[col] = f32_to_bf16(gguf_swiglu(gate[col], gate[inter + col], limit));
+    }
+}
+
+__global__ void gguf_expert_save_partials(
+    const float* dots, const int32_t* routes, float* partials, int hidden) {
+    const size_t row = blockIdx.x;
+    const auto* source = dots + row * hidden;
+    auto* dest = partials + static_cast<size_t>(routes[row]) * hidden;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) dest[col] = source[col];
+}
+
+size_t gguf_expert_matrix_bytes(int dtype, int rows, int cols) {
+    size_t bytes = 0;
+    dispatch_gguf(dtype, [&]<DsGgufType Format>() {
+        if (cols % block_values<Format> == 0) {
+            bytes = static_cast<size_t>(rows) * (cols / block_values<Format>) * block_bytes<Format>;
+        }
+        return 0;
+    });
+    return bytes;
+}
+
+int stage_expert_matrix(
+    int dtype, const uint8_t* packed, bool is_vram, uint8_t* staging, __half* half,
+    int rows, int cols, unsigned* out_of_range, cudaStream_t stream) {
+    return dispatch_gguf(dtype, [&]<DsGgufType Format>() -> int {
+        const size_t blocks = static_cast<size_t>(rows) * (cols / block_values<Format>);
+        if (!is_vram) {
+            const auto status = cudaMemcpyAsync(
+                staging, packed, blocks * block_bytes<Format>, cudaMemcpyHostToDevice, stream);
+            if (status != cudaSuccess) return status;
+            packed = staging;
+        }
+        const size_t grid = min((blocks + kWarpsPerBlock - 1) / kWarpsPerBlock, size_t{65535});
+        gguf_expert_decode_half<Format><<<grid, kThreads, 0, stream>>>(
+            packed, half, blocks, out_of_range);
+        return cudaGetLastError();
+    });
+}
+
+struct ExpertLtScratch {
+    unsigned* out_of_range;
+    uint8_t* packed;
+    uint16_t* weights;
+    size_t packed_stride;
+    uint16_t* input;
+    float* dots;
+    int rows;
+
+    static ExpertLtScratch partition(
+        uint16_t* scratch, size_t elems, size_t packed_bytes, int hidden, int inter, bool overlap) {
+        constexpr size_t alignment = 128 / sizeof(uint16_t);
+        const size_t packed_elems = (packed_bytes + 127) / 128 * alignment;
+        const size_t weight_elems = size_t{2} * inter * hidden;
+        const size_t reserved = alignment + packed_elems * (overlap ? 6 : 1) + weight_elems;
+        const int input_width = max(hidden, inter);
+        const size_t row_elems = input_width + 2 * max(inter * 2, hidden);
+        const int rows = elems > reserved ? min((elems - reserved) / row_elems, size_t{512}) & ~size_t{7} : 0;
+        if (rows == 0) return {};
+        auto* packed = scratch + alignment;
+        auto* weights = packed + packed_elems * (overlap ? 6 : 1);
+        auto* input = weights + weight_elems;
+        auto* dots = input + static_cast<size_t>(rows) * input_width;
+        return {reinterpret_cast<unsigned*>(scratch), reinterpret_cast<uint8_t*>(packed),
+                weights, packed_elems * sizeof(uint16_t), input, reinterpret_cast<float*>(dots), rows};
+    }
+};
+
+struct ExpertPrefillTiming {
+    std::array<cudaEvent_t, 5> boundaries{};
+
+    ~ExpertPrefillTiming() {
+        for (auto event : boundaries) {
+            if (event) cudaEventDestroy(event);
+        }
+    }
+
+    cudaError_t mark(size_t index, cudaStream_t stream) {
+        auto status = cudaEventCreate(&boundaries[index]);
+        if (status != cudaSuccess) return status;
+        return cudaEventRecord(boundaries[index], stream);
+    }
+
+    cudaError_t report(int resident, int cold) const {
+        std::array<float, 4> ms{};
+        for (size_t i = 0; i < ms.size(); ++i) {
+            const auto status = cudaEventElapsedTime(&ms[i], boundaries[i], boundaries[i + 1]);
+            if (status != cudaSuccess) return status;
+        }
+        int gpu = -1;
+        const auto status = cudaGetDevice(&gpu);
+        if (status != cudaSuccess) return status;
+        std::fprintf(stderr,
+            "DS_PROFILE_PREFILL_MOE gpu=%d route_plan_ms=%.3f sparse_ms=%.3f resident_ms=%.3f "
+            "cold_ms=%.3f resident_jobs=%d cold_jobs=%d\n",
+            gpu, ms[0], ms[1], ms[2], ms[3], resident, cold);
+        return cudaSuccess;
+    }
+};
+
+cudaError_t copy_cold_expert(
+    const DsGgufExpertPtrs& expert, DsGgufExpertPtrs& staged, uint8_t* bank,
+    size_t stride, size_t gate_bytes, size_t down_bytes, cudaStream_t stream) {
+    staged = expert;
+    staged.is_vram = 1;
+    staged.w1 = bank;
+    staged.w3 = bank + stride;
+    staged.w2 = bank + 2 * stride;
+    for (const auto [dest, source, bytes] : {
+             std::tuple{staged.w1, expert.w1, gate_bytes},
+             std::tuple{staged.w3, expert.w3, gate_bytes},
+             std::tuple{staged.w2, expert.w2, down_bytes}}) {
+        const auto status = cudaMemcpyAsync(
+            const_cast<uint8_t*>(dest), source, bytes, cudaMemcpyHostToDevice, stream);
+        if (status != cudaSuccess) return status;
+    }
+    return cudaSuccess;
+}
+
+// The route plan is copied once per layer to choose packed host transfers.
+// Each staged expert occupies both projections and its down weights in one bank.
+int launch_moe_mma_prefill(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* experts, const DsGgufExpertPtrs* host_experts,
+    uint16_t* intermediate, float* output, int m, int top_k, int hidden, int inter,
+    float limit, int n_experts, int dtype_w13, int dtype_w2,
+    int32_t* plan, float* partials, uint16_t* staging, size_t staging_elems,
+    cudaStream_t stream, const DsGgufPrefillTransfer* transfer, bool profile) {
+    const int routes = m * top_k;
+    const size_t gate_bytes = gguf_expert_matrix_bytes(dtype_w13, inter, hidden);
+    const size_t down_bytes = gguf_expert_matrix_bytes(dtype_w2, hidden, inter);
+    const size_t stride = (max(gate_bytes, down_bytes) + 15) & ~size_t{15};
+    const bool overlap = transfer && transfer->stream && staging_elems >= 3 * stride;
+    const auto aux = overlap ? static_cast<cudaStream_t>(transfer->stream) : nullptr;
+    ExpertPrefillTiming timing;
+    const auto mark = [&](int boundary) {
+        return profile ? timing.mark(boundary, stream) : cudaSuccess;
+    };
+    int status = mark(0);
+    if (status != cudaSuccess) return status;
+    gguf_bucket_expert_routes<<<1, 512, 0, stream>>>(
+        topk_ids, plan, routes, n_experts, kMoeMmaRows);
+    if ((status = cudaGetLastError()) != cudaSuccess) return status;
+
+    int resident = 0;
+    std::array<ExpertGroup, kMaxGroupedExperts> cold;
+    int cold_count = 0;
+    if (overlap || profile) {
+        constexpr int max_groups = kMaxGroupedExperts + kMaxGroupedRoutes / kMoeMmaRows;
+        std::array<ExpertGroup, max_groups> groups;
+        int count = 0;
+        status = cudaMemcpyAsync(&count, plan, sizeof(count), cudaMemcpyDeviceToHost, stream);
+        if (status != cudaSuccess) return status;
+        status = cudaMemcpyAsync(groups.data(), plan + 1 + routes,
+            min(routes, n_experts + routes / kMoeMmaRows) * sizeof(ExpertGroup),
+            cudaMemcpyDeviceToHost, stream);
+        const auto synced = cudaStreamSynchronize(stream);
+        if (status != cudaSuccess) return status;
+        if (synced != cudaSuccess) return synced;
+        for (int job = 0; job < count; ++job) {
+            const auto group = groups[job];
+            if (group.count < kTensorMinRoutes) continue;
+            if (host_experts[group.expert].is_vram) {
+                ++resident;
+            } else if (cold_count > 0 && cold[cold_count - 1].expert == group.expert) {
+                // The bucket kernel makes every expert's split groups contiguous.
+                cold[cold_count - 1].count += group.count;
+            } else {
+                cold[cold_count++] = group;
+            }
+        }
+    }
+    if ((status = mark(1)) != cudaSuccess) return status;
+
+    std::array<DsGgufExpertPtrs, 2> staged;
+    const auto stage_cold = [&](int job) {
+        const int bank = job % 2;
+        auto* packed = reinterpret_cast<uint8_t*>(staging) + 3 * bank * stride;
+        auto copied = copy_cold_expert(
+            host_experts[cold[job].expert], staged[bank], packed, stride, gate_bytes, down_bytes, aux);
+        if (copied != cudaSuccess) return copied;
+        return cudaEventRecord(static_cast<cudaEvent_t>(transfer->ready[bank]), aux);
+    };
+    const auto drain_on_error = [&](int error) -> int {
+        if (overlap) {
+            const auto synced = cudaStreamSynchronize(aux);
+            if (synced != cudaSuccess) return synced;
+        }
+        return error;
+    };
+    if (overlap) {
+        for (int job = 0; job < min(cold_count, 2); ++job) {
+            status = stage_cold(job);
+            if (status != cudaSuccess) return drain_on_error(status);
+        }
+    }
+    const unsigned groups_y = min(routes, 128);
+    const auto launch_sparse = [&]<bool Down>(int type, int n, int k) {
+        return dispatch_gguf(type, [&]<DsGgufType Format>() {
+            const dim3 grid((static_cast<unsigned>(n) + kWarpsPerBlock - 1) / kWarpsPerBlock, groups_y);
+            gguf_grouped_expert_kernel<Format, Down><<<grid, kThreads, 0, stream>>>(
+                Down ? intermediate : input, experts, plan,
+                Down ? static_cast<void*>(partials) : static_cast<void*>(intermediate),
+                routes, top_k, n, k, limit, true);
+            return cudaGetLastError();
+        });
+    };
+    status = launch_sparse.template operator()<false>(dtype_w13, inter, hidden);
+    if (status == cudaSuccess) status = launch_sparse.template operator()<true>(dtype_w2, hidden, inter);
+    if (status != cudaSuccess) return drain_on_error(status);
+    if ((status = mark(2)) != cudaSuccess) return drain_on_error(status);
+
+    const auto launch = [&]<bool Down>(int type, int n, int k, DsGgufExpertPtrs expert, ExpertGroup group) {
+        return dispatch_gguf(type, [&]<DsGgufType Format>() -> cudaError_t {
+            if constexpr (Format == DS_GGUF_MXFP4) return cudaErrorNotSupported;
+            else {
+                constexpr unsigned channels = kMmaChannels * (Down ? kWarpsPerBlock : kWarpsPerBlock / 2);
+                const unsigned jobs = group.count == 0 ? groups_y :
+                    (group.count + kMoeMmaRows - 1) / kMoeMmaRows;
+                const dim3 grid((static_cast<unsigned>(n) + channels - 1) / channels, jobs);
+                gguf_moe_mma_kernel<Format, Down><<<grid, kThreads, 0, stream>>>(
+                    Down ? intermediate : input, experts, plan,
+                    Down ? static_cast<void*>(partials) : static_cast<void*>(intermediate),
+                    routes, top_k, n, k, limit, overlap && group.count == 0, expert, group);
+                return cudaGetLastError();
+            }
+        });
+    };
+    const auto launch_gate_down = [&](DsGgufExpertPtrs expert, ExpertGroup group) {
+        const int gate = launch.template operator()<false>(dtype_w13, inter, hidden, expert, group);
+        if (gate != cudaSuccess) return gate;
+        return launch.template operator()<true>(dtype_w2, hidden, inter, expert, group);
+    };
+    const int launched = launch_gate_down({}, {});
+    if (launched != cudaSuccess) return drain_on_error(launched);
+    if ((status = mark(3)) != cudaSuccess) return drain_on_error(status);
+
+    if (overlap) {
+        for (int job = 0; job < cold_count; ++job) {
+            const int bank = job % 2;
+            status = cudaStreamWaitEvent(stream, static_cast<cudaEvent_t>(transfer->ready[bank]));
+            if (status != cudaSuccess) return drain_on_error(status);
+            const int computed = launch_gate_down(staged[bank], cold[job]);
+            if (computed != cudaSuccess) return drain_on_error(computed);
+            if (job + 2 < cold_count) {
+                const auto consumed = static_cast<cudaEvent_t>(transfer->consumed[bank]);
+                status = cudaEventRecord(consumed, stream);
+                if (status == cudaSuccess) status = cudaStreamWaitEvent(aux, consumed);
+                if (status == cudaSuccess) status = stage_cold(job + 2);
+                if (status != cudaSuccess) return drain_on_error(status);
+            }
+        }
+    }
+    if ((status = mark(4)) != cudaSuccess) return drain_on_error(status);
+    if (profile) {
+        status = cudaStreamSynchronize(stream);
+        if (status != cudaSuccess) return drain_on_error(status);
+        status = timing.report(resident, cold_count);
+        if (status != cudaSuccess) return status;
+    }
+    const dim3 grid((max(hidden, inter) + kThreads - 1) / kThreads, m);
+    gguf_reduce_expert_routes<<<grid, kThreads, 0, stream>>>(
+        topk_ids, topk_weights, partials, intermediate, output, top_k, hidden, inter, n_experts, 1.0f, true);
+    return cudaGetLastError();
+}
+
+int launch_busy_expert(
+    const DsGgufExpertPtrs& expert, const ExpertLtScratch& ws, const int32_t* routes,
+    const uint16_t* input, uint16_t* intermediate, float* partials,
+    int count, int top_k, int hidden, int inter, float limit, cudaStream_t st) {
+    const auto stage = [&](int dtype, const uint8_t* packed, uint16_t* weights, int n, int k) {
+        return stage_expert_matrix(dtype, packed, expert.is_vram, ws.packed,
+            reinterpret_cast<__half*>(weights), n, k, ws.out_of_range, st);
+    };
+    int status = stage(expert.dtype_w1, expert.w1, ws.weights, inter, hidden);
+    if (status != cudaSuccess) return status;
+    status = stage(expert.dtype_w3, expert.w3, ws.weights + static_cast<size_t>(inter) * hidden, inter, hidden);
+    if (status != cudaSuccess) return status;
+    for (int first = 0; first < count; first += ws.rows) {
+        const int chunk = min(count - first, ws.rows);
+        const int padded = (chunk + 7) & ~7;
+        gguf_expert_gather_half<<<padded, kThreads, 0, st>>>(
+            input, routes + first, reinterpret_cast<__half*>(ws.input), chunk, top_k, hidden, ws.out_of_range);
+        if ((status = cudaGetLastError()) != cudaSuccess) return status;
+        status = ds_cublaslt_f16_gemm_f32(ws.input, ws.weights, ws.dots, padded, inter * 2, hidden, st);
+        if (status != cudaSuccess) return status;
+        gguf_expert_half_swiglu<<<chunk, kThreads, 0, st>>>(
+            ws.dots, routes + first, intermediate, inter, limit);
+        if ((status = cudaGetLastError()) != cudaSuccess) return status;
+    }
+    // Keep the native BF16 rounding after SwiGLU and reuse the weight scratch.
+    status = stage(expert.dtype_w2, expert.w2, ws.weights, hidden, inter);
+    if (status != cudaSuccess) return status;
+    for (int first = 0; first < count; first += ws.rows) {
+        const int chunk = min(count - first, ws.rows);
+        const int padded = (chunk + 7) & ~7;
+        gguf_expert_gather_half<<<padded, kThreads, 0, st>>>(
+            intermediate, routes + first, reinterpret_cast<__half*>(ws.input), chunk, 1, inter, ws.out_of_range);
+        if ((status = cudaGetLastError()) != cudaSuccess) return status;
+        status = ds_cublaslt_f16_gemm_f32(ws.input, ws.weights, ws.dots, padded, hidden, inter, st);
+        if (status != cudaSuccess) return status;
+        gguf_expert_save_partials<<<chunk, kThreads, 0, st>>>(ws.dots, routes + first, partials, hidden);
+        if ((status = cudaGetLastError()) != cudaSuccess) return status;
+    }
+    return cudaSuccess;
+}
+
+bool valid_moe(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* experts, const uint16_t* scratch, const float* output,
+    int m, int top_k, int hidden, int inter, int n_experts) {
+    return input && topk_ids && topk_weights && experts && scratch && output &&
+        m > 0 && top_k > 0 && hidden > 0 && inter > 0 && n_experts > 0 &&
+        hidden % 32 == 0 && inter % 32 == 0;
+}
+
+template <typename Slices>
+int launch_grouped(
+    int type, const uint16_t* input, Slices slices, uint16_t* output,
+    int m, int groups, int k, int rank, ds_stream_t stream) {
+    if (!input || !output || m <= 0 || groups <= 0 || k <= 0 || rank <= 0) return cudaErrorInvalidValue;
+    return dispatch_gguf(type, [&]<DsGgufType Format>() -> int {
+        if (k % block_values<Format>) return cudaErrorInvalidValue;
+        if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs> &&
+                      (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K)) {
+            if (prefill_mma_enabled() && prefill_mma_shape<Format>(input, m, k)) {
+                return launch_prefill_mma<Format>(input, slices, output, m, rank, k, groups, stream);
+            }
+        }
+        if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs> && Format == DS_GGUF_Q5_K) {
+            if (m >= 16 && m <= kMaxGridY * kTensorRows && k % kTensorK == 0 &&
+                reinterpret_cast<uintptr_t>(input) % 16 == 0) {
+                const dim3 grid((static_cast<unsigned>(rank) + kTensorRows - 1) / kTensorRows,
+                                groups, (m + kTensorRows - 1) / kTensorRows);
+                gguf_tensor_grouped_wo_a_kernel<Format><<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+                    input, slices, output, m, groups, rank, k);
+                return cudaGetLastError();
+            }
+        }
+        if constexpr (small_batch_mma_format<Format>) {
+            if (m >= 2 && m <= 8 && k >= 512 && rank >= 128 &&
+                reinterpret_cast<uintptr_t>(input) % sizeof(unsigned) == 0 && small_batch_mma_enabled<Format>(m)) {
+                const dim3 grid((static_cast<unsigned>(rank) + 15) / 16, groups);
+                gguf_small_batch_mma_kernel<Format><<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+                    input, slices, output, m, rank, k, groups);
+                return cudaGetLastError();
+            }
+        }
+        return launch_tiled_gemv<Format>(input, slices, output, m, rank, k, groups,
+                                         static_cast<cudaStream_t>(stream));
+    });
+}
+
+} // namespace
+
+extern "C" {
+
+#define DS_DEFINE_GEMV(NAME, FORMAT) \
+    int ds_gguf_##NAME##_gemv_bf16( \
+        const uint16_t* input, const uint8_t* weights, uint16_t* output, \
+        int m, int n, int k, ds_stream_t stream) { \
+        return launch_gemv<DS_GGUF_##FORMAT>(input, weights, output, m, n, k, stream); \
+    }
+
+DS_DEFINE_GEMV(q8_0, Q8_0)
+DS_DEFINE_GEMV(q6_k, Q6_K)
+DS_DEFINE_GEMV(q5_k, Q5_K)
+DS_DEFINE_GEMV(q4_k, Q4_K)
+DS_DEFINE_GEMV(iq1_s, IQ1_S)
+DS_DEFINE_GEMV(iq1_m, IQ1_M)
+DS_DEFINE_GEMV(iq2_xxs, IQ2_XXS)
+DS_DEFINE_GEMV(iq2_s, IQ2_S)
+DS_DEFINE_GEMV(iq3_xxs, IQ3_XXS)
+DS_DEFINE_GEMV(iq3_s, IQ3_S)
+DS_DEFINE_GEMV(mxfp4, MXFP4)
+
+#undef DS_DEFINE_GEMV
+
+int ds_gguf_gemv_bf16(
+    int type, const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    int m, int n, int k, ds_stream_t stream) {
+    return dispatch_gguf(type, [&]<DsGgufType Format>() {
+        return launch_gemv<Format>(input, weights, output, m, n, k, stream);
+    });
+}
+
+int ds_gguf_gemv_f32(
+    int type, const uint16_t* input, const uint8_t* weights, float* output,
+    int m, int n, int k, ds_stream_t stream) {
+    return dispatch_gguf(type, [&]<DsGgufType Format>() {
+        if constexpr (Format != DS_GGUF_MXFP4) {
+            if (input && weights && output && n > 0 && k > 0 && k % block_values<Format> == 0 &&
+                prefill_mma_enabled() && prefill_mma_shape<Format>(input, m, k)) {
+                return launch_prefill_mma<Format>(input, weights, output, m, n, k, 1, stream);
+            }
+        }
+        return launch_gemv<Format>(input, weights, output, m, n, k, stream);
+    });
+}
+
+int ds_gguf_dequant_to_f16(
+    int type, const uint8_t* weights, uint16_t* output, int n, int k, ds_stream_t stream) {
+    if (!weights || !output || n <= 0 || k <= 0) return cudaErrorInvalidValue;
+    return dispatch_gguf(type, [&]<DsGgufType Format>() -> int {
+        if (k % block_values<Format>) return cudaErrorInvalidValue;
+        const size_t blocks = static_cast<size_t>(n) * (k / block_values<Format>);
+        const size_t grid = min((blocks + kWarpsPerBlock - 1) / kWarpsPerBlock, size_t{65535});
+        gguf_dequant_kernel<Format, true><<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            weights, output, blocks);
+        return cudaGetLastError();
+    });
+}
+
+int ds_gguf_dequant_to_bf16(
+    int type, const uint8_t* weights, uint16_t* output, int n, int k, ds_stream_t stream) {
+    if (!weights || !output || n <= 0 || k <= 0) return cudaErrorInvalidValue;
+    return dispatch_gguf(type, [&]<DsGgufType Format>() -> int {
+        if (k % block_values<Format>) return cudaErrorInvalidValue;
+        const size_t blocks = static_cast<size_t>(n) * (k / block_values<Format>);
+        const size_t grid = min((blocks + kWarpsPerBlock - 1) / kWarpsPerBlock, size_t{65535});
+        gguf_dequant_kernel<Format><<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            weights, output, blocks);
+        return cudaGetLastError();
+    });
+}
+
+int ds_gguf_gemm_bf16_prefill(
+    int type, const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    uint16_t* dequant_scratch, size_t scratch_elems, int m, int n, int k, ds_stream_t stream) {
+    if (!input || !weights || !output || !dequant_scratch ||
+        m <= 0 || n <= 0 || k <= 0 || scratch_elems < static_cast<size_t>(k) + 1) {
+        return cudaErrorInvalidValue;
+    }
+    return dispatch_gguf(type, [&]<DsGgufType Format>() {
+        return launch_prefill<Format>(input, weights, output, dequant_scratch, scratch_elems, m, n, k, stream);
+    });
+}
+
+int ds_gguf_embed_expand_hc_bf16_checked(
+    int type, const uint32_t* token_ids, const uint8_t* embed, uint16_t* output,
+    int n_tokens, int dim, int hc_mult, uint64_t vocab_size, ds_stream_t stream) {
+    if (n_tokens == 0) return cudaSuccess;
+    if ((type != DS_GGUF_Q4_K && type != DS_GGUF_Q8_0) ||
+        !token_ids || !embed || !output || n_tokens < 0 || dim <= 0 || hc_mult <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    return dispatch_gguf(type, [&]<DsGgufType Format>() -> int {
+        if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q8_0) {
+            if (dim % block_values<Format>) return cudaErrorInvalidValue;
+            gguf_embed_kernel<Format><<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+                token_ids, embed, output, dim, hc_mult, vocab_size);
+            return cudaGetLastError();
+        }
+        return cudaErrorInvalidValue;
+    });
+}
+
+int ds_gguf_embed_expand_hc_bf16(
+    int type, const uint32_t* token_ids, const uint8_t* embed, uint16_t* output,
+    int n_tokens, int dim, int hc_mult, ds_stream_t stream) {
+    return ds_gguf_embed_expand_hc_bf16_checked(
+        type, token_ids, embed, output, n_tokens, dim, hc_mult, uint64_t{UINT32_MAX} + 1, stream);
+}
+
+int ds_gguf_q4_k_embed_expand_hc_bf16(
+    const uint32_t* token_ids, const uint8_t* embed, uint16_t* output,
+    int n_tokens, int dim, int hc_mult, ds_stream_t stream) {
+    return ds_gguf_embed_expand_hc_bf16(
+        DS_GGUF_Q4_K, token_ids, embed, output, n_tokens, dim, hc_mult, stream);
+}
+
+int ds_gguf_grouped_wo_a_bf16(
+    int type, const uint16_t* input, const uint8_t* const* slices, uint16_t* output,
+    int m, int groups, int k, int rank, ds_stream_t stream) {
+    if (!slices) return cudaErrorInvalidValue;
+    return launch_grouped(type, input, slices, output, m, groups, k, rank, stream);
+}
+
+int ds_gguf_grouped_wo_a_bf16_by_value(
+    int type, const uint16_t* input, DsGgufSlicePtrs slices, uint16_t* output,
+    int m, int groups, int k, int rank, ds_stream_t stream) {
+    if (groups > 8) return cudaErrorInvalidValue;
+    for (int group = 0; group < groups; ++group) {
+        if (!slices.slices[group]) return cudaErrorInvalidValue;
+    }
+    return launch_grouped(type, input, slices, output, m, groups, k, rank, stream);
+}
+
+int ds_gguf_moe_routed_forward_checked(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* experts, uint16_t* scratch, float* output,
+    int m, int top_k, int hidden, int inter, float swiglu_limit, float routed_scaling_factor,
+    int zero_out, int n_experts, ds_stream_t stream) {
+    if (!valid_moe(input, topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter, n_experts)) {
+        return cudaErrorInvalidValue;
+    }
+    const auto st = static_cast<cudaStream_t>(stream);
+    const size_t routes = static_cast<size_t>(m) * top_k;
+    const dim3 grid_w13((static_cast<unsigned>(inter) + kWarpsPerBlock - 1) / kWarpsPerBlock,
+                       min(routes, static_cast<size_t>(kMaxGridY)));
+    gguf_moe_w13_kernel<kRuntimeFormat><<<grid_w13, kThreads, 0, st>>>(
+        input, topk_ids, experts, scratch, routes, top_k, hidden, inter, n_experts, swiglu_limit);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    const dim3 grid_w2((static_cast<unsigned>(hidden) + kWarpsPerBlock - 1) / kWarpsPerBlock,
+                      min(m, kMaxGridY));
+    gguf_moe_w2_kernel<kRuntimeFormat><<<grid_w2, kThreads, 0, st>>>(
+        topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter,
+        n_experts, routed_scaling_factor, zero_out != 0);
+    return cudaGetLastError();
+}
+
+size_t ds_gguf_moe_route_plan_elems(int m, int top_k, int n_experts) {
+    const size_t routes = static_cast<size_t>(m) * top_k;
+    if (m < 2 || m > kMaxGroupedRows || top_k <= 0 || routes > kMaxGroupedRoutes ||
+        n_experts <= 0 || n_experts > kMaxGroupedExperts) return 0;
+    static_assert(sizeof(ExpertGroup) == 3 * sizeof(int32_t));
+    return 1 + 4 * routes;
+}
+
+int ds_gguf_dfly2_moe(
+    const uint16_t* input, const int32_t* ids, const float* weights,
+    const DsGgufExpertPtrs* experts, uint16_t* intermediate, float* partials, int32_t* plan,
+    uint16_t* shared, int rows, int hidden, int inter, ds_stream_t stream) {
+    const auto st = static_cast<cudaStream_t>(stream);
+    constexpr int topk = 3;
+    constexpr int experts_count = 128;
+    const int routes = rows * topk;
+    const unsigned jobs = min(routes, 16);
+    gguf_bucket_expert_routes<<<1, 512, 0, st>>>(ids, plan, routes, experts_count, kBatch);
+    auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    const dim3 gate((inter + kWarpsPerBlock - 1) / kWarpsPerBlock, jobs);
+    gguf_grouped_expert_kernel<DS_GGUF_MXFP4, false, true><<<gate, kThreads, 0, st>>>(
+        input, experts, plan, intermediate, routes, topk, inter, hidden, 10.0f, false);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    const dim3 down((hidden + kWarpsPerBlock - 1) / kWarpsPerBlock, jobs);
+    gguf_grouped_expert_kernel<DS_GGUF_MXFP4, true><<<down, kThreads, 0, st>>>(
+        intermediate, experts, plan, partials, routes, topk, hidden, inter, 0.0f, false);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    const dim3 reduce((hidden + kThreads - 1) / kThreads, rows);
+    dfly2_add_expert_routes<<<reduce, kThreads, 0, st>>>(ids, weights, partials, shared, hidden);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_gguf_moe_routed_forward_typed(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* experts, uint16_t* scratch, float* output,
+    int m, int top_k, int hidden, int inter, float swiglu_limit, float routed_scaling_factor,
+    int zero_out, int n_experts, int dtype_w13, int dtype_w2,
+    int32_t* route_plan, float* partials, ds_stream_t stream) {
+    if (!valid_moe(input, topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter, n_experts) ||
+        dispatch_gguf(dtype_w13, [&]<DsGgufType Format>() {
+            return hidden % block_values<Format>;
+        }) != 0 ||
+        dispatch_gguf(dtype_w2, [&]<DsGgufType Format>() {
+            return inter % block_values<Format>;
+        }) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    const auto st = static_cast<cudaStream_t>(stream);
+    const size_t routes = static_cast<size_t>(m) * top_k;
+    const unsigned gate_tiles = (static_cast<unsigned>(inter) + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const unsigned down_tiles = (static_cast<unsigned>(hidden) + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const bool grouped = route_plan && partials && ds_gguf_moe_route_plan_elems(m, top_k, n_experts) != 0;
+    const auto tensor_format = [](int format) {
+        return format >= DS_GGUF_Q8_0 && format < DS_GGUF_MXFP4;
+    };
+    const bool tensor = grouped && m >= 16 && hidden % kTensorK == 0 && inter % kTensorK == 0 &&
+        (reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(scratch)) % 16 == 0 &&
+        tensor_format(dtype_w13) && tensor_format(dtype_w2);
+    const bool mma = tensor && moe_mma_enabled();
+    const bool try_half = tensor && exact_fp16_prefill_enabled();
+    if (grouped) {
+        gguf_bucket_expert_routes<<<1, 512, 0, st>>>(
+            topk_ids, route_plan, routes, n_experts, tensor ? kTensorRows : kBatch);
+        const auto status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+    }
+    const unsigned groups = min(routes, static_cast<size_t>(m > 8 ? 128 : 16));
+    const int gate_status = dispatch_gguf(dtype_w13, [&]<DsGgufType Format>() {
+        if (grouped) {
+            gguf_grouped_expert_kernel<Format, false><<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
+                input, experts, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit, tensor);
+            if (tensor) {
+                const auto status = cudaGetLastError();
+                if (status != cudaSuccess) return status;
+                if constexpr (Format != DS_GGUF_MXFP4) {
+                    if (mma) {
+                        constexpr unsigned channels = kMmaChannels * (kWarpsPerBlock / 2);
+                        const dim3 mma_grid((static_cast<unsigned>(inter) + channels - 1) / channels, groups);
+                        gguf_moe_mma_kernel<Format, false><<<mma_grid, kThreads, 0, st>>>(
+                            input, experts, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit, false, {}, {});
+                        return cudaGetLastError();
+                    }
+                }
+                const dim3 grid((static_cast<unsigned>(inter) + kTensorRows - 1) / kTensorRows, groups);
+                gguf_tensor_expert_kernel<Format, false><<<grid, kThreads, 0, st>>>(
+                    input, experts, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit, try_half);
+            }
+        } else {
+            const dim3 grid(gate_tiles, min(routes, static_cast<size_t>(kMaxGridY)));
+            // IQ lanes can fetch their entire BF16 activation vector in a single
+            // instruction, which outperformed CTA-wide FP32 staging on this rig.
+            constexpr bool iq = Format >= DS_GGUF_IQ1_S && Format <= DS_GGUF_IQ3_S;
+            if (!iq && hidden <= kMaxStagedK) {
+                gguf_moe_w13_kernel<Format, true><<<grid, kThreads, hidden * sizeof(float), st>>>(
+                    input, topk_ids, experts, scratch, routes, top_k, hidden, inter, n_experts, swiglu_limit);
+            } else {
+                gguf_moe_w13_kernel<Format><<<grid, kThreads, 0, st>>>(
+                    input, topk_ids, experts, scratch, routes, top_k, hidden, inter, n_experts, swiglu_limit);
+            }
+        }
+        return cudaGetLastError();
+    });
+    if (gate_status != cudaSuccess) return gate_status;
+    const int down_status = dispatch_gguf(dtype_w2, [&]<DsGgufType Format>() {
+        if (grouped) {
+            gguf_grouped_expert_kernel<Format, true><<<dim3(down_tiles, groups), kThreads, 0, st>>>(
+                scratch, experts, route_plan, partials, routes, top_k, hidden, inter, 0.0f, tensor);
+            if (tensor) {
+                const auto status = cudaGetLastError();
+                if (status != cudaSuccess) return status;
+                if constexpr (Format != DS_GGUF_MXFP4) {
+                    if (mma) {
+                        constexpr unsigned channels = kMmaChannels * kWarpsPerBlock;
+                        const dim3 mma_grid((static_cast<unsigned>(hidden) + channels - 1) / channels, groups);
+                        gguf_moe_mma_kernel<Format, true><<<mma_grid, kThreads, 0, st>>>(
+                            scratch, experts, route_plan, partials, routes, top_k, hidden, inter, 0.0f, false, {}, {});
+                        return cudaGetLastError();
+                    }
+                }
+                const dim3 grid((static_cast<unsigned>(hidden) + kTensorRows - 1) / kTensorRows, groups);
+                gguf_tensor_expert_kernel<Format, true><<<grid, kThreads, 0, st>>>(
+                    scratch, experts, route_plan, partials, routes, top_k, hidden, inter, 0.0f, try_half);
+            }
+        } else {
+            const dim3 grid(down_tiles, min(m, kMaxGridY));
+            gguf_moe_w2_kernel<Format><<<grid, kThreads, 0, st>>>(
+                topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter,
+                n_experts, routed_scaling_factor, zero_out != 0);
+        }
+        return cudaGetLastError();
+    });
+    if (down_status != cudaSuccess || !grouped) return down_status;
+    const dim3 reduce_grid((static_cast<unsigned>(max(hidden, inter)) + kThreads - 1) / kThreads, m);
+    gguf_reduce_expert_routes<<<reduce_grid, kThreads, 0, st>>>(
+        topk_ids, topk_weights, partials, scratch, output, top_k, hidden, inter,
+        n_experts, routed_scaling_factor, zero_out != 0);
+    return cudaGetLastError();
+}
+
+int ds_gguf_moe_routed_prefill(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* experts, const DsGgufExpertPtrs* host_experts,
+    uint16_t* scratch, float* output, int m, int top_k, int hidden, int inter,
+    float swiglu_limit, int n_experts, int dtype_w13, int dtype_w2,
+    int32_t* route_plan, float* partials, uint16_t* staging, size_t staging_elems,
+    ds_stream_t stream, const DsGgufPrefillTransfer* transfer, int profile) {
+    if (!valid_moe(input, topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter, n_experts) ||
+        !host_experts || !route_plan || !partials || !staging) return cudaErrorInvalidValue;
+    const auto native = [&] {
+        return ds_gguf_moe_routed_forward_typed(
+            input, topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter,
+            swiglu_limit, 1.0f, 1, n_experts, dtype_w13, dtype_w2, route_plan, partials, stream);
+    };
+    if (moe_mma_enabled() && m >= 16 &&
+        ds_gguf_moe_route_plan_elems(m, top_k, n_experts) != 0 &&
+        (reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(scratch)) % 16 == 0 &&
+        hidden % kTensorK == 0 && inter % kTensorK == 0 &&
+        dtype_w13 >= DS_GGUF_Q8_0 && dtype_w13 < DS_GGUF_MXFP4 &&
+        dtype_w2 >= DS_GGUF_Q8_0 && dtype_w2 < DS_GGUF_MXFP4) {
+        return launch_moe_mma_prefill(
+            input, topk_ids, topk_weights, experts, host_experts, scratch, output, m, top_k, hidden, inter,
+            swiglu_limit, n_experts, dtype_w13, dtype_w2, route_plan, partials, staging, staging_elems,
+            static_cast<cudaStream_t>(stream), transfer, profile != 0);
+    }
+    if (!expert_lt_prefill_enabled() || m < 16 ||
+        ds_gguf_moe_route_plan_elems(m, top_k, n_experts) == 0 ||
+        dtype_w13 == DS_GGUF_MXFP4 || dtype_w2 == DS_GGUF_MXFP4) return native();
+    const size_t gate_bytes = gguf_expert_matrix_bytes(dtype_w13, inter, hidden);
+    const size_t down_bytes = gguf_expert_matrix_bytes(dtype_w2, hidden, inter);
+    if (!gate_bytes || !down_bytes) return cudaErrorInvalidValue;
+    bool overlap = transfer && transfer->stream;
+    auto ws = ExpertLtScratch::partition(staging, staging_elems, max(gate_bytes, down_bytes), hidden, inter, overlap);
+    if (overlap && ws.rows == 0) {
+        overlap = false;
+        ws = ExpertLtScratch::partition(staging, staging_elems, max(gate_bytes, down_bytes), hidden, inter, false);
+    }
+    if (ws.rows == 0) return native();
+
+    const auto st = static_cast<cudaStream_t>(stream);
+    const auto aux = overlap ? static_cast<cudaStream_t>(transfer->stream) : nullptr;
+    ExpertPrefillTiming timing;
+    const auto mark = [&](size_t index) {
+        return profile ? timing.mark(index, st) : cudaSuccess;
+    };
+    if (const auto status = mark(0); status != cudaSuccess) return status;
+    const int routes = m * top_k;
+    gguf_bucket_expert_routes<<<1, 512, 0, st>>>(topk_ids, route_plan, routes, n_experts, routes);
+    int status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    std::array<ExpertGroup, kMaxGroupedExperts> groups;
+    int count = 0;
+    status = cudaMemcpyAsync(&count, route_plan, sizeof(count), cudaMemcpyDeviceToHost, st);
+    if (status != cudaSuccess) return status;
+    status = cudaMemcpyAsync(groups.data(), route_plan + 1 + routes,
+        min(n_experts, routes) * sizeof(ExpertGroup), cudaMemcpyDeviceToHost, st);
+    // Both stack destinations must stay live until both copies complete.
+    const auto wait_status = cudaStreamSynchronize(st);
+    if (status != cudaSuccess) return status;
+    if (wait_status != cudaSuccess) return wait_status;
+
+    if (const auto status = mark(1); status != cudaSuccess) return status;
+
+    std::array<int, kMaxGroupedExperts> cold_jobs;
+    int cold_count = 0;
+    int resident_count = 0;
+    if (overlap || profile) {
+        for (int job = 0; job < count; ++job) {
+            const auto group = groups[job];
+            if (group.count < kTensorMinRoutes) continue;
+            if (host_experts[group.expert].is_vram) ++resident_count;
+            else cold_jobs[cold_count++] = job;
+        }
+    }
+    std::array<DsGgufExpertPtrs, 2> staged;
+    const auto enqueue_cold = [&](int next) {
+        const int bank = next & 1;
+        const auto group = groups[cold_jobs[next]];
+        const auto copied = copy_cold_expert(
+            host_experts[group.expert], staged[bank], ws.packed + 3 * bank * ws.packed_stride,
+            ws.packed_stride, gate_bytes, down_bytes, aux);
+        if (copied != cudaSuccess) return copied;
+        return cudaEventRecord(static_cast<cudaEvent_t>(transfer->ready[bank]), aux);
+    };
+    const auto fail = [&](int error) {
+        if (overlap) {
+            // Auxiliary copies can outlive a failed launch. Drain them before
+            // borrowing the packed banks for a caller's next pass.
+            const auto status = cudaStreamSynchronize(aux);
+            if (status != cudaSuccess) return static_cast<int>(status);
+        }
+        return error == cudaErrorNotSupported ? native() : error;
+    };
+    if (overlap) {
+        for (int next = 0; next < min(cold_count, 2); ++next) {
+            status = enqueue_cold(next);
+            if (status != cudaSuccess) return fail(status);
+        }
+    }
+
+    status = cudaMemsetAsync(ws.out_of_range, 0, sizeof(*ws.out_of_range), st);
+    if (status != cudaSuccess) return fail(status);
+    if (count > 0) {
+        const unsigned grid_y = min(count, 128);
+        status = dispatch_gguf(dtype_w13, [&]<DsGgufType Format>() {
+            const dim3 grid((inter + kWarpsPerBlock - 1) / kWarpsPerBlock, grid_y);
+            gguf_grouped_expert_kernel<Format, false><<<grid, kThreads, 0, st>>>(
+                input, experts, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit, true);
+            return cudaGetLastError();
+        });
+        if (status != cudaSuccess) return fail(status);
+        status = dispatch_gguf(dtype_w2, [&]<DsGgufType Format>() {
+            const dim3 grid((hidden + kWarpsPerBlock - 1) / kWarpsPerBlock, grid_y);
+            gguf_grouped_expert_kernel<Format, true><<<grid, kThreads, 0, st>>>(
+                scratch, experts, route_plan, partials, routes, top_k, hidden, inter, 0.0f, true);
+            return cudaGetLastError();
+        });
+        if (status != cudaSuccess) return fail(status);
+    }
+    if ((status = mark(2)) != cudaSuccess) return fail(status);
+    const auto launch = [&](const ExpertGroup& group, const DsGgufExpertPtrs& expert) {
+        return launch_busy_expert(expert, ws, route_plan + 1 + group.start,
+            input, scratch, partials, group.count, top_k, hidden, inter, swiglu_limit, st);
+    };
+    for (int job = 0; job < count; ++job) {
+        const auto group = groups[job];
+        const auto& expert = host_experts[group.expert];
+        if (group.count < kTensorMinRoutes || ((overlap || profile) && !expert.is_vram)) continue;
+        status = launch(group, expert);
+        if (status != cudaSuccess) return fail(status);
+    }
+    if ((status = mark(3)) != cudaSuccess) return fail(status);
+    for (int next = 0; next < cold_count; ++next) {
+        const auto group = groups[cold_jobs[next]];
+        const int bank = next & 1;
+        const auto* expert = &host_experts[group.expert];
+        if (overlap) {
+            status = cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(transfer->ready[bank]));
+            if (status != cudaSuccess) return fail(status);
+            expert = &staged[bank];
+        }
+        status = launch(group, *expert);
+        if (status != cudaSuccess) return fail(status);
+        if (overlap && next + 2 < cold_count) {
+            const auto consumed = static_cast<cudaEvent_t>(transfer->consumed[bank]);
+            status = cudaEventRecord(consumed, st);
+            if (status != cudaSuccess) return fail(status);
+            status = cudaStreamWaitEvent(aux, consumed);
+            if (status != cudaSuccess) return fail(status);
+            status = enqueue_cold(next + 2);
+            if (status != cudaSuccess) return fail(status);
+        }
+    }
+    if ((status = mark(4)) != cudaSuccess) return fail(status);
+    unsigned out_of_range = 0;
+    status = cudaMemcpyAsync(&out_of_range, ws.out_of_range, sizeof(out_of_range), cudaMemcpyDeviceToHost, st);
+    if (status != cudaSuccess) return status;
+    status = cudaStreamSynchronize(st);
+    if (status != cudaSuccess) return status;
+    if (profile && (status = timing.report(resident_count, cold_count)) != cudaSuccess) return status;
+    if (out_of_range) return native();
+    const dim3 grid((max(hidden, inter) + kThreads - 1) / kThreads, m);
+    gguf_reduce_expert_routes<<<grid, kThreads, 0, st>>>(
+        topk_ids, topk_weights, partials, scratch, output, top_k, hidden, inter, n_experts, 1.0f, true);
+    return cudaGetLastError();
+}
+
+int ds_gguf_moe_routed_forward(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* experts, uint16_t* scratch, float* output,
+    int m, int top_k, int hidden, int inter, float swiglu_limit, float routed_scaling_factor,
+    int zero_out, ds_stream_t stream) {
+    return ds_gguf_moe_routed_forward_checked(
+        input, topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter,
+        swiglu_limit, routed_scaling_factor, zero_out, INT_MAX, stream);
+}
+
+} // extern "C"
