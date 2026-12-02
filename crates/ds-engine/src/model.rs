@@ -6339,8 +6339,16 @@ impl Gb300ModelRunner {
         let dspark_tail_m = k.min(PREFILL_DSPARK_TAIL_M.min(strip_m));
         let dspark_tail_off = k - dspark_tail_m;
 
+        // Lossless CED TerminalPrefill: in DeepSeek-V4.1-Flash, only layers 2, 8, 14, 20 write
+        // compressed MLA KV (`compress_kv`); layers 21..39 are sliding-window 128 only.
+        // For any non-terminal chunk >= WINDOW_RING_CAP (256) tokens before prompt_len,
+        // layers 21..39 are 100% mathematically dead and can be skipped bit-exactly!
+        let encoder_only_chunk = !is_final
+            && shared_target.is_none()
+            && start_pos + k + WINDOW_RING_CAP <= prompt_len
+            && n_layers > 21;
         let existing_blocks = self.slot_total_win_blocks(seq_slot_u);
-        let block_ids = if self.is_probe_mode || self.in_warmup {
+        let block_ids = if self.is_probe_mode || self.in_warmup || encoder_only_chunk {
             Vec::new()
         } else {
             prefill_completed_window_blocks(
@@ -6602,7 +6610,8 @@ impl Gb300ModelRunner {
                     });
                 }
 
-            for lid in 0..n_layers {
+            let active_layers = if encoder_only_chunk { 21 } else { n_layers };
+            for lid in 0..active_layers {
             _flight.set_layer(Some(lid as u8));
             _flight.set_subop(FlightSubop::GpuExec);
             let layer = &self.layers[lid];
