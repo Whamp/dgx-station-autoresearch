@@ -573,22 +573,32 @@ impl Gb300ModelRunner {
         }
 
         let mut next_tokens = vec![0u32; b];
-        let masked = self.logit_mask_rows > 0;
+        let mask_rows = self.logit_mask_rows;
         self.logit_mask_rows = 0;
         if self.head_weight.is_some() {
-            if masked {
+            if mask_rows > 0 {
                 let s = self.stream.raw();
-                let logits_ptr = self.scratch.logits.as_ptr().cast_mut();
+                let vocab = ds41::VOCAB_SIZE;
+                // When masking a single-row prefill chunk (mask_rows == 1, b > 1), mask the final row (b - 1).
+                let (row_off, n_mask) = if mask_rows == 1 && b > 1 {
+                    (b - 1, 1)
+                } else {
+                    (0, b.min(mask_rows))
+                };
+                // SAFETY: `row_off * vocab` is within `[0, b * vocab)` of `scratch.logits`.
+                let logits_ptr = unsafe { self.scratch.logits.as_ptr().cast_mut().add(row_off * vocab) };
                 let mask_ptr = self.scratch.d_logit_mask.as_ptr();
+                let n_mask_i32 = crate::nums::count_i32(n_mask);
                 let b_i32 = crate::nums::count_i32(b);
-                let vocab_i32 = crate::nums::count_i32(ds41::VOCAB_SIZE);
-                // SAFETY: `logits_ptr` holds `[b, VOCAB_SIZE]` F32 on HBM and `mask_ptr` holds `[b, LOGIT_MASK_WORDS]` U32 in Grace UVA.
-                let rc = unsafe { ffi::ds_apply_logit_mask_f32(logits_ptr, mask_ptr, b_i32, vocab_i32, s) };
+                let vocab_i32 = crate::nums::count_i32(vocab);
+                // SAFETY: `logits_ptr` holds `[n_mask, vocab]` F32 on HBM and `mask_ptr` holds `[n_mask, LOGIT_MASK_WORDS]` U32 in Grace UVA.
+                let rc = unsafe { ffi::ds_apply_logit_mask_f32(logits_ptr, mask_ptr, n_mask_i32, vocab_i32, s) };
                 check_cuda(rc, "apply_logit_mask_f32")?;
                 if temperatures.iter().all(|&t| t <= 1e-4) {
+                    let all_logits_ptr = self.scratch.logits.as_ptr().cast_mut();
                     let out_ptr = self.scratch.out_ids.as_mut_ptr();
-                    // SAFETY: `logits_ptr` and `out_ptr` are valid for `b` rows on `s`.
-                    let rc_am = unsafe { ffi::ds_argmax_f32(logits_ptr, out_ptr, b_i32, vocab_i32, s) };
+                    // SAFETY: `all_logits_ptr` and `out_ptr` are valid for `b` rows on `s`.
+                    let rc_am = unsafe { ffi::ds_argmax_f32(all_logits_ptr, out_ptr, b_i32, vocab_i32, s) };
                     check_cuda(rc_am, "argmax_masked")?;
                     self.stream.sync()?;
                 }

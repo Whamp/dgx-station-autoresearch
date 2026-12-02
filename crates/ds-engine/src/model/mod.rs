@@ -731,7 +731,9 @@ impl ScratchBuffers {
             d_sample_temps: UvaPinnedBuf::alloc(max_batch)?,
             d_sample_top_ps: UvaPinnedBuf::alloc(max_batch)?,
             d_sample_rng_u: UvaPinnedBuf::alloc(max_batch)?,
-            d_logit_mask: UvaPinnedBuf::alloc(max_batch * crate::structured::LOGIT_MASK_WORDS)?,
+            d_logit_mask: UvaPinnedBuf::alloc(
+                max_batch.max(16) * crate::structured::LOGIT_MASK_WORDS,
+            )?,
             d_token_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_pos_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_init_pre: DeviceBuf::alloc(max_batch * hc)?,
