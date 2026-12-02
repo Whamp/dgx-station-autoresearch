@@ -792,7 +792,7 @@ fn boot_local_server(
 
     let engine = match EngineHandle::spawn_with_progress(
         mode,
-        model_dir,
+        &model_dir,
         max_num_seqs,
         Some(tokenizer.clone()),
         |phase| startup.phase(phase),
@@ -1781,7 +1781,7 @@ fn connect_or_boot(
 
     let engine = match EngineHandle::spawn_with_progress(
         mode,
-        model_dir,
+        &model_dir,
         4,
         Some(tokenizer.clone()),
         |phase| startup.phase(phase),

@@ -515,7 +515,7 @@ fn spown_local_endpoint(
         ModeArg::Probe => EngineMode::Gb300Probe,
         ModeArg::Mock => EngineMode::Mock,
     };
-    let engine = EngineHandle::spawn(engine_mode, model_dir, max_concurrency, Some(tokenizer.clone()))?;
+    let engine = EngineHandle::spawn(engine_mode, &model_dir, max_concurrency, Some(tokenizer.clone()))?;
     let state = Arc::new(AppState {
         engine,
         tokenizer,

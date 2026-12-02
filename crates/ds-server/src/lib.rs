@@ -1335,7 +1335,7 @@ mod tests {
     fn spawn_test_server(mode: EngineMode, admission_override: Option<EngineMode>) -> (MonoioServerHandle, ureq::Agent) {
         let engine = match admission_override {
             Some(adm) => EngineHandle::spawn_mock_for_admission_test(adm, 4).unwrap(),
-            None => EngineHandle::spawn(mode, PathBuf::new(), 4, None).unwrap(),
+            None => EngineHandle::spawn(mode, &PathBuf::new(), 4, None).unwrap(),
         };
         let state = Arc::new(AppState {
             engine,

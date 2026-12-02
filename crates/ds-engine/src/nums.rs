@@ -60,6 +60,39 @@ pub(crate) fn unix_i64(v: u64) -> i64 {
 pub(crate) fn signed_u64(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
+
+/// Narrows a row, token or byth count into the `i32` kernel ABI, clamping at `i32::MAX`.
+///
+/// Every count that reaches a SM103 kernel parameter is bounded by `MAX_RUNNER_TOKENS` per step or
+/// by the 1,048,576-token native context for positions and KV slot ids, both many orders below
+/// `i32::MAX`, so the clamp only fires on a corrupt count instead of wrapping it negative.
+#[inline]
+pub(crate) fn count_i32(v: usize) -> i32 {
+    i32::try_from(v).unwrap_or(i32::MAX)
+}
+
+/// Narrows a `i32` kernel index back into the `usize` a dense table indexes with, clamping at zero.
+#[inline]
+pub(crate) fn idx_usize(v: i32) -> usize {
+    usize::try_from(v).unwrap_or(0)
+}
+
+/// Widen a `usize` count (rows, tokens, byths) into `f64`.
+///
+/// Counts stay below 2^52 by the same bounds `wide_f64` documents, so no mantissa is lost.
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "row/token/byth counts stay far below 2^52 in any cycle this engine can run"
+)]
+#[expect(
+    clippy::as_conversions,
+    reason = "documented lossless count widening, kept as `as` so the scaled math stays readable"
+)]
+pub(crate) fn size_f64(v: usize) -> f64 {
+    v as f64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,5 +106,10 @@ mod tests {
         assert_eq!(token_u32(1_048_575), 1_048_575);
         assert_eq!(unix_i64(1_700_000_000), 1_700_000_000);
         assert_eq!(signed_u64(-2), 0);
+        assert_eq!(count_i32(8_192), 8_192);
+        assert_eq!(count_i32(usize::MAX), i32::MAX);
+        assert_eq!(idx_usize(-3), 0);
+        assert_eq!(idx_usize(65_536), 65_536);
+        assert_eq!(size_f64(8_192), 8_192.0);
     }
 }

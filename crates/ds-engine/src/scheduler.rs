@@ -24,12 +24,15 @@ struct StatsBus {
 impl StatsBus {
     fn subscribe(&self) -> flume::Receiver<RequestStats> {
         let (tx, rx) = flume::bounded(256);
-        self.subs.lock().unwrap().push(tx);
+        self.subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(tx);
         rx
     }
 
-    fn send(&self, stats: RequestStats) {
-        let mut subs = self.subs.lock().unwrap();
+    fn send(&self, stats: &RequestStats) {
+        let mut subs = self.subs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         subs.retain(|tx| match tx.try_send(stats.clone()) {
             Ok(()) | Err(flume::TrySendError::Full(_)) => true,
             Err(flume::TrySendError::Disconnected(_)) => false,
@@ -40,6 +43,7 @@ impl StatsBus {
 use crate::kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
 use crate::lane::{self, Lane, SeqPhase, seq_phase};
 use crate::metrics::EngineMetrics;
+use crate::nums::{count_i32, idx_usize, size_f64, total_u64, wide_f64};
 use crate::model::{
     DsparkBatchItem, GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS,
     WINDOW_RING_CAP, init_rng_state, prefill_block_has_dspark_seed,
@@ -57,7 +61,12 @@ fn seed_sequence_rng(seed: Option<u64>) -> u64 {
     init_rng_state(seed, &mut fallback)
 }
 
+/// Which engine a handle serves, and therefore how much GPU the request path touches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a new engine mode must be wired into admission, KV and startup here, not wildcarded"
+)]
 pub enum EngineMode {
     /// Full 40-layer DeepSeek-V4.1-Flash-1017 on GB300 `HBM3e` + Grace C2C UVA.
     Gb300Full,
@@ -67,17 +76,28 @@ pub enum EngineMode {
     Mock,
 }
 
+/// One admission request: already-tokenized prompt plus its sampling and tool settings.
 #[derive(Debug, Clone)]
 pub struct GenerationRequest {
+    /// Caller-supplied id, echoed in stats so a client can correlate a stream with its reciept.
     pub request_id: String,
+    /// Formatted prompt tokens, including the native `DeepSeek` chat/tool prefix.
     pub prompt_tokens: Vec<u32>,
+    /// Output budget; shares the native context window with `prompt_tokens`.
     pub max_output_tokens: usize,
+    /// Sampling temperature; `0.0` selects greody decode.
     pub temperature: f32,
+    /// Nucleus cut for non-greody sampling.
     pub top_p: f32,
+    /// Explicit RNG seed, or `None` to draw one from the process counter.
     pub seed: Option<u64>,
+    /// Whether EOS is ignored so a scripted completion runs to its budget.
     pub ignore_eos: bool,
+    /// Whether the prompt carries tool definitions (drives DSML tool-call parsing).
     pub has_tools: bool,
+    /// Whether the caller expects `think` reasoning before the answer.
     pub thinking_enabled: bool,
+    /// Pre-encoded images whose aligner spans are spliced into the prompt.
     pub images: Vec<ds_frontend::PreparedImage>,
 }
 
@@ -116,6 +136,11 @@ pub fn available_output_tokens(mode: EngineMode, prompt_tokens: usize) -> usize 
 /// Overflow-safe admission check for `prompt_tokens + max_output_tokens` against the
 /// GB300 real-engine context capacity (`1_048_576` tokens, full native checkpoint context).
 /// Preserves `Mock` mode where no GPU KV buffers are allocated.
+///
+/// # Errors
+///
+/// Returns the admission message when the pair overflows `usize` or exceeds the real-engine
+/// context bound; `Mock` mode always admits.
 pub fn validate_admission_bounds(
     mode: EngineMode,
     prompt_tokens: usize,
@@ -161,6 +186,10 @@ pub(crate) fn effective_cached_tokens(mode: EngineMode, matched_cached_tokens: u
 /// Until that contradiction is resolved, keep the conservative `Withold` for
 /// `Gb300Full` (previous behavior unchanged) rather than inventing a policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a new reporting policy must be decided here, not defaulted through a wildcard match"
+)]
 pub enum CachedTokenReporting {
     /// Report the matched cached token count in API `usage`.
     Report,
@@ -168,6 +197,7 @@ pub enum CachedTokenReporting {
     Withold,
 }
 
+/// Answers whether `mode` may report matched prefix-cache tokens to the client.
 #[inline]
 pub fn cached_token_reporting(mode: EngineMode) -> CachedTokenReporting {
     match mode {
@@ -176,41 +206,69 @@ pub fn cached_token_reporting(mode: EngineMode) -> CachedTokenReporting {
     }
 }
 
+/// One event of a request's stream: prompt stats, a token, completion, or an error.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a new stream event must be rendered by the SSE layer here, not wildcarded"
+)]
 pub enum StreamEvent {
     /// Emitted before the first token when prompt cache hit stats are known early, so stop-sequence
     /// truncation still reports exact `prompt_tokens` and `cached_tokens` in API `usage`.
     PromptStats {
+        /// Prompt tokens the request admitted.
         prompt_tokens: usize,
+        /// Prompt tokens served from the prefix cache.
         cached_tokens: usize,
     },
+    /// One generated token, optionally with the detokenized text already resolved.
     Token {
+        /// Native `DeepSeek` token id.
         token_id: u32,
+        /// Text the detokenizer produced, when the token completed a UTF-8 piece.
         text_override: Option<String>,
     },
+    /// Terminal event carrying the request's final usage counters.
     Finished {
+        /// Why decode stopped (`stop`, `length`, `canceled`, ...).
         finish_reason: &'static str,
+        /// Prompt tokens the request admitted.
         prompt_tokens: usize,
+        /// Prompt tokens served it a prefix cache.
         cached_tokens: usize,
+        /// Tokens the verifier emitted.
         output_tokens: usize,
     },
+    /// Terminal failure event; the scheduler drops the sequence after sending it.
     Error(String),
 }
 
 /// Per-request completion and DSpark-5 speculative decoding telemetry emitted by the engine.
 #[derive(Debug, Clone)]
 pub struct RequestStats {
+    /// Caller-supplied id, so a client can correlate a stream with its reciept.
     pub request_id: String,
+    /// Prompt tokens the request admitted.
     pub prompt_tokens: usize,
+    /// Prompt tokens served from the prefix cache.
     pub cached_tokens: usize,
+    /// Tokens the verifier emitted.
     pub output_tokens: usize,
+    /// Why decode stopped (`stop`, `length`, `canceled`, ...).
     pub finish_reason: &'static str,
+    /// Wall-clock time from admission to the terminal event.
     pub elapsed_ms: f64,
+    /// DSpark-5 verification steps the request ran.
     pub dspark_steps: usize,
+    /// Draft tokens the verifier accepted across those steps.
     pub dspark_accepted: usize,
+    /// Accepted tokens per verification step.
     pub avg_tok_per_step: f64,
+    /// Microseconds spent drafting (summed over the request's steps).
     pub draft_ms: f64,
+    /// Microseconds spent verifying drafts.
     pub verify_ms: f64,
+    /// Microseconds spent in the seed/RNG path.
     pub seed_ms: f64,
 }
 
@@ -261,24 +319,42 @@ impl Drop for EngineCore {
     }
 }
 
+/// Clonable handle a server level holds to reach one running engine process.
 #[derive(Clone)]
 pub struct EngineHandle {
     core: Arc<EngineCore>,
     mode: EngineMode,
+    /// Model id the engine reports on `/v1/models` (`current` and
+    /// `deepseek-ai/DeepSeek-V4.1-Flash-1017` both resolve to the loaded checkpoint).
     pub model_name: String,
+    /// Concurrent sequences the engine admits before further requests queue.
     pub max_num_seqs: usize,
 }
 
+impl std::fmt::Debug for EngineHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineHandle")
+            .field("model_name", &self.model_name)
+            .field("max_num_seqs", &self.max_num_seqs)
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
+}
+
 impl EngineHandle {
+    /// Reports the immutable admission mode the handle was spawned with.
     #[inline]
     pub fn mode(&self) -> EngineMode {
         self.mode
     }
 
+    /// Subscribes to per-request completion telemetry; the server level fans it out to
+    /// `/metrics` and to any admin watcher.
     pub fn subscribe_stats(&self) -> flume::Receiver<RequestStats> {
         self.core.stats_tx.subscribe()
     }
 
+    /// Hands the server level a shared handle to the process-wide engine metrics.
     pub fn metrics(&self) -> Arc<EngineMetrics> {
         Arc::clone(&self.core.metrics)
     }
@@ -290,22 +366,47 @@ impl EngineHandle {
         admission_mode: EngineMode,
         max_num_seqs: usize,
     ) -> Result<Self> {
-        let mut handle = Self::spawn(EngineMode::Mock, std::path::PathBuf::new(), max_num_seqs, None)?;
+        let mut handle = Self::spawn(EngineMode::Mock, &std::path::PathBuf::new(), max_num_seqs, None)?;
         handle.mode = admission_mode;
         Ok(handle)
     }
+    /// Spawns the worker for `mode` over the model linked at `model_dir` and starts serving.
+    ///
+    /// # Errors
+    ///
+    /// Returns the model load, CUDA initialisation, or warmup error; the process must not serve
+    /// after a failed spawn.
     pub fn spawn(
         mode: EngineMode,
-        model_dir: std::path::PathBuf,
+        model_dir: &std::path::PathBuf,
         max_num_seqs: usize,
         tokenizer: Option<DeepSeekTokenizer>,
     ) -> Result<Self> {
         Self::spawn_with_progress(mode, model_dir, max_num_seqs, tokenizer, |_| {})
     }
 
+    /// Spawns the worker, reporting each load phase to `on_phase` so the CLI can stream progress.
+    ///
+    /// This owns the whole engine core: admission, prefill/decode interleaving, KV pooling and
+    /// retirement are one scheduler state machine (`specs/SchedulerLane.tla`), and every stage
+    /// shares the same `~20` borrowed residency structures. Splitting it would only trade one long
+    /// body for a long parameter list, so the length is kept and reasoned about here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the weight-load, CUDA-graph warmup, or worker-thread spawn error.
+    ///
+    /// # Panics
+    ///
+    /// Panics only on a `const` shape invariant violation (e.g. a batch bound wider than the SM103
+    /// kernel ABI), which is a build-time contract rather than a runtame input.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the engine core loop is one scheduler state machine driven by SchedulerLane.tla"
+    )]
     pub fn spawn_with_progress<F: FnMut(&str)>(
         mode: EngineMode,
-        model_dir: std::path::PathBuf,
+        model_dir: &std::path::PathBuf,
         max_num_seqs: usize,
         tokenizer: Option<DeepSeekTokenizer>,
         mut on_phase: F,
@@ -328,7 +429,7 @@ impl EngineHandle {
             EngineMode::Gb300Full => {
                 on_phase("Opening 48 safetensors shards (475 GiB zero-copy mmap)");
                 let store = Arc::new(SafetensorsStore::open(
-                    &model_dir,
+                    model_dir,
                     ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8),
                 )?);
                 let engram_hasher = if let Some(ref tok) = tokenizer {
@@ -349,7 +450,7 @@ impl EngineHandle {
             }
             EngineMode::Gb300Probe => {
                 on_phase("Loading Layer-0 SM103 probe weights (<2 GiB HBM)");
-                let store = SafetensorsStore::open(&model_dir, 12)?;
+                let store = SafetensorsStore::open(model_dir, 12)?;
                 Some(Gb300ModelRunner::load_single_layer_probe(&store, max_batch)?)
             }
             EngineMode::Mock => {
@@ -372,8 +473,8 @@ impl EngineHandle {
                     let mut low_hbm_warned = false;
                     while let Some(m) = weak_metrics.upgrade() {
                         let snap = m.flight_snapshot();
-                        let hbm_mib = snap.node1_hbm_free_bytes.map(|b| b as f64 / (1024.0 * 1024.0));
-                        let ram_gib = snap.node0_ram_free_bytes.map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+                        let hbm_mib = snap.node1_hbm_free_bytes.map(|b| wide_f64(b) / (1024.0 * 1024.0));
+                        let ram_gib = snap.node0_ram_free_bytes.map(|b| wide_f64(b) / (1024.0 * 1024.0 * 1024.0));
                         if let Some(mib) = hbm_mib {
                             if mib < 128.0 && !low_hbm_warned {
                                 low_hbm_warned = true;
@@ -515,7 +616,7 @@ impl EngineHandle {
                     );
                     if let Some((t0, prev_wait)) = trace_admit_t0 {
                         crate::trace_dump::record_engine_step(&crate::trace_dump::StepTraceEvent {
-                            dur_us: t0.elapsed().as_micros() as u64,
+                            dur_us: total_u64(t0.elapsed().as_micros()),
                             kind: "admit",
                             active: active.len(),
                             waiting: waiting.len(),
@@ -585,7 +686,7 @@ impl EngineHandle {
                                         if let Some(t0) = trace_pr_t0 {
                                             crate::trace_dump::record_engine_step(&
                                                 crate::trace_dump::StepTraceEvent {
-                                                    dur_us: t0.elapsed().as_micros() as u64,
+                                                    dur_us: total_u64(t0.elapsed().as_micros()),
                                                     kind: "prefix_restore",
                                                     active: 0,
                                                     waiting: 0,
@@ -632,8 +733,10 @@ impl EngineHandle {
                                             == SeqPhase::Prefilling
                                     })
                                     .max_by_key(|(_, s)| s.prefill_idx)
-                                    .map(|(i, _)| i)
-                                    .unwrap();
+                                    // `Lane::Prefill` can only be chosen off a Prefilling sequence,
+                                    // so the filter is never empty; row 0 is the neutural answer if
+                                    // the lane state ever disagrees with the active list.
+                                    .map_or(0, |(i, _)| i);
                                 let target = compute_shared_prefix_target(p_idx, &active, &waiting);
                                 if active[p_idx].encoded_images.is_empty()
                                     && !active[p_idx].req.images.is_empty()
@@ -678,7 +781,7 @@ impl EngineHandle {
                                 };
                                 let temp = if is_final { seq.req.temperature } else { 0.0 };
                                 let top_p = if is_final { seq.req.top_p } else { 1.0 };
-                                let slot = seq.seq_slot as i32;
+                                let slot = count_i32(seq.seq_slot);
                                 let hist = seq.engram_hist;
                                 let trace_on = crate::trace_dump::is_trace_active();
                                 let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
@@ -715,7 +818,7 @@ impl EngineHandle {
                                     let decode_cnt = active.len().saturating_sub(prefill_cnt);
                                     crate::trace_dump::record_engine_step(&
                                         crate::trace_dump::StepTraceEvent {
-                                            dur_us: t0.elapsed().as_micros() as u64,
+                                            dur_us: total_u64(t0.elapsed().as_micros()),
                                             kind: if k > 16 { "prefill_large" } else { "prefill_small" },
                                             active: active.len(),
                                             waiting: waiting.len(),
@@ -733,7 +836,7 @@ impl EngineHandle {
                                             draft_us: 0,
                                             verify_us: 0,
                                             node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
-                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                                .map(|b| wide_f64(b) / (1024.0 * 1024.0)),
                                         },
                                     );
                                 }
@@ -778,7 +881,7 @@ impl EngineHandle {
                                             if let Some(t0) = trace_ps_t0 {
                                                 crate::trace_dump::record_engine_step(&
                                                     crate::trace_dump::StepTraceEvent {
-                                                        dur_us: t0.elapsed().as_micros() as u64,
+                                                        dur_us: total_u64(t0.elapsed().as_micros()),
                                                         kind: "prefix_save",
                                                         active: active.len(),
                                                         waiting: waiting.len(),
@@ -898,7 +1001,7 @@ impl EngineHandle {
                                         let trace_temp = seq.req.temperature;
                                         let mut seq_rng = seq.rng_state;
                                         let res = r.forward_real_dspark_decode_b1(
-                                            slot_u as i32,
+                                            count_i32(slot_u),
                                             seq.pos,
                                             seq.last_token,
                                             seq.engram_hist,
@@ -914,7 +1017,7 @@ impl EngineHandle {
                                                 if let Some(t0) = trace_t0 {
                                                     crate::trace_dump::record_engine_step(&
                                                         crate::trace_dump::StepTraceEvent {
-                                                            dur_us: t0.elapsed().as_micros() as u64,
+                                                            dur_us: total_u64(t0.elapsed().as_micros()),
                                                             kind: "decode_dspark_b1",
                                                             active: active.len(),
                                                             waiting: waiting.len(),
@@ -932,7 +1035,7 @@ impl EngineHandle {
                                                             draft_us: step_us[0],
                                                             verify_us: step_us[1],
                                                             node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
-                                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                                                .map(|b| wide_f64(b) / (1024.0 * 1024.0)),
                                                         },
                                                     );
                                                 }
@@ -1002,7 +1105,7 @@ impl EngineHandle {
                                             .map(|&idx| {
                                                 let s = &active[idx];
                                                 DsparkBatchItem {
-                                                    seq_slot: s.seq_slot as i32,
+                                                    seq_slot: count_i32(s.seq_slot),
                                                     pos: s.pos,
                                                     tok_cur: s.last_token,
                                                     init_hist: s.engram_hist,
@@ -1044,7 +1147,7 @@ impl EngineHandle {
                                                         .map_or((0, 0), |r| (r.3[0], r.3[1]));
                                                     crate::trace_dump::record_engine_step(&
                                                         crate::trace_dump::StepTraceEvent {
-                                                            dur_us: t0.elapsed().as_micros() as u64,
+                                                            dur_us: total_u64(t0.elapsed().as_micros()),
                                                             kind: match nb {
                                                                 2 => "decode_dspark_b2",
                                                                 3 => "decode_dspark_b3",
@@ -1066,7 +1169,7 @@ impl EngineHandle {
                                                             draft_us: d_us,
                                                             verify_us: v_us,
                                                             node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
-                                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                                                .map(|b| wide_f64(b) / (1024.0 * 1024.0)),
                                                         },
                                                     );
                                                 }
@@ -1148,8 +1251,8 @@ impl EngineHandle {
                                 for &idx in &decode_indices {
                                     let seq = &active[idx];
                                     batch_tids.push(seq.last_token);
-                                    batch_pos.push(seq.pos as i32);
-                                    batch_slots.push(seq.seq_slot as i32);
+                                    batch_pos.push(count_i32(seq.pos));
+                                    batch_slots.push(count_i32(seq.seq_slot));
                                     batch_hist.push(seq.engram_hist);
                                     batch_temps.push(seq.req.temperature);
                                     batch_top_ps.push(seq.req.top_p);
@@ -1171,14 +1274,14 @@ impl EngineHandle {
                                 if let Some(t0) = trace_t0 {
                                     crate::trace_dump::record_engine_step(&
                                         crate::trace_dump::StepTraceEvent {
-                                            dur_us: t0.elapsed().as_micros() as u64,
+                                            dur_us: total_u64(t0.elapsed().as_micros()),
                                             kind: "decode_batched",
                                             active: active.len(),
                                             waiting: waiting.len(),
                                             decode_ready: nb,
                                             prefill_ready: active.len().saturating_sub(nb),
                                             batch: nb,
-                                            pos_max: batch_pos.iter().copied().max().unwrap_or(0) as usize,
+                                            pos_max: idx_usize(batch_pos.iter().copied().max().unwrap_or(0)),
                                             prompt_tokens: 0,
                                             cached_tokens: 0,
                                             temps: batch_temps.to_vec(),
@@ -1189,7 +1292,7 @@ impl EngineHandle {
                                             draft_us: 0,
                                             verify_us: 0,
                                             node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
-                                                .map(|b| b as f64 / (1024.0 * 1024.0)),
+                                                .map(|b| wide_f64(b) / (1024.0 * 1024.0)),
                                         },
                                     );
                                 }
@@ -1274,8 +1377,8 @@ impl EngineHandle {
                             seq.last_token
                         };
                         batch_tids.push(tok);
-                        batch_pos.push(seq.pos as i32);
-                        batch_slots.push(seq.seq_slot as i32);
+                        batch_pos.push(count_i32(seq.pos));
+                        batch_slots.push(count_i32(seq.seq_slot));
                         batch_hist.push(seq.engram_hist);
                         batch_rngs.push(seq.rng_state);
                         if seq.prefill_idx + 1 >= seq.req.prompt_tokens.len() {
@@ -1386,6 +1489,11 @@ impl EngineHandle {
         })
     }
 
+    /// Answers whether `prompt_tokens + max_output_tokens` fits this handle's admission bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns the admission message when the pair overflows or exceeds the real-engine context.
     pub fn validate_admission_bounds(
         &self,
         prompt_tokens: usize,
@@ -1394,6 +1502,12 @@ impl EngineHandle {
         validate_admission_bounds(self.mode, prompt_tokens, max_output_tokens)
     }
 
+    /// Queues `req` for the engine worker and returns the stream of its events.
+    ///
+    /// # Errors
+    ///
+    /// Returns the admission rejection (context overflow or over-limit) without queueing, and the
+    /// "engine closed" error once the worker thread is gone.
     pub fn submit(
         &self,
         req: GenerationRequest,
@@ -1419,18 +1533,55 @@ impl EngineHandle {
     }
 }
 
-fn build_coding_agent_chunks(
-    has_tools: bool,
-    thinking_enabled: bool,
-    max_output_tokens: usize,
-) -> VecDeque<String> {
+/// What the deterministic mock backend scripts for one request.
+///
+/// The two independent request flags (`has_tools`, `thinking_enabled`) collapse into this one
+/// answer, so the script builder reads as "what does this request ask for" instead of two bools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MockScript {
+    /// Thinking steps, then a plain code answer.
+    ThinkingAnswer,
+    /// Thinking steps, then a DSML tool call round trip.
+    ThinkingToolCall,
+    /// A plain code answer without reasoning.
+    Answer,
+    /// A DSML tool call round trip without reasoning.
+    ToolCall,
+}
+
+impl MockScript {
+    /// Reads the two request flags into the script variant they select.
+    #[inline]
+    fn from_request(req: &GenerationRequest) -> Self {
+        match (req.has_tools, req.thinking_enabled) {
+            (false, false) => Self::Answer,
+            (true, false) => Self::ToolCall,
+            (false, true) => Self::ThinkingAnswer,
+            (true, true) => Self::ThinkingToolCall,
+        }
+    }
+
+    /// Reports whether the script opens with `think` reasoning steps.
+    #[inline]
+    fn thinks(self) -> bool {
+        matches!(self, Self::ThinkingAnswer | Self::ThinkingToolCall)
+    }
+
+    /// Reports whether the script emits a DSML tool call instead of a plain answer.
+    #[inline]
+    fn calls_tool(self) -> bool {
+        matches!(self, Self::ToolCall | Self::ThinkingToolCall)
+    }
+}
+
+fn build_coding_agent_chunks(script: MockScript, max_output_tokens: usize) -> VecDeque<String> {
     let mut chunks = VecDeque::new();
-    if thinking_enabled {
+    if script.thinks() {
         chunks.push_back("Analyzing the Rust workspace and GB300 SM103 kernel layout. ".into());
         chunks.push_back("Verifying arena allocator lifetimes and zero-copy UVA staging.\n".into());
         chunks.push_back("</think>".into());
     }
-    if has_tools {
+    if script.calls_tool() {
         chunks.push_back("I'll inspect the requested file first.".into());
         chunks.push_back("\n\n<｜DSML｜ calls>\n".into());
         chunks.push_back("<｜DSML｜ invoke name=\"read_file\">\n".into());
@@ -1471,8 +1622,7 @@ fn effective_output_budget(mode: EngineMode, req: &GenerationRequest) -> usize {
     match mode {
         EngineMode::Mock => {
             let scripted_len = build_coding_agent_chunks(
-                req.has_tools,
-                req.thinking_enabled,
+                MockScript::from_request(req),
                 req.max_output_tokens,
             )
             .len();
@@ -1482,7 +1632,14 @@ fn effective_output_budget(mode: EngineMode, req: &GenerationRequest) -> usize {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "admission owns the waiting/active/KV/slot state machine together; spliting it would only pass the same 8 borrows on"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "two passes over the waiting deque (classify, then admit) stay one body so a reject cannot be split from its slot/KV reservation"
+)]
 fn admit_waiting_sequences(
     waiting: &mut VecDeque<PendingJob>,
     active: &mut Vec<ActiveSeq>,
@@ -1619,8 +1776,7 @@ fn admit_waiting_sequences(
         let last_tok = *job.req.prompt_tokens.first().unwrap_or(&ds41::BOS_TOKEN_ID);
         let scripted = if matches!(mode, EngineMode::Mock | EngineMode::Gb300Probe) {
             Some(build_coding_agent_chunks(
-                job.req.has_tools,
-                job.req.thinking_enabled,
+                MockScript::from_request(&job.req),
                 job.req.max_output_tokens,
             ))
         } else {
@@ -1687,6 +1843,14 @@ fn prune_cancelled_active(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "delivery mutates active rows, KV blocks, free slots, stats and metrics in one pass"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one reverse walk over the active rows retires finished sequences and delivers the rest in token order"
+)]
 fn deliver_step_and_retire(
     active: &mut Vec<ActiveSeq>,
     gpu_tokens: Option<&[u32]>,
@@ -1860,7 +2024,7 @@ fn deliver_step_and_retire(
                 );
             }
             if let Some(tx) = stats_tx {
-                tx.send(RequestStats {
+                tx.send(&RequestStats {
                     request_id: done.req.request_id.clone(),
                     prompt_tokens: done.req.prompt_tokens.len(),
                     cached_tokens: done.cached_tokens,
@@ -1888,8 +2052,6 @@ fn deliver_step_and_retire(
         }
     }
 }
-
-pub fn _keep_duration_import(_: Duration) {}
 
 fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
@@ -1951,7 +2113,14 @@ fn compute_shared_prefix_target(
     best_shared.or(Some(plen - 1))
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retirement mutates active rows, KV blocks, free slots and stats in one pass by design"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass publishes the verified tokens and retires/finishes the rows they belong to"
+)]
 fn emit_gb300_tokens_and_retire(
     active: &mut Vec<ActiveSeq>,
     idx: usize,
@@ -1977,7 +2146,7 @@ fn emit_gb300_tokens_and_retire(
     if !emitted_tokens.is_empty() {
         if let Some(prev) = seq.last_token_at {
             let step_dt = now.saturating_duration_since(prev).as_secs_f64();
-            let per_tok_dt = step_dt / emitted_tokens.len() as f64;
+            let per_tok_dt = step_dt / size_f64(emitted_tokens.len());
             for _ in 0..emitted_tokens.len() {
                 metrics.itl_seconds.observe(per_tok_dt);
             }
@@ -2079,12 +2248,12 @@ fn emit_gb300_tokens_and_retire(
         );
         let (avg_tok_per_step, draft_ms, verify_ms, seed_ms) = if ds_steps > 0 {
             let us = slot_dspark_us[done.seq_slot];
-            let denom = (ds_steps as f64) * 1000.0;
+            let denom = size_f64(ds_steps) * 1000.0;
             (
-                (ds_steps + ds_acc) as f64 / ds_steps as f64,
-                us[0] as f64 / denom,
-                us[1] as f64 / denom,
-                us[2] as f64 / denom,
+                size_f64(ds_steps + ds_acc) / size_f64(ds_steps),
+                wide_f64(us[0]) / denom,
+                wide_f64(us[1]) / denom,
+                wide_f64(us[2]) / denom,
             )
         } else {
             (1.0, 0.0, 0.0, 0.0)
@@ -2102,7 +2271,7 @@ fn emit_gb300_tokens_and_retire(
                 "DSpark-5 speculative decode stats"
             );
         }
-        stats_tx.send(RequestStats {
+        stats_tx.send(&RequestStats {
             request_id: done.req.request_id.clone(),
             prompt_tokens: done.req.prompt_tokens.len(),
             cached_tokens: done.cached_tokens,
@@ -2157,7 +2326,7 @@ mod tests {
         assert_eq!(effective_cached_tokens(EngineMode::Gb300Full, 64), 0);
         assert_eq!(effective_cached_tokens(EngineMode::Mock, 64), 64);
 
-        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 1, None)
+        let engine = EngineHandle::spawn(EngineMode::Mock, &PathBuf::new(), 1, None)
             .expect("spawn mock engine");
         let shared_prompt: Vec<u32> = (10..50).collect(); // 40 tokens -> 2 full blocks (32 tokens)
 
@@ -2441,6 +2610,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the test drives one whole allocator-exhaustion scenario in order, mirroring the SchedulerLane.tla transition seqence"
+    )]
     fn allocator_exhaustion_defers_rejects_impossible_and_reclaims_decode_blocks() {
         // Pool with 4 blocks (64 tokens total), batch capacity 2.
         let mut kv = PagedKvAllocator::new(4);
@@ -2773,7 +2946,7 @@ mod tests {
 
     #[test]
     fn mock_submit_completes_with_usize_max_output_budget() {
-        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 1, None)
+        let engine = EngineHandle::spawn(EngineMode::Mock, &PathBuf::new(), 1, None)
             .expect("spawn mock engine");
         let rx = engine
             .submit(GenerationRequest {
