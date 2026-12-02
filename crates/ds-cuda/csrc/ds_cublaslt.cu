@@ -1388,7 +1388,9 @@ int ds_cublaslt_bf16_gemm_f32(
         plan.algo = select_best_lt_algo(
             lt_ctx().handle, plan.desc, plan.lA, plan.lB, plan.lC,
             b_bf16, a_bf16, c_f32, lt_ctx().workspace[1], ws_sz, st, &ok);
-        if (!ok) return -101;
+        if (!ok) {
+            return ds_bf16_gemm_f32(a_bf16, b_bf16, c_f32, m, n, k, stream);
+        }
         plan.valid = true;
     }
 
