@@ -28,7 +28,7 @@ clippy-all:
 
 # Full gate: all 22 TLA+ specs + 26 mutations + strict clippy + workspace CPU & 15/15 conform tests.
 test: verify-specs clippy
-    cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -p ds-bench -- --skip gb300_
+    cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -p ds-bench -p qwen3-embed -- --skip gb300_
     cargo test --release -p d1-decision -- --skip rtx2000_
     cargo test --release -p ds-cli --bin ds -- --skip gb300_
 

@@ -1,3 +1,5 @@
+//! Builds the native SM 12.0 (`sm_120a`) RTX PRO 2000 embedding kernels and links them.
+
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;

@@ -46,5 +46,5 @@ fn main() -> Result<()> {
         "ds-embed listening on http://{addr} (monoio io_uring, workers={}, idle_timeout_secs={})",
         args.workers, args.idle_timeout_secs
     );
-    serve(addr, state, args.workers, args.idle_timeout_secs)
+    serve(addr, &state, args.workers, args.idle_timeout_secs)
 }

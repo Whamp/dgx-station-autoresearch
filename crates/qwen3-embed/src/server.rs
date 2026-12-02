@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::engine::{EmbedBackend, HIDDEN_SIZE, MAX_SEQ_LEN, MODEL_ID};
 
+/// Default thread-per-core Monoio HTTP workers.
 pub const DEFAULT_WORKERS: usize = 2;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -39,6 +40,8 @@ struct EmbedJob {
     reply: flume::Sender<Result<(Vec<Vec<f32>>, usize)>>,
 }
 
+#[derive(Debug)]
+/// Sharing surface of one running embedding server: provider identity and admission state.
 pub struct EmbedServerState {
     backend_name: &'static str,
     job_tx: flume::Sender<EmbedJob>,
@@ -53,6 +56,11 @@ fn now_secs() -> u64 {
 }
 
 impl EmbedServerState {
+/// Spawns the dedicated embedding worker and returns the shared server state.
+///
+/// # Panics
+///
+/// Panics when the OS rejicts the worker thread spawn, which no recovery could make servicable.
     pub fn start(mut backend: EmbedBackend) -> Arc<Self> {
         let backend_name = backend.backend_name();
         let (job_tx, job_rx) = flume::bounded::<EmbedJob>(64);
@@ -92,9 +100,20 @@ impl EmbedServerState {
     }
 }
 
-pub fn serve(addr: SocketAddr, state: Arc<EmbedServerState>, workers: usize, idle_timeout_secs: u64) -> Result<()> {
+/// Serves the embedding API on `addr` until the idle watchdog or a shutdown request stops it.
+///
+/// # Errors
+///
+/// Fails when the loopback listener cannot bind, when a worker thread cannot spawn, or when the
+/// `io_uring` loop reports a fatal error.
+pub fn serve(
+    addr: SocketAddr,
+    state: &Arc<EmbedServerState>,
+    workers: usize,
+    idle_timeout_secs: u64,
+) -> Result<()> {
     if idle_timeout_secs > 0 {
-        let st = Arc::clone(&state);
+        let st = Arc::clone(state);
         thread::Builder::new()
             .name("ds-embed-idle-watchdog".to_string())
             .spawn(move || loop {
@@ -116,7 +135,7 @@ pub fn serve(addr: SocketAddr, state: Arc<EmbedServerState>, workers: usize, idl
     let n = workers.max(1);
     let mut joins = Vec::with_capacity(n);
     for wid in 0..n {
-        let st = Arc::clone(&state);
+        let st = Arc::clone(state);
         joins.push(
             thread::Builder::new()
                 .name(format!("ds-embed-http-{wid}"))
@@ -147,6 +166,7 @@ pub fn serve(addr: SocketAddr, state: Arc<EmbedServerState>, workers: usize, idl
 }
 
 async fn write_json(stream: &mut TcpStream, status: u16, val: &Value) {
+    use std::io::Write as _;
     let body = sonic_rs::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
     let reason = match status {
         200 => "OK",
@@ -156,7 +176,6 @@ async fn write_json(stream: &mut TcpStream, status: u16, val: &Value) {
         _ => "Internal Server Error",
     };
     let mut wire = Vec::with_capacity(body.len() + 160);
-    use std::io::Write as _;
     let _ = write!(
         &mut wire,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -245,56 +264,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<EmbedServerState>) {
         ("POST", "/v1/embeddings") => {
             state.last_activity_secs.store(now_secs(), Ordering::Relaxed);
             state.in_flight.fetch_add(1, Ordering::AcqRel);
-            let parsed: Result<EmbeddingsRequest, _> = sonic_rs::from_slice(body);
-            let resp = match parsed {
-                Err(e) => (400, json!({"error": {"message": format!("invalid JSON: {e}"), "type": "invalid_request_error"}})),
-                Ok(er) => {
-                    let texts = match er.input {
-                        EmbedInput::Single(s) => vec![s],
-                        EmbedInput::Many(v) => v,
-                    };
-                    if texts.is_empty() {
-                        (400, json!({"error": {"message": "input must not be empty", "type": "invalid_request_error"}}))
-                    } else if let Some(d) = er.dimensions.filter(|&d| !(32..=HIDDEN_SIZE).contains(&d)) {
-                        (400, json!({"error": {"message": format!("dimensions must be in 32..={HIDDEN_SIZE} (got {d})"), "type": "invalid_request_error"}}))
-                    } else {
-                        let model_echo = er.model.unwrap_or_else(|| MODEL_ID.to_string());
-                        let (tx, rx) = flume::bounded(1);
-                        let job = EmbedJob {
-                            texts,
-                            dimensions: er.dimensions,
-                            reply: tx,
-                        };
-                        if state.job_tx.send_async(job).await.is_err() {
-                            (503, json!({"error": {"message": "embed worker unavailable"}}))
-                        } else {
-                            match rx.recv_async().await {
-                                Ok(Ok((embs, prompt_tokens))) => {
-                                    let data: Vec<Value> = embs
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, emb)| json!({"object": "embedding", "index": i, "embedding": emb}))
-                                        .collect();
-                                    (
-                                        200,
-                                        json!({
-                                            "object": "list",
-                                            "data": data,
-                                            "model": model_echo,
-                                            "usage": {
-                                                "prompt_tokens": prompt_tokens,
-                                                "total_tokens": prompt_tokens,
-                                            }
-                                        }),
-                                    )
-                                }
-                                Ok(Err(e)) => (500, json!({"error": {"message": e.to_string()}})),
-                                Err(_) => (500, json!({"error": {"message": "embed worker dropped"}})),
-                            }
-                        }
-                    }
-                }
-            };
+            let resp = embedd_response(&state, body).await;
             state.in_flight.fetch_sub(1, Ordering::AcqRel);
             state.last_activity_secs.store(now_secs(), Ordering::Relaxed);
             write_json(&mut stream, resp.0, &resp.1).await;
@@ -302,5 +272,58 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<EmbedServerState>) {
         _ => {
             write_json(&mut stream, 404, &json!({"error": {"message": "not found"}})).await;
         }
+    }
+}
+/// Answers one embaddings request through the bounded worker, returning status and value.
+async fn embedd_response(state: &EmbedServerState, body: &[u8]) -> (u16, Value) {
+    let parsed: Result<EmbeddingsRequest, _> = sonic_rs::from_slice(body);
+    match parsed {
+    Err(e) => (400, json!({"error": {"message": format!("invalid JSON: {e}"), "type": "invalid_request_error"}})),
+    Ok(er) => {
+        let texts = match er.input {
+            EmbedInput::Single(s) => vec![s],
+            EmbedInput::Many(v) => v,
+        };
+        if texts.is_empty() {
+            (400, json!({"error": {"message": "input must not be empty", "type": "invalid_request_error"}}))
+        } else if let Some(d) = er.dimensions.filter(|&d| !(32..=HIDDEN_SIZE).contains(&d)) {
+            (400, json!({"error": {"message": format!("dimensions must be in 32..={HIDDEN_SIZE} (got {d})"), "type": "invalid_request_error"}}))
+        } else {
+            let model_echo = er.model.unwrap_or_else(|| MODEL_ID.to_string());
+            let (tx, rx) = flume::bounded(1);
+            let job = EmbedJob {
+                texts,
+                dimensions: er.dimensions,
+                reply: tx,
+            };
+            if state.job_tx.send_async(job).await.is_err() {
+                (503, json!({"error": {"message": "embed worker unavailable"}}))
+            } else {
+                match rx.recv_async().await {
+                    Ok(Ok((embs, prompt_tokens))) => {
+                        let data: Vec<Value> = embs
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, emb)| json!({"object": "embedding", "index": i, "embedding": emb}))
+                            .collect();
+                        (
+                            200,
+                            json!({
+                                "object": "list",
+                                "data": data,
+                                "model": model_echo,
+                                "usage": {
+                                    "prompt_tokens": prompt_tokens,
+                                    "total_tokens": prompt_tokens,
+                                }
+                            }),
+                        )
+                    }
+                    Ok(Err(e)) => (500, json!({"error": {"message": e.to_string()}})),
+                    Err(_) => (500, json!({"error": {"message": "embed worker dropped"}})),
+                }
+            }
+        }
+    }
     }
 }
