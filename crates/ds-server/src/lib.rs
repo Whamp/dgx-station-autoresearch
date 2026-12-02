@@ -15,7 +15,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use ds_arena::ArenaPool;
 use ds_engine::{EngineHandle, GenerationRequest, StreamEvent};
 use ds_frontend::{
-    DeepSeekTokenizer, DeepSeekV41OutputParser, IncompleteDetails, IncrementalDecoder,
+    DeepSeekTokenizer, DeepSeekV41OutputParser, IncompleteDetails, IncrementalDecoder, Thinking,
     InputTokensDetails,
     OutputTextPart, OutputTokensDetails, ParsedEvent, ReasoningTextPart, ResponseOutputItem,
     ResponseUsage, ResponsesRequest, ResponsesResponse, format_deepseek_v41_prompt,
@@ -796,7 +796,7 @@ async fn collect_non_streaming_response(job: ResponsesSseJob) -> HttpResponse {
     } = job;
     let mut pipe = NonStreamingPipe {
         dec: tokenizer.incremental_decoder(),
-        parser: DeepSeekV41OutputParser::new(thinking_enabled),
+        parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
         parsed_events: Vec::new(),
         stopper: chat::StopSequenceMatcher::new(stop_sequences),
     };
@@ -1081,7 +1081,7 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
 
     let mut d = SseDrain {
         dec: tokenizer.incremental_decoder(),
-        parser: DeepSeekV41OutputParser::new(thinking_enabled),
+        parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
         parsed_events: Vec::new(),
         stopper: chat::StopSequenceMatcher::new(stop_sequences),
         final_usage: None,

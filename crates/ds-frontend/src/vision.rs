@@ -7,10 +7,15 @@ use half::bf16;
 use image::imageops::FilterType;
 use image::{Rgb, RgbImage};
 
+/// IMAGE TOKEN ID.
 pub const IMAGE_TOKEN_ID: u32 = ds41::IMAGE_TOKEN_ID;
+/// IMAGE START.
 pub const IMAGE_START: u8 = 0;
+/// IMAGE.
 pub const IMAGE: u8 = 1;
+/// IMAGE NEW LINE.
 pub const IMAGE_NEW_LINE: u8 = 2;
+/// IMAGE END.
 pub const IMAGE_END: u8 = 3;
 
 /// One preprocessed image ready for `ViT + Aligner` encoding and LLM token-span injection.
@@ -20,9 +25,13 @@ pub struct PreparedImage {
     pub start: usize,
     /// Flattened BF16 patches `[n_vit_h * n_vit_w, 3 * 14 * 14]` stored as raw `u16` bits.
     pub patches_bf16: Vec<u16>,
+    /// N vit h.
     pub n_vit_h: usize,
+    /// N vit w.
     pub n_vit_w: usize,
+    /// N llm h.
     pub n_llm_h: usize,
+    /// N llm w.
     pub n_llm_w: usize,
     /// Per-token type inside the image span: `IMAGE_START`, `IMAGE`, `IMAGE_NEW_LINE`, `IMAGE_END`.
     pub types: Vec<u8>,
@@ -32,14 +41,86 @@ pub struct PreparedImage {
 
 impl PreparedImage {
     #[inline]
+    /// Num tokens.
     pub fn num_tokens(&self) -> usize {
         self.types.len()
     }
 }
 
 #[inline]
+/// Num image tokens.
 pub fn num_image_tokens(n_llm_h: usize, n_llm_w: usize) -> usize {
     n_llm_h * (n_llm_w + 1) + 2
+}
+
+/// Widen a pixel dim into `f64` for image-geometry math.
+///
+/// Image dims are bounded by the vision encoder's pixel/token limits, which are far below
+/// `f64`'s 52-bit mantissa, so this conversion is lossless for every accepted image.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "image dims stay far below 2^52, so the `usize` -> `f64` widening is lossless here"
+)]
+#[expect(
+    clippy::as_conversions,
+    reason = "documented lossless image-dim widening, kept as `as` so the geometry stays readable"
+)]
+#[inline]
+fn px(v: usize) -> f64 {
+    v as f64
+}
+
+/// Narrow a floored/rounded image-geometry value back into a pixel dim.
+///
+/// The value is always a bounded image dim (>= 0 and far below 2^52), so the truncation is the
+/// intended rounding step of the resize arithmetic, not an unchekced loss.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is a floored image dim inside the encoder's pixel bounds"
+)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "the floored value is non-negative by construction of the resize arithmetic"
+)]
+#[expect(
+    clippy::as_conversions,
+    reason = "documented bounded image-dim narrowing, kept as `as` so the geometry stays readable"
+)]
+#[inline]
+fn px_back(v: f64) -> usize {
+    v as usize
+}
+
+/// Narrow a rounded image dim into the `u32` pixel lattice of the RGB canvas.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is a rounded canvas dim clamped to the encoder's pixel bounds"
+)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "the rounded canvas dim is non-negative by construction"
+)]
+#[expect(
+    clippy::as_conversions,
+    reason = "documented bounded canvas-dim narrowing, kept as `as` so the geometry stays readable"
+)]
+#[inline]
+fn px_u32(v: f64) -> u32 {
+    v as u32
+}
+
+/// Narrow a pixel dim into the `u32` pixel lattice of the RGB canvas.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "pixel dims are clamped by `VISION_MAX_IMAGE_TOKENS`, far below `u32::MAX`"
+)]
+#[expect(
+    clippy::as_conversions,
+    reason = "documented bounded pixel-dim narrowing, kept as `as` so the geometry stays readable"
+)]
+#[inline]
+fn dim_u32(v: usize) -> u32 {
+    v as u32
 }
 
 #[inline]
@@ -56,23 +137,24 @@ fn solve_resize_ratio(
     r: usize,
     max_n_token: usize,
 ) -> (usize, usize) {
-    let ratio = height as f64 / width as f64;
-    let max_w_float = ((max_n_token as f64 - 2.0) / ratio + 0.25).sqrt() - 0.5;
-    let max_h_float = max_w_float * ratio;
+    let ratio = px(height) / px(width);
+    let max_w_float = ((px(max_n_token) - 2.0) / ratio + 0.25).sqrt() - 0.5;
+    let max_h_span = max_w_float * ratio;
     let cell = p * r;
     if max_w_float < 1.0 {
         return (((max_n_token - 2) / 2) * cell, cell);
     }
-    if max_h_float < 1.0 {
+    if max_h_span < 1.0 {
         return (cell, (max_n_token - 3) * cell);
     }
-    let beta = (max_w_float.floor() * cell as f64 / width as f64)
-        .min(max_h_float.floor() * cell as f64 / height as f64);
-    let bh = ((height as f64 * beta / p as f64).floor() as usize).max(1) * p;
-    let bw = ((width as f64 * beta / p as f64).floor() as usize).max(1) * p;
+    let beta = (max_w_float.floor() * px(cell) / px(width))
+        .min(max_h_span.floor() * px(cell) / px(height));
+    let bh = px_back((px(height) * beta / px(p)).floor()).max(1) * p;
+    let bw = px_back((px(width) * beta / px(p)).floor()).max(1) * p;
     (bh, bw)
 }
 
+/// Plan image grid.
 pub fn plan_image_grid(orig_w: usize, orig_h: usize) -> (usize, usize, usize, usize) {
     let p = ds41::VISION_PATCH_SIZE;
     let r = ds41::VISION_DOWNSAMPLE_RATIO;
@@ -82,9 +164,9 @@ pub fn plan_image_grid(orig_w: usize, orig_h: usize) -> (usize, usize, usize, us
     let mut w = orig_w.max(1);
     let mut h = orig_h.max(1);
     if w * h < min_px {
-        let ratio = (min_px as f64 / (w * h) as f64).sqrt();
-        w = ((w as f64) * ratio) as usize;
-        h = ((h as f64) * ratio) as usize;
+        let ratio = (px(min_px) / px(w * h)).sqrt();
+        w = px_back(px(w) * ratio);
+        h = px_back(px(h) * ratio);
     }
     let mut best_w = w.div_ceil(p) * p;
     let mut best_h = h.div_ceil(p) * p;
@@ -101,6 +183,10 @@ pub fn plan_image_grid(orig_w: usize, orig_h: usize) -> (usize, usize, usize, us
 }
 
 /// Decode an image from a `data:...;base64,...` URI, `http(s)://` URL, or raw base64 string.
+///
+/// # Errors
+/// Returns an error for a malformed `data:` URI, an unsupported encoding, a failed fetch, or an
+/// invalid base64 payload.
 pub fn decode_image_url(url: &str) -> Result<Vec<u8>> {
     if let Some(rest) = url.strip_prefix("data:") {
         let (header, payload) = rest
@@ -128,21 +214,32 @@ pub fn decode_image_url(url: &str) -> Result<Vec<u8>> {
 }
 
 /// Preprocess raw encoded image bytes (PNG/JPEG/WebP/GIF/BMP) into `ViT` BF16 patches.
+///
+/// # Errors
+/// Returns an error if the bytes are not a decodable PNG/JPEG/WebP/GIF/BMP image.
+///
+/// # Panics
+/// Panics if an image dim does not fit in `usize`; lossless on this 64-bit host.
 pub fn preprocess_image_bytes(bytes: &[u8]) -> Result<PreparedImage> {
     let dyn_img = image::load_from_memory(bytes).context("failed to decode image bytes")?;
     let rgb = dyn_img.to_rgb8();
     let (orig_w, orig_h) = rgb.dimensions();
-    let (n_llm_h, n_llm_w, best_h, best_w) = plan_image_grid(orig_w as usize, orig_h as usize);
+    let (n_llm_h, n_llm_w, best_h, best_w) = plan_image_grid(
+        usize::try_from(orig_w).expect("image width fits usize"),
+        usize::try_from(orig_h).expect("image height fits usize"),
+    );
 
     // Aspect-preserving pad centered on (127, 127, 127), matching PIL ImageOps.pad!
-    let scale = (best_w as f64 / f64::from(orig_w)).min(best_h as f64 / f64::from(orig_h));
-    let new_w = ((f64::from(orig_w) * scale).round() as u32).clamp(1, best_w as u32);
-    let new_h = ((f64::from(orig_h) * scale).round() as u32).clamp(1, best_h as u32);
+    let orig_width = usize::try_from(orig_w).expect("image width fits usize");
+    let orig_height = usize::try_from(orig_h).expect("image height fits usize");
+    let scale = (px(best_w) / px(orig_width)).min(px(best_h) / px(orig_height));
+    let new_w = px_u32((px(orig_width) * scale).round()).clamp(1, dim_u32(best_w));
+    let new_h = px_u32((px(orig_height) * scale).round()).clamp(1, dim_u32(best_h));
     let resized = image::imageops::resize(&rgb, new_w, new_h, FilterType::Triangle);
 
-    let mut canvas = RgbImage::from_pixel(best_w as u32, best_h as u32, Rgb([127, 127, 127]));
-    let off_x = (best_w as u32 - new_w) / 2;
-    let off_y = (best_h as u32 - new_h) / 2;
+    let mut canvas = RgbImage::from_pixel(dim_u32(best_w), dim_u32(best_h), Rgb([127, 127, 127]));
+    let off_x = (dim_u32(best_w) - new_w) / 2;
+    let off_y = (dim_u32(best_h) - new_h) / 2;
     image::imageops::overlay(&mut canvas, &resized, i64::from(off_x), i64::from(off_y));
 
     let p = ds41::VISION_PATCH_SIZE;
@@ -155,9 +252,9 @@ pub fn preprocess_image_bytes(bytes: &[u8]) -> Result<PreparedImage> {
         for vw in 0..n_vit_w {
             for c in 0..3 {
                 for py in 0..p {
-                    let y = (vh * p + py) as u32;
+                    let y = dim_u32(vh * p + py);
                     for px in 0..p {
-                        let x = (vw * p + px) as u32;
+                        let x = dim_u32(vw * p + px);
                         let v = f32::from(canvas.get_pixel(x, y)[c]) / 255.0;
                         let norm = (v - 0.5) / 0.5;
                         patches_bf16.push(bf16::from_f32(norm).to_bits());

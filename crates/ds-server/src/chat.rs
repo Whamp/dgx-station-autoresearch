@@ -12,7 +12,7 @@ use ds_frontend::{
     ChatCompletionDelta, ChatCompletionRequest, ChatCompletionResponse,
     ChatCompletionTokensDetails, ChatCompletionUsage, ChatPromptTokensDetails, ChatToolCall,
     ChatToolCallDelta, ChatToolCallFunction, ChatToolCallFunctionDelta, DeepSeekTokenizer,
-    DeepSeekV41OutputParser, ParsedEvent,
+    DeepSeekV41OutputParser, ParsedEvent, Thinking,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -391,7 +391,7 @@ async fn collect_non_streaming_chat_completion(job: ChatSseJob) -> HttpResponse 
     } = job;
     let mut pipe = ChatPipe {
         dec: tokenizer.incremental_decoder(),
-        parser: DeepSeekV41OutputParser::new(thinking_enabled),
+        parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
         parsed_events: Vec::new(),
         stopper: StopSequenceMatcher::new(stop_sequences),
     };
@@ -821,7 +821,7 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
     }
     let mut d = ChatDrain {
         dec: tokenizer.incremental_decoder(),
-        parser: DeepSeekV41OutputParser::new(thinking_enabled),
+        parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
         parsed_events: Vec::new(),
         stopper: StopSequenceMatcher::new(stop_sequences),
         prompt_tokens: fallback_prompt_tokens,

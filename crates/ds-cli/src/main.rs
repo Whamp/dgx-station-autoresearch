@@ -27,6 +27,7 @@ use ds_engine::{
 };
 use ds_frontend::{
     DeepSeekTokenizer, DeepSeekV41OutputParser, ParsedEvent, ResponseInputItem,
+    Thinking,
     ResponseMessageContent, ResponsesInput, ResponsesReasoning, ResponsesRequest,
     format_deepseek_v41_prompt,
 };
@@ -1706,7 +1707,7 @@ fn run_turn_local(
 
     let rx = engine.submit(gen_req)?;
     let mut decoder = tokenizer.incremental_decoder();
-    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+    let mut parser = DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled));
     let mut printer = StreamPrinter::new(show_thinking);
     printer.print_header(&format!("in-process ({:?})", engine.mode()));
 

@@ -8,39 +8,57 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Deserialize)]
+/// `ResponsesRequest` payload.
 pub struct ResponsesRequest {
     #[serde(default)]
+    /// Optional model.
     pub model: Option<String>,
+    /// Input.
     pub input: ResponsesInput,
     #[serde(default)]
+    /// Optional instructions.
     pub instructions: Option<String>,
     #[serde(default)]
+    /// List of tools.
     pub tools: Vec<ResponseTool>,
     #[serde(default)]
+    /// Optional tool choice.
     pub tool_choice: Option<Value>,
     #[serde(default = "default_true")]
+    /// Whether parallel tool calls.
     pub parallel_tool_calls: bool,
     #[serde(default)]
+    /// Optional max output tokens.
     pub max_output_tokens: Option<usize>,
     #[serde(default)]
+    /// Optional reasoning.
     pub reasoning: Option<ResponsesReasoning>,
     #[serde(default)]
+    /// Optional stream.
     pub stream: Option<bool>,
     #[serde(default)]
+    /// Optional temperature.
     pub temperature: Option<f32>,
     #[serde(default)]
+    /// Optional top p.
     pub top_p: Option<f32>,
     #[serde(default)]
+    /// Optional seed.
     pub seed: Option<u64>,
     #[serde(default)]
+    /// Optional stop.
     pub stop: Option<StopSequences>,
     #[serde(default)]
+    /// Optional metadata.
     pub metadata: Option<HashMap<String, String>>,
     #[serde(default)]
+    /// Optional user.
     pub user: Option<String>,
     #[serde(default)]
+    /// Optional store.
     pub store: Option<bool>,
     #[serde(default)]
+    /// Optional ignore eos.
     pub ignore_eos: Option<bool>,
 }
 
@@ -69,8 +87,15 @@ impl ResponsesRequest {
 }
 
 #[derive(Debug, Clone)]
+/// `ResponsesInput` variant set.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed OpenAI `input` wire shapes; every deserializer/matcher must stay total so an unhandeled input form can never be silently accepted"
+)]
 pub enum ResponsesInput {
+    /// Text.
     Text(String),
+    /// Items.
     Items(Vec<ResponseInputItem>),
 }
 
@@ -102,61 +127,111 @@ impl<'de> Deserialize<'de> for ResponsesInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
+/// `ResponseInputItem` variant set.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed OpenAI output-item input union; a new tag needs a deserializer arm and must therefore break every match"
+)]
 pub enum ResponseInputItem {
+    /// Function Call.
     FunctionCall {
         #[serde(rename = "type")]
+        /// Kind.
         kind: FunctionCallTag,
         #[serde(default)]
+        /// Call id.
         call_id: String,
+        /// Name.
         name: String,
+        /// Arguments.
         arguments: String,
     },
+    /// Function Call Output.
     FunctionCallOutput {
         #[serde(rename = "type")]
+        /// Kind.
         kind: FunctionCallOutputTag,
+        /// Call id.
         call_id: String,
+        /// Output.
         output: ResponseToolOutput,
     },
+    /// Reasoning.
     Reasoning {
         #[serde(rename = "type")]
+        /// Kind.
         kind: ReasoningTag,
         #[serde(default)]
+        /// List of content.
         content: Vec<ReasoningTextPart>,
         #[serde(default)]
+        /// List of summary.
         summary: Vec<ReasoningTextPart>,
     },
+    /// Message.
     Message {
+        /// Role.
         role: String,
+        /// Content.
         content: ResponseMessageContent,
     },
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// `FunctionCallTag` variant set.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "fixed `function_call` tag discriminator of the OpenAI wire format"
+)]
 pub enum FunctionCallTag {
+    /// Function Call.
     FunctionCall,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// `FunctionCallOutputTag` variant set.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "fixed `function_call_output` tag discriminator of the OpenAI wire format"
+)]
 pub enum FunctionCallOutputTag {
+    /// Function Call Output.
     FunctionCallOutput,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// `ReasoningTag` variant set.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "fixed `reasoning` tag discriminator of the OpenAI wire format"
+)]
 pub enum ReasoningTag {
+    /// Reasoning.
     Reasoning,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
+/// `ResponseMessageContent` variant set.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "fixed OpenAI message-content part set (`input_text`/`output_text`); matches must stay total"
+)]
 pub enum ResponseMessageContent {
+    /// Text.
     Text(String),
+    /// Parts.
     Parts(Vec<ResponseContentPart>),
 }
 
 impl ResponseMessageContent {
+    /// Write text.
+    ///
+    /// # Errors
+    /// Returns a formatting error if the underlying writer rejects the text.
     pub fn write_text(&self, out: &mut impl fmt::Write) -> fmt::Result {
         match self {
             Self::Text(s) => out.write_str(s),
@@ -181,20 +256,26 @@ impl ResponseMessageContent {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+/// `ResponseContentPart` payload.
 pub struct ResponseContentPart {
     #[serde(rename = "type")]
+    /// Kind.
     pub kind: String,
     #[serde(default)]
+    /// Optional text.
     pub text: Option<String>,
     #[serde(default)]
+    /// Optional image url.
     pub image_url: Option<serde_json::Value>,
 }
 
 impl ResponseContentPart {
+    /// Text.
     pub fn text(&self) -> Option<&str> {
         self.text.as_deref()
     }
 
+    /// Image url str.
     pub fn image_url_str(&self) -> Option<&str> {
         let v = self.image_url.as_ref()?;
         if let Some(s) = v.as_str() {
@@ -206,12 +287,23 @@ impl ResponseContentPart {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
+/// `ResponseToolOutput` variant set.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed tool-output wire shapes; an unhandeled form must break the deserializer rather than be guessed"
+)]
 pub enum ResponseToolOutput {
+    /// Text.
     Text(String),
+    /// Parts.
     Parts(Vec<ResponseContentPart>),
 }
 
 impl ResponseToolOutput {
+    /// Write text.
+    ///
+    /// # Errors
+    /// Returns a formatting error if the underlying writer rejects the text.
     pub fn write_text(&self, out: &mut impl fmt::Write) -> fmt::Result {
         match self {
             Self::Text(s) => out.write_str(s),
@@ -231,9 +323,12 @@ impl ResponseToolOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+/// `ReasoningTextPart` payload.
 pub struct ReasoningTextPart {
     #[serde(rename = "type", default = "default_reasoning_text_type")]
+    /// Kind.
     pub kind: String,
+    /// Text.
     pub text: String,
 }
 
@@ -277,53 +372,69 @@ where
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// `ResponsesReasoning` payload.
 pub struct ResponsesReasoning {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_opt_string_or_int"
     )]
+    /// Optional effort.
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional summary.
     pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+/// `ResponseTool` payload.
 pub struct ResponseTool {
     #[serde(rename = "type")]
+    /// Kind.
     pub kind: String,
     #[serde(default)]
+    /// Optional name.
     pub name: Option<String>,
     #[serde(default)]
+    /// Optional description.
     pub description: Option<String>,
     #[serde(default)]
+    /// Optional parameters.
     pub parameters: Option<Value>,
     #[serde(default)]
+    /// Optional function.
     pub function: Option<LegacyFunctionDef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+/// `LegacyFunctionDef` payload.
 pub struct LegacyFunctionDef {
+    /// Name.
     pub name: String,
     #[serde(default)]
+    /// Optional description.
     pub description: Option<String>,
     #[serde(default)]
+    /// Optional parameters.
     pub parameters: Option<Value>,
 }
 
 impl ResponseTool {
+    /// Resolved name.
     pub fn resolved_name(&self) -> Option<&str> {
         self.name
             .as_deref()
             .or_else(|| self.function.as_ref().map(|f| f.name.as_str()))
     }
 
+    /// Resolved description.
     pub fn resolved_description(&self) -> Option<&str> {
         self.description
             .as_deref()
             .or_else(|| self.function.as_ref().and_then(|f| f.description.as_deref()))
     }
 
+    /// Resolved parameters.
     pub fn resolved_parameters(&self) -> Option<&Value> {
         self.parameters
             .as_ref()
@@ -336,81 +447,131 @@ impl ResponseTool {
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
+/// `ResponsesResponse` payload.
 pub struct ResponsesResponse {
+    /// Id.
     pub id: String,
+    /// Object.
     pub object: &'static str,
+    /// Created at.
     pub created_at: u64,
+    /// Status.
     pub status: &'static str,
+    /// Model.
     pub model: String,
+    /// List of output.
     pub output: Vec<ResponseOutputItem>,
+    /// Output text.
     pub output_text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional usage.
     pub usage: Option<ResponseUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional reasoning.
     pub reasoning: Option<ResponsesReasoning>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional incomplete details.
     pub incomplete_details: Option<IncompleteDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional error.
     pub error: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `IncompleteDetails` payload.
 pub struct IncompleteDetails {
+    /// Reason.
     pub reason: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ResponseUsage` payload.
 pub struct ResponseUsage {
+    /// Input tokens.
     pub input_tokens: usize,
+    /// Input tokens details.
     pub input_tokens_details: InputTokensDetails,
+    /// Output tokens.
     pub output_tokens: usize,
+    /// Output tokens details.
     pub output_tokens_details: OutputTokensDetails,
+    /// Total tokens.
     pub total_tokens: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `InputTokensDetails` payload.
 pub struct InputTokensDetails {
+    /// Cached tokens.
     pub cached_tokens: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `OutputTokensDetails` payload.
 pub struct OutputTokensDetails {
+    /// Reasoning tokens.
     pub reasoning_tokens: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+/// `ResponseOutputItem` variant set.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed `output` item set of the Responses API; the SSE machine and parsers match it exhaustively"
+)]
 pub enum ResponseOutputItem {
+    /// Reasoning.
     Reasoning {
+        /// Id.
         id: String,
+        /// Status.
         status: &'static str,
+        /// List of content.
         content: Vec<ReasoningTextPart>,
+        /// List of summary.
         summary: Vec<ReasoningTextPart>,
     },
+    /// Message.
     Message {
+        /// Id.
         id: String,
+        /// Status.
         status: &'static str,
+        /// Role.
         role: &'static str,
+        /// List of content.
         content: Vec<OutputTextPart>,
     },
+    /// Function Call.
     FunctionCall {
+        /// Id.
         id: String,
+        /// Status.
         status: &'static str,
+        /// Call id.
         call_id: String,
+        /// Name.
         name: String,
+        /// Arguments.
         arguments: String,
     },
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `OutputTextPart` payload.
 pub struct OutputTextPart {
     #[serde(rename = "type")]
+    /// Kind.
     pub kind: &'static str,
+    /// Text.
     pub text: String,
+    /// List of annotations.
     pub annotations: Vec<Value>,
 }
 
 impl OutputTextPart {
+    /// New.
     pub fn new(text: String) -> Self {
         Self {
             kind: "output_text",
@@ -423,12 +584,19 @@ impl OutputTextPart {
 /// Accepts either a single stop string (`"END"`) or an array of stop strings (`["END", "\n\n"]`),
 /// matching both `OpenAI` `/v1/responses` and `/v1/chat/completions`.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "`stop` accepts exactly a string or a string list on the OpenAI wire; a third shape must break deserialization"
+)]
 pub enum StopSequences {
+    /// Single.
     Single(String),
+    /// Many.
     Many(Vec<String>),
 }
 
 impl StopSequences {
+    /// Into non empty.
     pub fn into_non_empty(self) -> Vec<String> {
         match self {
             Self::Single(s) => {
@@ -442,6 +610,7 @@ impl StopSequences {
         }
     }
 
+    /// As non empty vec.
     pub fn as_non_empty_vec(&self) -> Vec<String> {
         self.clone().into_non_empty()
     }
@@ -477,9 +646,12 @@ impl<'de> Deserialize<'de> for StopSequences {
 #[derive(Debug, Clone, Serialize)]
 pub struct SequencedSseEvent<T: Serialize> {
     #[serde(rename = "type")]
+    /// Event type.
     pub event_type: &'static str,
+    /// Sequence number.
     pub sequence_number: u64,
     #[serde(flatten)]
+    /// Body.
     pub body: T,
 }
 
@@ -488,72 +660,105 @@ pub struct SequencedSseEvent<T: Serialize> {
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
+/// `ChatCompletionRequest` payload.
 pub struct ChatCompletionRequest {
     #[serde(default)]
+    /// Optional model.
     pub model: Option<String>,
+    /// List of messages.
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
+    /// List of tools.
     pub tools: Vec<ResponseTool>,
     #[serde(default)]
+    /// Optional tool choice.
     pub tool_choice: Option<Value>,
     #[serde(default = "default_true")]
+    /// Whether parallel tool calls.
     pub parallel_tool_calls: bool,
     #[serde(default)]
+    /// Optional max completion tokens.
     pub max_completion_tokens: Option<usize>,
     #[serde(default)]
+    /// Optional max tokens.
     pub max_tokens: Option<usize>,
     #[serde(default)]
+    /// Optional temperature.
     pub temperature: Option<f32>,
     #[serde(default)]
+    /// Optional top p.
     pub top_p: Option<f32>,
     #[serde(default)]
+    /// Optional n.
     pub n: Option<usize>,
     #[serde(default)]
+    /// Optional stream.
     pub stream: Option<bool>,
     #[serde(default)]
+    /// Optional stream options.
     pub stream_options: Option<ChatStreamOptions>,
     #[serde(default)]
+    /// Optional stop.
     pub stop: Option<StopSequences>,
     #[serde(default)]
+    /// Optional seed.
     pub seed: Option<u64>,
     #[serde(default)]
+    /// Optional user.
     pub user: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string_or_int")]
+    /// Optional reasoning effort.
     pub reasoning_effort: Option<String>,
     #[serde(default)]
+    /// Optional reasoning.
     pub reasoning: Option<ResponsesReasoning>,
     #[serde(default)]
+    /// Optional chat template kwargs.
     pub chat_template_kwargs: Option<Value>,
     #[serde(default)]
+    /// Optional ignore eos.
     pub ignore_eos: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+/// `ChatStreamOptions` payload.
 pub struct ChatStreamOptions {
     #[serde(default)]
+    /// Optional include usage.
     pub include_usage: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+/// `ChatMessage` payload.
 pub struct ChatMessage {
+    /// Role.
     pub role: String,
     #[serde(default)]
+    /// Optional content.
     pub content: Option<ResponseMessageContent>,
     #[serde(default)]
+    /// Optional reasoning content.
     pub reasoning_content: Option<String>,
     #[serde(default)]
+    /// Optional tool calls.
     pub tool_calls: Option<Vec<ChatToolCall>>,
     #[serde(default)]
+    /// Optional tool call id.
     pub tool_call_id: Option<String>,
     #[serde(default)]
+    /// Optional name.
     pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+/// `ChatToolCall` payload.
 pub struct ChatToolCall {
+    /// Id.
     pub id: String,
     #[serde(rename = "type", default = "default_function_tool_type")]
+    /// Kind.
     pub kind: String,
+    /// Function.
     pub function: ChatToolCallFunction,
 }
 
@@ -562,15 +767,50 @@ fn default_function_tool_type() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+/// `ChatToolCallFunction` payload.
 pub struct ChatToolCallFunction {
+    /// Name.
     pub name: String,
+    /// Arguments.
     pub arguments: String,
 }
 
 impl ChatCompletionRequest {
     /// Convert a `/v1/chat/completions` request into a [`ResponsesRequest`] so both APIs
     /// share the exact same zero-churn arena DeepSeek-V4.1 prompt formatter.
+    ///
+    /// # Errors
+    /// Returns `(message, param)` for an unsupported/invalid chat-completion request: empty or
+    /// malformed `messages`, `n != 1`, an unknown role, or an unsupported content part.
     pub fn to_responses_request(&self) -> Result<ResponsesRequest, (String, &'static str)> {
+        let items = self.convert_chat_messages()?;
+        Ok(ResponsesRequest {
+            model: self.model.clone(),
+            input: ResponsesInput::Items(items),
+            instructions: None,
+            tools: self.tools.clone(),
+            tool_choice: self.tool_choice.clone(),
+            parallel_tool_calls: self.parallel_tool_calls,
+            max_output_tokens: self.max_completion_tokens.or(self.max_tokens),
+            reasoning: self.chat_reasoning(),
+            stream: self.stream,
+            temperature: self.temperature,
+            top_p: self.top_p,
+            seed: self.seed,
+            stop: self.stop.clone(),
+            metadata: None,
+            user: self.user.clone(),
+            store: None,
+            ignore_eos: self.ignore_eos,
+        })
+    }
+
+    /// Convert the chat `messages` array into Responses `input` items.
+    ///
+    /// # Errors
+    /// Returns `(message, param)` for an empty `messages` array, a `n != 1` request, or a message
+    /// role this server cannot express as a Responses item.
+    fn convert_chat_messages(&self) -> Result<Vec<ResponseInputItem>, (String, &'static str)> {
         if self.messages.is_empty() {
             return Err((
                 "messages must be a non-empty array".to_string(),
@@ -585,7 +825,6 @@ impl ChatCompletionRequest {
                 "n",
             ));
         }
-
         let mut items = Vec::with_capacity(self.messages.len());
         for msg in &self.messages {
             match msg.role.as_str() {
@@ -599,12 +838,12 @@ impl ChatCompletionRequest {
                     });
                 }
                 "assistant" => {
-                    if let Some(rc) = msg.reasoning_content.as_ref().filter(|s| !s.is_empty()) {
+                    if let Some(reasoning) = msg.reasoning_content.clone() {
                         items.push(ResponseInputItem::Reasoning {
                             kind: ReasoningTag::Reasoning,
                             content: vec![ReasoningTextPart {
                                 kind: "reasoning_text".into(),
-                                text: rc.clone(),
+                                text: reasoning,
                             }],
                             summary: Vec::new(),
                         });
@@ -652,7 +891,11 @@ impl ChatCompletionRequest {
                 }
             }
         }
+        Ok(items)
+    }
 
+    /// Effective `reasoning` block of a chat request (`reconing_effort` and chat-template kwargs).
+    fn chat_reasoning(&self) -> Option<ResponsesReasoning> {
         let mut reasoning = self.reasoning.clone();
         if reasoning.is_none()
             && let Some(eff) = self.reasoning_effort.clone()
@@ -674,120 +917,153 @@ impl ChatCompletionRequest {
                 });
             }
         }
-
-        Ok(ResponsesRequest {
-            model: self.model.clone(),
-            input: ResponsesInput::Items(items),
-            instructions: None,
-            tools: self.tools.clone(),
-            tool_choice: self.tool_choice.clone(),
-            parallel_tool_calls: self.parallel_tool_calls,
-            max_output_tokens: self.max_completion_tokens.or(self.max_tokens),
-            reasoning,
-            stream: self.stream,
-            temperature: self.temperature,
-            top_p: self.top_p,
-            seed: self.seed,
-            stop: self.stop.clone(),
-            metadata: None,
-            user: self.user.clone(),
-            store: None,
-            ignore_eos: self.ignore_eos,
-        })
+        reasoning
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ChatCompletionResponse` payload.
 pub struct ChatCompletionResponse {
+    /// Id.
     pub id: String,
+    /// Object.
     pub object: &'static str,
+    /// Created.
     pub created: u64,
+    /// Model.
     pub model: String,
+    /// List of choices.
     pub choices: Vec<ChatCompletionChoice>,
+    /// Usage.
     pub usage: ChatCompletionUsage,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ChatCompletionChoice` payload.
 pub struct ChatCompletionChoice {
+    /// Index.
     pub index: u32,
+    /// Message.
     pub message: ChatAssistantMessage,
+    /// Optional logprobs.
     pub logprobs: Option<Value>,
+    /// Finish reason.
     pub finish_reason: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ChatAssistantMessage` payload.
 pub struct ChatAssistantMessage {
+    /// Role.
     pub role: &'static str,
+    /// Optional content.
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional reasoning content.
     pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional tool calls.
     pub tool_calls: Option<Vec<ChatToolCall>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ChatCompletionUsage` payload.
 pub struct ChatCompletionUsage {
+    /// Prompt tokens.
     pub prompt_tokens: usize,
+    /// Completion tokens.
     pub completion_tokens: usize,
+    /// Total tokens.
     pub total_tokens: usize,
+    /// Prompt tokens details.
     pub prompt_tokens_details: ChatPromptTokensDetails,
+    /// Completion tokens details.
     pub completion_tokens_details: ChatCompletionTokensDetails,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ChatPromptTokensDetails` payload.
 pub struct ChatPromptTokensDetails {
+    /// Cached tokens.
     pub cached_tokens: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ChatCompletionTokensDetails` payload.
 pub struct ChatCompletionTokensDetails {
+    /// Reasoning tokens.
     pub reasoning_tokens: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ChatCompletionChunk` payload.
 pub struct ChatCompletionChunk {
+    /// Id.
     pub id: String,
+    /// Object.
     pub object: &'static str,
+    /// Created.
     pub created: u64,
+    /// Model.
     pub model: String,
+    /// List of choices.
     pub choices: Vec<ChatCompletionChunkChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional usage.
     pub usage: Option<ChatCompletionUsage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ChatCompletionChunkChoice` payload.
 pub struct ChatCompletionChunkChoice {
+    /// Index.
     pub index: u32,
+    /// Delta.
     pub delta: ChatCompletionDelta,
+    /// Optional logprobs.
     pub logprobs: Option<Value>,
+    /// Optional finish reason.
     pub finish_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
+/// `ChatCompletionDelta` payload.
 pub struct ChatCompletionDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional role.
     pub role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional content.
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional reasoning content.
     pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional tool calls.
     pub tool_calls: Option<Vec<ChatToolCallDelta>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ChatToolCallDelta` payload.
 pub struct ChatToolCallDelta {
+    /// Index.
     pub index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional id.
     pub id: Option<String>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    /// Optional kind.
     pub kind: Option<&'static str>,
+    /// Function.
     pub function: ChatToolCallFunctionDelta,
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// `ChatToolCallFunctionDelta` payload.
 pub struct ChatToolCallFunctionDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional name.
     pub name: Option<String>,
+    /// Arguments.
     pub arguments: String,
 }
