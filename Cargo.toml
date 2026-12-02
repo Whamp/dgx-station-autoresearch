@@ -45,7 +45,6 @@ toktrie = "1.9.1"
 toktrie_hf_tokenizers = "1.9.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-unicode-normalization = "0.1"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 uuid = { version = "1.18", features = ["v4"] }
 

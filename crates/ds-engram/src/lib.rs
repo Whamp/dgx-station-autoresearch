@@ -14,8 +14,10 @@ use ds_config::ds41;
 use ds_weights::SafetensorsStore;
 use half::bf16;
 use rayon::prelude::*;
-use tokenizers::Tokenizer;
-use unicode_normalization::UnicodeNormalization;
+use tokenizers::normalizers::{
+    Lowercase, NFD, NFKC, NormalizerWrapper, Replace, Sequence, Strip, StripAccents,
+};
+use tokenizers::{NormalizedString, Normalizer, Tokenizer};
 
 /// Exact hash multipliers matching `engram.py` (`np.random.default_rng(10007 * layer_id)`)
 /// for DeepSeek-V4.1-Flash-1017 (`engram_layer_ids = [1, 14]`, `engram_compressed_vocab_size = 99092`).
@@ -146,52 +148,31 @@ impl EngramLayout {
     }
 }
 
-/// Normalize one decoded token string identically to `engram.py::build_compressed_token_map`.
-fn normalize_engram_token(text: &str) -> String {
-    // 1. NFKC -> 2. NFD -> 3. Strip combining marks (Unicode Mn) -> 4. Lowercase
-    let mut s = String::with_capacity(text.len());
-    for ch in text.nfkc().nfd() {
-        // Unicode general category Mn (Nonspacing_Mark): common ranges + combining diacriticals
-        if is_combining_mark(ch) {
-            continue;
-        }
-        for lc in ch.to_lowercase() {
-            s.push(lc);
-        }
-    }
-    // 5. Collapse [ \t\r\n]+ into a single space
-    let mut collapsed = String::with_capacity(s.len());
-    let mut in_ws = false;
-    for ch in s.chars() {
-        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
-            if !in_ws {
-                collapsed.push(' ');
-                in_ws = true;
-            }
-        } else {
-            in_ws = false;
-            collapsed.push(ch);
-        }
-    }
-    // 6. Preserve exact single space, otherwise trim leading/trailing whitespace
-    if collapsed == " " {
-        collapsed
-    } else {
-        collapsed.trim().to_string()
-    }
-}
-
-#[inline]
-fn is_combining_mark(c: char) -> bool {
-    let cp = u32::from(c);
-    matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE20..=0xFE2F
-    )
+/// Build the exact `tokenizers::normalizers::Sequence` used by `engram.py::build_compressed_token_map`.
+fn build_engram_normalizer() -> Sequence {
+    let sentinel = "\u{E000}";
+    Sequence::new(vec![
+        NormalizerWrapper::NFKC(NFKC),
+        NormalizerWrapper::NFD(NFD),
+        NormalizerWrapper::StripAccents(StripAccents),
+        NormalizerWrapper::Lowercase(Lowercase),
+        NormalizerWrapper::Replace(
+            Replace::new(tokenizers::normalizers::replace::ReplacePattern::Regex(
+                r"[ \t\r\n]+".to_string(),
+            ), " ")
+            .expect("valid whitespace collapse regex"),
+        ),
+        NormalizerWrapper::Replace(
+            Replace::new(tokenizers::normalizers::replace::ReplacePattern::Regex(
+                "^ $".to_string(),
+            ), sentinel)
+            .expect("valid single-space regex"),
+        ),
+        NormalizerWrapper::StripNormalizer(Strip::new(true, true)),
+        NormalizerWrapper::Replace(
+            Replace::new(sentinel, " ").expect("valid sentinel restore replace"),
+        ),
+    ])
 }
 
 /// Precomputed 256-entry FP8 E4M3FN -> BF16 bit-pattern lookup table (512 bytes, L1D-pinned).
@@ -377,6 +358,7 @@ impl EngramHasher {
     /// vocab is larger than `i64::MAX` entries; both are load-time invariants of this model.
     pub fn from_tokenizer(tokenizer: &Tokenizer) -> Self {
         let vocab_size = tokenizer.get_vocab_size(true);
+        let normalizer = build_engram_normalizer();
         let mut key_to_new: HashMap<String, i64> = HashMap::with_capacity(100_000);
         let mut token_map = vec![0i64; vocab_size];
 
@@ -388,7 +370,12 @@ impl EngramHasher {
                     .id_to_token(tid_u32)
                     .unwrap_or_else(|| decoded.clone())
             } else {
-                let norm = normalize_engram_token(&decoded);
+                let mut ns = NormalizedString::from(decoded.as_str());
+                let norm = if normalizer.normalize(&mut ns).is_ok() {
+                    ns.get().to_owned()
+                } else {
+                    decoded.clone()
+                };
                 if norm.is_empty() { decoded } else { norm }
             };
             let next_id = i64::try_from(key_to_new.len()).expect("compressed vocab fits in i64");
@@ -771,6 +758,28 @@ mod tests {
         }
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("load tokenizer");
         let hasher = EngramHasher::from_tokenizer(&tok);
+        assert_eq!(
+            hasher.compressed_vocab_size,
+            ds41::ENGRAM_COMPRESSED_VOCAB_SIZE,
+            "Rust Engram compressed_vocab_size must match engram.py (99092)"
+        );
+        // Exact token_id -> compressed_id parity against inference/engram.py:build_compressed_token_map
+        for &(tid, want) in &[
+            (0u32, 0i64),
+            (1, 1),
+            (2, 2),
+            (22_665, 17_919),
+            (7_857, 6_502),
+            (319, 270),
+            (12_381, 10_048),
+            (46_144, 35_744),
+        ] {
+            assert_eq!(
+                hasher.compress_id(tid),
+                want,
+                "compressed id for tid={tid} must match engram.py"
+            );
+        }
         let mut arena = BumpArena::new(1024 * 1024);
         let ids = hasher.hash_sequence_in(0, &[hasher.pad_compressed_id; 3], &[0, 100, 200, 300], &arena);
         assert_eq!(ids.len(), 4 * ds41::ENGRAM_HASH_COLS);
