@@ -81,7 +81,7 @@ use ds_config::ds41;
 use ds_engram::EngramHasher;
 use rayon::prelude::*;
 use ds_cuda::{
-    CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, Gb300Device, PinnedArena,
+    CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, Gb300Device, PinnedArena, StreamPriority,
     UvaAtsBuf, UvaPinnedBuf, check_cuda, ffi,
 };
 use ds_weights::SafetensorsStore;
@@ -2354,9 +2354,9 @@ impl Gb300ModelRunner {
         let t0 = Instant::now();
         let device = Gb300Device::init()?;
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
-        let stream = device.create_stream_with_priority(true)?;
-        let aux_stream = device.create_stream_with_priority(false)?;
-        let swap_stream = device.create_stream_with_priority(false)?;
+        let stream = device.create_stream_with_priority(StreamPriority::High)?;
+        let aux_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
+        let swap_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let step_arena = PinnedArena::new(16 * 1024 * 1024)?;
 
         let mut staging = UvaPinnedBuf::<u8>::alloc(12 * EXP_STRIDE)?;
@@ -2514,9 +2514,9 @@ impl Gb300ModelRunner {
         }
 
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
-        let stream = device.create_stream_with_priority(true)?;
-        let aux_stream = device.create_stream_with_priority(false)?;
-        let swap_stream = device.create_stream_with_priority(false)?;
+        let stream = device.create_stream_with_priority(StreamPriority::High)?;
+        let aux_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
+        let swap_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let step_arena = PinnedArena::new(64 * 1024 * 1024)?;
 
         on_phase("Loading embeddings (Grace UVA) & LM head weights");
