@@ -1,3 +1,5 @@
+use crate::nums::{count_i32, dim_usize, dim_i16};
+
 use super::*;
 
 impl Gb300ModelRunner {
@@ -78,7 +80,7 @@ impl Gb300ModelRunner {
                 if e_i32 < 0 {
                     continue;
                 }
-                let e_cold = e_i32 as usize;
+                let e_cold = idx_usize(e_i32);
                 let layer = &mut self.layers[lid];
                 if e_cold >= layer.uva_miss_hits.len() {
                     continue;
@@ -157,7 +159,7 @@ impl Gb300ModelRunner {
                     if pack_expert_into_slot(store, &ep, dst_sl).is_err() {
                         continue;
                     }
-                    layer.uva_backing_slot[e_evict] = spare_slot as i16;
+                    layer.uva_backing_slot[e_evict] = dim_i16(spare_slot);
                     layer.uva_next_spare_slot += 1;
                 }
 
@@ -166,8 +168,8 @@ impl Gb300ModelRunner {
                 else {
                     continue;
                 };
-                let evict_uva_slot = layer.uva_backing_slot[e_evict] as usize;
-                let cold_uva_slot = layer.uva_backing_slot[e_cold] as usize;
+                let evict_uva_slot = dim_usize(layer.uva_backing_slot[e_evict]);
+                let cold_uva_slot = dim_usize(layer.uva_backing_slot[e_cold]);
 
                 let evict_uva_base = unsafe { uva_slab.as_ptr().add(evict_uva_slot * EXP_STRIDE) };
                 let ptr_uva = ffi::DsMxfp4ExpertPtrs {
@@ -223,9 +225,9 @@ impl Gb300ModelRunner {
                 unsafe {
                     ffi::ds_patch_expert_tables(
                         self.evict_ptr_stage.as_ptr(),
-                        started as i32,
+                        count_i32(started),
                         self.evict_mask_stage.as_ptr(),
-                        n_mask as i32,
+                        count_i32(n_mask),
                         self.stream.raw(),
                     )
                 },
@@ -801,7 +803,7 @@ impl Gb300ModelRunner {
             return Ok(());
         };
         let s = stream.raw();
-        let d = ds41::HIDDEN_SIZE as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
         check_cuda(
             unsafe {
                 ffi::ds_cublaslt_mxfp8_gemm_bf16(
@@ -809,9 +811,9 @@ impl Gb300ModelRunner {
                     dsp.main_proj.weight.as_ptr(),
                     dsp.main_proj.scale_swizzled.as_ptr(),
                     dsp.main_x_raw.as_ptr().cast_mut(),
-                    n_tokens as i32,
-                    dsp.main_proj.n as i32,
-                    dsp.main_proj.k as i32,
+                    count_i32(n_tokens),
+                    count_i32(dsp.main_proj.n),
+                    count_i32(dsp.main_proj.k),
                     s,
                 )
             },
@@ -823,7 +825,7 @@ impl Gb300ModelRunner {
                     dsp.main_x_raw.as_ptr(),
                     dsp.main_norm.as_ptr(),
                     dsp.main_x.as_ptr().cast_mut(),
-                    n_tokens as i32,
+                    count_i32(n_tokens),
                     d,
                     ds41::RMS_NORM_EPS,
                     s,
@@ -841,9 +843,9 @@ impl Gb300ModelRunner {
                             layer.wkv.weight.as_ptr(),
                             layer.wkv.scale_swizzled.as_ptr(),
                             dsp.main_kv_raw.as_ptr().cast_mut(),
-                            n_tokens as i32,
-                            layer.wkv.n as i32,
-                            layer.wkv.k as i32,
+                            count_i32(n_tokens),
+                            count_i32(layer.wkv.n),
+                            count_i32(layer.wkv.k),
                             s,
                         )
                     } else {
@@ -851,9 +853,9 @@ impl Gb300ModelRunner {
                             layer.wkv.weight.as_ptr(),
                             layer.wkv.scale_swizzled.as_ptr(),
                             dsp.main_kv_raw.as_ptr().cast_mut(),
-                            n_tokens as i32,
-                            layer.wkv.n as i32,
-                            layer.wkv.k as i32,
+                            count_i32(n_tokens),
+                            count_i32(layer.wkv.n),
+                            count_i32(layer.wkv.k),
                             s,
                         )
                     }
@@ -864,16 +866,16 @@ impl Gb300ModelRunner {
                 unsafe {
                     ffi::ds_kv_norm_rope_scatter_strided_bf16(
                         dsp.main_kv_raw.as_ptr(),
-                        ds41::HEAD_DIM as i32,
+                        count_i32(ds41::HEAD_DIM),
                         layer.kv_norm.as_ptr(),
                         self.rope_cos_sin_sw.as_ptr(),
                         dsp.d_seed_pos.as_ptr(),
                         dsp.d_seed_slots.as_ptr(),
                         dsp.window_kv.as_ptr().cast_mut().add(win_off),
-                        WINDOW_RING_CAP as i32,
-                        n_tokens as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(WINDOW_RING_CAP),
+                        count_i32(n_tokens),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
                         s,
                     )

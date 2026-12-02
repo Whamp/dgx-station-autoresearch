@@ -5,6 +5,8 @@
 //! MXFP4 experts, and Grace CPU mmap for the 189 GiB Engram tables.
 
 use std::collections::{HashMap, VecDeque};
+
+use crate::nums::{count_i32, dim_i16, id_f32, idx_usize, size_f32, size_f64, token_u32, wide_f32};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -148,19 +150,19 @@ fn precompute_yarn_cos_sin_ats_hbm_hot(
     let half = rope_dim / 2;
     let mut freqs = vec![0.0f32; half];
     for i in 0..half {
-        freqs[i] = 1.0 / base.powf((2 * i) as f32 / rope_dim as f32);
+        freqs[i] = 1.0 / base.powf(size_f32(2 * i) / size_f32(rope_dim));
     }
     if original_seq_len > 0 {
         let corrected_dim = |rotations: f32| -> f32 {
-            (rope_dim as f32)
-                * ((original_seq_len as f32) / (rotations * 2.0 * std::f32::consts::PI)).ln()
+            size_f32(rope_dim)
+                * (size_f32(original_seq_len) / (rotations * 2.0 * std::f32::consts::PI)).ln()
                 / (2.0 * base.ln())
         };
         let low = corrected_dim(beta_fast).floor().max(0.0);
-        let high = corrected_dim(beta_slow).ceil().min((rope_dim - 1) as f32);
+        let high = corrected_dim(beta_slow).ceil().min(size_f32(rope_dim - 1));
         let span = (high - low).max(1e-3);
         for (i, f) in freqs.iter_mut().enumerate() {
-            let ramp = (((i as f32) - low) / span).clamp(0.0, 1.0);
+            let ramp = ((size_f32(i) - low) / span).clamp(0.0, 1.0);
             let smooth = 1.0 - ramp;
             *f = (*f / factor) * (1.0 - smooth) + (*f) * smooth;
         }
@@ -173,7 +175,7 @@ fn precompute_yarn_cos_sin_ats_hbm_hot(
             .par_chunks_exact_mut(rope_dim)
             .enumerate()
             .for_each(|(off, row)| {
-                let p = (gpu_hot + off) as f32;
+                let p = size_f32(gpu_hot + off);
                 for i in 0..half {
                     let theta = p * freqs[i];
                     row[i * 2] = theta.cos();
@@ -199,7 +201,7 @@ fn precompute_yarn_cos_sin_ats_hbm_hot(
         .par_chunks_exact_mut(rope_dim)
         .enumerate()
         .for_each(|(pos, row)| {
-            let p = pos as f32;
+            let p = size_f32(pos);
             for i in 0..half {
                 let theta = p * freqs[i];
                 row[i * 2] = theta.cos();
@@ -254,7 +256,7 @@ pub(crate) fn validate_forward_step_inputs(
     }
     for (i, &pos) in pos_ids.iter().enumerate() {
         ensure!(
-            pos >= 0 && (pos as usize) < max_pos_len,
+            pos >= 0 && idx_usize(pos) < max_pos_len,
             "runner forward_step pos_ids[{i}] ({pos}) out of bounds [0, {max_pos_len})"
         );
     }
@@ -319,13 +321,13 @@ pub(crate) fn validate_forward_real_step_inputs(
     }
     for (i, &slot) in seq_slots.iter().enumerate() {
         ensure!(
-            slot >= 0 && (slot as usize) < max_batch,
+            slot >= 0 && idx_usize(slot) < max_batch,
             "runner forward_real_step seq_slots[{i}] ({slot}) out of bounds [0, {max_batch})"
         );
     }
     for (i, &pos) in pos_ids.iter().enumerate() {
         ensure!(
-            pos >= 0 && (pos as usize) < max_seq_len,
+            pos >= 0 && idx_usize(pos) < max_seq_len,
             "runner forward_real_step pos_ids[{i}] ({pos}) out of bounds [0, {max_seq_len})"
         );
     }
@@ -786,10 +788,10 @@ impl PrefillScratch {
             ensure!(
                 free_pre >= need,
                 "PrefillScratch max_m={max_m} requires {:.1} MiB (act={:.1} + 2x4 stage={:.1} + reserve=384) > free {:.1} MiB",
-                need as f64 / (1024.0 * 1024.0),
-                est_act_bytes as f64 / (1024.0 * 1024.0),
-                min_stage as f64 / (1024.0 * 1024.0),
-                free_pre as f64 / (1024.0 * 1024.0),
+                size_f64(need) / (1024.0 * 1024.0),
+                size_f64(est_act_bytes) / (1024.0 * 1024.0),
+                size_f64(min_stage) / (1024.0 * 1024.0),
+                size_f64(free_pre) / (1024.0 * 1024.0),
             );
         }
 
@@ -1592,8 +1594,8 @@ fn save_hot_expert_cache(counts: &[Vec<u64>]) {
     }
     let mut buf = Vec::with_capacity(16 + n_layers * n_experts * 8);
     buf.extend_from_slice(HOT_EXPERT_CACHE_MAGIC);
-    buf.extend_from_slice(&(n_layers as u32).to_le_bytes());
-    buf.extend_from_slice(&(n_experts as u32).to_le_bytes());
+    buf.extend_from_slice(&token_u32((n_layers)).to_le_bytes());
+    buf.extend_from_slice(&token_u32((n_experts)).to_le_bytes());
     for row in counts {
         for &v in row {
             buf.extend_from_slice(&v.to_le_bytes());
@@ -1654,15 +1656,15 @@ fn load_fp8_hbm(store: &SafetensorsStore, prefix: &str, stream: &CudaStream) -> 
     let k = w_meta.shape[1];
     let weight = DeviceBuf::from_slice(store.tensor_bytes(&w_name)?, stream)?;
     let scale = DeviceBuf::from_slice(store.tensor_bytes(&s_name)?, stream)?;
-    let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(n as i32, k as i32) };
+    let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(count_i32(n), count_i32(k)) };
     let mut scale_swizzled = DeviceBuf::<u8>::alloc(sw_bytes)?;
     check_cuda(
         unsafe {
             ffi::ds_swizzle_fp8_blk32_scales(
                 scale.as_ptr(),
                 scale_swizzled.as_mut_ptr(),
-                n as i32,
-                k as i32,
+                count_i32(n),
+                count_i32(k),
                 stream.raw(),
             )
         },
@@ -1716,15 +1718,15 @@ fn load_stacked_fp8_w13_hbm(
 
     let weight = DeviceBuf::from_slice(&w_all, stream)?;
     let scale = DeviceBuf::from_slice(&s_all, stream)?;
-    let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(n as i32, k as i32) };
+    let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(count_i32(n), count_i32(k)) };
     let mut scale_swizzled = DeviceBuf::<u8>::alloc(sw_bytes)?;
     check_cuda(
         unsafe {
             ffi::ds_swizzle_fp8_blk32_scales(
                 scale.as_ptr(),
                 scale_swizzled.as_mut_ptr(),
-                n as i32,
-                k as i32,
+                count_i32(n),
+                count_i32(k),
                 stream.raw(),
             )
         },
@@ -1867,7 +1869,7 @@ fn load_layer_slabs(
     let mut uva_backing_slot = vec![-1i16; max_experts];
     let mut hbm_slot_of = vec![-1i16; max_experts];
     for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
-        hbm_slot_of[orig_e] = slot_idx as i16;
+        hbm_slot_of[orig_e] = dim_i16(slot_idx);
     }
     let uva_total_slots = if uva_exp > 0 { uva_exp + spare_uva_cnt } else { 0 };
     let uva_next_spare_slot = uva_exp;
@@ -1896,7 +1898,7 @@ fn load_layer_slabs(
             pack_expert_into_slot(store, &ep, slot)
         })?;
         for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
-            uva_backing_slot[orig_e] = slot_idx as i16;
+            uva_backing_slot[orig_e] = dim_i16(slot_idx);
         }
         Some(uva_slab)
     } else {
@@ -2127,7 +2129,7 @@ impl DsparkState {
         let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * EXP_STRIDE)).min(n_exp);
         let uva_exp = n_exp - hbm_exp;
         info!(
-            free_gib = free_b as f64 / (1024.0 * 1024.0 * 1024.0),
+            free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
             hbm_exp,
             n_exp,
             uva_exp,
@@ -2390,7 +2392,7 @@ impl Gb300ModelRunner {
         let mut scratch = ScratchBuffers::alloc(1, max_batch, 1024)?;
         // Pre-seed h_hc & identity pre_mix & window indices once on GPU (CUDA Graph friendly!)
         let seed_h: Vec<u16> = (0..max_batch * ds41::HC_MULT * ds41::HIDDEN_SIZE)
-            .map(|i| bf16::from_f32(((i % 31) as f32 - 15.0) * 0.05).to_bits())
+            .map(|i| bf16::from_f32((size_f32(i % 31) - 15.0) * 0.05).to_bits())
             .collect();
         scratch.h_hc.copy_from_host(&seed_h, &stream)?;
         let mut init_pre = Vec::with_capacity(max_batch * ds41::HC_MULT);
@@ -2504,12 +2506,12 @@ impl Gb300ModelRunner {
         on_phase("Initializing GB300 SM103 (ATS NVLink-C2C)");
         let device = Gb300Device::init()?;
         let (free_b, total_b) = device.mem_info()?;
-        let free_gib = free_b as f64 / (1024.0 * 1024.0 * 1024.0);
+        let free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0);
         if free_gib < 215.0 {
             bail!(
                 "Full DeepSeek-V4.1-Flash-1017 requires >=215 GiB free HBM3e on GB300, but only {:.2}/{:.2} GiB is free (another process such as vllm-current.service is holding HBM). Use `--engine probe` or free GB300 HBM first.",
                 free_gib,
-                total_b as f64 / (1024.0 * 1024.0 * 1024.0)
+                size_f64(total_b) / (1024.0 * 1024.0 * 1024.0)
             );
         }
 
@@ -2666,7 +2668,7 @@ impl Gb300ModelRunner {
                         scratch.compress_kv[src].as_mut_ptr(),
                         clen * ds41::HEAD_DIM,
                         pf_comp * ds41::HEAD_DIM,
-                        max_batch as i32,
+                        count_i32(max_batch),
                         stream.raw(),
                     )
                 },
@@ -2678,7 +2680,7 @@ impl Gb300ModelRunner {
                         scratch.index_k[src].as_mut_ptr(),
                         clen * ds41::INDEX_HEAD_DIM,
                         pf_comp * ds41::INDEX_HEAD_DIM,
-                        max_batch as i32,
+                        count_i32(max_batch),
                         stream.raw(),
                     )
                 },
@@ -2711,7 +2713,7 @@ impl Gb300ModelRunner {
             }
         }
         info!(
-            bound_overflow_gib = format_args!("{:.2}", bound_overflow_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+            bound_overflow_gib = format_args!("{:.2}", size_f64(bound_overflow_bytes) / (1024.0 * 1024.0 * 1024.0)),
             gpu_prefault_toks = GPU_PREFAULT_TOKS,
             "Bound ATS KV overflow tail [8k..1M) strictly to Grace NUMA Node 0 (HBM3e protected)"
         );
@@ -2730,7 +2732,7 @@ impl Gb300ModelRunner {
                             strip_m = ps.strip_m,
                             cold_stage_banks = ps.cold_stage_banks,
                             cold_stage_per_bank = ps.cold_stage_per_bank,
-                            approx_mib = ps.approx_hbm_bytes as f64 / (1024.0 * 1024.0),
+                            approx_mib = size_f64(ps.approx_hbm_bytes) / (1024.0 * 1024.0),
                             "Allocated dedicated large-chunk prefill scratch in HBM3e"
                         );
                         chosen = Some(ps);
@@ -2758,8 +2760,8 @@ impl Gb300ModelRunner {
 
         if let Ok((free_b, total_b)) = device.mem_info() {
             info!(
-                free_gib = free_b as f64 / (1024.0 * 1024.0 * 1024.0),
-                total_gib = total_b as f64 / (1024.0 * 1024.0 * 1024.0),
+                free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
+                total_gib = size_f64(total_b) / (1024.0 * 1024.0 * 1024.0),
                 hbm_experts = hbm_total,
                 uva_experts = uva_total,
                 dspark = dspark.is_some(),
@@ -2989,7 +2991,7 @@ fn next_uniform_f32(rng_state: &mut u64) -> f32 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    ((z >> 40) as f32) / ((1u32 << 24) as f32)
+    wide_f32(((z >> 40))) / id_f32(((1u32 << 24)))
 }
 
 #[cfg(test)]

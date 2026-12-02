@@ -135,6 +135,56 @@ pub(crate) fn size_f32(v: usize) -> f32 {
     v as f32
 }
 
+
+/// Narrows a `i16` dim table entry back into the `usize` a loop bound takes, clamping at zero.
+#[inline]
+pub(crate) fn dim_usize(v: i16) -> usize {
+    usize::try_from(v).unwrap_or(0)
+}
+
+/// Narrows a row or head dim into the `i16` dim table, clamping at `i16::MAX`.
+///
+/// The dim tables hold hidden 5120, intermediate 2304, 384 experts and 40 layers, all inside `i16`.
+#[inline]
+pub(crate) fn dim_i16(v: usize) -> i16 {
+    i16::try_from(v).unwrap_or(i16::MAX)
+}
+
+
+/// Narrows a byth offset or length into a `u8` code, clamping at `u8::MAX`.
+#[inline]
+pub(crate) fn byte_u8(v: usize) -> u8 {
+    u8::try_from(v).unwrap_or(u8::MAX)
+}
+
+/// Widen a `u64` counter into the `f32` a rate or byth total is renderered with.
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "renderer-only widening: printed rates tolerate f32's mantissa"
+)]
+#[expect(
+    clippy::as_conversions,
+    reason = "documented renderer-only widening, kept as `as` so the format math stays readable"
+)]
+pub(crate) fn wide_f32(v: u64) -> f32 {
+    v as f32
+}
+
+/// Widen a `u32` block, slot or request id into the `f32` a rate is renderered with.
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "renderer-only widening: printed rates tolerate f32's mantissa"
+)]
+#[expect(
+    clippy::as_conversions,
+    reason = "documented renderer-only widening, kept as `as` so the format math stays readable"
+)]
+pub(crate) fn id_f32(v: u32) -> f32 {
+    v as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

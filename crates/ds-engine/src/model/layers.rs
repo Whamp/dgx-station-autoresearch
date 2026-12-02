@@ -1,3 +1,5 @@
+use crate::nums::{count_i32, dim_i16, size_f32};
+
 use super::*;
 
 impl Gb300ModelRunner {
@@ -5,8 +7,8 @@ impl Gb300ModelRunner {
     /// When `real_kv == true`, executes exact DeepSeek-V4.1 Engram (L1/L14), dual `RoPE` (10k SW / 160k `YaRN`),
     /// per-sequence sliding-window KV scatter, 4-source Compressor, 8-source Lightning Indexer, and dual-KV MLA!
     pub(super) fn record_layer_pre_moe(&self, lid: usize, b: usize, real_kv: bool, stream: &CudaStream) -> Result<()> {
-        let d = ds41::HIDDEN_SIZE as i32;
-        let hc = ds41::HC_MULT as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
         let s = stream.raw();
         let layer = &self.layers[lid];
 
@@ -34,7 +36,7 @@ impl Gb300ModelRunner {
                             self.scratch.d_token_ids.as_ptr(),
                             embed.as_ptr(),
                             h_a,
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             s,
@@ -68,9 +70,9 @@ impl Gb300ModelRunner {
                                 eng.wkv.weight.as_ptr(),
                                 eng.wkv.scale.as_ptr(),
                                 self.scratch.engram_kv_proj.as_ptr().cast_mut(),
-                                b as i32,
-                                eng.wkv.n as i32,
-                                eng.wkv.k as i32,
+                                count_i32(b),
+                                count_i32(eng.wkv.n),
+                                count_i32(eng.wkv.k),
                                 s,
                             )
                         } else {
@@ -79,9 +81,9 @@ impl Gb300ModelRunner {
                                 eng.wkv.weight.as_ptr(),
                                 eng.wkv.scale_swizzled.as_ptr(),
                                 self.scratch.engram_kv_proj.as_ptr().cast_mut(),
-                                b as i32,
-                                eng.wkv.n as i32,
-                                eng.wkv.k as i32,
+                                count_i32(b),
+                                count_i32(eng.wkv.n),
+                                count_i32(eng.wkv.k),
                                 s,
                             )
                         }
@@ -95,7 +97,7 @@ impl Gb300ModelRunner {
                             self.scratch.engram_kv_proj.as_ptr(),
                             eng.q_weight.as_ptr(),
                             eng.k_weight.as_ptr(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
@@ -115,9 +117,9 @@ impl Gb300ModelRunner {
                             ffi::ds_extract_hc_mean_bf16(
                                 h_a,
                                 dsp.main_hidden.as_ptr().cast_mut(),
-                                (lid - 37) as i32,
+                                count_i32(lid - 37),
                                 3,
-                                b as i32,
+                                count_i32(b),
                                 d,
                                 hc,
                                 s,
@@ -138,7 +140,7 @@ impl Gb300ModelRunner {
                             pm_a,
                             layer.attn_norm.as_ptr(),
                             self.scratch.h_norm.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
@@ -150,7 +152,7 @@ impl Gb300ModelRunner {
                             pm_a,
                             layer.attn_norm.as_ptr(),
                             self.scratch.h_norm.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
@@ -165,7 +167,7 @@ impl Gb300ModelRunner {
         // 2. ONE contention-free stacked wq_a_kv [1792, 5120] GEMM (B=1: 160t FP8 ~4.8us; B>=2: pre-quantized cuBLASLt!),
         //    then FORK aux_stream for fused 1.4us kv_norm+rope+write (ev_join_kv) + hc_attn_mixes behind MLA+wo_a+wo_b!
         let win_layer_off = lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
-        let qr_kv_stride = (ds41::Q_LORA_RANK + ds41::HEAD_DIM) as i32;
+        let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = if real_kv && layer.compress_ratio == 0 {
             self.rope_cos_sin_sw.as_ptr()
         } else {
@@ -179,9 +181,9 @@ impl Gb300ModelRunner {
                         layer.wq_a_kv.weight.as_ptr(),
                         layer.wq_a_kv.scale.as_ptr(),
                         self.scratch.qr.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.wq_a_kv.n as i32,
-                        layer.wq_a_kv.k as i32,
+                        count_i32(b),
+                        count_i32(layer.wq_a_kv.n),
+                        count_i32(layer.wq_a_kv.k),
                         s,
                     )
                 } else {
@@ -189,9 +191,9 @@ impl Gb300ModelRunner {
                         layer.wq_a_kv.weight.as_ptr(),
                         layer.wq_a_kv.scale_swizzled.as_ptr(),
                         self.scratch.qr.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.wq_a_kv.n as i32,
-                        layer.wq_a_kv.k as i32,
+                        count_i32(b),
+                        count_i32(layer.wq_a_kv.n),
+                        count_i32(layer.wq_a_kv.k),
                         s,
                     )
                 }
@@ -211,10 +213,10 @@ impl Gb300ModelRunner {
                         self.scratch.d_pos_ids.as_ptr(),
                         self.scratch.d_seq_slots.as_ptr(),
                         self.scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
-                        WINDOW_RING_CAP as i32,
-                        b as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(WINDOW_RING_CAP),
+                        count_i32(b),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
                         self.aux_stream.raw(),
                     )
@@ -231,8 +233,8 @@ impl Gb300ModelRunner {
                                 self.scratch.h_norm.as_ptr(),
                                 comp.wkv.as_ptr(),
                                 self.scratch.comp_kv_f32.as_ptr().cast_mut(),
-                                b as i32,
-                                ds41::HEAD_DIM as i32,
+                                count_i32(b),
+                                count_i32(ds41::HEAD_DIM),
                                 d,
                                 self.aux_stream.raw(),
                             )
@@ -246,8 +248,8 @@ impl Gb300ModelRunner {
                                     self.scratch.h_norm.as_ptr(),
                                     wg.as_ptr(),
                                     self.scratch.comp_sc_f32.as_ptr().cast_mut(),
-                                    b as i32,
-                                    ds41::HEAD_DIM as i32,
+                                    count_i32(b),
+                                    count_i32(ds41::HEAD_DIM),
                                     d,
                                     self.aux_stream.raw(),
                                 )
@@ -273,9 +275,9 @@ impl Gb300ModelRunner {
                                 self.scratch.d_pos_ids.as_ptr(),
                                 self.scratch.d_seq_slots.as_ptr(),
                                 self.scratch.comp_latent.as_ptr().cast_mut(),
-                                b as i32,
-                                ds41::HEAD_DIM as i32,
-                                comp.ratio as i32,
+                                count_i32(b),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(comp.ratio),
                                 ds41::RMS_NORM_EPS,
                                 self.aux_stream.raw(),
                             )
@@ -290,9 +292,9 @@ impl Gb300ModelRunner {
                                 self.scratch.comp_latent.as_ptr(),
                                 wk.as_ptr(),
                                 self.scratch.idx_k_raw_f32.as_ptr().cast_mut(),
-                                b as i32,
-                                ds41::INDEX_HEAD_DIM as i32,
-                                ds41::HEAD_DIM as i32,
+                                count_i32(b),
+                                count_i32(ds41::INDEX_HEAD_DIM),
+                                count_i32(ds41::HEAD_DIM),
                                 self.aux_stream.raw(),
                             )
                         },
@@ -309,12 +311,12 @@ impl Gb300ModelRunner {
                                 self.scratch.d_seq_slots.as_ptr(),
                                 self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
                                 self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
-                                self.scratch.compress_max_lens[comp.kv_src_idx] as i32,
-                                b as i32,
-                                comp.ratio as i32,
-                                ds41::HEAD_DIM as i32,
-                                ds41::INDEX_HEAD_DIM as i32,
-                                ds41::QK_ROPE_HEAD_DIM as i32,
+                                count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
+                                count_i32(b),
+                                count_i32(comp.ratio),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::INDEX_HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
                                 self.aux_stream.raw(),
                             )
@@ -328,8 +330,8 @@ impl Gb300ModelRunner {
                             self.scratch.h_norm.as_ptr(),
                             idx.weights_proj.as_ptr(),
                             self.scratch.idx_w_f32.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::INDEX_N_HEADS as i32,
+                            count_i32(b),
+                            count_i32(ds41::INDEX_N_HEADS),
                             d,
                             self.aux_stream.raw(),
                         )
@@ -348,9 +350,9 @@ impl Gb300ModelRunner {
                         self.scratch.d_pos_ids.as_ptr(),
                         self.scratch.kv_cur.as_ptr().cast_mut(),
                         self.scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
-                        b as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(b),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
                         self.aux_stream.raw(),
                     )
@@ -370,8 +372,8 @@ impl Gb300ModelRunner {
                         qr_kv_stride,
                         layer.q_norm.as_ptr(),
                         self.scratch.qr_norm.as_ptr().cast_mut(),
-                        b as i32,
-                        ds41::Q_LORA_RANK as i32,
+                        count_i32(b),
+                        count_i32(ds41::Q_LORA_RANK),
                         ds41::RMS_NORM_EPS,
                         s,
                     )
@@ -386,9 +388,9 @@ impl Gb300ModelRunner {
                             layer.wq_b.weight.as_ptr(),
                             layer.wq_b.scale.as_ptr(),
                             self.scratch.q.as_ptr().cast_mut(),
-                            b as i32,
-                            layer.wq_b.n as i32,
-                            layer.wq_b.k as i32,
+                            count_i32(b),
+                            count_i32(layer.wq_b.n),
+                            count_i32(layer.wq_b.k),
                             s,
                         )
                     },
@@ -401,9 +403,9 @@ impl Gb300ModelRunner {
                             idx.wq_b.weight.as_ptr(),
                             idx.wq_b.scale.as_ptr(),
                             self.scratch.idx_q_bf16.as_ptr().cast_mut(),
-                            b as i32,
-                            idx.wq_b.n as i32,
-                            idx.wq_b.k as i32,
+                            count_i32(b),
+                            count_i32(idx.wq_b.n),
+                            count_i32(idx.wq_b.k),
                             s,
                         )
                     },
@@ -417,9 +419,9 @@ impl Gb300ModelRunner {
                             layer.wq_b.weight.as_ptr(),
                             layer.wq_b.scale_swizzled.as_ptr(),
                             self.scratch.q.as_ptr().cast_mut(),
-                            b as i32,
-                            layer.wq_b.n as i32,
-                            layer.wq_b.k as i32,
+                            count_i32(b),
+                            count_i32(layer.wq_b.n),
+                            count_i32(layer.wq_b.k),
                             s,
                         )
                     },
@@ -431,9 +433,9 @@ impl Gb300ModelRunner {
                             idx.wq_b.weight.as_ptr(),
                             idx.wq_b.scale_swizzled.as_ptr(),
                             self.scratch.idx_q_bf16.as_ptr().cast_mut(),
-                            b as i32,
-                            idx.wq_b.n as i32,
-                            idx.wq_b.k as i32,
+                            count_i32(b),
+                            count_i32(idx.wq_b.n),
+                            count_i32(idx.wq_b.k),
                             s,
                         )
                     },
@@ -446,10 +448,10 @@ impl Gb300ModelRunner {
                         self.scratch.idx_q_bf16.as_ptr().cast_mut(),
                         rope_ptr,
                         self.scratch.d_pos_ids.as_ptr(),
-                        b as i32,
-                        ds41::INDEX_N_HEADS as i32,
-                        ds41::INDEX_HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(b),
+                        count_i32(ds41::INDEX_N_HEADS),
+                        count_i32(ds41::INDEX_HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         0,
                         s,
                     )
@@ -481,18 +483,18 @@ impl Gb300ModelRunner {
                         self.scratch.cand_block_scores.as_ptr().cast_mut(),
                         self.scratch.cand_blocks.as_ptr().cast_mut(),
                         self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
-                        b as i32,
-                        ds41::SLIDING_WINDOW as i32,
-                        WINDOW_RING_CAP as i32,
-                        ds41::INDEX_TOPK as i32,
-                        idx.ratio as i32,
-                        self.scratch.compress_max_lens[idx.kv_src_idx] as i32,
-                        max_cand_blocks as i32,
-                        ds41::CANDIDATE_TOPK_BLOCKS as i32,
-                        ds41::CANDIDATE_BLOCK_SIZE as i32,
+                        count_i32(b),
+                        count_i32(ds41::SLIDING_WINDOW),
+                        count_i32(WINDOW_RING_CAP),
+                        count_i32(ds41::INDEX_TOPK),
+                        count_i32(idx.ratio),
+                        count_i32(self.scratch.compress_max_lens[idx.kv_src_idx]),
+                        count_i32(max_cand_blocks),
+                        count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                        count_i32(ds41::CANDIDATE_BLOCK_SIZE),
                         cand_mode,
-                        ds41::INDEX_N_HEADS as i32,
-                        ds41::INDEX_HEAD_DIM as i32,
+                        count_i32(ds41::INDEX_N_HEADS),
+                        count_i32(ds41::INDEX_HEAD_DIM),
                         s,
                     )
                 },
@@ -509,9 +511,9 @@ impl Gb300ModelRunner {
                             layer.wq_b.weight.as_ptr(),
                             layer.wq_b.scale.as_ptr(),
                             self.scratch.q.as_ptr().cast_mut(),
-                            b as i32,
-                            layer.wq_b.n as i32,
-                            layer.wq_b.k as i32,
+                            count_i32(b),
+                            count_i32(layer.wq_b.n),
+                            count_i32(layer.wq_b.k),
                             ds41::RMS_NORM_EPS,
                             s,
                         )
@@ -523,9 +525,9 @@ impl Gb300ModelRunner {
                             layer.wq_b.weight.as_ptr(),
                             layer.wq_b.scale_swizzled.as_ptr(),
                             self.scratch.q.as_ptr().cast_mut(),
-                            b as i32,
-                            layer.wq_b.n as i32,
-                            layer.wq_b.k as i32,
+                            count_i32(b),
+                            count_i32(layer.wq_b.n),
+                            count_i32(layer.wq_b.k),
                             ds41::RMS_NORM_EPS,
                             s,
                         )
@@ -539,9 +541,9 @@ impl Gb300ModelRunner {
                         ffi::ds_build_window_topk_idxs_ring(
                             self.scratch.d_pos_ids.as_ptr(),
                             self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::SLIDING_WINDOW as i32,
-                            WINDOW_RING_CAP as i32,
+                            count_i32(b),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(WINDOW_RING_CAP),
                             s,
                         )
                     },
@@ -560,11 +562,11 @@ impl Gb300ModelRunner {
             let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
                 (
                     self.scratch.compress_kv[src].as_ptr(),
-                    self.scratch.compress_max_lens[src] as i32,
-                    (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) as i32,
+                    count_i32(self.scratch.compress_max_lens[src]),
+                    count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
                 )
             } else {
-                (std::ptr::null(), 0, ds41::SLIDING_WINDOW as i32)
+                (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
             };
             check_cuda(
                 unsafe {
@@ -579,14 +581,14 @@ impl Gb300ModelRunner {
                             rope_ptr,
                             self.scratch.d_pos_ids.as_ptr(),
                             self.scratch.attn_out.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::NUM_ATTENTION_HEADS as i32,
-                            ds41::HEAD_DIM as i32,
-                            ds41::QK_ROPE_HEAD_DIM as i32,
-                            WINDOW_RING_CAP as i32,
+                            count_i32(b),
+                            count_i32(ds41::NUM_ATTENTION_HEADS),
+                            count_i32(ds41::HEAD_DIM),
+                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                            count_i32(WINDOW_RING_CAP),
                             max_comp,
                             topk,
-                            (ds41::HEAD_DIM as f32).sqrt().recip(),
+                            size_f32(ds41::HEAD_DIM).sqrt().recip(),
                             s,
                         )
                     } else {
@@ -599,15 +601,15 @@ impl Gb300ModelRunner {
                             self.scratch.d_active_topk_idxs.as_ptr(),
                             rope_ptr,
                             self.scratch.d_pos_ids.as_ptr(),
-                            b as i32,
-                            ds41::NUM_ATTENTION_HEADS as i32,
-                            ds41::HEAD_DIM as i32,
-                            ds41::QK_ROPE_HEAD_DIM as i32,
-                            ds41::O_GROUPS as i32,
-                            WINDOW_RING_CAP as i32,
+                            count_i32(b),
+                            count_i32(ds41::NUM_ATTENTION_HEADS),
+                            count_i32(ds41::HEAD_DIM),
+                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                            count_i32(ds41::O_GROUPS),
+                            count_i32(WINDOW_RING_CAP),
                             max_comp,
                             topk,
-                            (ds41::HEAD_DIM as f32).sqrt().recip(),
+                            size_f32(ds41::HEAD_DIM).sqrt().recip(),
                             s,
                         )
                     }
@@ -624,13 +626,13 @@ impl Gb300ModelRunner {
                         self.scratch.d_win_idxs.as_ptr(),
                         rope_ptr,
                         self.scratch.d_pos_ids.as_ptr(),
-                        b as i32,
-                        ds41::NUM_ATTENTION_HEADS as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
-                        ds41::O_GROUPS as i32,
+                        count_i32(b),
+                        count_i32(ds41::NUM_ATTENTION_HEADS),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                        count_i32(ds41::O_GROUPS),
                         8,
-                        (ds41::HEAD_DIM as f32).sqrt().recip(),
+                        size_f32(ds41::HEAD_DIM).sqrt().recip(),
                         s,
                     )
                 },
@@ -648,8 +650,8 @@ impl Gb300ModelRunner {
                         pm_b,
                         self.scratch.post_mix.as_ptr().cast_mut(),
                         self.scratch.comb_mix.as_ptr().cast_mut(),
-                        lid as i32,
-                        b as i32,
+                        count_i32(lid),
+                        count_i32(b),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         self.aux_stream.raw(),
@@ -663,10 +665,10 @@ impl Gb300ModelRunner {
                         pm_b,
                         self.scratch.post_mix.as_ptr().cast_mut(),
                         self.scratch.comb_mix.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
-                        ds41::HC_SINKHORN_ITERS as i32,
+                        count_i32(ds41::HC_SINKHORN_ITERS),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         self.aux_stream.raw(),
@@ -685,10 +687,10 @@ impl Gb300ModelRunner {
                         layer.wo_a.weight.as_ptr(),
                         layer.wo_a.scale.as_ptr(),
                         self.scratch.o_lora.as_ptr().cast_mut(),
-                        b as i32,
-                        ds41::O_GROUPS as i32,
-                        ds41::O_LORA_RANK as i32,
-                        (ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS) as i32,
+                        count_i32(b),
+                        count_i32(ds41::O_GROUPS),
+                        count_i32(ds41::O_LORA_RANK),
+                        count_i32(ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS),
                         s,
                     )
                 } else {
@@ -696,10 +698,10 @@ impl Gb300ModelRunner {
                         layer.wo_a.weight.as_ptr(),
                         layer.wo_a.scale_swizzled.as_ptr(),
                         self.scratch.o_lora.as_ptr().cast_mut(),
-                        b as i32,
-                        ds41::O_GROUPS as i32,
-                        ds41::O_LORA_RANK as i32,
-                        (ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS) as i32,
+                        count_i32(b),
+                        count_i32(ds41::O_GROUPS),
+                        count_i32(ds41::O_LORA_RANK),
+                        count_i32(ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS),
                         s,
                     )
                 }
@@ -714,9 +716,9 @@ impl Gb300ModelRunner {
                         layer.wo_b.weight.as_ptr(),
                         layer.wo_b.scale.as_ptr(),
                         self.scratch.sub_out.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.wo_b.n as i32,
-                        layer.wo_b.k as i32,
+                        count_i32(b),
+                        count_i32(layer.wo_b.n),
+                        count_i32(layer.wo_b.k),
                         s,
                     )
                 } else {
@@ -725,9 +727,9 @@ impl Gb300ModelRunner {
                         layer.wo_b.weight.as_ptr(),
                         layer.wo_b.scale_swizzled.as_ptr(),
                         self.scratch.sub_out.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.wo_b.n as i32,
-                        layer.wo_b.k as i32,
+                        count_i32(b),
+                        count_i32(layer.wo_b.n),
+                        count_i32(layer.wo_b.k),
                         s,
                     )
                 }
@@ -738,8 +740,8 @@ impl Gb300ModelRunner {
         // Wait for hc_attn_mixes (finished ~28us ago!) before hc_post_attn
         self.ev_join_attn.wait_on(stream)?;
 
-        let n_loaded = layer.n_routed_experts as i32;
-        let use_router_hc_mega = b <= 16 && n_loaded == ds41::N_ROUTED_EXPERTS as i32;
+        let n_loaded = count_i32(layer.n_routed_experts);
+        let use_router_hc_mega = b <= 16 && n_loaded == count_i32(ds41::N_ROUTED_EXPERTS);
 
         // 4+5. Fused hc_post_attn + hc_pre_ffn_norm when use_router_hc_mega (saves 40 launches + 40x 40KB*B round-trips!)
         if use_router_hc_mega {
@@ -755,7 +757,7 @@ impl Gb300ModelRunner {
                         pm_b,
                         layer.ffn_norm.as_ptr(),
                         self.scratch.h_norm.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         0,
                         0,
                         if b >= 2 { 3 } else { 0 },
@@ -774,7 +776,7 @@ impl Gb300ModelRunner {
                         self.scratch.post_mix.as_ptr(),
                         self.scratch.comb_mix.as_ptr(),
                         h_b,
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
                         s,
@@ -792,7 +794,7 @@ impl Gb300ModelRunner {
                             pm_b,
                             layer.ffn_norm.as_ptr(),
                             self.scratch.h_norm.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
@@ -804,7 +806,7 @@ impl Gb300ModelRunner {
                             pm_b,
                             layer.ffn_norm.as_ptr(),
                             self.scratch.h_norm.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
@@ -824,10 +826,10 @@ impl Gb300ModelRunner {
                         pm_a,
                         self.scratch.post_mix.as_ptr().cast_mut(),
                         self.scratch.comb_mix.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
-                        ds41::HC_SINKHORN_ITERS as i32,
+                        count_i32(ds41::HC_SINKHORN_ITERS),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         self.aux_stream.raw(),
@@ -866,8 +868,8 @@ impl Gb300ModelRunner {
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
-                        lid as i32,
-                        b as i32,
+                        count_i32(lid),
+                        count_i32(b),
                         ds41::ROUTED_SCALING_FACTOR,
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
@@ -886,9 +888,9 @@ impl Gb300ModelRunner {
                         layer.shared_w13.weight.as_ptr(),
                         layer.shared_w13.scale.as_ptr(),
                         self.scratch.ffn_gate.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.shared_w13.n as i32,
-                        layer.shared_w13.k as i32,
+                        count_i32(b),
+                        count_i32(layer.shared_w13.n),
+                        count_i32(layer.shared_w13.k),
                         self.aux_stream.raw(),
                     )
                 } else if use_router_hc_mega {
@@ -896,9 +898,9 @@ impl Gb300ModelRunner {
                         layer.shared_w13.weight.as_ptr(),
                         layer.shared_w13.scale_swizzled.as_ptr(),
                         self.scratch.ffn_gate.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.shared_w13.n as i32,
-                        layer.shared_w13.k as i32,
+                        count_i32(b),
+                        count_i32(layer.shared_w13.n),
+                        count_i32(layer.shared_w13.k),
                         self.aux_stream.raw(),
                     )
                 } else {
@@ -907,9 +909,9 @@ impl Gb300ModelRunner {
                         layer.shared_w13.weight.as_ptr(),
                         layer.shared_w13.scale_swizzled.as_ptr(),
                         self.scratch.ffn_gate.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.shared_w13.n as i32,
-                        layer.shared_w13.k as i32,
+                        count_i32(b),
+                        count_i32(layer.shared_w13.n),
+                        count_i32(layer.shared_w13.k),
                         self.aux_stream.raw(),
                     )
                 }
@@ -922,16 +924,16 @@ impl Gb300ModelRunner {
                     ffi::ds_swiglu_stacked_bf16(
                         self.scratch.ffn_gate.as_ptr(),
                         self.scratch.ffn_act.as_ptr().cast_mut(),
-                        b as i32,
-                        ds41::MOE_INTERMEDIATE_SIZE as i32,
+                        count_i32(b),
+                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                         ds41::SWIGLU_LIMIT,
                         self.aux_stream.raw(),
                     )
                 } else {
                     ffi::ds_swiglu_stacked_mxfp8_aux(
                         self.scratch.ffn_gate.as_ptr(),
-                        b as i32,
-                        ds41::MOE_INTERMEDIATE_SIZE as i32,
+                        count_i32(b),
+                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                         ds41::SWIGLU_LIMIT,
                         self.aux_stream.raw(),
                     )
@@ -947,9 +949,9 @@ impl Gb300ModelRunner {
                         layer.shared_w2.weight.as_ptr(),
                         layer.shared_w2.scale.as_ptr(),
                         self.scratch.sub_out.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.shared_w2.n as i32,
-                        layer.shared_w2.k as i32,
+                        count_i32(b),
+                        count_i32(layer.shared_w2.n),
+                        count_i32(layer.shared_w2.k),
                         self.aux_stream.raw(),
                     )
                 } else {
@@ -957,9 +959,9 @@ impl Gb300ModelRunner {
                         layer.shared_w2.weight.as_ptr(),
                         layer.shared_w2.scale_swizzled.as_ptr(),
                         self.scratch.sub_out.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.shared_w2.n as i32,
-                        layer.shared_w2.k as i32,
+                        count_i32(b),
+                        count_i32(layer.shared_w2.n),
+                        count_i32(layer.shared_w2.k),
                         self.aux_stream.raw(),
                     )
                 }
@@ -977,8 +979,8 @@ impl Gb300ModelRunner {
                         pm_a,
                         self.scratch.post_mix.as_ptr().cast_mut(),
                         self.scratch.comb_mix.as_ptr().cast_mut(),
-                        lid as i32,
-                        b as i32,
+                        count_i32(lid),
+                        count_i32(b),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         self.aux_stream.raw(),
@@ -997,8 +999,8 @@ impl Gb300ModelRunner {
                             self.scratch.h_norm.as_ptr(),
                             layer.gate_weight.as_ptr(),
                             self.scratch.gate_logits.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::N_ROUTED_EXPERTS as i32,
+                            count_i32(b),
+                            count_i32(ds41::N_ROUTED_EXPERTS),
                             d,
                             s,
                         )
@@ -1007,8 +1009,8 @@ impl Gb300ModelRunner {
                             self.scratch.h_norm.as_ptr(),
                             layer.gate_weight.as_ptr(),
                             self.scratch.gate_logits.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::N_ROUTED_EXPERTS as i32,
+                            count_i32(b),
+                            count_i32(ds41::N_ROUTED_EXPERTS),
                             d,
                             s,
                         )
@@ -1029,10 +1031,10 @@ impl Gb300ModelRunner {
                             self.scratch.moe_weights.as_ptr().cast_mut(),
                             self.scratch.moe_indices.as_ptr().cast_mut(),
                             self.scratch.moe_group_ws.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::N_ROUTED_EXPERTS as i32,
+                            count_i32(b),
+                            count_i32(ds41::N_ROUTED_EXPERTS),
                             n_loaded,
-                            ds41::NUM_EXPERTS_PER_TOK as i32,
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             ds41::ROUTED_SCALING_FACTOR,
                             s,
                         )
@@ -1047,9 +1049,9 @@ impl Gb300ModelRunner {
                             layer.gate_bias.as_ptr(),
                             self.scratch.moe_weights.as_ptr().cast_mut(),
                             self.scratch.moe_indices.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::N_ROUTED_EXPERTS as i32,
-                            ds41::NUM_EXPERTS_PER_TOK as i32,
+                            count_i32(b),
+                            count_i32(ds41::N_ROUTED_EXPERTS),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             ds41::ROUTED_SCALING_FACTOR,
                             s,
                         )
@@ -1070,11 +1072,11 @@ impl Gb300ModelRunner {
                     self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                     self.scratch.moe_group_ws.as_ptr().cast_mut(),
                     std::ptr::null_mut(),
-                    b as i32,
-                    ds41::NUM_EXPERTS_PER_TOK as i32,
+                    count_i32(b),
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
                     n_loaded,
                     d,
-                    ds41::MOE_INTERMEDIATE_SIZE as i32,
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                     ds41::SWIGLU_LIMIT,
                     s,
                 )
@@ -1098,8 +1100,8 @@ impl Gb300ModelRunner {
         fuse_dspark_reject_b6: bool,
         stream: &CudaStream,
     ) -> Result<()> {
-        let d = ds41::HIDDEN_SIZE as i32;
-        let hc = ds41::HC_MULT as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
         let s = stream.raw();
         let h_a = self.scratch.h_hc.as_ptr().cast_mut();
         let h_b = self.scratch.h_hc_alt.as_ptr().cast_mut();
@@ -1111,7 +1113,7 @@ impl Gb300ModelRunner {
             (
                 self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                 2,
-                ds41::NUM_EXPERTS_PER_TOK as i32,
+                count_i32(ds41::NUM_EXPERTS_PER_TOK),
             )
         } else {
             (self.scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
@@ -1136,7 +1138,7 @@ impl Gb300ModelRunner {
                         pm_a,
                         norm_w,
                         self.scratch.h_norm.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         add_mode,
                         topk_p,
                         out_extra,
@@ -1157,8 +1159,8 @@ impl Gb300ModelRunner {
                             self.scratch.post_mix.as_ptr(),
                             self.scratch.comb_mix.as_ptr(),
                             h_a,
-                            b as i32,
-                            ds41::NUM_EXPERTS_PER_TOK as i32,
+                            count_i32(b),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             d,
                             hc,
                             s,
@@ -1171,7 +1173,7 @@ impl Gb300ModelRunner {
                             self.scratch.post_mix.as_ptr(),
                             self.scratch.comb_mix.as_ptr(),
                             h_a,
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             s,
@@ -1200,9 +1202,9 @@ impl Gb300ModelRunner {
                             dsp.main_proj.weight.as_ptr(),
                             dsp.main_proj.scale_swizzled.as_ptr(),
                             dsp.main_x_raw.as_ptr().cast_mut(),
-                            b as i32,
-                            dsp.main_proj.n as i32,
-                            dsp.main_proj.k as i32,
+                            count_i32(b),
+                            count_i32(dsp.main_proj.n),
+                            count_i32(dsp.main_proj.k),
                             aux,
                         )
                     },
@@ -1214,7 +1216,7 @@ impl Gb300ModelRunner {
                             dsp.main_x_raw.as_ptr(),
                             dsp.main_norm.as_ptr(),
                             dsp.main_x.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             ds41::RMS_NORM_EPS,
                             aux,
@@ -1232,9 +1234,9 @@ impl Gb300ModelRunner {
                                     dlayer.wkv.weight.as_ptr(),
                                     dlayer.wkv.scale_swizzled.as_ptr(),
                                     dsp.main_kv_raw.as_ptr().cast_mut(),
-                                    b as i32,
-                                    dlayer.wkv.n as i32,
-                                    dlayer.wkv.k as i32,
+                                    count_i32(b),
+                                    count_i32(dlayer.wkv.n),
+                                    count_i32(dlayer.wkv.k),
                                     aux,
                                 )
                             } else {
@@ -1242,9 +1244,9 @@ impl Gb300ModelRunner {
                                     dlayer.wkv.weight.as_ptr(),
                                     dlayer.wkv.scale_swizzled.as_ptr(),
                                     dsp.main_kv_raw.as_ptr().cast_mut(),
-                                    b as i32,
-                                    dlayer.wkv.n as i32,
-                                    dlayer.wkv.k as i32,
+                                    count_i32(b),
+                                    count_i32(dlayer.wkv.n),
+                                    count_i32(dlayer.wkv.k),
                                     aux,
                                 )
                             }
@@ -1255,16 +1257,16 @@ impl Gb300ModelRunner {
                         unsafe {
                             ffi::ds_kv_norm_rope_scatter_strided_bf16(
                                 dsp.main_kv_raw.as_ptr(),
-                                ds41::HEAD_DIM as i32,
+                                count_i32(ds41::HEAD_DIM),
                                 dlayer.kv_norm.as_ptr(),
                                 self.rope_cos_sin_sw.as_ptr(),
                                 self.scratch.d_pos_ids.as_ptr(),
                                 self.scratch.d_seq_slots.as_ptr(),
                                 dsp.window_kv.as_ptr().cast_mut().add(win_off),
-                                WINDOW_RING_CAP as i32,
-                                b as i32,
-                                ds41::HEAD_DIM as i32,
-                                ds41::QK_ROPE_HEAD_DIM as i32,
+                                count_i32(WINDOW_RING_CAP),
+                                count_i32(b),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
                                 aux,
                             )
@@ -1281,8 +1283,8 @@ impl Gb300ModelRunner {
                             self.scratch.h_norm.as_ptr(),
                             head.as_ptr(),
                             self.scratch.logits.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::VOCAB_SIZE as i32,
+                            count_i32(b),
+                            count_i32(ds41::VOCAB_SIZE),
                             d,
                             s,
                         )
@@ -1300,7 +1302,7 @@ impl Gb300ModelRunner {
                                     dsp.d_reject_params.as_ptr(),
                                     dsp.d_reject_tokens.as_ptr().cast_mut(),
                                     dsp.d_reject_count.as_ptr().cast_mut(),
-                                    ds41::VOCAB_SIZE as i32,
+                                    count_i32(ds41::VOCAB_SIZE),
                                     s,
                                 )
                             },
@@ -1313,8 +1315,8 @@ impl Gb300ModelRunner {
                             ffi::ds_argmax_f32(
                                 self.scratch.logits.as_ptr(),
                                 self.scratch.out_ids.as_ptr().cast_mut(),
-                                b as i32,
-                                ds41::VOCAB_SIZE as i32,
+                                count_i32(b),
+                                count_i32(ds41::VOCAB_SIZE),
                                 s,
                             )
                         },
@@ -1340,8 +1342,8 @@ impl Gb300ModelRunner {
         b: usize,
         stream: &CudaStream,
     ) -> Result<()> {
-        let d = ds41::HIDDEN_SIZE as i32;
-        let hc = ds41::HC_MULT as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
         let s = stream.raw();
         let layer = &self.layers[lid];
         let h_a = self.scratch.h_hc.as_ptr().cast_mut();
@@ -1366,7 +1368,7 @@ impl Gb300ModelRunner {
                             self.scratch.d_token_ids.as_ptr(),
                             embed.as_ptr(),
                             h_a,
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             s,
@@ -1398,9 +1400,9 @@ impl Gb300ModelRunner {
                             eng.wkv.weight.as_ptr(),
                             eng.wkv.scale.as_ptr(),
                             self.scratch.engram_kv_proj.as_ptr().cast_mut(),
-                            b as i32,
-                            eng.wkv.n as i32,
-                            eng.wkv.k as i32,
+                            count_i32(b),
+                            count_i32(eng.wkv.n),
+                            count_i32(eng.wkv.k),
                             s,
                         )
                     } else {
@@ -1409,9 +1411,9 @@ impl Gb300ModelRunner {
                             eng.wkv.weight.as_ptr(),
                             eng.wkv.scale_swizzled.as_ptr(),
                             self.scratch.engram_kv_proj.as_ptr().cast_mut(),
-                            b as i32,
-                            eng.wkv.n as i32,
-                            eng.wkv.k as i32,
+                            count_i32(b),
+                            count_i32(eng.wkv.n),
+                            count_i32(eng.wkv.k),
                             s,
                         )
                     }
@@ -1425,7 +1427,7 @@ impl Gb300ModelRunner {
                         self.scratch.engram_kv_proj.as_ptr(),
                         eng.q_weight.as_ptr(),
                         eng.k_weight.as_ptr(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
                         ds41::RMS_NORM_EPS,
@@ -1443,9 +1445,9 @@ impl Gb300ModelRunner {
                         ffi::ds_extract_hc_mean_bf16(
                             h_a,
                             dsp.main_hidden.as_ptr().cast_mut(),
-                            (lid - 37) as i32,
+                            count_i32(lid - 37),
                             3,
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             s,
@@ -1465,7 +1467,7 @@ impl Gb300ModelRunner {
                             pm_a,
                             layer.attn_norm.as_ptr(),
                             self.scratch.h_norm.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
@@ -1477,7 +1479,7 @@ impl Gb300ModelRunner {
                             pm_a,
                             layer.attn_norm.as_ptr(),
                             self.scratch.h_norm.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
@@ -1490,7 +1492,7 @@ impl Gb300ModelRunner {
         }
 
         let win_layer_off = lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
-        let qr_kv_stride = (ds41::Q_LORA_RANK + ds41::HEAD_DIM) as i32;
+        let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = if layer.compress_ratio == 0 {
             self.rope_cos_sin_sw.as_ptr()
         } else {
@@ -1504,9 +1506,9 @@ impl Gb300ModelRunner {
                         layer.wq_a_kv.weight.as_ptr(),
                         layer.wq_a_kv.scale.as_ptr(),
                         self.scratch.qr.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.wq_a_kv.n as i32,
-                        layer.wq_a_kv.k as i32,
+                        count_i32(b),
+                        count_i32(layer.wq_a_kv.n),
+                        count_i32(layer.wq_a_kv.k),
                         s,
                     )
                 } else {
@@ -1514,9 +1516,9 @@ impl Gb300ModelRunner {
                         layer.wq_a_kv.weight.as_ptr(),
                         layer.wq_a_kv.scale_swizzled.as_ptr(),
                         self.scratch.qr.as_ptr().cast_mut(),
-                        b as i32,
-                        layer.wq_a_kv.n as i32,
-                        layer.wq_a_kv.k as i32,
+                        count_i32(b),
+                        count_i32(layer.wq_a_kv.n),
+                        count_i32(layer.wq_a_kv.k),
                         s,
                     )
                 }
@@ -1533,10 +1535,10 @@ impl Gb300ModelRunner {
                     self.scratch.d_pos_ids.as_ptr(),
                     self.scratch.d_seq_slots.as_ptr(),
                     self.scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
-                    WINDOW_RING_CAP as i32,
-                    b as i32,
-                    ds41::HEAD_DIM as i32,
-                    ds41::QK_ROPE_HEAD_DIM as i32,
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(b),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
                     ds41::RMS_NORM_EPS,
                     s,
                 )
@@ -1605,7 +1607,7 @@ impl Gb300ModelRunner {
                 );
             }
             layer.hbm_ids[hbm_slot] = e_cold;
-            layer.hbm_slot_of[e_cold] = hbm_slot as i16;
+            layer.hbm_slot_of[e_cold] = dim_i16(hbm_slot);
             layer.hbm_mask_host[e_cold >> 6] |= 1u64 << (e_cold & 63);
             if lid < mask_dirty.len() {
                 mask_dirty[lid] = true;
@@ -1632,9 +1634,9 @@ impl Gb300ModelRunner {
                 unsafe {
                     ffi::ds_patch_expert_tables(
                         self.commit_ptr_stage[bank].as_ptr(),
-                        committed as i32,
+                        count_i32(committed),
                         self.commit_mask_stage[bank].as_ptr(),
-                        n_mask as i32,
+                        count_i32(n_mask),
                         self.stream.raw(),
                     )
                 },
