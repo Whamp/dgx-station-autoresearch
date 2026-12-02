@@ -145,7 +145,7 @@ enum Command {
         port: u16,
         #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
         engine: EngineArg,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 6)]
         max_num_seqs: usize,
         /// Reload an already-running `ds serve` on this port (or start fresh if none is running).
         #[arg(long, default_value_t = false)]
@@ -168,7 +168,7 @@ enum Command {
         local: bool,
         #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
         engine: EngineArg,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 6)]
         max_num_seqs: usize,
         /// Default `OPENAI_MODEL` advertised to the child process.
         #[arg(long, default_value = "current")]
@@ -191,7 +191,7 @@ enum Command {
         local: bool,
         #[arg(long, value_enum, default_value_t = EngineArg::Gb300)]
         engine: EngineArg,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 6)]
         max_num_seqs: usize,
         /// Model ID served by `/v1/models` to select in `pi`.
         #[arg(long, default_value = "current")]
