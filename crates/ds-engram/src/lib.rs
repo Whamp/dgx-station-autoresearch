@@ -6,6 +6,7 @@
 //! and dequantize to BF16 into a coherent NVLink-C2C staging buffer for the GB300 `wkv` GEMM.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::{self, Debug};
 
 use anyhow::{Result, bail};
 use ds_arena::BumpArena;
@@ -19,34 +20,34 @@ use unicode_normalization::UnicodeNormalization;
 /// Exact hash multipliers matching `engram.py` (`np.random.default_rng(10007 * layer_id)`)
 /// for DeepSeek-V4.1-Flash-1017 (`engram_layer_ids = [1, 14]`, `engram_compressed_vocab_size = 99092`).
 pub const ENGRAM_MULTIPLIERS: [[i64; ds41::ENGRAM_MAX_NGRAM_SIZE]; 2] = [
-    [76632096046245, 4839876093313, 35959672319349, 73987337458391],
-    [67716810739261, 51510806800915, 30921347202721, 82619226485591],
+    [76_632_096_046_245, 4_839_876_093_313, 35_959_672_319_349, 73_987_337_458_391],
+    [67_716_810_739_261, 51_510_806_800_915, 30_921_347_202_721, 82_619_226_485_591],
 ];
 
 /// Precomputed 256-entry FP8 E4M3FN -> f32 lookup table.
 pub fn fp8_e4m3_to_f32_lut() -> [f32; 256] {
     let mut lut = [0.0f32; 256];
-    for b in 0..256usize {
+    for (b, slot) in (0..=255u8).zip(lut.iter_mut()) {
         let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
-        let exp = ((b >> 3) & 0x0F) as i32;
-        let mant = (b & 0x07) as f32;
-        let val = if exp == 0 {
+        let exp = i32::from((b >> 3) & 0x0F);
+        let mant_bits = b & 0x07;
+        let mant = f32::from(mant_bits);
+        *slot = if exp == 0 {
             // Subnormal: (-1)^s * 2^-6 * (mant / 8)
             sign * (mant / 8.0) * 2.0f32.powi(-6)
-        } else if exp == 15 && mant == 7.0 {
+        } else if exp == 15 && mant_bits == 7 {
             // NaN in E4M3FN -> treat as 0 for safety
             0.0
         } else {
             // Normal: (-1)^s * 2^(exp - 7) * (1 + mant / 8)
             sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
         };
-        lut[b] = val;
     }
     lut
 }
 
 /// Decode UE8M0 scale byte (`float8_e8m0fnu`) to f32 via IEEE-754 exponent shift.
-#[inline(always)]
+#[inline]
 pub fn ue8m0_to_f32(byte: u8) -> f32 {
     if byte == 0xFF {
         0.0
@@ -90,39 +91,57 @@ fn find_next_prime(start: u64, seen: &mut HashSet<u64>) -> u64 {
 #[derive(Debug, Clone)]
 pub struct EngramLayout {
     /// `primes[layer_idx][ngram_idx][head]` where `ngram_idx` in `0..3` corresponds to 2/3/4-gram.
-    pub primes: [[[u64; ds41::ENGRAM_N_HEADS]; ds41::ENGRAM_MAX_NGRAM_SIZE - 1]; 2],
+    pub primes: [LayerPrimes; 2],
     /// Cumulative bucket offsets `[layer_idx][col]` for `col` in `0..24`.
-    pub offsets: [[u64; ds41::ENGRAM_HASH_COLS]; 2],
+    pub offsets: [LayerOffsets; 2],
+    /// Total padd table rows per Engram layer, i.e. the end offset of that layer's last bucket.
     pub total_rows: [u64; 2],
 }
 
+/// `primes[ngram_idx][head]` for one Engram layer (`ngram_idx` `0..3` covers 2/3/4-grams).
+type LayerPrimes = [[u64; ds41::ENGRAM_N_HEADS]; ds41::ENGRAM_MAX_NGRAM_SIZE - 1];
+
+/// Cumulative bucket offsets for one Engram layer, `[col]` in `0..24`.
+type LayerOffsets = [u64; ds41::ENGRAM_HASH_COLS];
+
+/// Build one Engram layer's 24 prime buckets plus their cumulative row offsets.
+///
+/// `seen` is shared by both layers, so the 48 primes are pairwise distinct, exactly as
+/// `engram.py`'s single `default_rng` draw sequence.
+fn build_layer(seen: &mut HashSet<u64>) -> (LayerPrimes, LayerOffsets, u64) {
+    let mut primes = [[0u64; ds41::ENGRAM_N_HEADS]; ds41::ENGRAM_MAX_NGRAM_SIZE - 1];
+    let mut offsets = [0u64; ds41::ENGRAM_HASH_COLS];
+    let mut acc = 0u64;
+    let mut col = 0usize;
+    let mut cur = u64::try_from(ds41::ENGRAM_VOCAB_SIZE - 1)
+        .expect("engram compressed vocab size fits in u64");
+    for primes_grp in &mut primes {
+        for slot in primes_grp.iter_mut() {
+            cur = find_next_prime(cur, seen);
+            *slot = cur;
+            offsets[col] = acc;
+            acc += cur;
+            col += 1;
+        }
+    }
+    (primes, offsets, acc)
+}
+
 impl EngramLayout {
+    /// Build the fixed DeepSeek-V4.1-Flash-1017 prime bucket layout (bit-exact to `engram.py`).
+    ///
+    /// # Panics
+    /// Panics if the checkpoint's compressed vocab size does not fit in `u64`; imppossible for
+    /// this model, so the panics is a load-time invariant check rather than a runtime hazard.
     pub fn deepseek_v41() -> Self {
         let mut seen = HashSet::new();
-        let mut primes = [[[0u64; ds41::ENGRAM_N_HEADS]; ds41::ENGRAM_MAX_NGRAM_SIZE - 1]; 2];
-        let mut offsets = [[0u64; ds41::ENGRAM_HASH_COLS]; 2];
-        let mut total_rows = [0u64; 2];
-
-        for l in 0..2 {
-            let mut acc = 0u64;
-            let mut col = 0usize;
-            for ng in 0..(ds41::ENGRAM_MAX_NGRAM_SIZE - 1) {
-                let mut cur = (ds41::ENGRAM_VOCAB_SIZE - 1) as u64;
-                for h in 0..ds41::ENGRAM_N_HEADS {
-                    cur = find_next_prime(cur, &mut seen);
-                    primes[l][ng][h] = cur;
-                    offsets[l][col] = acc;
-                    acc += cur;
-                    col += 1;
-                }
-            }
-            total_rows[l] = acc;
-        }
+        let (primes_0, offsets_0, total_0) = build_layer(&mut seen);
+        let (primes_1, offsets_1, total_1) = build_layer(&mut seen);
 
         Self {
-            primes,
-            offsets,
-            total_rows,
+            primes: [primes_0, primes_1],
+            offsets: [offsets_0, offsets_1],
+            total_rows: [total_0, total_1],
         }
     }
 }
@@ -164,7 +183,7 @@ fn normalize_engram_token(text: &str) -> String {
 
 #[inline]
 fn is_combining_mark(c: char) -> bool {
-    let cp = c as u32;
+    let cp = u32::from(c);
     matches!(
         cp,
         0x0300..=0x036F
@@ -178,15 +197,22 @@ fn is_combining_mark(c: char) -> bool {
 /// Precomputed 256-entry FP8 E4M3FN -> BF16 bit-pattern lookup table (512 bytes, L1D-pinned).
 pub fn fp8_e4m3_to_bf16_bits_lut(f32_lut: &[f32; 256]) -> [u16; 256] {
     let mut lut = [0u16; 256];
-    for b in 0..256usize {
-        lut[b] = bf16::from_f32(f32_lut[b]).to_bits();
+    for (src, slot) in f32_lut.iter().zip(lut.iter_mut()) {
+        *slot = bf16::from_f32(*src).to_bits();
     }
     lut
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "must be inlined into the per-row Engram gather that issues 4 hints per row; an \
+              outlined call would add the very call latency the hint exists to hide"
+)]
 #[inline(always)]
 fn prefetch_read_l1(ptr: *const u8) {
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: `prfm pldl1keep` is a non-faulting cache prefetch hint: it derefrences nothing,
+    // has no architectural effect, and is valid for any address including unmapped ones.
     unsafe {
         std::arch::asm!(
             "prfm pldl1keep, [{p}]",
@@ -204,19 +230,26 @@ fn prefetch_read_l1(ptr: *const u8) {
 fn prefetch_engram_row(weight_bytes: &[u8], scale_bytes: &[u8], row_u64: u64) {
     const HEAD_DIM: usize = ds41::ENGRAM_HEAD_DIM; // 256 = 4 x 64B cache lines
     const BLOCKS_PER_ROW: usize = HEAD_DIM / ds41::FP8_BLOCK_SIZE; // 8B
-    let row = row_u64 as usize;
+    let Ok(row) = usize::try_from(row_u64) else {
+        return;
+    };
     let w_off = row.wrapping_mul(HEAD_DIM);
     let s_off = row.wrapping_mul(BLOCKS_PER_ROW);
     if w_off + HEAD_DIM <= weight_bytes.len() && s_off + BLOCKS_PER_ROW <= scale_bytes.len() {
-        unsafe {
-            let wp = weight_bytes.as_ptr().add(w_off);
-            let sp = scale_bytes.as_ptr().add(s_off);
-            prefetch_read_l1(sp);
-            prefetch_read_l1(wp);
-            prefetch_read_l1(wp.add(64));
-            prefetch_read_l1(wp.add(128));
-            prefetch_read_l1(wp.add(192));
-        }
+        // SAFETY: `s_off` was bounds-checked against `scale_bytes` just above, so `add` stays
+        // inside that slice's allocation and the pointer is only used as a prefetch hint.
+        let sp = unsafe { scale_bytes.as_ptr().add(s_off) };
+        // SAFETY: same bounds argument for the 256-byte weight row base.
+        let wp = unsafe { weight_bytes.as_ptr().add(w_off) };
+        prefetch_read_l1(sp);
+        prefetch_read_l1(wp);
+        // SAFETY: `w_off + HEAD_DIM` bounds `w_off` inside `weight_bytes`, so the +64 cache
+        // line stays inside the same allocation; only a prefetch hint reads the pointer.
+        prefetch_read_l1(unsafe { wp.add(64) });
+        // SAFETY: same argument for the +128 cache line of the 256-byte row.
+        prefetch_read_l1(unsafe { wp.add(128) });
+        // SAFETY: same argument for the +192 cache line, the last one inside the row.
+        prefetch_read_l1(unsafe { wp.add(192) });
     }
 }
 
@@ -226,6 +259,11 @@ fn prefetch_engram_row(weight_bytes: &[u8], scale_bytes: &[u8], row_u64: u64) {
 /// 3-bit mantissa) by `2^(s_byte - 127)` produces a normal BF16 value with zero mantissa rounding,
 /// so adding `(s_byte - 127) << 7` to nonzero BF16 bit patterns is 100% bit-exact to
 /// `bf16::from_f32(fp8_lut[w] * ue8m0_to_f32(s_byte))`.
+#[expect(
+    clippy::inline_always,
+    reason = "bit-exact 32-element inner block of the per-row dequant, called 8x per row from \
+              the Grace gather loop; outlining it costs call latency on the Engram hot path"
+)]
 #[inline(always)]
 fn dequant_block32(
     w_blk: &[u8],
@@ -234,97 +272,133 @@ fn dequant_block32(
     f32_lut: &[f32; 256],
     bf16_lut: &[u16; 256],
 ) {
-    debug_assert_eq!(w_blk.len(), 32);
-    debug_assert_eq!(dst_blk.len(), 32);
+    debug_assert_eq!(w_blk.len(), 32, "dequant_block32 consumes exactly one 32-element block");
+    debug_assert_eq!(dst_blk.len(), 32, "dequant_block32 writes exactly one 32-element block");
 
     if (10..=245).contains(&s_byte) {
-        let exp_delta = ((i32::from(s_byte) - 127) << 7) as i16 as u16;
+        let exp_delta = i16::try_from((i32::from(s_byte) - 127) << 7)
+            .expect("FP8 E4M3FN exponent delta fits in 16 bits")
+            .cast_unsigned();
         #[cfg(target_arch = "aarch64")]
-        unsafe {
+        {
             use std::arch::aarch64::{
                 vaddq_u16, vandq_u16, vdupq_n_u16, vld1q_u16, vst1q_u16, vtstq_u16,
             };
-            let v_abs_mask = vdupq_n_u16(0x7FFF);
-            let v_delta = vdupq_n_u16(exp_delta);
-            let wp = w_blk.as_ptr();
-            let dp = dst_blk.as_mut_ptr().cast::<u16>();
-            for chunk in 0..4usize {
-                let off = chunk * 8;
+            // SAFETY: `vdupq_n_u16` is a pure register broadcast of a `u16` immediate and
+            // derefrences nothing.
+            let v_abs_mask = unsafe { vdupq_n_u16(0x7FFF) };
+            // SAFETY: same register-only broadcast, of the already-bounds-checked 16-bit
+            // exponent delta above.
+            let v_delta = unsafe { vdupq_n_u16(exp_delta) };
+            for chunck in 0..4usize {
+                let off = chunck * 8;
+                let src = &w_blk[off..off + 8];
+                // Every `u8` index is latently inside the 256-entry LUT, so this gather needs
+                // no raw pointers and no runtime range checks at all.
                 let raw: [u16; 8] = [
-                    *bf16_lut.get_unchecked(*wp.add(off) as usize),
-                    *bf16_lut.get_unchecked(*wp.add(off + 1) as usize),
-                    *bf16_lut.get_unchecked(*wp.add(off + 2) as usize),
-                    *bf16_lut.get_unchecked(*wp.add(off + 3) as usize),
-                    *bf16_lut.get_unchecked(*wp.add(off + 4) as usize),
-                    *bf16_lut.get_unchecked(*wp.add(off + 5) as usize),
-                    *bf16_lut.get_unchecked(*wp.add(off + 6) as usize),
-                    *bf16_lut.get_unchecked(*wp.add(off + 7) as usize),
+                    bf16_lut[usize::from(src[0])],
+                    bf16_lut[usize::from(src[1])],
+                    bf16_lut[usize::from(src[2])],
+                    bf16_lut[usize::from(src[3])],
+                    bf16_lut[usize::from(src[4])],
+                    bf16_lut[usize::from(src[5])],
+                    bf16_lut[usize::from(src[6])],
+                    bf16_lut[usize::from(src[7])],
                 ];
-                let v = vld1q_u16(raw.as_ptr());
-                let nz = vtstq_u16(v, v_abs_mask);
-                let out_v = vaddq_u16(v, vandq_u16(v_delta, nz));
-                vst1q_u16(dp.add(off), out_v);
+                // SAFETY: `raw` is a live, fully initialised 8-element `u16` array and this
+                // vector load neither escapes nor outlives the borrow of it.
+                let v = unsafe { vld1q_u16(raw.as_ptr()) };
+                // SAFETY: `vtstq_u16` is a register-only NEON test intrinsic over the loaded
+                // vector and the broadcast absolute-value mask; it touches no memory.
+                let nz = unsafe { vtstq_u16(v, v_abs_mask) };
+                // SAFETY: `vandq_u16` is a register-only NEON logical op; it derefrences nothing.
+                let masked = unsafe { vandq_u16(v_delta, nz) };
+                // SAFETY: register-only NEON add of the masked exponent delta onto the loaded
+                // BF16 bit patterns (vectors are values, no memory is touched).
+                let out_v = unsafe { vaddq_u16(v, masked) };
+                let dst_chunk = &mut dst_blk[off..off + 8];
+                // SAFETY: `dst_chunk` is exactly that chunk's 8 `bf16` slots, exclusively
+                // borrowed here for this one store, and `bf16` is `u16`-sized and alined.
+                unsafe { vst1q_u16(dst_chunk.as_mut_ptr().cast::<u16>(), out_v) };
             }
             return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            for i in 0..32usize {
-                let b = bf16_lut[w_blk[i] as usize];
-                let out_b = if (b & 0x7FFF) != 0 {
-                    b.wrapping_add(exp_delta)
+            for (w, dst) in w_blk.iter().zip(dst_blk.iter_mut()) {
+                let bits = bf16_lut[usize::from(*w)];
+                *dst = bf16::from_bits(if (bits & 0x7FFF) != 0 {
+                    bits.wrapping_add(exp_delta)
                 } else {
-                    b
-                };
-                dst_blk[i] = bf16::from_bits(out_b);
+                    bits
+                });
             }
             return;
         }
     }
 
     let scale = ue8m0_to_f32(s_byte);
-    for i in 0..32usize {
-        dst_blk[i] = bf16::from_f32(f32_lut[w_blk[i] as usize] * scale);
+    for (w, dst) in w_blk.iter().zip(dst_blk.iter_mut()) {
+        *dst = bf16::from_f32(f32_lut[usize::from(*w)] * scale);
     }
 }
 
 /// Compressed token lookup table + Engram hasher for DeepSeek-V4.1.
 pub struct EngramHasher {
+    /// Prime bucket layout for both Engram layers (`1` and `14`).
     pub layout: EngramLayout,
+    /// `token_id -> compressed_id` map; unlisted ids fall back to `pad_compressed_id`.
     pub token_map: Vec<i64>,
+    /// Number of distinct compressed ids built from the checkpoint tokenizer.
     pub compressed_vocab_size: usize,
+    /// Compressed id of the pad token, used to pad n-gram history.
     pub pad_compressed_id: i64,
+    /// 256-entry FP8 E4M3FN -> f32 lookup table.
     pub fp8_lut: [f32; 256],
+    /// 256-entry FP8 E4M3FN -> BF16 bit-pattern lookup table (dequant fast path).
     pub fp8_bf16_lut: [u16; 256],
 }
 
+impl Debug for EngramHasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngramHasher")
+            .field("compressed_vocab_size", &self.compressed_vocab_size)
+            .field("pad_compressed_id", &self.pad_compressed_id)
+            .field("token_map_len", &self.token_map.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl EngramHasher {
-    /// Build compressed token map directly from `tokenizer.json`.
+    /// Build the compressed token map straight from the checkpoint's `tokenizer.json`.
+    ///
+    /// # Panics
+    /// Panics if the tokenizer vocab is larger than `u32::MAX` token ids or its compressed
+    /// vocab is larger than `i64::MAX` entries; both are load-time invariants of this model.
     pub fn from_tokenizer(tokenizer: &Tokenizer) -> Self {
         let vocab_size = tokenizer.get_vocab_size(true);
         let mut key_to_new: HashMap<String, i64> = HashMap::with_capacity(100_000);
         let mut token_map = vec![0i64; vocab_size];
 
-        for tid in 0..vocab_size {
-            let decoded = tokenizer
-                .decode(&[tid as u32], false)
-                .unwrap_or_default();
+        for (tid, slot) in token_map.iter_mut().enumerate() {
+            let tid_u32 = u32::try_from(tid).expect("tokenizer vocab index fits in u32");
+            let decoded = tokenizer.decode(&[tid_u32], false).unwrap_or_default();
             let key = if decoded.contains('\u{FFFD}') {
                 tokenizer
-                    .id_to_token(tid as u32)
+                    .id_to_token(tid_u32)
                     .unwrap_or_else(|| decoded.clone())
             } else {
                 let norm = normalize_engram_token(&decoded);
                 if norm.is_empty() { decoded } else { norm }
             };
-            let next_id = key_to_new.len() as i64;
+            let next_id = i64::try_from(key_to_new.len()).expect("compressed vocab fits in i64");
             let new_id = *key_to_new.entry(key).or_insert(next_id);
-            token_map[tid] = new_id;
+            *slot = new_id;
         }
 
         let compressed_vocab_size = key_to_new.len();
         let pad_compressed_id = token_map
-            .get(ds41::ENGRAM_PAD_TOKEN_ID as usize)
+            .get(usize::try_from(ds41::ENGRAM_PAD_TOKEN_ID).expect("pad token id fits in usize"))
             .copied()
             .unwrap_or(0);
 
@@ -341,20 +415,28 @@ impl EngramHasher {
         }
     }
 
+    /// Map a checkpoint token id to its compressed Engram id (pad on unlisted ids).
+    ///
+    /// # Panics
+    /// Panics if a `u32` token id does not fit in `usize`; lossless on this 64-bit host.
     #[inline]
     pub fn compress_id(&self, tid: u32) -> i64 {
         self.token_map
-            .get(tid as usize)
+            .get(usize::try_from(tid).expect("token id fits in usize"))
             .copied()
             .unwrap_or(self.pad_compressed_id)
     }
 
+    /// The compressed pad token id used to padd short n-gram historeis.
     #[inline]
     pub fn pad_compressed_id(&self) -> i64 {
         self.pad_compressed_id
     }
 
     /// Compute 24 Engram row indices for a single token given its 3 preceding compressed IDs `[t-3, t-2, t-1]`.
+    ///
+    /// # Panics
+    /// Panics if the token id does not fit in `usize`; lossless on this 64-bit host.
     #[inline]
     pub fn hash_single(&self, layer_idx: usize, history: &[i64; 3], tid: u32, out: &mut [u64; 24]) {
         let mult = &ENGRAM_MULTIPLIERS[layer_idx];
@@ -365,9 +447,9 @@ impl EngramHasher {
         let mut col = 0usize;
         for ng in 1..ds41::ENGRAM_MAX_NGRAM_SIZE {
             rolling ^= ring[ng].wrapping_mul(mult[ng]);
-            let rolling_u = rolling as u64;
-            for h in 0..ds41::ENGRAM_N_HEADS {
-                out[col] = (rolling_u % primes[ng - 1][h]) + offsets[col];
+            let rolling_u = rolling.cast_unsigned();
+            for prime in primes[ng - 1] {
+                out[col] = (rolling_u % prime) + offsets[col];
                 col += 1;
             }
         }
@@ -398,11 +480,7 @@ impl EngramHasher {
         ring[3] = history[0];
 
         for &tid in tokens {
-            let cid = self
-                .token_map
-                .get(tid as usize)
-                .copied()
-                .unwrap_or(self.pad_compressed_id);
+            let cid = self.compress_id(tid);
             ring[0] = cid;
 
             let mut rolling = ring[0].wrapping_mul(mult[0]);
@@ -410,10 +488,9 @@ impl EngramHasher {
             for ng in 1..ds41::ENGRAM_MAX_NGRAM_SIZE {
                 rolling ^= ring[ng].wrapping_mul(mult[ng]);
                 // Python `%` on non-negative int64: `ring[k] >= 0`, `mult[k] > 0`, bounded so product >= 0.
-                let rolling_u = rolling as u64;
-                for h in 0..ds41::ENGRAM_N_HEADS {
-                    let row = (rolling_u % primes[ng - 1][h]) + offsets[col];
-                    out.push(row);
+                let rolling_u = rolling.cast_unsigned();
+                for prime in primes[ng - 1] {
+                    out.push((rolling_u % prime) + offsets[col]);
                     col += 1;
                 }
             }
@@ -437,7 +514,10 @@ impl EngramHasher {
     ) {
         const HEAD_DIM: usize = ds41::ENGRAM_HEAD_DIM; // 256
         const BLOCKS_PER_ROW: usize = HEAD_DIM / ds41::FP8_BLOCK_SIZE; // 8
-        let row = row_u64 as usize;
+        let Ok(row) = usize::try_from(row_u64) else {
+            dst.fill(bf16::ZERO);
+            return;
+        };
         let w_off = row.wrapping_mul(HEAD_DIM);
         let s_off = row.wrapping_mul(BLOCKS_PER_ROW);
         if w_off + HEAD_DIM > weight_bytes.len() || s_off + BLOCKS_PER_ROW > scale_bytes.len() {
@@ -446,11 +526,11 @@ impl EngramHasher {
         }
         let w_row = &weight_bytes[w_off..w_off + HEAD_DIM];
         let s_row = &scale_bytes[s_off..s_off + BLOCKS_PER_ROW];
-        for blk in 0..BLOCKS_PER_ROW {
+        for (blk, s_blk) in s_row.iter().enumerate() {
             let base = blk * ds41::FP8_BLOCK_SIZE;
             dequant_block32(
                 &w_row[base..base + ds41::FP8_BLOCK_SIZE],
-                s_row[blk],
+                *s_blk,
                 &mut dst[base..base + ds41::FP8_BLOCK_SIZE],
                 &self.fp8_lut,
                 &self.fp8_bf16_lut,
@@ -468,16 +548,15 @@ impl EngramHasher {
     ) {
         const HEAD_DIM: usize = ds41::ENGRAM_HEAD_DIM;
         const PF_DIST: usize = 4;
-        let n = rows.len();
-        for p in 0..PF_DIST.min(n) {
-            prefetch_engram_row(weight_bytes, scale_bytes, rows[p]);
+        for &row in rows.iter().take(PF_DIST) {
+            prefetch_engram_row(weight_bytes, scale_bytes, row);
         }
-        for i in 0..n {
-            if i + PF_DIST < n {
-                prefetch_engram_row(weight_bytes, scale_bytes, rows[i + PF_DIST]);
+        for (i, &row) in rows.iter().enumerate() {
+            if let Some(&ahead) = rows.get(i + PF_DIST) {
+                prefetch_engram_row(weight_bytes, scale_bytes, ahead);
             }
             let dst = &mut out_bf16[i * HEAD_DIM..(i + 1) * HEAD_DIM];
-            self.dequant_row_fast(weight_bytes, scale_bytes, dst, rows[i]);
+            self.dequant_row_fast(weight_bytes, scale_bytes, dst, row);
         }
     }
 
@@ -489,6 +568,9 @@ impl EngramHasher {
     /// Neoverse-V2 cores for multi-token batches.
     ///
     /// Output shape: `[num_tokens, 24 * 256 = 6144]` BF16 values ready for `engram.wkv`.
+    ///
+    /// # Errors
+    /// Returns an error if `out_bf16` is not exactly `hash_ids.len() * 256` BF16 values long.
     pub fn gather_dequant_bf16(
         &self,
         weight_bytes: &[u8],
@@ -534,6 +616,14 @@ impl EngramHasher {
     ///   zero rayon wakeup overhead on B=1/6 decode and B=16 chunks).
     /// - `M >= 32`: fully fused per-token parallel hashing + 4-row lookahead prefetch + NEON dequant
     ///   across all 72 Grace Neoverse-V2 cores (~43-81us for M=64..512, zero intermediate hash buffer).
+    ///
+    /// # Errors
+    /// Returns an error if `engram_histories.len()` or the BF16 output length disagrees with the
+    /// requested token count.
+    ///
+    /// # Panics
+    /// Panics if a 24-column history row is not exactly sized (structurally imppossible: both
+    /// sides use `ENGRAM_HASH_COLS`) or if a token id does not fit in `usize`.
     pub fn hash_and_gather_dequant_bf16(
         &self,
         layer_idx: usize,
@@ -580,12 +670,10 @@ impl EngramHasher {
             let mut all_hashes = [0u64; 31 * COLS];
             let n_rows = n_tokens * COLS;
             for i in 0..n_tokens {
-                self.hash_single(
-                    layer_idx,
-                    &engram_histories[i],
-                    token_ids[i],
-                    (&mut all_hashes[i * COLS..(i + 1) * COLS]).try_into().unwrap(),
-                );
+                let slot: &mut [u64; COLS] = (&mut all_hashes[i * COLS..(i + 1) * COLS])
+                    .try_into()
+                    .expect("a hash row is exactly ENGRAM_HASH_COLS wide");
+                self.hash_single(layer_idx, &engram_histories[i], token_ids[i], slot);
             }
             let hashes = &all_hashes[..n_rows];
             out_bf16
@@ -617,11 +705,30 @@ impl EngramHasher {
 
 /// Zero-copy views of the two Engram tables in Grace `LPDDR5x` / mmap.
 pub struct EngramTables<'a> {
+    /// `layers.{1,14}.engram.embed.weight` FP8 E4M3FN bytes (`[layer_idx]`).
     pub weight: [&'a [u8]; 2],
+    /// `layers.{1,14}.engram.embed.scale` UE8M0 scale bytes (`[layer_idx]`).
     pub scale: [&'a [u8]; 2],
 }
 
+impl Debug for EngramTables<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngramTables")
+            .field(
+                "weight_bytes",
+                &[self.weight[0].len(), self.weight[1].len()],
+            )
+            .field("scale_bytes", &[self.scale[0].len(), self.scale[1].len()])
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> EngramTables<'a> {
+    /// Resolve both Engram layers' weight/scale byte views from the safetensors store mmaps.
+    ///
+    /// # Errors
+    /// Returns an error if either layer's `engram.embed.weight`/`scalle` tensor is missing from
+    /// the checkpoint shards.
     pub fn from_store(store: &'a SafetensorsStore) -> Result<Self> {
         Ok(Self {
             weight: [
@@ -644,8 +751,14 @@ mod tests {
     fn engram_prime_layout_matches_checkpoint_rows() {
         let layout = EngramLayout::deepseek_v41();
         // Verify exact row counts match DeepSeek-V4.1-Flash-1017 config.json!
-        assert_eq!(layout.total_rows[0] as usize, ds41::ENGRAM_NUM_EMBEDDINGS[0]);
-        assert_eq!(layout.total_rows[1] as usize, ds41::ENGRAM_NUM_EMBEDDINGS[1]);
+        assert_eq!(
+            usize::try_from(layout.total_rows[0]).expect("layer 0 rows fit usize"),
+            ds41::ENGRAM_NUM_EMBEDDINGS[0]
+        );
+        assert_eq!(
+            usize::try_from(layout.total_rows[1]).expect("layer 1 rows fit usize"),
+            ds41::ENGRAM_NUM_EMBEDDINGS[1]
+        );
     }
 
     #[test]
@@ -662,7 +775,10 @@ mod tests {
         let ids = hasher.hash_sequence_in(0, &[hasher.pad_compressed_id; 3], &[0, 100, 200, 300], &arena);
         assert_eq!(ids.len(), 4 * ds41::ENGRAM_HASH_COLS);
         for &r in &ids {
-            assert!((r as usize) < ds41::ENGRAM_NUM_EMBEDDINGS[0]);
+            assert!(
+                usize::try_from(r).expect("row index fits usize") < ds41::ENGRAM_NUM_EMBEDDINGS[0],
+                "hashed row {r} is inside the layer 0 table"
+            );
         }
 
         // Gather real bytes from the 189 GiB mmap'd safetensors table with zero HBM!
@@ -687,19 +803,20 @@ mod tests {
 
         for s_byte in 0u8..=255u8 {
             let scale = ue8m0_to_f32(s_byte);
-            for chunk in 0..8usize {
-                for i in 0..32usize {
-                    w_blk[i] = (chunk * 32 + i) as u8;
+            for chunck in 0..8usize {
+                for (i, slot) in w_blk.iter_mut().enumerate() {
+                    *slot = u8::try_from(chunck * 32 + i)
+                        .expect("block byte offset stays inside one 256-byte block row");
                 }
                 dequant_block32(&w_blk, s_byte, &mut dst_blk, &f32_lut, &bf16_lut);
-                for i in 0..32usize {
+                for (i, &dst) in dst_blk.iter().enumerate() {
                     let w = w_blk[i];
-                    let expected = bf16::from_f32(f32_lut[w as usize] * scale);
+                    let expected = bf16::from_f32(f32_lut[usize::from(w)] * scale);
                     assert_eq!(
-                        dst_blk[i].to_bits(),
+                        dst.to_bits(),
                         expected.to_bits(),
                         "mismatch for w={w:#04x}, s={s_byte:#04x}: got {:#06x}, expected {:#06x}",
-                        dst_blk[i].to_bits(),
+                        dst.to_bits(),
                         expected.to_bits()
                     );
                 }
@@ -722,7 +839,9 @@ mod tests {
         let tables = EngramTables::from_store(&store).expect("engram tables");
 
         for &m in &[1usize, 2, 6, 16, 32, 64, 128, 256, 512] {
-            let tokens: Vec<u32> = (0..m).map(|i| ((i * 7919 + 42) % 100_000) as u32).collect();
+            let tokens: Vec<u32> = (0..m)
+                .map(|i| u32::try_from((i * 7919 + 42) % 100_000).expect("test token id fits u32"))
+                .collect();
             let mut hists = Vec::with_capacity(m);
             let mut cur = [hasher.pad_compressed_id(); 3];
             for &t in &tokens {
@@ -743,14 +862,15 @@ mod tests {
                 .as_chunks_mut::<{ ds41::ENGRAM_HEAD_DIM }>().0.iter_mut()
                 .zip(ref_hashes.iter())
             {
-                let row = row_u64 as usize;
+                let row = usize::try_from(row_u64).expect("engram row index fits usize");
                 let w_row = &tables.weight[0][row * 256..(row + 1) * 256];
                 let s_row = &tables.scale[0][row * 8..(row + 1) * 8];
-                for blk in 0..8 {
-                    let sc = ue8m0_to_f32(s_row[blk]);
-                    for j in 0..32 {
-                        dst[blk * 32 + j] =
-                            bf16::from_f32(hasher.fp8_lut[w_row[blk * 32 + j] as usize] * sc);
+                for (blk, &s_byte) in s_row.iter().enumerate() {
+                    let sc = ue8m0_to_f32(s_byte);
+                    let w_src = &w_row[blk * 32..blk * 32 + 32];
+                    let dst_blk = &mut dst[blk * 32..blk * 32 + 32];
+                    for (slot, &w) in dst_blk.iter_mut().zip(w_src.iter()) {
+                        *slot = bf16::from_f32(hasher.fp8_lut[usize::from(w)] * sc);
                     }
                 }
             }
