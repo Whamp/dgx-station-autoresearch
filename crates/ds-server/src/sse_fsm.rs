@@ -14,20 +14,34 @@ use ds_frontend::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::fmt::{self, Debug};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the lifecycle set is fixed by `specs/ResponsesSse.tla`; every match must stay exhaustive over the proven state space, so a new state needs the spec action first"
+)]
+/// `ResponsesSse.tla` `lifecycle` variable: the response's streaming phase.
 pub enum Lifecycle {
+    /// Not yet started; no SSE frame has been emitted.
     Init,
+    /// `response.created` was emitted.
     Created,
+    /// `response.in_progress` was emitted and deltas may flow.
     InProgress,
+    /// Terminal: the response completed normally.
     Completed,
+    /// Terminal: the response stopped at an output/token limit.
     Incomplete,
+    /// Terminal: the response failed with an error payload.
     Failed,
+    /// Terminal `[DONE]` frame emitted; nothing further may be send.
     Done,
 }
 
 impl Lifecycle {
+    /// TLA-level spelling of this lifecycle (`in_progress`, `done`, ...) for conformance traces.
     pub fn as_tla_str(self) -> &'static str {
         match self {
             Self::Init => "init",
@@ -42,13 +56,22 @@ impl Lifecycle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "completed/incomplete/failed is an OpenAI wire contract; the SSE terminal event names and the TLA terminal transitions are fixed by it"
+)]
+/// `OpenAI` response terminal status, i.e. which terminal event closes the stream.
 pub enum TerminalStatus {
+    /// The response finished normally.
     Completed,
+    /// The response stopped before finishing (output or token limit).
     Incomplete,
+    /// The response failed; the terminal payload carries the error.
     Failed,
 }
 
 impl TerminalStatus {
+    /// `OpenAI` `status` field spelling of this terminal status.
     pub fn response_status(self) -> &'static str {
         match self {
             Self::Completed => "completed",
@@ -57,6 +80,7 @@ impl TerminalStatus {
         }
     }
 
+    /// `OpenAI` SSE event type that closes the stream for this terminal status.
     pub fn sse_event_type(self) -> &'static str {
         match self {
             Self::Completed => "response.completed",
@@ -75,63 +99,123 @@ impl TerminalStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "single-open-item is the verified core invariant of `specs/ResponsesSse.tla`; a third openable item kind would invalidate the proven model"
+)]
+/// The at-most-one output item currently open for deltas.
 pub enum OpenItem {
+    /// No item is open; the next delda opens one.
     None,
+    /// A `reasoning` output item is open and accumulating text.
     Reasoning {
+        /// `output_index` the open reasoning item occupies.
         output_index: u32,
+        /// Stable `msg_...` id of the open reasoning item.
         item_id: String,
+        /// Text accumulated for this item so far.
         text: String,
     },
+    /// A `message` output item is open and accumulating text.
     Message {
+        /// `output_index` the open message item occupies.
         output_index: u32,
+        /// Stable `msg_...` id of the open message item.
         item_id: String,
+        /// Text accumulated for this item so far.
         text: String,
     },
 }
 
 /// Pure input events driving `SseMachine`.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "pure input alphabet of the stream machine, mirrored one-for-one by the events of `specs/ResponsesSse.tla`; a new variant needs the spec action first"
+)]
 pub enum SseInput {
+    /// Emit `response.created`.
     EmitCreated,
+    /// Emit `response.in_progress`.
     EmitInProgress,
+    /// Append reasoning delda text.
     ReasoningDelta(String),
+    /// Close the open reasoning item.
     ReasoningDone,
+    /// Append output message delda text.
     TextDelta(String),
+    /// Emit a complete function-call item.
     ToolCall {
+        /// `OpenAI` `call_id` of the function call.
         call_id: String,
+        /// Function name.
         name: String,
+        /// JSON-encoded argument string exactly as the model produced it.
         arguments: String,
     },
+    /// Emit the terminal event, closing any open item first.
     Finish {
+        /// Terminal status selecting the terminal event type.
         status: TerminalStatus,
+        /// Token usage to report, when known.
         usage: Option<ResponseUsage>,
+        /// `incomplete_details` payload for a limited response.
         incomplete_details: Option<IncompleteDetails>,
+        /// Error payload for a failed response.
         error: Option<Value>,
     },
+    /// Emit the final `[DONE]` frame.
     EmitDone,
 }
 
 /// Pure output effects produced by `SseMachine::step`.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "pure output alphabet of the stream machine; each variant maps to exactly one verified effect class of `specs/ResponsesSse.tla`"
+)]
 pub enum SseEffect {
+    /// Emit one sequenced SSE event frame.
     Event {
+        /// `OpenAI` SSE `type` of the event.
         event_type: &'static str,
+        /// Monotonic per-response sequence number.
         sequence_number: u64,
+        /// JSON body of the event.
         body: Value,
     },
+    /// Emit the terminal `data: [DONE]` frame.
     DoneFrame,
 }
 
 #[derive(Serialize)]
+/// One SSE frame payload with the per-response sequence number included.
 pub struct SequencedSsePayload<'a> {
     #[serde(rename = "type")]
+    /// `OpenAI` SSE `type` of the event.
     pub event_type: &'static str,
+    /// Monotonic per-response sequence number.
     pub sequence_number: u64,
     #[serde(flatten)]
+    /// Event body, flattened into the frame so `type`/`sequence_number` are not nested.
     pub body: &'a Value,
 }
 
+impl Debug for SequencedSsePayload<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SequencedSsePayload")
+            .field("event_type", &self.event_type)
+            .field("sequence_number", &self.sequence_number)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SseEffect {
+    /// Serialize one sequenced SSE frame payload to JSON.
+    ///
+    /// # Errors
+    /// Returns the `sonic_rs` serialization error if the body cannot be encoded; the caller then
+    /// fails the response instead of emitting a truncated frame.
     pub fn serialize_event_data(
         event_type: &'static str,
         sequence_number: u64,
@@ -145,6 +229,7 @@ impl SseEffect {
     }
 }
 
+/// `ResponsesSse.tla` state machine: lifecycle, single open item, and output indexing.
 pub struct SseMachine {
     response_id: String,
     created_at: u64,
@@ -159,7 +244,23 @@ pub struct SseMachine {
     seq_num: u64,
 }
 
+impl Debug for SseMachine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SseMachine")
+            .field("response_id", &self.response_id)
+            .field("model", &self.model)
+            .field("lifecycle", &self.lifecycle)
+            .field("open_item", &self.open_item)
+            .field("output_items_len", &self.output_items.len())
+            .field("next_output_index", &self.next_output_index)
+            .field("closed_count", &self.closed_count)
+            .field("seq_num", &self.seq_num)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SseMachine {
+    /// Create a machine in the init lifecycle with no open item and zeroed counters.
     pub fn new(
         response_id: String,
         created_at: u64,
@@ -181,26 +282,32 @@ impl SseMachine {
         }
     }
 
+    /// Current streaming lifecycle phase.
     pub fn lifecycle(&self) -> Lifecycle {
         self.lifecycle
     }
 
+    /// The at-most-one output item currently open for deltas.
     pub fn open_item(&self) -> &OpenItem {
         &self.open_item
     }
 
+    /// `output_index` the next opened item takes.
     pub fn next_output_index(&self) -> u32 {
         self.next_output_index
     }
 
+    /// Number of closed output items (`IndexAccounting`).
     pub fn closed_count(&self) -> u32 {
         self.closed_count
     }
 
+    /// Per-response monotonic SSE sequence number.
     pub fn seq_num(&self) -> u64 {
         self.seq_num
     }
 
+    /// Accumulated final text of the response (reasoning plus message).
     pub fn final_text(&self) -> &str {
         &self.final_text
     }
@@ -332,199 +439,24 @@ impl SseMachine {
     }
 
     /// Pure deterministic transition: mutates internal state and returns ordered `SseEffect`s.
+    ///
+    /// Each input is handeled by its own private handler below, so every arm stays small and the
+    /// verified `ResponsesSse.tla` invariants (`SingleOpenItem`, `NoEmitAfterTerminal`) live in
+    /// exactly one place each.
     pub fn step(&mut self, input: SseInput) -> Vec<SseEffect> {
         let mut out = Vec::new();
         match input {
-            SseInput::EmitCreated => {
-                if self.lifecycle != Lifecycle::Init {
-                    return out;
-                }
-                let resp = self.base_resp("in_progress", vec![], String::new(), None, None, None);
-                self.push_event(&mut out, "response.created", json!({ "response": resp }));
-                self.lifecycle = Lifecycle::Created;
-            }
-            SseInput::EmitInProgress => {
-                if self.lifecycle != Lifecycle::Created {
-                    return out;
-                }
-                let resp = self.base_resp("in_progress", vec![], String::new(), None, None, None);
-                self.push_event(
-                    &mut out,
-                    "response.in_progress",
-                    json!({ "response": resp }),
-                );
-                self.lifecycle = Lifecycle::InProgress;
-            }
-            SseInput::ReasoningDelta(delta) => {
-                if self.lifecycle != Lifecycle::InProgress || delta.is_empty() {
-                    return out;
-                }
-                if !matches!(self.open_item, OpenItem::Reasoning { .. }) {
-                    // Enforce `SingleOpenItem`: close any open assistant message first.
-                    self.close_open_item(&mut out);
-                    let output_index = self.next_output_index;
-                    self.next_output_index += 1;
-                    let item_id = format!("rs_{}", &Uuid::new_v4().simple().to_string()[..16]);
-                    let item = ResponseOutputItem::Reasoning {
-                        id: item_id.clone(),
-                        status: "in_progress",
-                        content: vec![],
-                        summary: vec![],
-                    };
-                    self.push_event(
-                        &mut out,
-                        "response.output_item.added",
-                        json!({"output_index": output_index, "item": item}),
-                    );
-                    self.open_item = OpenItem::Reasoning {
-                        output_index,
-                        item_id,
-                        text: String::new(),
-                    };
-                }
-                if let OpenItem::Reasoning {
-                    output_index,
-                    ref item_id,
-                    ref mut text,
-                } = self.open_item
-                {
-                    text.push_str(&delta);
-                    let iid = item_id.clone();
-                    self.push_event(
-                        &mut out,
-                        "response.reasoning_text.delta",
-                        json!({
-                            "item_id": iid,
-                            "output_index": output_index,
-                            "content_index": 0,
-                            "delta": delta,
-                        }),
-                    );
-                }
-            }
-            SseInput::ReasoningDone => {
-                if self.lifecycle != Lifecycle::InProgress {
-                    return out;
-                }
-                if matches!(self.open_item, OpenItem::Reasoning { .. }) {
-                    self.close_open_item(&mut out);
-                }
-            }
-            SseInput::TextDelta(delta) => {
-                if self.lifecycle != Lifecycle::InProgress || delta.is_empty() {
-                    return out;
-                }
-                if !matches!(self.open_item, OpenItem::Message { .. }) {
-                    self.close_open_item(&mut out);
-                    let output_index = self.next_output_index;
-                    self.next_output_index += 1;
-                    let item_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
-                    let item = ResponseOutputItem::Message {
-                        id: item_id.clone(),
-                        status: "in_progress",
-                        role: "assistant",
-                        content: vec![],
-                    };
-                    self.push_event(
-                        &mut out,
-                        "response.output_item.added",
-                        json!({"output_index": output_index, "item": item}),
-                    );
-                    self.push_event(
-                        &mut out,
-                        "response.content_part.added",
-                        json!({
-                            "item_id": item_id,
-                            "output_index": output_index,
-                            "content_index": 0,
-                            "part": OutputTextPart::new(String::new()),
-                        }),
-                    );
-                    self.open_item = OpenItem::Message {
-                        output_index,
-                        item_id,
-                        text: String::new(),
-                    };
-                }
-                if let OpenItem::Message {
-                    output_index,
-                    ref item_id,
-                    ref mut text,
-                } = self.open_item
-                {
-                    text.push_str(&delta);
-                    self.final_text.push_str(&delta);
-                    let iid = item_id.clone();
-                    self.push_event(
-                        &mut out,
-                        "response.output_text.delta",
-                        json!({
-                            "item_id": iid,
-                            "output_index": output_index,
-                            "content_index": 0,
-                            "delta": delta,
-                            "logprobs": [],
-                        }),
-                    );
-                }
-            }
+            SseInput::EmitCreated => self.on_created(&mut out),
+            SseInput::EmitInProgress => self.on_in_progress(&mut out),
+            SseInput::ReasoningDelta(delta) => self.on_reasoning_delta(&mut out, &delta),
+            SseInput::ReasoningDone => self.on_reasoning_done(&mut out),
+            SseInput::TextDelta(delta) => self.on_text_delta(&mut out, &delta),
             SseInput::ToolCall {
                 call_id,
                 name,
                 arguments,
             } => {
-                if self.lifecycle != Lifecycle::InProgress {
-                    return out;
-                }
-                self.close_open_item(&mut out);
-                let output_index = self.next_output_index;
-                self.next_output_index += 1;
-                let item_id = format!("fc_{}", &Uuid::new_v4().simple().to_string()[..16]);
-                let added = ResponseOutputItem::FunctionCall {
-                    id: item_id.clone(),
-                    status: "in_progress",
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    arguments: String::new(),
-                };
-                self.push_event(
-                    &mut out,
-                    "response.output_item.added",
-                    json!({"output_index": output_index, "item": added}),
-                );
-                self.push_event(
-                    &mut out,
-                    "response.function_call_arguments.delta",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "delta": arguments,
-                    }),
-                );
-                self.push_event(
-                    &mut out,
-                    "response.function_call_arguments.done",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "name": name,
-                        "arguments": arguments,
-                    }),
-                );
-                let done_item = ResponseOutputItem::FunctionCall {
-                    id: item_id,
-                    status: "completed",
-                    call_id,
-                    name,
-                    arguments,
-                };
-                self.push_event(
-                    &mut out,
-                    "response.output_item.done",
-                    json!({"output_index": output_index, "item": done_item}),
-                );
-                self.output_items.push(done_item);
-                self.closed_count += 1;
+                self.on_tool_call(&mut out, call_id, name, arguments);
             }
             SseInput::Finish {
                 status,
@@ -532,34 +464,241 @@ impl SseMachine {
                 incomplete_details,
                 error,
             } => {
-                if self.lifecycle != Lifecycle::InProgress {
-                    return out;
-                }
-                self.close_open_item(&mut out);
-                let items = std::mem::take(&mut self.output_items);
-                let text = self.final_text.clone();
-                let resp = self.base_resp(
-                    status.response_status(),
-                    items,
-                    text,
-                    usage,
-                    incomplete_details,
-                    error,
-                );
-                self.push_event(&mut out, status.sse_event_type(), json!({ "response": resp }));
-                self.lifecycle = status.lifecycle();
+                self.on_finish(&mut out, status, usage, incomplete_details, error);
             }
-            SseInput::EmitDone => {
-                if matches!(
-                    self.lifecycle,
-                    Lifecycle::Completed | Lifecycle::Incomplete | Lifecycle::Failed
-                ) {
-                    self.lifecycle = Lifecycle::Done;
-                    out.push(SseEffect::DoneFrame);
-                }
-            }
+            SseInput::EmitDone => self.on_done(&mut out),
         }
         out
+    }
+
+    /// Emit `response.created` from the init phase.
+    fn on_created(&mut self, out: &mut Vec<SseEffect>) {
+        if self.lifecycle != Lifecycle::Init {
+            return;
+        }
+        let resp = self.base_resp("in_progress", vec![], String::new(), None, None, None);
+        self.push_event(out, "response.created", json!({ "response": resp }));
+        self.lifecycle = Lifecycle::Created;
+    }
+
+    /// Emit `response.in_progress` from the created phase.
+    fn on_in_progress(&mut self, out: &mut Vec<SseEffect>) {
+        if self.lifecycle != Lifecycle::Created {
+            return;
+        }
+        let resp = self.base_resp("in_progress", vec![], String::new(), None, None, None);
+        self.push_event(
+            out,
+            "response.in_progress",
+            json!({ "response": resp }),
+        );
+        self.lifecycle = Lifecycle::InProgress;
+    }
+
+    /// Append reasoning delda text, opening a reasoning item when needed.
+    fn on_reasoning_delta(&mut self, out: &mut Vec<SseEffect>, delta: &str) {
+        if self.lifecycle != Lifecycle::InProgress || delta.is_empty() {
+            return;
+        }
+        if !matches!(self.open_item, OpenItem::Reasoning { .. }) {
+            // Enforce `SingleOpenItem`: close any open assistant message first.
+            self.close_open_item(out);
+            let output_index = self.next_output_index;
+            self.next_output_index += 1;
+            let item_id = format!("rs_{}", &Uuid::new_v4().simple().to_string()[..16]);
+            let item = ResponseOutputItem::Reasoning {
+                id: item_id.clone(),
+                status: "in_progress",
+                content: vec![],
+                summary: vec![],
+            };
+            self.push_event(
+                out,
+                "response.output_item.added",
+                json!({"output_index": output_index, "item": item}),
+            );
+            self.open_item = OpenItem::Reasoning {
+                output_index,
+                item_id,
+                text: String::new(),
+            };
+        }
+        if let OpenItem::Reasoning {
+            output_index,
+            ref item_id,
+            ref mut text,
+        } = self.open_item
+        {
+            text.push_str(delta);
+            let iid = item_id.clone();
+            self.push_event(
+                out,
+                "response.reasoning_text.delta",
+                json!({
+                    "item_id": iid,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "delta": delta,
+                }),
+            );
+        }
+    }
+
+    /// Close the open reasoning item, if any.
+    fn on_reasoning_done(&mut self, out: &mut Vec<SseEffect>) {
+        if self.lifecycle != Lifecycle::InProgress {
+            return;
+        }
+        if matches!(self.open_item, OpenItem::Reasoning { .. }) {
+            self.close_open_item(out);
+        }
+    }
+
+    /// Append message delda text, opening a message item when needed.
+    fn on_text_delta(&mut self, out: &mut Vec<SseEffect>, delta: &str) {
+        if self.lifecycle != Lifecycle::InProgress || delta.is_empty() {
+            return;
+        }
+        if !matches!(self.open_item, OpenItem::Message { .. }) {
+            self.close_open_item(out);
+            let output_index = self.next_output_index;
+            self.next_output_index += 1;
+            let item_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
+            let item = ResponseOutputItem::Message {
+                id: item_id.clone(),
+                status: "in_progress",
+                role: "assistant",
+                content: vec![],
+            };
+            self.push_event(
+                out,
+                "response.output_item.added",
+                json!({"output_index": output_index, "item": item}),
+            );
+            self.push_event(
+                out,
+                "response.content_part.added",
+                json!({
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "part": OutputTextPart::new(String::new()),
+                }),
+            );
+            self.open_item = OpenItem::Message {
+                output_index,
+                item_id,
+                text: String::new(),
+            };
+        }
+        if let OpenItem::Message {
+            output_index,
+            ref item_id,
+            ref mut text,
+        } = self.open_item
+        {
+            text.push_str(delta);
+            self.final_text.push_str(delta);
+            let iid = item_id.clone();
+            self.push_event(
+                out,
+                "response.output_text.delta",
+                json!({
+                    "item_id": iid,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "delta": delta,
+                    "logprobs": [],
+                }),
+            );
+        }
+    }
+
+    /// Emit one complete function-call item: added, arguments delda, done.
+    fn on_tool_call(&mut self, out: &mut Vec<SseEffect>, call_id: String, name: String, arguments: String) {
+        if self.lifecycle != Lifecycle::InProgress {
+            return;
+        }
+        self.close_open_item(out);
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let item_id = format!("fc_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let added = ResponseOutputItem::FunctionCall {
+            id: item_id.clone(),
+            status: "in_progress",
+            call_id: call_id.clone(),
+            name: name.clone(),
+            arguments: String::new(),
+        };
+        self.push_event(
+            out,
+            "response.output_item.added",
+            json!({"output_index": output_index, "item": added}),
+        );
+        self.push_event(
+            out,
+            "response.function_call_arguments.delta",
+            json!({
+                "item_id": item_id,
+                "output_index": output_index,
+                "delta": arguments,
+            }),
+        );
+        self.push_event(
+            out,
+            "response.function_call_arguments.done",
+            json!({
+                "item_id": item_id,
+                "output_index": output_index,
+                "name": name,
+                "arguments": arguments,
+            }),
+        );
+        let done_item = ResponseOutputItem::FunctionCall {
+            id: item_id,
+            status: "completed",
+            call_id,
+            name,
+            arguments,
+        };
+        self.push_event(
+            out,
+            "response.output_item.done",
+            json!({"output_index": output_index, "item": done_item}),
+        );
+        self.output_items.push(done_item);
+        self.closed_count += 1;
+    }
+
+    /// Close any open item, then emit the terminal event for `status`.
+    fn on_finish(&mut self, out: &mut Vec<SseEffect>, status: TerminalStatus, usage: Option<ResponseUsage>, incomplete_details: Option<IncompleteDetails>, error: Option<Value>) {
+        if self.lifecycle != Lifecycle::InProgress {
+            return;
+        }
+        self.close_open_item(out);
+        let items = std::mem::take(&mut self.output_items);
+        let text = self.final_text.clone();
+        let resp = self.base_resp(
+            status.response_status(),
+            items,
+            text,
+            usage,
+            incomplete_details,
+            error,
+        );
+        self.push_event(out, status.sse_event_type(), json!({ "response": resp }));
+        self.lifecycle = status.lifecycle();
+    }
+
+    /// Emit the terminal `[DONE]` frame once a terminal status was reached.
+    fn on_done(&mut self, out: &mut Vec<SseEffect>) {
+        if matches!(
+            self.lifecycle,
+            Lifecycle::Completed | Lifecycle::Incomplete | Lifecycle::Failed
+        ) {
+            self.lifecycle = Lifecycle::Done;
+            out.push(SseEffect::DoneFrame);
+        }
     }
 }
 

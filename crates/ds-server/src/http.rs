@@ -20,6 +20,7 @@ use ds_engine::StreamEvent;
 use monoio::io::{AsyncReadRent, AsyncWriteRentExt, OwnedReadHalf, OwnedWriteHalf, Splitable};
 use monoio::net::{ListenerOpts, TcpListener, TcpStream};
 use serde::Serialize;
+use std::fmt::{self, Debug};
 
 use crate::{AppState, MAX_REQUEST_BODY_BYTES};
 
@@ -30,11 +31,17 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
+/// One parsers HTTP/1.1 request: request line, lowercased headers, and decoded body.
 pub struct HttpRequest {
+    /// Upper case HTTP method (`GET`, `POST`, ...).
     pub method: String,
+    /// Request target with any query string stripped.
     pub path: String,
+    /// Lowercased `(name, value)` header pairs in wire order.
     pub headers: Vec<(String, String)>,
+    /// Decoded request body (empty when the request carries none).
     pub body: Vec<u8>,
+    /// Whether the connection may serve another request after this one.
     pub keep_alive: bool,
 }
 
@@ -49,15 +56,21 @@ impl HttpRequest {
     }
 }
 
+/// One HTTP/1.1 response ready to be written: status line, headers, and body.
 #[derive(Debug)]
 pub struct HttpResponse {
+    /// HTTP status code (`200`, `400`, `503`, ...).
     pub status: u16,
+    /// `Content-Type` header value.
     pub content_type: &'static str,
+    /// Extra response headers appmended after the standard set.
     pub extra_headers: Vec<(&'static str, &'static str)>,
+    /// Response body byttes.
     pub body: Vec<u8>,
 }
 
 impl HttpResponse {
+    /// Build a JSON response, replacing the body with `{}` if serialization fails.
     pub fn json<T: Serialize>(status: u16, value: &T) -> Self {
         let body = sonic_rs::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
         Self {
@@ -68,6 +81,7 @@ impl HttpResponse {
         }
     }
 
+    /// Build a plain response with the given content type and body.
     pub fn text(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status,
@@ -77,19 +91,22 @@ impl HttpResponse {
         }
     }
 
+    /// Build a `200` `text/html` response from a static HTML body.
     pub fn html(body: &'static str) -> Self {
         Self::text(200, "text/html; charset=utf-8", body.as_bytes())
     }
 
+    /// Add one extra response header (chainable).
+    #[must_use]
     pub fn with_header(mut self, k: &'static str, v: &'static str) -> Self {
         self.extra_headers.push((k, v));
         self
     }
 }
 
+/// Reasen phrase of an HTTP status code (unknown codes fall back to `OK`).
 pub fn status_reason(code: u16) -> &'static str {
     match code {
-        200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
@@ -115,9 +132,27 @@ pub struct SseWriter {
     disconnected: bool,
 }
 
+impl Debug for SseWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SseWriter")
+            .field("frame_buf_len", &self.frame_buf.len())
+            .field("disconnected", &self.disconnected)
+            .finish_non_exhaustive()
+    }
+}
+
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed outcome set of `next_event`; the caller only distinguishes an engine event, a clean engine close, and a client disconnect"
+)]
+#[derive(Debug)]
+/// Outcome of waiting for the next `OpenAI` SSE engine event.
 pub enum SseNext {
+    /// One engine stream event is ready to send.
     Event(StreamEvent),
+    /// The engine dropped its sender cleanly (`[DONE]` already handled).
     StreamClosed,
+    /// The client closed its TCP socket; the stream must stop immmediately.
     ClientDisconnected,
 }
 
@@ -151,12 +186,12 @@ Access-Control-Allow-Headers: *\r\n\
     }
 
     async fn write_chunk_from_sse_buf(&mut self) -> bool {
+        use std::io::Write as _;
         if self.disconnected || self.sse_buf.is_empty() {
             return !self.disconnected;
         }
         let mut frame = std::mem::take(&mut self.frame_buf);
         frame.clear();
-        use std::io::Write as _;
         let _ = write!(&mut frame, "{:x}\r\n", self.sse_buf.len());
         frame.extend_from_slice(&self.sse_buf);
         frame.extend_from_slice(b"\r\n");
@@ -271,6 +306,10 @@ Access-Control-Allow-Headers: *\r\n\
 
 /// Pre-bind a standard TCP listener before loading 475 GiB of model weights so port conflicts
 /// fail in <1 ms instead of after boot. Drop right before calling `spawn_monoio_server`.
+///
+/// # Errors
+/// Returns an error if the address cannot be bound (port busy, unsupported family) or the bound
+/// local address cannot be read back.
 pub fn preflight_bind_addr(addr: SocketAddr) -> Result<(std::net::TcpListener, SocketAddr)> {
     let std_listener =
         std::net::TcpListener::bind(addr).with_context(|| format!("failed to bind {addr}"))?;
@@ -279,6 +318,9 @@ pub fn preflight_bind_addr(addr: SocketAddr) -> Result<(std::net::TcpListener, S
 }
 
 /// Handle to a running multi-worker Monoio `io_uring` HTTP/1.1 server.
+///
+/// Holds the bound address, the worker join handles, and the shutdown latch used to drain
+/// active streams on exit.
 pub struct MonoioServerHandle {
     addr: SocketAddr,
     workers: usize,
@@ -288,17 +330,31 @@ pub struct MonoioServerHandle {
     joins: Vec<JoinHandle<()>>,
 }
 
+impl Debug for MonoioServerHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MonoioServerHandle")
+            .field("addr", &self.addr)
+            .field("workers", &self.workers)
+            .field("in_flight", &self.in_flight.load(Ordering::Relaxed))
+            .field("joins", &self.joins.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl MonoioServerHandle {
+    /// Bound local address of the worker set (concrete port when `0` was requested).
     #[inline]
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
+    /// Number of Monoio `io_uring` workers serving this listener.
     #[inline]
     pub fn workers(&self) -> usize {
         self.workers
     }
 
+    /// Connections currently in fligth across all workers.
     #[inline]
     pub fn in_flight_connections(&self) -> usize {
         self.in_flight.load(Ordering::Relaxed)
@@ -326,9 +382,13 @@ impl Drop for MonoioServerHandle {
 }
 
 /// Start `workers` thread-per-core Monoio (`io_uring`) HTTP/1.1 workers bound with `SO_REUSEPORT`.
+///
+/// # Errors
+/// Returns an error if worker 0 cannot bind the requested address (surfaced before any weight load),
+/// if any worker thread cannot be spawned, or if a worker exits during binding.
 pub fn spawn_monoio_server(
     addr: SocketAddr,
-    state: Arc<AppState>,
+    state: &Arc<AppState>,
     workers: usize,
 ) -> Result<MonoioServerHandle> {
     let workers = workers.max(1);
@@ -340,7 +400,7 @@ pub fn spawn_monoio_server(
     // Worker 0 binds first so port 0 resolves to a concrete port for workers 1..N.
     let (addr_tx, addr_rx) = std_mpsc::sync_channel::<Result<SocketAddr>>(1);
     {
-        let state = Arc::clone(&state);
+        let state = Arc::clone(state);
         let shutdown = Arc::clone(&shutdown);
         let shutdown_rx = shutdown_rx.clone();
         let in_flight = Arc::clone(&in_flight);
@@ -361,7 +421,7 @@ pub fn spawn_monoio_server(
     for wid in 1..workers {
         let (tx, rx) = std_mpsc::sync_channel::<Result<SocketAddr>>(1);
         ready_rxs.push(rx);
-        let state = Arc::clone(&state);
+        let state = Arc::clone(state);
         let shutdown = Arc::clone(&shutdown);
         let shutdown_rx = shutdown_rx.clone();
         let in_flight = Arc::clone(&in_flight);
@@ -518,30 +578,47 @@ enum ReadOutcome {
     Error(u16, &'static str),
 }
 
-async fn read_http_request(
+/// Parsed HTTP/1.1 request line and headers, before the body is read.
+struct ParsedHead {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    content_length: Option<usize>,
+    is_chunked: bool,
+    keep_alive: bool,
+}
+
+impl ReadOutcome {
+    /// Wrap a `(status, message)` wire error as an error outcome.
+    fn from_wire((code, msg): (u16, &'static str)) -> Self {
+        Self::Error(code, msg)
+    }
+}
+
+/// Read until the `\r\n\r\n` header terminator, reusing `io_chunk` across every read.
+async fn read_header_end(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     io_chunk: &mut Vec<u8>,
     shutdown: &AtomicBool,
     shutdown_rx: &flume::Receiver<()>,
-) -> ReadOutcome {
-    // 1. Read until `\r\n\r\n` header terminator, reusing `io_chunk` across every read!
-    let header_end = loop {
+) -> std::result::Result<usize, ReadOutcome> {
+    loop {
         if let Some(pos) = find_header_end(buf) {
-            break pos;
+            return Ok(pos);
         }
         if buf.len() >= MAX_HEADER_BYTES {
-            return ReadOutcome::Error(400, "HTTP headers exceed 64 KiB");
+            return Err(ReadOutcome::Error(400, "HTTP headers exceed 64 KiB"));
         }
         if shutdown.load(Ordering::SeqCst) {
-            return ReadOutcome::Eof;
+            return Err(ReadOutcome::Eof);
         }
         let chunk = std::mem::take(io_chunk);
         let (res, returned) = if buf.is_empty() {
             monoio::select! {
                 _ = shutdown_rx.recv_async() => {
                     *io_chunk = vec![0u8; 4096];
-                    return ReadOutcome::Eof;
+                    return Err(ReadOutcome::Eof);
                 }
                 r = stream.read(chunk) => r,
             }
@@ -550,18 +627,19 @@ async fn read_http_request(
         };
         *io_chunk = returned;
         match res {
-            Ok(0) => return ReadOutcome::Eof,
-            Ok(n) => buf.extend_from_slice(&io_chunk[..n]),
-            Err(_) => return ReadOutcome::Eof,
+            Ok(n) if n > 0 => buf.extend_from_slice(&io_chunk[..n]),
+            _ => return Err(ReadOutcome::Eof),
         }
-    };
+    }
+}
 
-    // 2. Parse HTTP/1.x request line & headers via httparse
+/// Parse the HTTP/1.x request line and headers via `httparse`.
+fn parse_head(buf: &[u8], header_end: usize) -> std::result::Result<ParsedHead, ReadOutcome> {
     let mut parsed_headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut parsed_headers);
     match req.parse(&buf[..header_end]) {
         Ok(httparse::Status::Complete(_)) => {}
-        _ => return ReadOutcome::Error(400, "Malformed HTTP/1.1 request"),
+        _ => return Err(ReadOutcome::Error(400, "Malformed HTTP/1.1 request")),
     }
 
     let method = req.method.unwrap_or("GET").to_string();
@@ -581,7 +659,7 @@ async fn read_http_request(
         if name == "content-length" {
             match val.parse::<usize>() {
                 Ok(n) => content_length = Some(n),
-                Err(_) => return ReadOutcome::Error(400, "Invalid Content-Length"),
+                Err(_) => return Err(ReadOutcome::Error(400, "Invalid Content-Length")),
             }
         } else if name == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
             is_chunked = true;
@@ -605,42 +683,74 @@ async fn read_http_request(
         conn_keep_alive
     };
 
-    // Consume header bytes from persistent connection buffer
-    buf.drain(..header_end);
-
-    // 3. Read request body (Content-Length or Transfer-Encoding: chunked), enforcing 64 MiB limit
-    let body = if is_chunked {
-        match read_chunked_body(stream, buf).await {
-            Ok(b) => b,
-            Err((code, msg)) => return ReadOutcome::Error(code, msg),
-        }
-    } else if let Some(cl) = content_length {
-        if cl > MAX_REQUEST_BODY_BYTES {
-            return ReadOutcome::Error(413, "Request body exceeds 64 MiB limit");
-        }
-        while buf.len() < cl {
-            let need = (cl - buf.len()).min(65_536);
-            let chunk = vec![0u8; need];
-            let (res, chunk) = stream.read(chunk).await;
-            match res {
-                Ok(0) => return ReadOutcome::Error(400, "Unexpected EOF reading request body"),
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(_) => return ReadOutcome::Eof,
-            }
-        }
-        let body = buf[..cl].to_vec();
-        buf.drain(..cl);
-        body
-    } else {
-        Vec::new()
-    };
-
-    ReadOutcome::Request(HttpRequest {
+    Ok(ParsedHead {
         method,
         path,
         headers,
-        body,
+        content_length,
+        is_chunked,
         keep_alive,
+    })
+}
+
+/// Read the request body (`Content-Length` or `Transfer-Encoding: chunked`), capped at 64 MiB.
+async fn read_request_body(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    head: &ParsedHead,
+) -> std::result::Result<Vec<u8>, ReadOutcome> {
+    if head.is_chunked {
+        return read_chunked_body(stream, buf).await.map_err(ReadOutcome::from_wire);
+    }
+    let Some(cl) = head.content_length else {
+        return Ok(Vec::new());
+    };
+    if cl > MAX_REQUEST_BODY_BYTES {
+        return Err(ReadOutcome::Error(413, "Request body exceeds 64 MiB limit"));
+    }
+    while buf.len() < cl {
+        let need = (cl - buf.len()).min(65_536);
+        let chunk = vec![0u8; need];
+        let (res, chunk) = stream.read(chunk).await;
+        match res {
+            Ok(0) => return Err(ReadOutcome::Error(400, "Unexpected EOF reading request body")),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return Err(ReadOutcome::Eof),
+        }
+    }
+    let body = buf[..cl].to_vec();
+    buf.drain(..cl);
+    Ok(body)
+}
+
+/// Read and pars one complete HTTP/1.1 request, reusing the connection's buffers.
+async fn read_http_request(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    io_chunk: &mut Vec<u8>,
+    shutdown: &AtomicBool,
+    shutdown_rx: &flume::Receiver<()>,
+) -> ReadOutcome {
+    let header_end = match read_header_end(stream, buf, io_chunk, shutdown, shutdown_rx).await {
+        Ok(end) => end,
+        Err(out) => return out,
+    };
+    let head = match parse_head(buf, header_end) {
+        Ok(head) => head,
+        Err(out) => return out,
+    };
+    // Consume the header bytes from the persistent connection buffer.
+    buf.drain(..header_end);
+    let body = match read_request_body(stream, buf, &head).await {
+        Ok(body) => body,
+        Err(out) => return out,
+    };
+    ReadOutcome::Request(HttpRequest {
+        method: head.method,
+        path: head.path,
+        headers: head.headers,
+        body,
+        keep_alive: head.keep_alive,
     })
 }
 
@@ -722,12 +832,12 @@ async fn write_http_response(
     stream: &mut TcpStream,
     wire_buf: &mut Vec<u8>,
     resp: &HttpResponse,
-    keep_alive: bool,
+    keep_alive: KeepAlive,
 ) -> bool {
     use std::io::Write as _;
     let mut wire = std::mem::take(wire_buf);
     wire.clear();
-    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+    let conn_hdr = keep_alive.header_value();
     let _ = write!(
         &mut wire,
         "HTTP/1.1 {} {}\r\n\
@@ -753,10 +863,47 @@ Access-Control-Allow-Headers: *\r\n",
     res.is_ok()
 }
 
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed dispatch outcome set of the HTTP router; a new outcome needs a new handler in `handle_connection`"
+)]
+/// What one HTTP request dispatches to: a complete response or a streaming job.
 pub enum DispatchResult {
+    /// Complete the request with a static response.
     Response(HttpResponse),
+    /// Stream `/v1/responses` SSE from the engine.
     StreamResponses(crate::ResponsesSseJob),
+    /// Stream `/v1/chat/completions` SSE from the engine.
     StreamChat(crate::chat::ChatSseJob),
+}
+
+impl Debug for DispatchResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Response(_) => "DispatchResult::Response",
+            Self::StreamResponses(_) => "DispatchResult::StreamResponses",
+            Self::StreamChat(_) => "DispatchResult::StreamChat",
+        })
+    }
+}
+
+/// Whether an HTTP/1.1 response must keep its socket alive after the write completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeepAlive {
+    /// Emit `Connection: keep-alive` and expect another request on the same socket.
+    Keep,
+    /// Emit `Connection: close` and termin the connection after this response.
+    Close,
+}
+
+impl KeepAlive {
+    /// Header value this policy writes into `Connection:`.
+    fn header_value(self) -> &'static str {
+        match self {
+            Self::Keep => "keep-alive",
+            Self::Close => "close",
+        }
+    }
 }
 
 async fn handle_connection(
@@ -779,7 +926,7 @@ async fn handle_connection(
                 ReadOutcome::Error(code, msg) => {
                     let err =
                         crate::error_response(code, msg, "invalid_request_error", None, "bad_request");
-                    let _ = write_http_response(&mut stream, &mut wire_buf, &err, false).await;
+                    let _ = write_http_response(&mut stream, &mut wire_buf, &err, KeepAlive::Close).await;
                     return;
                 }
             };
@@ -789,13 +936,17 @@ async fn handle_connection(
         } else {
             req.path.clone()
         };
-        let keep_alive = req.keep_alive && !shutdown.load(Ordering::SeqCst);
+        let keep_alive = if req.keep_alive && !shutdown.load(Ordering::SeqCst) {
+            KeepAlive::Keep
+        } else {
+            KeepAlive::Close
+        };
 
         match crate::dispatch_request(Arc::clone(&state), req).await {
             DispatchResult::Response(resp) => {
                 state.engine.metrics().record_http(&metric_handler, resp.status);
                 if !write_http_response(&mut stream, &mut wire_buf, &resp, keep_alive).await
-                    || !keep_alive
+                    || matches!(keep_alive, KeepAlive::Close)
                 {
                     return;
                 }

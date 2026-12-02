@@ -87,7 +87,10 @@ impl RtxSidecarMux {
     }
 
     fn is_kind_alive(&self, kind: SidecarKind) -> bool {
-        let mut guard = self.active.lock().unwrap();
+        let mut guard = self
+        .active
+        .lock()
+        .expect("d1 sidecar mutex is never poisoned");
         if let Some(act) = guard.as_mut()
             && act.kind == kind {
                 if matches!(act.child.try_wait(), Ok(None)) {
@@ -100,7 +103,10 @@ impl RtxSidecarMux {
     }
 
     fn ensure_running(&self, kind: SidecarKind) -> Result<()> {
-        let mut guard = self.active.lock().unwrap();
+        let mut guard = self
+        .active
+        .lock()
+        .expect("d1 sidecar mutex is never poisoned");
         if let Some(act) = guard.as_mut() {
             if act.kind == kind && matches!(act.child.try_wait(), Ok(None)) {
                 return Ok(());
@@ -161,7 +167,10 @@ impl RtxSidecarMux {
     }
 
     fn shutdown(&self) {
-        let mut guard = self.active.lock().unwrap();
+        let mut guard = self
+        .active
+        .lock()
+        .expect("d1 sidecar mutex is never poisoned");
         if let Some(mut act) = guard.take() {
             let _ = act.child.kill();
             let _ = act.child.wait();

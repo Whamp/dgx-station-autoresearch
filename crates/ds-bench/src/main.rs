@@ -1872,7 +1872,7 @@ fn run_main() -> Result<u8> {
                 ],
             });
             let addr: std::net::SocketAddr = "127.0.0.1:0".parse()?;
-            let srv = spawn_monoio_server(addr, state, DEFAULT_MONOIO_WORKERS)?;
+            let srv = spawn_monoio_server(addr, &state, DEFAULT_MONOIO_WORKERS)?;
             let local_url = format!("http://{}/v1/responses", srv.local_addr());
             target_url = Some(sanitize_url_for_receipt(&local_url));
             (local_url, Some(srv))
