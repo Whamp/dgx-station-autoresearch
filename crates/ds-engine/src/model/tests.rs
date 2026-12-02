@@ -1,6 +1,7 @@
-use super::*;
 
     use super::*;
+
+    use crate::nums::{count_i32, token_u32};
 
     #[test]
     fn sample_batch_logits_keeps_per_request_temperature_and_top_p() {
@@ -120,9 +121,9 @@ use super::*;
                     }
                 }
                 let comp_len_r2 = pos.div_ceil(2).min(MAX_COMP);
-                for c in 0..comp_len_r2 {
+                for (c, tag) in comp_kv_r2_tag.iter().enumerate().take(comp_len_r2) {
                     assert_eq!(
-                        comp_kv_r2_tag[c], seq_tag,
+                        *tag, seq_tag,
                         "stale compress_kv(ratio=2) read at seq={seq_tag} pos={pos} c={c}"
                     );
                 }
@@ -132,9 +133,9 @@ use super::*;
                     comp_kv_r1_tag[pos] = seq_tag;
                 }
                 let comp_len_r1 = (pos + 1).min(MAX_COMP);
-                for c in 0..comp_len_r1 {
+                for (c, tag) in comp_kv_r1_tag.iter().enumerate().take(comp_len_r1) {
                     assert_eq!(
-                        comp_kv_r1_tag[c], seq_tag,
+                        *tag, seq_tag,
                         "stale compress_kv(ratio=1) read at seq={seq_tag} pos={pos} c={c}"
                     );
                 }
@@ -147,7 +148,7 @@ use super::*;
         // Boundary: n_tokens == 64 allowed when max_batch == 64; 0 and 65 rejected.
         let tids64 = vec![1u32; MAX_RUNNER_TOKENS];
         let pos64 = vec![0i32; MAX_RUNNER_TOKENS];
-        let slots64: Vec<i32> = (0..MAX_RUNNER_TOKENS as i32).collect();
+        let slots64: Vec<i32> = (0..count_i32(MAX_RUNNER_TOKENS)).collect();
         let hist64 = vec![[2i64; 3]; MAX_RUNNER_TOKENS];
         let temps64 = vec![0.0f32; MAX_RUNNER_TOKENS];
         let top_ps64 = vec![1.0f32; MAX_RUNNER_TOKENS];
@@ -189,7 +190,7 @@ use super::*;
         // n_tokens == 65 rejected even if max_batch >= 65
         let tids65 = vec![1u32; MAX_RUNNER_TOKENS + 1];
         let pos65 = vec![0i32; MAX_RUNNER_TOKENS + 1];
-        let slots65: Vec<i32> = (0..=(MAX_RUNNER_TOKENS as i32)).collect();
+        let slots65: Vec<i32> = (0..=count_i32(MAX_RUNNER_TOKENS)).collect();
         let hist65 = vec![[2i64; 3]; MAX_RUNNER_TOKENS + 1];
         let temps65 = vec![0.0f32; MAX_RUNNER_TOKENS + 1];
         let top_ps65 = vec![1.0f32; MAX_RUNNER_TOKENS + 1];
@@ -253,10 +254,16 @@ use super::*;
             .is_err()
         );
 
+
+    }
+
+    #[test]
+    fn runner_bounds_reject_invalid_pos_before_cuda() {
+        // Forward rows must carry a position inside the native context, checked before any CUDA call.
         // pos boundaries: 1_048_575 ok, 1_048_576 and -1 rejected
         validate_forward_real_step_inputs(
             &[1],
-            &[(GB300_ACTUAL_MAX_CONTEXT_TOKENS - 1) as i32],
+            &[count_i32(GB300_ACTUAL_MAX_CONTEXT_TOKENS - 1)],
             &[0],
             &[[2; 3]],
             &[0.0],
@@ -268,7 +275,7 @@ use super::*;
         assert!(
             validate_forward_real_step_inputs(
                 &[1],
-                &[GB300_ACTUAL_MAX_CONTEXT_TOKENS as i32],
+                &[count_i32(GB300_ACTUAL_MAX_CONTEXT_TOKENS)],
                 &[0],
                 &[[2; 3]],
                 &[0.0],
@@ -293,7 +300,7 @@ use super::*;
         );
 
         // token_id >= VOCAB_SIZE (including u32::MAX sentinel) rejected before CUDA
-        for bad_tok in [ds41::VOCAB_SIZE as u32, u32::MAX] {
+        for bad_tok in [token_u32(ds41::VOCAB_SIZE), u32::MAX] {
             assert!(
                 validate_forward_step_inputs(
                     &[bad_tok],
@@ -318,6 +325,7 @@ use super::*;
             );
         }
     }
+
 
     #[test]
     fn prefill_dspark_seed_window_skips_early_chunks_and_covers_tail_ring() {
@@ -399,7 +407,7 @@ use super::*;
         assert_eq!(EXP_STRIDE, 18_800_640);
         // Rolling ring must hold prior SLIDING_WINDOW (128) + PREFILL_ATTN_STRIP_M (512) with zero
         // wraparound within any strip, and be an exact multiple of 128 (WindowBlock) and 256 (WINDOW_RING_CAP).
-        assert!(PREFILL_WIN_RING >= ds41::SLIDING_WINDOW + PREFILL_ATTN_STRIP_M);
+        const { assert!(PREFILL_WIN_RING >= ds41::SLIDING_WINDOW + PREFILL_ATTN_STRIP_M) };
         assert_eq!(PREFILL_WIN_RING % PREFIX_WIN_BLOCK, 0);
         assert_eq!(PREFILL_WIN_RING % WINDOW_RING_CAP, 0);
         assert_eq!(MAX_WIN_BOUNCE_SLOTS, 64);
