@@ -118,6 +118,23 @@ pub(crate) fn count_u64(v: usize) -> u64 {
     u64::try_from(v).unwrap_or(u64::MAX)
 }
 
+
+/// Widen a `usize` row/token/texel count into the `f32` a ViT scale multiplies with.
+///
+/// Texel and token counts stay far below `f32`'s 2^23 exact-integer range on this machine.
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "texel/token counts stay below f32's 2^23 exact-integer range on this machine"
+)]
+#[expect(
+    clippy::as_conversions,
+    reason = "documented lossless count widening, kept as `as` so the scale math stays readable"
+)]
+pub(crate) fn size_f32(v: usize) -> f32 {
+    v as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

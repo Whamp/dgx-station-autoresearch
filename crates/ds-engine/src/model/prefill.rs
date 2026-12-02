@@ -515,7 +515,9 @@ impl Gb300ModelRunner {
                     )?;
                 }
                 if let (Some(vis), Some(imgs)) = (self.vision.as_ref(), encoded_images) {
-                    vis.inject_into_chunk(imgs, start_pos, k, h_a, &self.stream)?;
+                    // SAFETY: `h_a` is this strip's GPU-first-touched `h_hc` HBM buffer, live for
+                    // the whole strip and only read after the stream-ordered kernels finish.
+                    unsafe { vis.inject_into_chunk(imgs, start_pos, k, h_a, &self.stream)? };
                 }
             }
 

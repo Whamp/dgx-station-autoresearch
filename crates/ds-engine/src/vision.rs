@@ -13,6 +13,8 @@ use ds_cuda::{CudaStream, UvaPinnedBuf, check_cuda, ffi};
 use ds_frontend::PreparedImage;
 use ds_weights::SafetensorsStore;
 
+use crate::nums::{count_i32, size_f32};
+
 struct VisionBlockWeights {
     norm1: UvaPinnedBuf<u16>,
     wqkv_w: UvaPinnedBuf<u16>,
@@ -53,6 +55,7 @@ impl VisionScratchArena {
             "VisionScratchArena overflow: need {end} u16s > {}",
             self.slab.len()
         );
+        // SAFETY: the block touches only buffers whose residency this function owns.
         let ptr = unsafe { self.slab.as_mut_ptr().add(self.cursor) };
         self.cursor = end;
         Ok(ptr)
@@ -61,34 +64,62 @@ impl VisionScratchArena {
 
 /// Grace-UVA-resident DeepSeek-V4.1 `ViT` (32 layers, D=1024) + 3x3 Aligner (9216->5120->5120).
 pub struct VisionState {
+    /// Patch-embed projection `[1024, 588]` BF16.
     patch_w: UvaPinnedBuf<u16>,
+    /// Patch-embed bias `[1024]` BF16.
     patch_b: UvaPinnedBuf<u16>,
+    /// The 32 `ViT` blocks weights, in layer order.
     blocks: Vec<VisionBlockWeights>,
+    /// Final `ViT` RMS norm weight `[1024]` BF16.
     norm: UvaPinnedBuf<u16>,
+    /// Aligner stage-1 projection `[9216, 5120]` BF16.
     aligner_w1_w: UvaPinnedBuf<u16>,
+    /// Aligner stage-1 bias `[5120]` BF16.
     aligner_w1_b: UvaPinnedBuf<u16>,
+    /// Aligner stage-2 projection `[5120, 5120]` BF16.
     aligner_w2_w: UvaPinnedBuf<u16>,
+    /// Aligner stage-2 bias `[5120]` BF16.
     aligner_w2_b: UvaPinnedBuf<u16>,
+    /// `[5120]` BF16 embedding written at an image's first span token.
     pub image_start: UvaPinnedBuf<u16>,
+    /// `[5120]` BF16 embedding written at an image's last span token.
     pub image_end: UvaPinnedBuf<u16>,
+    /// `[5120]` BF16 embedding written at each image newline row.
     pub image_newline: UvaPinnedBuf<u16>,
+    /// Reusable bump arena for the transient `ViT` and Aligner buffers (Grace UVA, 0 HBM).
     arena: parking_lot::Mutex<VisionScratchArena>,
     /// Bounded 16-entry LRU cache of encoded image embeddings in Grace UVA (0ms hit on multi-turn!).
     cache: parking_lot::Mutex<VecDeque<(u64, Arc<EncodedImageData>)>>,
 }
 
+impl std::fmt::Debug for VisionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionState")
+            .field("blocks", &self.blocks.len())
+            .field("cached_images", &self.cache.lock().len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Shared Grace-UVA backing for one encoded image (reusable across turns via `Arc`).
+#[derive(Debug)]
 pub struct EncodedImageData {
+    /// Tokens the image occupies in the prompt.
     pub span_len: usize,
-    pub aligner_uva: UvaPinnedBuf<u16>, // [n_llm_h * n_llm_w, 5120] BF16
-    pub types_uva: UvaPinnedBuf<u8>,    // [span_len]
-    pub img_idxs_uva: UvaPinnedBuf<i32>,// [span_len]
+    /// Aligned embeddings `[n_llm_h * n_llm_w, 5120]` BF16, injected over the span.
+    pub aligner_uva: UvaPinnedBuf<u16>,
+    /// Per-span-token kind code `[span_len]` (start, body, end, newline).
+    pub types_uva: UvaPinnedBuf<u8>,
+    /// Per-span-token source row `[span_len]` into `aligner_uva`.
+    pub img_idxs_uva: UvaPinnedBuf<i32>,
 }
 
 /// Positioned reference to an encoded image ready for Layer-0 `h_hc` injection during prefill.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct EncodedImage {
+    /// Prompt position the image's span starts at.
     pub start: usize,
+    /// Shared UVA backing, reusable across turns through the LRU cache.
     pub data: Arc<EncodedImageData>,
 }
 
@@ -106,6 +137,7 @@ fn load_bf16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u1
         .with_context(|| format!("missing vision tensor {name}"))?;
     let n = raw.len() / 2;
     let mut buf = UvaPinnedBuf::<u16>::alloc(n)?;
+    // SAFETY: the block touches only buffers whose residency this function owns.
     unsafe {
         std::ptr::copy_nonoverlapping(raw.as_ptr(), buf.as_mut_ptr().cast::<u8>(), raw.len());
     }
@@ -114,6 +146,11 @@ fn load_bf16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u1
 
 impl VisionState {
     /// Load all 259 BF16 vision + aligner + delimiter tensors into Grace UVA (0 bytes `HBM3e`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the checkpoint's missing/partial vision tensors and any Grace-UVA allocation
+    /// failure; a checkpoint without vision leaves the state `None` instead of erroring.
     pub fn load(store: &SafetensorsStore) -> Result<Option<Self>> {
         if store.tensor_bytes("vision.patch_embed.proj.weight").is_err() {
             return Ok(None);
@@ -162,12 +199,31 @@ impl VisionState {
 
     /// Encode one `PreparedImage` through the 32-layer `ViT` + 3x3 Aligner on GB300 SM103
     /// (returns an `Arc`-shared cached entry in 0ms if the same image was already encoded).
+    ///
+    /// The body is the whole `ViT` + Aligner kernel pipeline: 32 blocks, then two aligner stages,
+    /// then the delimiter embedding build. Every intermediate is a bump of the one
+    /// `VisionScratchArena`, so the only state it carries is the image and the arena cursor; a
+    /// split would trade one readable pipeline for a ~20-borrow parameter list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an arena overflow, a CUDA kernel failure, or a Grace-UVA allocation failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics only on an internal shape invariant (the arena cursor bound and the patch-texel
+    /// count are derived from the checkpoint config), never on image content.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear SM103 ViT+aligner kernel pipeline whose only state is the image and the arena cursor"
+    )]
     pub fn encode_image(&self, img: &PreparedImage, stream: &CudaStream) -> Result<EncodedImage> {
         let key = hash_prepared_image(img);
         {
             let mut cache = self.cache.lock();
-            if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
-                let (k, data) = cache.remove(pos).unwrap();
+            if let Some(pos) = cache.iter().position(|(k, _)| *k == key)
+                && let Some((k, data)) = cache.remove(pos)
+            {
                 let out = EncodedImage {
                     start: img.start,
                     data: Arc::clone(&data),
@@ -192,6 +248,7 @@ impl VisionState {
         let mut arena = self.arena.lock();
         arena.reset();
         let patches_ptr = arena.bump(img.patches_bf16.len())?;
+        // SAFETY: the block touches only buffers whose residency this function owns.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 img.patches_bf16.as_ptr(),
@@ -211,44 +268,53 @@ impl VisionState {
 
         // 1. PatchEmbed: [n, 588] x [1024, 588]^T + bias -> x_ptr [n, 1024]
         check_cuda(
+            // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
             unsafe {
                 ffi::ds_cublaslt_bf16_gemm_bf16(
                     patches_ptr,
                     self.patch_w.as_ptr(),
                     x_ptr,
-                    n as i32,
-                    d as i32,
-                    ds41::VISION_PATCH_DIM as i32,
+                    count_i32(n),
+                    count_i32(d),
+                    count_i32(ds41::VISION_PATCH_DIM),
                     s,
                 )
             },
             "vision_patch_embed",
         )?;
         check_cuda(
+            // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
             unsafe {
                 ffi::ds_vision_add_bias_bf16(
                     x_ptr,
                     self.patch_b.as_ptr(),
-                    n as i32,
-                    d as i32,
+                    count_i32(n),
+                    count_i32(d),
                     s,
                 )
             },
             "vision_patch_bias",
         )?;
 
-        let attn_scale = (hd as f32).sqrt().recip();
+        let attn_scale = size_f32(hd).sqrt().recip();
 
         // 2. 32 ViT blocks
         for blk in &self.blocks {
             check_cuda(
+                // SAFETY: every pointer `ds_vision_rmsnorm_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_vision_rmsnorm_bf16(
                         x_ptr,
                         blk.norm1.as_ptr(),
                         norm_ptr,
-                        n as i32,
-                        d as i32,
+                        count_i32(n),
+                        count_i32(d),
                         ds41::VISION_RMS_NORM_EPS,
                         s,
                     )
@@ -256,42 +322,51 @@ impl VisionState {
                 "vision_norm1",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_cublaslt_bf16_gemm_bf16(
                         norm_ptr,
                         blk.wqkv_w.as_ptr(),
                         qkv_ptr,
-                        n as i32,
-                        (3 * d) as i32,
-                        d as i32,
+                        count_i32(n),
+                        count_i32(3 * d),
+                        count_i32(d),
                         s,
                     )
                 },
                 "vision_wqkv",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_vision_add_bias_bf16(
                         qkv_ptr,
                         blk.wqkv_b.as_ptr(),
-                        n as i32,
-                        (3 * d) as i32,
+                        count_i32(n),
+                        count_i32(3 * d),
                         s,
                     )
                 },
                 "vision_wqkv_bias",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_vision_rope_2d_split_qkv_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_vision_rope_2d_split_qkv_bf16(
                         qkv_ptr,
                         q_ptr,
                         k_ptr,
                         v_ptr,
-                        n_h as i32,
-                        n_w as i32,
-                        h as i32,
-                        hd as i32,
+                        count_i32(n_h),
+                        count_i32(n_w),
+                        count_i32(h),
+                        count_i32(hd),
                         ds41::VISION_ROPE_THETA,
                         s,
                     )
@@ -299,14 +374,17 @@ impl VisionState {
                 "vision_rope_2d",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_vision_sdpa_bidirectional_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_vision_sdpa_bidirectional_bf16(
                         q_ptr,
                         k_ptr,
                         v_ptr,
                         attn_ptr,
-                        n as i32,
-                        h as i32,
+                        count_i32(n),
+                        count_i32(h),
                         attn_scale,
                         s,
                     )
@@ -314,37 +392,46 @@ impl VisionState {
                 "vision_sdpa",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_cublaslt_bf16_gemm_bf16(
                         attn_ptr,
                         blk.wo_w.as_ptr(),
                         norm_ptr,
-                        n as i32,
-                        d as i32,
-                        d as i32,
+                        count_i32(n),
+                        count_i32(d),
+                        count_i32(d),
                         s,
                     )
                 },
                 "vision_wo",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_vision_add_bias_bf16(
                         norm_ptr,
                         blk.wo_b.as_ptr(),
-                        n as i32,
-                        d as i32,
+                        count_i32(n),
+                        count_i32(d),
                         s,
                     )
                 },
                 "vision_wo_bias",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_vision_add_residual_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_vision_add_residual_bf16(
                         x_ptr,
                         norm_ptr,
-                        (n * d) as i32,
+                        count_i32(n * d),
                         s,
                     )
                 },
@@ -353,13 +440,16 @@ impl VisionState {
 
             // MLP (SwiGLU)
             check_cuda(
+                // SAFETY: every pointer `ds_vision_rmsnorm_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_vision_rmsnorm_bf16(
                         x_ptr,
                         blk.norm2.as_ptr(),
                         norm_ptr,
-                        n as i32,
-                        d as i32,
+                        count_i32(n),
+                        count_i32(d),
                         ds41::VISION_RMS_NORM_EPS,
                         s,
                     )
@@ -367,51 +457,63 @@ impl VisionState {
                 "vision_norm2",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_cublaslt_bf16_gemm_bf16(
                         norm_ptr,
                         blk.mlp_w1.as_ptr(),
                         mlp_w1_ptr,
-                        n as i32,
-                        (2 * inter) as i32,
-                        d as i32,
+                        count_i32(n),
+                        count_i32(2 * inter),
+                        count_i32(d),
                         s,
                     )
                 },
                 "vision_mlp_w1",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_vision_swiglu_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_vision_swiglu_bf16(
                         mlp_w1_ptr,
                         mlp_act_ptr,
-                        n as i32,
-                        inter as i32,
+                        count_i32(n),
+                        count_i32(inter),
                         s,
                     )
                 },
                 "vision_swiglu",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_cublaslt_bf16_gemm_bf16(
                         mlp_act_ptr,
                         blk.mlp_w2.as_ptr(),
                         norm_ptr,
-                        n as i32,
-                        d as i32,
-                        inter as i32,
+                        count_i32(n),
+                        count_i32(d),
+                        count_i32(inter),
                         s,
                     )
                 },
                 "vision_mlp_w2",
             )?;
             check_cuda(
+                // SAFETY: every pointer `ds_vision_add_residual_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+                // launch on `s` orders it before the kernel that reads the output.
                 unsafe {
                     ffi::ds_vision_add_residual_bf16(
                         x_ptr,
                         norm_ptr,
-                        (n * d) as i32,
+                        count_i32(n * d),
                         s,
                     )
                 },
@@ -421,13 +523,16 @@ impl VisionState {
 
         // 3. Final ViT RMSNorm
         check_cuda(
+            // SAFETY: every pointer `ds_vision_rmsnorm_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
             unsafe {
                 ffi::ds_vision_rmsnorm_bf16(
                     x_ptr,
                     self.norm.as_ptr(),
                     norm_ptr,
-                    n as i32,
-                    d as i32,
+                    count_i32(n),
+                    count_i32(d),
                     ds41::VISION_RMS_NORM_EPS,
                     s,
                 )
@@ -441,76 +546,94 @@ impl VisionState {
         let mut aligner_uva = UvaPinnedBuf::<u16>::alloc(n_llm * llm_d)?;
 
         check_cuda(
+            // SAFETY: every pointer `ds_vision_unfold_3x3_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
             unsafe {
                 ffi::ds_vision_unfold_3x3_bf16(
                     norm_ptr,
                     unfold_ptr,
-                    n_h as i32,
-                    n_w as i32,
-                    d as i32,
-                    ds41::VISION_DOWNSAMPLE_RATIO as i32,
+                    count_i32(n_h),
+                    count_i32(n_w),
+                    count_i32(d),
+                    count_i32(ds41::VISION_DOWNSAMPLE_RATIO),
                     s,
                 )
             },
             "vision_unfold_3x3",
         )?;
         check_cuda(
+            // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
             unsafe {
                 ffi::ds_cublaslt_bf16_gemm_bf16(
                     unfold_ptr,
                     self.aligner_w1_w.as_ptr(),
                     align1_ptr,
-                    n_llm as i32,
-                    llm_d as i32,
-                    ds41::VISION_ALIGNER_IN_DIM as i32,
+                    count_i32(n_llm),
+                    count_i32(llm_d),
+                    count_i32(ds41::VISION_ALIGNER_IN_DIM),
                     s,
                 )
             },
             "vision_aligner_w1",
         )?;
         check_cuda(
+            // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
             unsafe {
                 ffi::ds_vision_add_bias_bf16(
                     align1_ptr,
                     self.aligner_w1_b.as_ptr(),
-                    n_llm as i32,
-                    llm_d as i32,
+                    count_i32(n_llm),
+                    count_i32(llm_d),
                     s,
                 )
             },
             "vision_aligner_w1_bias",
         )?;
         check_cuda(
+            // SAFETY: every pointer `ds_vision_gelu_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
             unsafe {
                 ffi::ds_vision_gelu_bf16(
                     align1_ptr,
-                    (n_llm * llm_d) as i32,
+                    count_i32(n_llm * llm_d),
                     s,
                 )
             },
             "vision_aligner_gelu",
         )?;
         check_cuda(
+            // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
             unsafe {
                 ffi::ds_cublaslt_bf16_gemm_bf16(
                     align1_ptr,
                     self.aligner_w2_w.as_ptr(),
                     aligner_uva.as_mut_ptr(),
-                    n_llm as i32,
-                    llm_d as i32,
-                    llm_d as i32,
+                    count_i32(n_llm),
+                    count_i32(llm_d),
+                    count_i32(llm_d),
                     s,
                 )
             },
             "vision_aligner_w2",
         )?;
         check_cuda(
+            // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
             unsafe {
                 ffi::ds_vision_add_bias_bf16(
                     aligner_uva.as_mut_ptr(),
                     self.aligner_w2_b.as_ptr(),
-                    n_llm as i32,
-                    llm_d as i32,
+                    count_i32(n_llm),
+                    count_i32(llm_d),
                     s,
                 )
             },
@@ -546,7 +669,17 @@ impl VisionState {
     }
 
     /// Overwrite any overlapping image spans in `h_hc [chunk_len, hc_mult, 5120]` at Layer 0.
-    pub fn inject_into_chunk(
+    ///
+    /// # Errors
+    ///
+    /// Returns the CUDA launch error of the span-injection kernel.
+    ///
+    /// # Safety
+    ///
+    /// `h_hc` must point at the current prefill strip's `h_hc` HBM buffer for `chunk_len` rows of
+    /// `HC_MULT * HIDDEN_SIZE` BF16, live and GPU-first-touched for the whole strip; the caller
+    /// owns it (`ScratchBuffers::h_hc`) for exactly that window.
+    pub unsafe fn inject_into_chunk(
         &self,
         images: &[EncodedImage],
         chunk_start: usize,
@@ -565,7 +698,16 @@ impl VisionState {
             let local_off = ov_start - img.start;
             let chunk_off = ov_start - chunk_start;
             let len = ov_end - ov_start;
+            // SAFETY: `local_off < img.data.span_len`, so the offset stays inside `types_uva`'s own
+            // `[span_len]` allocation.
+            let types_ptr = unsafe { img.data.types_uva.as_ptr().add(local_off) };
+            // SAFETY: the same bound holds for the parallel `img_idxs_uva` `[span_len]` allocation.
+            let idxs_ptr = unsafe { img.data.img_idxs_uva.as_ptr().add(local_off) };
             check_cuda(
+                // SAFETY: every pointer `ds_vision_inject_hc_bf16` takes lives in the vision arena or
+                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, `h_hc`
+                // is the caller's live strip buffer, and the launch on the stream orders it before
+                // any reader of `h_hc`.
                 unsafe {
                     ffi::ds_vision_inject_hc_bf16(
                         h_hc,
@@ -573,12 +715,12 @@ impl VisionState {
                         self.image_start.as_ptr(),
                         self.image_end.as_ptr(),
                         self.image_newline.as_ptr(),
-                        img.data.types_uva.as_ptr().add(local_off),
-                        img.data.img_idxs_uva.as_ptr().add(local_off),
-                        chunk_off as i32,
-                        len as i32,
-                        ds41::HIDDEN_SIZE as i32,
-                        ds41::HC_MULT as i32,
+                        types_ptr,
+                        idxs_ptr,
+                        count_i32(chunk_off),
+                        count_i32(len),
+                        count_i32(ds41::HIDDEN_SIZE),
+                        count_i32(ds41::HC_MULT),
                         stream.raw(),
                     )
                 },
