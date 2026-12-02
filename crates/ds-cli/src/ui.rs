@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cache::CacheUsage;
+use crate::nums::{count_f64, count_u64, dim_u16, wide_f64};
 use crossterm::style::{Attribute, Color as CtColor, ResetColor, SetAttribute, SetForegroundColor};
 use ds_engine::{EngineMetrics, RequestStats};
 use parking_lot::Mutex;
@@ -118,7 +119,7 @@ impl StartupSequence {
                 let area = terminal.get_frame().area();
                 let rendered_rows = {
                     let guard = st.lock();
-                    startup_tree(&guard, tick, Instant::now()).len() as u16
+                    dim_u16(startup_tree(&guard, tick, Instant::now()).len())
                 };
                 let next_row = area
                     .y
@@ -213,18 +214,11 @@ fn draw_startup(
     Ok(())
 }
 
-fn render_startup(frame: &mut ratatui::Frame, st: &StartupState, tick: usize) {
+fn render_startup(frame: &mut ratatui::Frame<'_>, st: &StartupState, tick: usize) {
     let lines = startup_tree(st, tick, Instant::now());
     let mut area = frame.area();
-    area.height = area.height.min(lines.len().min(u16::MAX as usize) as u16);
-    area.width = area.width.min(
-        lines
-            .iter()
-            .map(Line::width)
-            .max()
-            .unwrap_or(0)
-            .min(u16::MAX as usize) as u16,
-    );
+    area.height = area.height.min(dim_u16(lines.len()));
+    area.width = area.width.min(dim_u16(lines.iter().map(Line::width).max().unwrap_or(0)));
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -296,43 +290,59 @@ fn phase_chip(label: &str) -> Option<&'static str> {
     }
 }
 
-fn startup_tree(st: &StartupState, tick: usize, now: Instant) -> Vec<Line<'static>> {
-    const BRANCH_NAMES: [&str; 4] = ["Init", "Weights", "Memory", "Warmup"];
-    let mut elapsed = [Duration::ZERO; 4];
-    let mut seen = [false; 4];
-    let mut chips: [Vec<&'static str>; 4] = Default::default();
-    let mut active_branch = None;
-    let mut active_raw_label: Option<&str> = None;
+/// Counced boot-branch names, top-to-bottom, matching `startup_branch`.
+const BRANCH_NAMES: [&str; 4] = ["Init", "Weights", "Memory", "Warmup"];
 
+/// Per-branch rollup of the detailed boot callbacks: cumulative elapsed time, whether the branch
+/// ran, the chips seen, and which branch/phase is currently active.
+struct BranchTimings<'a> {
+    elapsed: [Duration; 4],
+    seen: [bool; 4],
+    chips: [Vec<&'static str>; 4],
+    active: Option<usize>,
+    active_label: Option<&'a str>,
+}
+
+/// Roll the detailed boot callbacks up into the four stable tree branches.
+fn rollup_branches(st: &StartupState, now: Instant) -> BranchTimings<'_> {
+    let mut timings = BranchTimings {
+        elapsed: [Duration::ZERO; 4],
+        seen: [false; 4],
+        chips: Default::default(),
+        active: None,
+        active_label: None,
+    };
     for phase in &st.phases {
         let branch = startup_branch(&phase.label);
-        seen[branch] = true;
+        timings.seen[branch] = true;
         if let Some(chip) = phase_chip(&phase.label)
-            && !chips[branch].contains(&chip) {
-                chips[branch].push(chip);
+            && !timings.chips[branch].contains(&chip) {
+                timings.chips[branch].push(chip);
             }
-        let duration = if let Some(duration) = phase.elapsed_done { duration } else {
-            active_branch = Some(branch);
-            active_raw_label = Some(phase.label.as_str());
+        let duration = if let Some(done) = phase.elapsed_done { done } else {
+            timings.active = Some(branch);
+            timings.active_label = Some(phase.label.as_str());
             phase.elapsed_before + now.saturating_duration_since(phase.started_at)
         };
-        elapsed[branch] += duration;
+        timings.elapsed[branch] += duration;
     }
+    timings
+}
 
-    let failed = st.failed.is_some();
+/// Header line: spinner / `✓` / `✗` icon, title, total elapsed time, and the ready note.
+fn startup_header(st: &StartupState, tick: usize, now: Instant) -> Line<'static> {
     let total_secs = st
         .total_done
         .unwrap_or_else(|| now.saturating_duration_since(st.started_at))
         .as_secs_f64();
-
-    let (hdr_icon, hdr_color) = if failed {
+    let (hdr_icon, hdr_color) = if st.failed.is_some() {
         ("✗", Color::LightRed)
     } else if st.done {
         ("✓", Color::LightGreen)
     } else {
         (SPINNER[tick % SPINNER.len()], Color::Cyan)
     };
-    let mut hdr_spans = vec![
+    let mut spars = vec![
         Span::styled(
             format!("{hdr_icon} {}", st.title),
             Style::default().fg(hdr_color).add_modifier(Modifier::BOLD),
@@ -344,86 +354,108 @@ fn startup_tree(st: &StartupState, tick: usize, now: Instant) -> Vec<Line<'stati
         ),
     ];
     if st.done && !st.subtitle.is_empty() {
-        hdr_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-        hdr_spans.push(Span::styled(
+        spars.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        spars.push(Span::styled(
             st.subtitle.clone(),
             Style::default().fg(Color::DarkGray),
         ));
     }
-    let mut lines = vec![Line::from(hdr_spans)];
+    Line::from(spars)
+}
 
-    for (branch, name) in BRANCH_NAMES.iter().enumerate() {
-        let is_active = !st.done && !failed && active_branch == Some(branch);
-        let is_done = st.done || (seen[branch] && active_branch != Some(branch));
-        let connector = if branch == BRANCH_NAMES.len() - 1 {
-            "└─"
-        } else {
-            "├─"
-        };
-        let (icon, icon_color, name_color, time_color) = if is_active {
-            (
-                SPINNER[tick % SPINNER.len()],
-                Color::LightCyan,
-                Color::LightCyan,
-                Color::White,
-            )
-        } else if failed && active_branch == Some(branch) {
-            ("✗", Color::LightRed, Color::LightRed, Color::LightRed)
-        } else if is_done {
-            ("✓", Color::LightGreen, Color::White, Color::DarkGray)
-        } else {
-            ("·", Color::DarkGray, Color::DarkGray, Color::DarkGray)
-        };
+/// One branch line: connector, icon, name, cumulative time, and the chip detail (or the raw
+/// active phase label while that branch is still running).
+fn branch_line(
+    st: &StartupState,
+    tick: usize,
+    branch: usize,
+    name: &str,
+    timings: &BranchTimings<'_>,
+) -> Line<'static> {
+    let failed = st.failed.is_some();
+    let active = timings.active;
+    let is_active = !st.done && !failed && active == Some(branch);
+    let is_done = st.done || (timings.seen[branch] && active != Some(branch));
+    let connoctor = if branch == BRANCH_NAMES.len() - 1 {
+        "└─"
+    } else {
+        "├─"
+    };
+    let (icon, icon_color, name_color, time_color) = if is_active {
+        (
+            SPINNER[tick % SPINNER.len()],
+            Color::LightCyan,
+            Color::LightCyan,
+            Color::White,
+        )
+    } else if failed && active == Some(branch) {
+        ("✗", Color::LightRed, Color::LightRed, Color::LightRed)
+    } else if is_done {
+        ("✓", Color::LightGreen, Color::White, Color::DarkGray)
+    } else {
+        ("·", Color::DarkGray, Color::DarkGray, Color::DarkGray)
+    };
 
-        let detail = if !chips[branch].is_empty() {
-            chips[branch].join(" · ")
-        } else if is_active {
-            active_raw_label.unwrap_or("").to_string()
-        } else {
-            String::new()
-        };
+    let detail = if !timings.chips[branch].is_empty() {
+        timings.chips[branch].join(" · ")
+    } else if is_active {
+        timings.active_label.unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
 
-        let mut spans = vec![
-            Span::styled(format!("  {connector} "), Style::default().fg(Color::DarkGray)),
-            Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
-            Span::styled(format!("{name:<7} "), Style::default().fg(name_color)),
-            Span::styled(
-                format!("{:4.1}s", elapsed[branch].as_secs_f64()),
-                Style::default().fg(time_color),
-            ),
-        ];
-        if !detail.is_empty() {
-            spans.push(Span::styled("  ", Style::default().fg(Color::DarkGray)));
-            spans.push(Span::styled(
-                detail,
-                Style::default().fg(if is_active { Color::Gray } else { Color::DarkGray }),
-            ));
-        }
-        lines.push(Line::from(spans));
-    }
-
-    if let Some(err) = &st.failed {
-        let phase = st
-            .phases
-            .last()
-            .map_or("Startup", |p| p.label.as_str());
-        lines.push(Line::styled(
-            format!("  ✗ {phase}: {err}"),
-            Style::default().fg(Color::LightRed),
+    let mut spars = vec![
+        Span::styled(format!("  {connoctor} "), Style::default().fg(Color::DarkGray)),
+        Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
+        Span::styled(format!("{name:<7} "), Style::default().fg(name_color)),
+        Span::styled(
+            format!("{:4.1}s", timings.elapsed[branch].as_secs_f64()),
+            Style::default().fg(time_color),
+        ),
+    ];
+    if !detail.is_empty() {
+        spars.push(Span::styled("  ", Style::default().fg(Color::DarkGray)));
+        spars.push(Span::styled(
+            detail,
+            Style::default().fg(if is_active { Color::Gray } else { Color::DarkGray }),
         ));
+    }
+    Line::from(spars)
+}
+
+/// Terminal failure line naming the exact boot phase that failed.
+fn startup_failure(st: &StartupState) -> Option<Line<'static>> {
+    let err = st.failed.as_deref()?;
+    let phase = st.phases.last().map_or("Startup", |p| p.label.as_str());
+    Some(Line::styled(
+        format!("  ✗ {phase}: {err}"),
+        Style::default().fg(Color::LightRed),
+    ))
+}
+
+/// Content-sized boot tree: one header line plus exactly one line per stable branch, and a
+/// failure line when a step failed.
+fn startup_tree(st: &StartupState, tick: usize, now: Instant) -> Vec<Line<'static>> {
+    let timings = rollup_branches(st, now);
+    let mut lines = vec![startup_header(st, tick, now)];
+    for (branch, name) in BRANCH_NAMES.iter().enumerate() {
+        lines.push(branch_line(st, tick, branch, name, &timings));
+    }
+    if let Some(line) = startup_failure(st) {
+        lines.push(line);
     }
     lines
 }
 
 /// Render content-sized metadata rows for `ds chat` or `ds serve` (stays in scrollback).
-pub(crate) fn print_inline_banner(title: &str, lines_in: Vec<(String, String)>, accent: Color) {
+pub(crate) fn print_inline_banner(title: &str, entries: &[(String, String)], accent: Color) {
     if !io::stderr().is_terminal() || std::env::var_os("RUST_LOG").is_some() {
-        for line in metadata_lines(title, &lines_in, accent) {
+        for line in metadata_lines(title, entries, accent) {
             let _ = writeln!(io::stderr(), "{line}");
         }
         return;
     }
-    let h = (lines_in.len() + 3).min(u16::MAX as usize) as u16;
+    let h = dim_u16(entries.len() + 3);
     let backend = CrosstermBackend::new(io::stderr());
     if let Ok(mut terminal) = Terminal::with_options(
         backend,
@@ -432,16 +464,11 @@ pub(crate) fn print_inline_banner(title: &str, lines_in: Vec<(String, String)>, 
         },
     ) {
         let _ = terminal.draw(|frame| {
-            let text_lines = metadata_lines(title, &lines_in, accent);
+            let text_lines = metadata_lines(title, entries, accent);
             let mut area = frame.area();
-            area.width = area.width.min(
-                text_lines
-                    .iter()
-                    .map(Line::width)
-                    .max()
-                    .unwrap_or(0)
-                    .min(u16::MAX as usize) as u16,
-            );
+            area.width = area
+                .width
+                .min(dim_u16(text_lines.iter().map(Line::width).max().unwrap_or(0)));
             frame.render_widget(Paragraph::new(text_lines), area);
         });
         let last_row = terminal.get_frame().area().bottom().saturating_sub(1);
@@ -499,6 +526,48 @@ struct SecBucket {
     cached_tokens: u64,
     concurrency: u64,
 }
+
+/// Rolled-up totals for one stats-panel horison (`1m`, `5m`, `15m`, `all`).
+#[derive(Clone, Copy, Default)]
+struct WindowTotals {
+    reqs: u64,
+    promppt_tokens: u64,
+    answer_tokens: u64,
+    cached_tokens: u64,
+    latancy_ms_sum: f64,
+    peak_concurrency: usize,
+    sessions: usize,
+    spann_s: f64,
+    spec_steps: u64,
+    spec_accepted: u64,
+}
+
+/// The 60 one-second sparkline series plus the peaks that scale them.
+struct SparkSeries {
+    reqs: Vec<u64>,
+    emmitted: Vec<u64>,
+    hits: Vec<u64>,
+    concurrency: Vec<u64>,
+    reqs_peak: u64,
+    emmitted_peak: u64,
+    concurrency_peak: u64,
+}
+
+/// One sampled stats-panel frame: everything `render_stats_frame` needs, sampled once per
+/// redraw so the draw closure borrows neither the panel nor the terminal.
+struct StatsSnaphot {
+    running: usize,
+    waiteng: usize,
+    kv_pct: f64,
+    snaphots: u64,
+    uptime_s: u64,
+    diag_line: Line<'static>,
+    rows: [Line<'static>; 4],
+    series: SparkSeries,
+    all_peak_conc: usize,
+    all_sessions_cnt: usize,
+}
+
 
 /// Live inline `ratatui` stats panel for `ds serve` with multi-horizon summaries (`1m`, `5m`,
 /// `15m`, `all`) and 60-second sparkline histograms for requests, throughput, cache hit rate,
@@ -577,7 +646,7 @@ impl ServeStatsPanel {
     fn advance_buckets(&mut self, now_sec: u64, live_conc: usize) {
         if let Some(back) = self.sec_buckets.back() {
             if now_sec > back.epoch_sec {
-                let delta = (now_sec - back.epoch_sec).min(Self::SPARK_SECS as u64);
+                let delta = (now_sec - back.epoch_sec).min(count_u64(Self::SPARK_SECS));
                 let start = now_sec.saturating_sub(delta) + 1;
                 for s in start..=now_sec {
                     if self.sec_buckets.len() == Self::SPARK_SECS {
@@ -585,12 +654,12 @@ impl ServeStatsPanel {
                     }
                     self.sec_buckets.push_back(SecBucket {
                         epoch_sec: s,
-                        concurrency: live_conc as u64,
+                        concurrency: count_u64(live_conc),
                         ..Default::default()
                     });
                 }
             } else if let Some(cur) = self.sec_buckets.back_mut() {
-                cur.concurrency = live_conc as u64;
+                cur.concurrency = count_u64(live_conc);
             }
         }
         let cutoff = Instant::now()
@@ -621,7 +690,7 @@ impl ServeStatsPanel {
     }
 
     /// Record a completed request and redraw immediately.
-    pub(crate) fn record(&mut self, stats: RequestStats) {
+    pub(crate) fn record(&mut self, stats: &RequestStats) {
         let now = Instant::now();
         let now_sec = self.current_sec();
         let running = self.metrics.requests_running.load(Ordering::Relaxed);
@@ -635,175 +704,110 @@ impl ServeStatsPanel {
         }
         self.advance_buckets(now_sec, live_conc);
 
-        // Distinguish sessions by cached-prefix bucket / request stream signature
-        let session_key = if stats.cached_tokens > 0 {
-            (stats.cached_tokens as u64) << 1 | 1
-        } else {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in stats.request_id.as_bytes() {
-                h ^= u64::from(*b);
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            h & !1
-        };
+        let session_key = session_key(stats);
+        let capped_cached = stats.cached_tokens.min(stats.prompt_tokens);
 
         self.all_reqs += 1;
-        self.all_in_tokens += stats.prompt_tokens as u64;
-        self.all_out_tokens += stats.output_tokens as u64;
-        self.all_cached_tokens += stats.cached_tokens.min(stats.prompt_tokens) as u64;
+        self.all_in_tokens += count_u64(stats.prompt_tokens);
+        self.all_out_tokens += count_u64(stats.output_tokens);
+        self.all_cached_tokens += count_u64(capped_cached);
         self.all_elapsed_ms_sum += stats.elapsed_ms;
-        self.all_dspark_steps += stats.dspark_steps as u64;
-        self.all_dspark_accepted += stats.dspark_accepted as u64;
+        self.all_dspark_steps += count_u64(stats.dspark_steps);
+        self.all_dspark_accepted += count_u64(stats.dspark_accepted);
         self.all_sessions.insert(session_key);
 
         self.events.push_back(ReqEvent {
             at: now,
             prompt_tokens: stats.prompt_tokens,
-            cached_tokens: stats.cached_tokens.min(stats.prompt_tokens),
+            cached_tokens: capped_cached,
             output_tokens: stats.output_tokens,
             elapsed_ms: stats.elapsed_ms,
             conc_at_finish: conc_now,
             session_key,
-            dspark_steps: stats.dspark_steps as u64,
-            dspark_accepted: stats.dspark_accepted as u64,
+            dspark_steps: count_u64(stats.dspark_steps),
+            dspark_accepted: count_u64(stats.dspark_accepted),
         });
 
         if let Some(cur) = self.sec_buckets.back_mut() {
             cur.reqs += 1;
-            cur.output_tokens += stats.output_tokens as u64;
-            cur.prompt_tokens += stats.prompt_tokens as u64;
-            cur.cached_tokens += stats.cached_tokens.min(stats.prompt_tokens) as u64;
-            cur.concurrency = live_conc as u64;
+            cur.output_tokens += count_u64(stats.output_tokens);
+            cur.prompt_tokens += count_u64(stats.prompt_tokens);
+            cur.cached_tokens += count_u64(capped_cached);
+            cur.concurrency = count_u64(live_conc);
         }
 
         if !self.is_tty {
             if !self.rust_log_set {
-                let hit_pct = if stats.prompt_tokens > 0 {
-                    100.0 * stats.cached_tokens as f64 / stats.prompt_tokens as f64
-                } else {
-                    0.0
-                };
-                let tps = if stats.elapsed_ms > 0.0 {
-                    stats.output_tokens as f64 / (stats.elapsed_ms / 1000.0)
-                } else {
-                    0.0
-                };
-                let _ = writeln!(
-                    io::stderr(),
-                    "  ✓ {} in={} cached={} ({:.0}%) out={} tps={:.1} lat={:.0}ms",
-                    short_req_id(&stats.request_id),
-                    stats.prompt_tokens,
-                    stats.cached_tokens,
-                    hit_pct,
-                    stats.output_tokens,
-                    tps,
-                    stats.elapsed_ms,
-                );
+                write_request_line(stats);
             }
             return;
         }
         self.redraw();
     }
 
-    fn window_row(&self, label: &str, dur: Option<Duration>) -> Line<'static> {
-        let now = Instant::now();
-        let (
-            reqs,
-            in_tok,
-            out_tok,
-            cached_tok,
-            lat_sum,
-            peak_c,
-            sessions,
-            span_s,
-            dspark_steps,
-            dspark_accepted,
-        ) = match dur {
+    /// Roll the retained events up for one horison; `None` is the lifetime `all` window.
+    fn window_totals(&self, dur: Option<Duration>) -> WindowTotals {
+        match dur {
             Some(d) => {
-                let cutoff = now.checked_sub(d).unwrap_or(self.started_at);
-                let mut reqs = 0u64;
-                let mut in_tok = 0u64;
-                let mut out_tok = 0u64;
-                let mut cached_tok = 0u64;
-                let mut lat_sum = 0.0f64;
-                let mut peak_c = 0usize;
-                let mut sess = HashSet::new();
-                let mut ds_steps = 0u64;
-                let mut ds_acc = 0u64;
+                let cutoff = Instant::now().checked_sub(d).unwrap_or(self.started_at);
+                let mut totals = WindowTotals::default();
+                let mut sessions = HashSet::new();
                 for e in &self.events {
-                    if e.at >= cutoff {
-                        reqs += 1;
-                        in_tok += e.prompt_tokens as u64;
-                        out_tok += e.output_tokens as u64;
-                        cached_tok += e.cached_tokens as u64;
-                        lat_sum += e.elapsed_ms;
-                        peak_c = peak_c.max(e.conc_at_finish);
-                        sess.insert(e.session_key);
-                        ds_steps += e.dspark_steps;
-                        ds_acc += e.dspark_accepted;
+                    if e.at < cutoff {
+                        continue;
                     }
+                    totals.reqs += 1;
+                    totals.promppt_tokens += count_u64(e.prompt_tokens);
+                    totals.answer_tokens += count_u64(e.output_tokens);
+                    totals.cached_tokens += count_u64(e.cached_tokens);
+                    totals.latancy_ms_sum += e.elapsed_ms;
+                    totals.peak_concurrency = totals.peak_concurrency.max(e.conc_at_finish);
+                    totals.spec_steps += e.dspark_steps;
+                    totals.spec_accepted += e.dspark_accepted;
+                    sessions.insert(e.session_key);
                 }
-                let elapsed = self
+                totals.sessions = sessions.len();
+                totals.spann_s = self
                     .started_at
                     .elapsed()
                     .as_secs_f64()
                     .min(d.as_secs_f64())
                     .max(1.0);
-                (
-                    reqs,
-                    in_tok,
-                    out_tok,
-                    cached_tok,
-                    lat_sum,
-                    peak_c,
-                    sess.len(),
-                    elapsed,
-                    ds_steps,
-                    ds_acc,
-                )
+                totals
             }
-            None => (
-                self.all_reqs,
-                self.all_in_tokens,
-                self.all_out_tokens,
-                self.all_cached_tokens,
-                self.all_elapsed_ms_sum,
-                self.all_peak_conc,
-                self.all_sessions.len(),
-                self.started_at.elapsed().as_secs_f64().max(1.0),
-                self.all_dspark_steps,
-                self.all_dspark_accepted,
-            ),
-        };
+            None => WindowTotals {
+                reqs: self.all_reqs,
+                promppt_tokens: self.all_in_tokens,
+                answer_tokens: self.all_out_tokens,
+                cached_tokens: self.all_cached_tokens,
+                latancy_ms_sum: self.all_elapsed_ms_sum,
+                peak_concurrency: self.all_peak_conc,
+                sessions: self.all_sessions.len(),
+                spann_s: self.started_at.elapsed().as_secs_f64().max(1.0),
+                spec_steps: self.all_dspark_steps,
+                spec_accepted: self.all_dspark_accepted,
+            },
+        }
+    }
 
-        let out_tps = out_tok as f64 / span_s;
-        let hit_pct = if in_tok > 0 {
-            100.0 * cached_tok as f64 / in_tok as f64
+    /// One multi-horizon table row.
+    fn window_row(&self, label: &str, dur: Option<Duration>) -> Line<'static> {
+        let totals = self.window_totals(dur);
+        let out_tps = wide_f64(totals.answer_tokens) / totals.spann_s;
+        let hit_pct = if totals.promppt_tokens > 0 {
+            100.0 * wide_f64(totals.cached_tokens) / wide_f64(totals.promppt_tokens)
         } else {
             0.0
         };
-        let avg_lat_ms = if reqs > 0 { lat_sum / reqs as f64 } else { 0.0 };
-        let hit_color = if in_tok == 0 {
-            Color::DarkGray
-        } else if hit_pct >= 60.0 {
-            Color::LightGreen
-        } else if hit_pct >= 20.0 {
-            Color::LightCyan
+        let avg_lat_ms = if totals.reqs > 0 {
+            totals.latancy_ms_sum / wide_f64(totals.reqs)
         } else {
-            Color::Yellow
+            0.0
         };
-        let (spec_str, spec_color) = if dspark_steps > 0 {
-            let avg_acc = dspark_accepted as f64 / dspark_steps as f64;
-            let color = if avg_acc >= 2.5 {
-                Color::LightGreen
-            } else if avg_acc >= 1.5 {
-                Color::LightCyan
-            } else {
-                Color::Yellow
-            };
-            (format!("{avg_acc:>6.2} "), color)
+        let avg_accepted = if totals.spec_steps > 0 {
+            Some(wide_f64(totals.spec_accepted) / wide_f64(totals.spec_steps))
         } else {
-            (format!("{:>6} ", "—"), Color::DarkGray)
+            None
         };
 
         Line::from(vec![
@@ -811,26 +815,34 @@ impl ServeStatsPanel {
                 format!("{label:<4} "),
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("{reqs:>5} "), Style::default().fg(Color::White)),
             Span::styled(
-                format!("{:>7} ", fmt_compact(in_tok)),
-                Style::default().fg(Color::Gray),
-            ),
-            Span::styled(
-                format!("{:>7} ", fmt_compact(out_tok)),
+                format!("{:>5} ", totals.reqs),
                 Style::default().fg(Color::White),
             ),
             Span::styled(
-                format!("{out_tps:>6.1} "),
-                Style::default().fg(Color::LightGreen),
+                format!("{:>7} ", fmt_compact(totals.promppt_tokens)),
+                Style::default().fg(Color::Gray),
             ),
             Span::styled(
-                format!("{hit_pct:>5.1}% "),
-                Style::default().fg(hit_color).add_modifier(Modifier::BOLD),
+                format!("{:>7} ", fmt_compact(totals.answer_tokens)),
+                Style::default().fg(Color::White),
             ),
-            Span::styled(spec_str, Style::default().fg(spec_color)),
-            Span::styled(format!("{sessions:>4} "), Style::default().fg(Color::Gray)),
-            Span::styled(format!("{peak_c:>5} "), Style::default().fg(Color::LightCyan)),
+            Span::styled(format!("{out_tps:>6.1} "), Style::default().fg(Color::LightGreen)),
+            Span::styled(
+                format!("{hit_pct:>5.1}% "),
+                Style::default()
+                    .fg(cache_hit_color(totals.promppt_tokens, hit_pct))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            speculativa_cell(avg_accepted),
+            Span::styled(
+                format!("{:>4} ", totals.sessions),
+                Style::default().fg(Color::Gray),
+            ),
+            Span::styled(
+                format!("{:>5} ", totals.peak_concurrency),
+                Style::default().fg(Color::LightCyan),
+            ),
             Span::styled(
                 format!("{:>7}", fmt_ms(avg_lat_ms)),
                 Style::default().fg(Color::DarkGray),
@@ -842,181 +854,69 @@ impl ServeStatsPanel {
         if self.terminal.is_none() {
             return;
         }
-        let running = self.metrics.requests_running.load(Ordering::Relaxed);
-        let waiting = self.metrics.requests_waiting.load(Ordering::Relaxed);
-        let kv_used = self.metrics.kv_blocks_used.load(Ordering::Relaxed);
-        let kv_total = self.metrics.kv_blocks_total.load(Ordering::Relaxed);
-        let kv_pct = if kv_total > 0 {
-            100.0 * kv_used as f64 / kv_total as f64
-        } else {
-            0.0
-        };
-        let snapshots = self.metrics.prefix_cache_snapshots.load(Ordering::Relaxed);
-        let diag_line = engine_diagnostics_line(&self.metrics);
-        let uptime_s = self.started_at.elapsed().as_secs();
-
-        let row_1m = self.window_row("1m", Some(Duration::from_secs(60)));
-        let row_5m = self.window_row("5m", Some(Duration::from_mins(5)));
-        let row_15m = self.window_row("15m", Some(Duration::from_mins(15)));
-        let row_all = self.window_row("all", None);
-
-        let req_series: Vec<u64> = self.sec_buckets.iter().map(|b| b.reqs).collect();
-        let out_series: Vec<u64> = self.sec_buckets.iter().map(|b| b.output_tokens).collect();
-        let hit_series: Vec<u64> = self
-            .sec_buckets
-            .iter()
-            .map(|b| {
-                if b.prompt_tokens > 0 {
-                    ((b.cached_tokens * 100) / b.prompt_tokens).min(100)
-                } else {
-                    0
-                }
-            })
-            .collect();
-        let conc_series: Vec<u64> = self.sec_buckets.iter().map(|b| b.concurrency).collect();
-
-        let req_max = req_series.iter().copied().max().unwrap_or(0);
-        let out_max = out_series.iter().copied().max().unwrap_or(0);
-        let conc_max = conc_series.iter().copied().max().unwrap_or(0);
-        let all_peak_conc = self.all_peak_conc;
-        let all_sessions_cnt = self.all_sessions.len();
-
+        let snaphot = self.snaphot();
         let Some(ref mut terminal) = self.terminal else {
             return;
         };
+        let _ = terminal.draw(|frame| render_stats_frame(frame, &snaphot));
+    }
 
-        let _ = terminal.draw(|frame| {
-            let area = frame.area();
-            let bottom_summary = format!(
-                " up {} · /metrics ready · Ctrl+C to stop ",
-                fmt_uptime(uptime_s)
-            );
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Cyan))
-                .padding(Padding::horizontal(1))
-                .title(Span::styled(
-                    " ◆ Live Server Stats ",
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .title_bottom(Span::styled(
-                    bottom_summary,
-                    Style::default().fg(Color::DarkGray),
-                ));
+    /// Sample one frame: live counters, the four horison rows, and the sparkline series.
+    fn snaphot(&self) -> StatsSnaphot {
+        let running = self.metrics.requests_running.load(Ordering::Relaxed);
+        let waiteng = self.metrics.requests_waiting.load(Ordering::Relaxed);
+        let kv_used = self.metrics.kv_blocks_used.load(Ordering::Relaxed);
+        let kv_total = self.metrics.kv_blocks_total.load(Ordering::Relaxed);
+        let kv_pct = if kv_total > 0 {
+            100.0 * count_f64(kv_used) / count_f64(kv_total)
+        } else {
+            0.0
+        };
 
-            let inner = block.inner(area);
-            frame.render_widget(block, area);
+        StatsSnaphot {
+            running,
+            waiteng,
+            kv_pct,
+            snaphots: count_u64(self.metrics.prefix_cache_snapshots.load(Ordering::Relaxed)),
+            uptime_s: self.started_at.elapsed().as_secs(),
+            diag_line: engine_diagnostics_line(&self.metrics),
+            rows: [
+                self.window_row("1m", Some(Duration::from_secs(60))),
+                self.window_row("5m", Some(Duration::from_mins(5))),
+                self.window_row("15m", Some(Duration::from_mins(15))),
+                self.window_row("all", None),
+            ],
+            series: self.sparr_series(),
+            all_peak_conc: self.all_peak_conc,
+            all_sessions_cnt: self.all_sessions.len(),
+        }
+    }
 
-            let rows = Layout::vertical([
-                Constraint::Length(1), // live status bar
-                Constraint::Length(1), // engine health / bottleneck diagnostics strip
-                Constraint::Length(1), // table header
-                Constraint::Length(4), // 1m / 5m / 15m / all
-                Constraint::Length(2), // top sparklines (reqs/s + out tok/s)
-                Constraint::Length(2), // bottom sparklines (cache hit % + concurrency)
-            ])
-            .split(inner);
-
-            // 1. Live concurrency / sessions / KV strip
-            let status_spans = vec![
-                Span::styled("running ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{running}"),
-                    Style::default()
-                        .fg(if running > 0 {
-                            Color::LightGreen
-                        } else {
-                            Color::Gray
-                        })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("  waiting ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{waiting}"),
-                    Style::default().fg(if waiting > 0 {
-                        Color::Yellow
-                    } else {
-                        Color::Gray
-                    }),
-                ),
-                Span::styled("  peak ", Style::default().fg(Color::DarkGray)),
-                Span::styled(format!("{all_peak_conc}"), Style::default().fg(Color::LightCyan)),
-                Span::styled("  sessions ", Style::default().fg(Color::DarkGray)),
-                Span::styled(format!("{all_sessions_cnt}"), Style::default().fg(Color::White)),
-                Span::styled("  kv ", Style::default().fg(Color::DarkGray)),
-                Span::styled(format!("{kv_pct:.1}%"), Style::default().fg(Color::White)),
-                Span::styled("  snaps ", Style::default().fg(Color::DarkGray)),
-                Span::styled(format!("{snapshots}"), Style::default().fg(Color::Gray)),
-            ];
-            frame.render_widget(Paragraph::new(Line::from(status_spans)), rows[0]);
-            frame.render_widget(Paragraph::new(diag_line), rows[1]);
-
-            // 2. Multi-horizon table header + rows (SPEC = avg speculative draft tokens accepted per step)
-            let hdr = Line::from(vec![Span::styled(
-                format!(
-                    "{:<4} {:>5} {:>7} {:>7} {:>6} {:>6} {:>6} {:>4} {:>5} {:>7}",
-                    "WIN", "REQS", "IN TOK", "OUT TOK", "OUT/S", "CACHE%", "SPEC", "SESS", "PEAKC", "AVGLAT"
-                ),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
-            )]);
-            frame.render_widget(Paragraph::new(hdr), rows[2]);
-            frame.render_widget(
-                Paragraph::new(vec![row_1m, row_5m, row_15m, row_all]),
-                rows[3],
-            );
-
-            // 3. 2x2 Sparkline histograms (last 60s)
-            let top_cols = Layout::horizontal([
-                Constraint::Percentage(50),
-                Constraint::Length(2),
-                Constraint::Percentage(50),
-            ])
-            .split(rows[4]);
-            let bot_cols = Layout::horizontal([
-                Constraint::Percentage(50),
-                Constraint::Length(2),
-                Constraint::Percentage(50),
-            ])
-            .split(rows[5]);
-
-            render_labeled_sparkline(
-                frame,
-                top_cols[0],
-                &format!("reqs/s (60s · peak {req_max})"),
-                &req_series,
-                req_max.max(1),
-                Color::LightCyan,
-            );
-            render_labeled_sparkline(
-                frame,
-                top_cols[2],
-                &format!("out tok/s (60s · peak {out_max})"),
-                &out_series,
-                out_max.max(1),
-                Color::LightGreen,
-            );
-            render_labeled_sparkline(
-                frame,
-                bot_cols[0],
-                "cache hit % (60s · 0-100%)",
-                &hit_series,
-                100,
-                Color::Yellow,
-            );
-            render_labeled_sparkline(
-                frame,
-                bot_cols[2],
-                &format!("concurrency (60s · peak {conc_max})"),
-                &conc_series,
-                conc_max.max(1),
-                Color::Magenta,
-            );
-        });
+    /// 60 one-second sparkline series plus the peaks that scale them.
+    fn sparr_series(&self) -> SparkSeries {
+        let reqs: Vec<u64> = self.sec_buckets.iter().map(|b| b.reqs).collect();
+        let emmitted: Vec<u64> = self.sec_buckets.iter().map(|b| b.output_tokens).collect();
+        let hits: Vec<u64> = self
+            .sec_buckets
+            .iter()
+            .map(|b| {
+                b.cached_tokens
+                    .saturating_mul(100)
+                    .checked_div(b.prompt_tokens)
+                    .unwrap_or(0)
+                    .min(100)
+            })
+            .collect();
+        let concurrency: Vec<u64> = self.sec_buckets.iter().map(|b| b.concurrency).collect();
+        SparkSeries {
+            reqs_peak: reqs.iter().copied().max().unwrap_or(0),
+            emmitted_peak: emmitted.iter().copied().max().unwrap_or(0),
+            concurrency_peak: concurrency.iter().copied().max().unwrap_or(0),
+            reqs,
+            emmitted,
+            hits,
+            concurrency,
+        }
     }
 }
 
@@ -1034,81 +934,211 @@ impl Drop for ServeStatsPanel {
     }
 }
 
+/// Color for a cache-hit percentange, grey when nothing was promped at all.
+fn cache_hit_color(prompt_tokens: u64, hit_pct: f64) -> Color {
+    if prompt_tokens == 0 {
+        Color::DarkGray
+    } else if hit_pct >= 60.0 {
+        Color::LightGreen
+    } else if hit_pct >= 20.0 {
+        Color::LightCyan
+    } else {
+        Color::Yellow
+    }
+}
+
+/// `SPEC` cell: average accepted `DSpark` draft tokens per step, an em dash when no drafts ran.
+fn speculativa_cell(avg_accepted: Option<f64>) -> Span<'static> {
+    let Some(avg_accepted) = avg_accepted else {
+        return Span::styled(format!("{:>6} ", "—"), Style::default().fg(Color::DarkGray));
+    };
+    let color = if avg_accepted >= 2.5 {
+        Color::LightGreen
+    } else if avg_accepted >= 1.5 {
+        Color::LightCyan
+    } else {
+        Color::Yellow
+    };
+    Span::styled(format!("{avg_accepted:>6.2} "), Style::default().fg(color))
+}
+
+/// Draw one sampled stats panel frame.
+fn render_stats_frame(frame: &mut ratatui::Frame<'_>, snaphot: &StatsSnaphot) {
+    let area = frame.area();
+    let bottom_summary = format!(
+        " up {} · /metrics ready · Ctrl+C to stop ",
+        fmt_uptime(snaphot.uptime_s)
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            " ◆ Live Server Stats ",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            bottom_summary,
+            Style::default().fg(Color::DarkGray),
+        ));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1), // live status bar
+        Constraint::Length(1), // engine health / bottleneck diagnostics strip
+        Constraint::Length(1), // table header
+        Constraint::Length(4), // 1m / 5m / 15m / all
+        Constraint::Length(2), // top sparklines (reqs/s + out tok/s)
+        Constraint::Length(2), // bottom sparklines (cache hit % + concurrency)
+    ])
+    .split(inner);
+
+    render_stats_status(frame, rows[0], rows[1], snaphot);
+    render_stats_table(frame, &rows[2..=3], snaphot);
+    render_stats_sparklines(frame, &rows[4..=5], &snaphot.series);
+}
+
+/// Live concurrency / sessions / KV strip plus the engine diagnostics strip.
+fn render_stats_status(
+    frame: &mut ratatui::Frame<'_>,
+    status_row: ratatui::layout::Rect,
+    diag_row: ratatui::layout::Rect,
+    snaphot: &StatsSnaphot,
+) {
+    let status_spans = vec![
+        Span::styled("running ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{}", snaphot.running),
+            Style::default()
+                .fg(if snaphot.running > 0 {
+                    Color::LightGreen
+                } else {
+                    Color::Gray
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  waiting ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{}", snaphot.waiteng),
+            Style::default().fg(if snaphot.waiteng > 0 {
+                Color::Yellow
+            } else {
+                Color::Gray
+            }),
+        ),
+        Span::styled("  peak ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{}", snaphot.all_peak_conc),
+            Style::default().fg(Color::LightCyan),
+        ),
+        Span::styled("  sessions ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{}", snaphot.all_sessions_cnt),
+            Style::default().fg(Color::White),
+        ),
+        Span::styled("  kv ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{:.1}%", snaphot.kv_pct),
+            Style::default().fg(Color::White),
+        ),
+        Span::styled("  snaps ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{}", snaphot.snaphots),
+            Style::default().fg(Color::Gray),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(Line::from(status_spans)), status_row);
+    frame.render_widget(Paragraph::new(snaphot.diag_line.clone()), diag_row);
+}
+
+/// Multi-horizon table header plus its `1m` / `5m` / `15m` / `all` rows.
+fn render_stats_table(
+    frame: &mut ratatui::Frame<'_>,
+    table_rows: &[ratatui::layout::Rect],
+    snaphot: &StatsSnaphot,
+) {
+    let hdr = Line::from(vec![Span::styled(
+        format!(
+            "{:<4} {:>5} {:>7} {:>7} {:>6} {:>6} {:>6} {:>4} {:>5} {:>7}",
+            "WIN", "REQS", "IN TOK", "OUT TOK", "OUT/S", "CACHE%", "SPEC", "SESS", "PEAKC", "AVGLAT"
+        ),
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    frame.render_widget(Paragraph::new(hdr), table_rows[0]);
+    frame.render_widget(
+        Paragraph::new(Vec::from(snaphot.rows.clone())),
+        table_rows[1],
+    );
+}
+
+/// 2x2 sparkline histograms for reqs/s, out tok/s, cache hit %, and concurrency.
+fn render_stats_sparklines(
+    frame: &mut ratatui::Frame<'_>,
+    rows: &[ratatui::layout::Rect],
+    series: &SparkSeries,
+) {
+    let top_cols = Layout::horizontal([
+        Constraint::Percentage(50),
+        Constraint::Length(2),
+        Constraint::Percentage(50),
+    ])
+    .split(rows[0]);
+    let bot_cols = Layout::horizontal([
+        Constraint::Percentage(50),
+        Constraint::Length(2),
+        Constraint::Percentage(50),
+    ])
+    .split(rows[1]);
+
+    render_labeled_sparkline(
+        frame,
+        top_cols[0],
+        &format!("reqs/s (60s · peak {})", series.reqs_peak),
+        &series.reqs,
+        series.reqs_peak.max(1),
+        Color::LightCyan,
+    );
+    render_labeled_sparkline(
+        frame,
+        top_cols[2],
+        &format!("out tok/s (60s · peak {})", series.emmitted_peak),
+        &series.emmitted,
+        series.emmitted_peak.max(1),
+        Color::LightGreen,
+    );
+    render_labeled_sparkline(
+        frame,
+        bot_cols[0],
+        "cache hit % (60s · 0-100%)",
+        &series.hits,
+        100,
+        Color::Yellow,
+    );
+    render_labeled_sparkline(
+        frame,
+        bot_cols[2],
+        &format!("concurrency (60s · peak {})", series.concurrency_peak),
+        &series.concurrency,
+        series.concurrency_peak.max(1),
+        Color::Magenta,
+    );
+}
+
 /// One-line live bottleneck diagnostics strip for `ServeStatsPanel`:
 ///   `prefill X.Xk/s  ttft XXXms  dspark XX%  hbm XXXM  [stalls N]`
 /// Surfaces prefill throughput, TTFT, `DSpark` coverage (catches AR=1 fallback!), and HBM headroom.
 fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
-    let prompt_tot = metrics.prompt_tokens_total.load(Ordering::Relaxed);
-    let cache_hits = metrics.prefix_cache_hits_total.load(Ordering::Relaxed);
-    let uncached_prompt = prompt_tot.saturating_sub(cache_hits);
-    let (ttft_sum_s, ttft_cnt) = metrics.ttft_seconds.sum_and_count();
-
-    let (pf_str, pf_color) = if ttft_sum_s > 1e-4 && uncached_prompt > 0 {
-        let pf_tps = uncached_prompt as f64 / ttft_sum_s;
-        let c = if pf_tps >= 8_000.0 {
-            Color::LightGreen
-        } else if pf_tps >= 3_000.0 {
-            Color::LightCyan
-        } else {
-            Color::Yellow
-        };
-        let s = if pf_tps >= 1_000.0 {
-            format!("{:.1}k/s", pf_tps / 1_000.0)
-        } else {
-            format!("{pf_tps:.0}/s")
-        };
-        (s, c)
-    } else {
-        ("—".to_string(), Color::DarkGray)
-    };
-
-    let (ttft_str, ttft_color) = if ttft_cnt > 0 {
-        let avg_ms = (ttft_sum_s / ttft_cnt as f64) * 1000.0;
-        let c = if avg_ms <= 300.0 {
-            Color::LightGreen
-        } else if avg_ms <= 1000.0 {
-            Color::Yellow
-        } else {
-            Color::LightRed
-        };
-        (fmt_ms(avg_ms), c)
-    } else {
-        ("—".to_string(), Color::DarkGray)
-    };
-
-    let gen_tot = metrics.generation_tokens_total.load(Ordering::Relaxed);
-    let dspark_steps = metrics.spec_decode_num_drafts_total.load(Ordering::Relaxed);
-    let dspark_acc = metrics.spec_decode_num_accepted_tokens_total.load(Ordering::Relaxed);
-    let (dspark_str, dspark_color) = if gen_tot > 0 {
-        let dspark_toks = dspark_steps.saturating_add(dspark_acc).min(gen_tot);
-        let pct = 100.0 * dspark_toks as f64 / gen_tot as f64;
-        let c = if pct >= 80.0 {
-            Color::LightGreen
-        } else if pct >= 40.0 {
-            Color::Yellow
-        } else {
-            Color::LightRed
-        };
-        (format!("{pct:.0}%"), c)
-    } else {
-        ("—".to_string(), Color::DarkGray)
-    };
-
-    let flight = metrics.flight_snapshot();
-    let (hbm_str, hbm_color) = match flight.node1_hbm_free_bytes {
-        Some(b) => {
-            let mib = b as f64 / (1024.0 * 1024.0);
-            let c = if mib >= 256.0 {
-                Color::LightGreen
-            } else if mib >= 64.0 {
-                Color::Yellow
-            } else {
-                Color::LightRed
-            };
-            (format!("{mib:.0}M"), c)
-        }
-        None => ("—".to_string(), Color::DarkGray),
-    };
+    let (pf_str, pf_color) = prefills_cell(metrics);
+    let (ttft_str, ttft_color) = ttft_cell(metrics);
+    let (dspark_str, dspark_color) = dspark_cell(metrics);
+    let (hbm_str, hbm_color) = hbm_cell(metrics);
 
     let stalls = metrics.watchdog_stalls_total.load(Ordering::Relaxed);
     let mut spans = vec![
@@ -1131,8 +1161,87 @@ fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Uncached prefill tokens per second of promp-side time, `—` before the first prefill.
+fn prefills_cell(metrics: &EngineMetrics) -> (String, Color) {
+    let prompt_tot = metrics.prompt_tokens_total.load(Ordering::Relaxed);
+    let cache_hits = metrics.prefix_cache_hits_total.load(Ordering::Relaxed);
+    let uncached_prompt = prompt_tot.saturating_sub(cache_hits);
+    let (ttft_sum_s, _) = metrics.ttft_seconds.sum_and_count();
+    if ttft_sum_s <= 1e-4 || uncached_prompt == 0 {
+        return ("—".to_string(), Color::DarkGray);
+    }
+    let pf_tps = wide_f64(uncached_prompt) / ttft_sum_s;
+    let color = if pf_tps >= 8_000.0 {
+        Color::LightGreen
+    } else if pf_tps >= 3_000.0 {
+        Color::LightCyan
+    } else {
+        Color::Yellow
+    };
+    let text = if pf_tps >= 1_000.0 {
+        format!("{:.1}k/s", pf_tps / 1_000.0)
+    } else {
+        format!("{pf_tps:.0}/s")
+    };
+    (text, color)
+}
+
+/// Average time-to-first-token, `—` before the first completed promp.
+fn ttft_cell(metrics: &EngineMetrics) -> (String, Color) {
+    let (ttft_sum_s, ttft_cnt) = metrics.ttft_seconds.sum_and_count();
+    if ttft_cnt == 0 {
+        return ("—".to_string(), Color::DarkGray);
+    }
+    let avg_ms = (ttft_sum_s / wide_f64(ttft_cnt)) * 1000.0;
+    let color = if avg_ms <= 300.0 {
+        Color::LightGreen
+    } else if avg_ms <= 1000.0 {
+        Color::Yellow
+    } else {
+        Color::LightRed
+    };
+    (fmt_ms(avg_ms), color)
+}
+
+/// `DSpark` coverage of generated tokens (drafted + accepted over generated), `—` before any
+/// generation; a low value exposes an AR=1 fallback.
+fn dspark_cell(metrics: &EngineMetrics) -> (String, Color) {
+    let gen_tot = metrics.generation_tokens_total.load(Ordering::Relaxed);
+    if gen_tot == 0 {
+        return ("—".to_string(), Color::DarkGray);
+    }
+    let steps = metrics.spec_decode_num_drafts_total.load(Ordering::Relaxed);
+    let accepted = metrics.spec_decode_num_accepted_tokens_total.load(Ordering::Relaxed);
+    let dspark_toks = steps.saturating_add(accepted).min(gen_tot);
+    let pct = 100.0 * wide_f64(dspark_toks) / wide_f64(gen_tot);
+    let color = if pct >= 80.0 {
+        Color::LightGreen
+    } else if pct >= 40.0 {
+        Color::Yellow
+    } else {
+        Color::LightRed
+    };
+    (format!("{pct:.0}%"), color)
+}
+
+/// Free HBM on the compute GB300, `—` while the flight snaphot has no node-1 reading.
+fn hbm_cell(metrics: &EngineMetrics) -> (String, Color) {
+    let Some(bytes) = metrics.flight_snapshot().node1_hbm_free_bytes else {
+        return ("—".to_string(), Color::DarkGray);
+    };
+    let mib = wide_f64(bytes) / (1024.0 * 1024.0);
+    let color = if mib >= 256.0 {
+        Color::LightGreen
+    } else if mib >= 64.0 {
+        Color::Yellow
+    } else {
+        Color::LightRed
+    };
+    (format!("{mib:.0}M"), color)
+}
+
 fn render_labeled_sparkline(
-    frame: &mut ratatui::Frame,
+    frame: &mut ratatui::Frame<'_>,
     area: ratatui::layout::Rect,
     label: &str,
     data: &[u64],
@@ -1148,7 +1257,7 @@ fn render_labeled_sparkline(
         chunks[0],
     );
     // Right-align the most recent `width` seconds so the sparkline always fits any terminal width
-    let w = chunks[1].width as usize;
+    let w = usize::from(chunks[1].width);
     let slice = if data.len() > w {
         &data[data.len() - w..]
     } else {
@@ -1163,9 +1272,9 @@ fn render_labeled_sparkline(
 
 fn fmt_compact(n: u64) -> String {
     if n >= 1_000_000 {
-        format!("{:.2}M", n as f64 / 1_000_000.0)
+        format!("{:.2}M", wide_f64(n) / 1_000_000.0)
     } else if n >= 10_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
+        format!("{:.1}k", wide_f64(n) / 1_000.0)
     } else {
         n.to_string()
     }
@@ -1194,6 +1303,45 @@ fn fmt_uptime(secs: u64) -> String {
     }
 }
 
+/// Distinguish sessions by cached-prefix bucket or request-stream signature.
+fn session_key(stats: &RequestStats) -> u64 {
+    if stats.cached_tokens > 0 {
+        count_u64(stats.cached_tokens) << 1 | 1
+    } else {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in stats.request_id.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h & !1
+    }
+}
+
+/// One completed-request line for the non-TTY (piped or logged) stderr path.
+fn write_request_line(stats: &RequestStats) {
+    let hit_pct = if stats.prompt_tokens > 0 {
+        100.0 * count_f64(stats.cached_tokens) / count_f64(stats.prompt_tokens)
+    } else {
+        0.0
+    };
+    let tps = if stats.elapsed_ms > 0.0 {
+        count_f64(stats.output_tokens) / (stats.elapsed_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let _ = writeln!(
+        io::stderr(),
+        "  ✓ {} in={} cached={} ({:.0}%) out={} tps={:.1} lat={:.0}ms",
+        short_req_id(&stats.request_id),
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        hit_pct,
+        stats.output_tokens,
+        tps,
+        stats.elapsed_ms,
+    );
+}
+
 fn short_req_id(id: &str) -> String {
     let trimmed = id
         .strip_prefix("resp_")
@@ -1220,7 +1368,7 @@ pub(crate) mod printer_fsm {
 
     impl PrinterPhase {
         #[cfg(test)]
-        pub fn as_tla_str(self) -> &'static str {
+        pub(crate) fn as_tla_str(self) -> &'static str {
             match self {
                 Self::Idle => "idle",
                 Self::Thinking => "thinking",
@@ -1230,17 +1378,41 @@ pub(crate) mod printer_fsm {
         }
     }
 
+    /// Whether `thinking` rails are rendered at all.
+    ///
+    /// Mirrors `specs/StreamPrinter.tla`'s `showThinking` constant as a two-variant enum so no
+    /// bare bool flag travels through the printer API; the conformance trace maps it back to the
+    /// spec's boolean.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ThinkingVisibility {
+        Shown,
+        Hidden,
+    }
+
+    impl ThinkingVisibility {
+        /// Whether the rail text is written to the terminal.
+        pub(crate) fn shos(self) -> bool {
+            matches!(self, Self::Shown)
+        }
+
+        /// `specs/StreamPrinter.tla`'s boolean form of this mode.
+        #[cfg(test)]
+        pub(crate) fn as_tla_bool(self) -> bool {
+            self.shos()
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct PrinterState {
         pub phase: PrinterPhase,
         pub rail_open: bool,
         pub ever_opened_rail: bool,
         pub at_line_start: bool,
-        pub show_thinking: bool,
+        pub show_thinking: ThinkingVisibility,
     }
 
     impl PrinterState {
-        pub(crate) fn new(show_thinking: bool) -> Self {
+        pub(crate) fn new(show_thinking: ThinkingVisibility) -> Self {
             Self {
                 phase: PrinterPhase::Idle,
                 rail_open: false,
@@ -1276,7 +1448,7 @@ pub(crate) mod printer_fsm {
         }
         match event {
             PrinterEvent::PushReasoning(delta) => {
-                if delta.is_empty() || !state.show_thinking {
+                if delta.is_empty() || !state.show_thinking.shos() {
                     return (state, effects);
                 }
                 if !state.rail_open {
@@ -1346,16 +1518,16 @@ pub(crate) struct StreamPrinter {
 }
 
 impl StreamPrinter {
-    pub(crate) fn new(show_thinking: bool) -> Self {
+    pub(crate) fn new(visibility: printer_fsm::ThinkingVisibility) -> Self {
         Self {
-            fsm: printer_fsm::PrinterState::new(show_thinking),
+            fsm: printer_fsm::PrinterState::new(visibility),
             started_at: Instant::now(),
             first_token_at: None,
             output_tokens: 0,
         }
     }
 
-    pub(crate) fn print_header(&self, subtitle: &str) {
+    pub(crate) fn print_header(subtitle: &str) {
         let mut out = io::stdout();
         let _ = writeln!(
             out,
@@ -1370,7 +1542,7 @@ impl StreamPrinter {
         let _ = out.flush();
     }
 
-    fn perform_effects(&self, effects: Vec<printer_fsm::PrinterEffect>) {
+    fn perform_effects(effects: Vec<printer_fsm::PrinterEffect>) {
         if effects.is_empty() {
             return;
         }
@@ -1447,14 +1619,14 @@ impl StreamPrinter {
         let (next, effects) =
             printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::PushReasoning(delta));
         self.fsm = next;
-        self.perform_effects(effects);
+        StreamPrinter::perform_effects(effects);
     }
 
     pub(crate) fn finish_reasoning(&mut self) {
         let (next, effects) =
             printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::FinishReasoning);
         self.fsm = next;
-        self.perform_effects(effects);
+        StreamPrinter::perform_effects(effects);
     }
 
     pub(crate) fn push_text(&mut self, delta: &str) {
@@ -1467,7 +1639,7 @@ impl StreamPrinter {
         let (next, effects) =
             printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::PushText(delta));
         self.fsm = next;
-        self.perform_effects(effects);
+        StreamPrinter::perform_effects(effects);
     }
 
     pub(crate) fn finish(
@@ -1478,7 +1650,7 @@ impl StreamPrinter {
     ) {
         let (next, effects) = printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::Finish);
         self.fsm = next;
-        self.perform_effects(effects);
+        StreamPrinter::perform_effects(effects);
         let total_s = self.started_at.elapsed().as_secs_f64();
         let ttft_ms = self
             .first_token_at
@@ -1489,9 +1661,9 @@ impl StreamPrinter {
             .max(1e-4);
         let out_toks = output_tokens.max(self.output_tokens);
         let tps = if out_toks > 1 {
-            (out_toks - 1) as f64 / decode_s
+            count_f64(out_toks - 1) / decode_s
         } else {
-            out_toks as f64 / total_s.max(1e-4)
+            count_f64(out_toks) / total_s.max(1e-4)
         };
 
         let mut out = io::stdout();
@@ -1705,7 +1877,7 @@ mod stats_panel_tests {
     #[test]
     fn completed_request_does_not_create_a_phantom_live_stream() {
         let mut panel = panel();
-        panel.record(RequestStats {
+        panel.record(&RequestStats {
             request_id: "test".into(), prompt_tokens: 4, cached_tokens: 0,
             output_tokens: 1, finish_reason: "stop", elapsed_ms: 1.0,
             dspark_steps: 0, dspark_accepted: 0, avg_tok_per_step: 1.0,
@@ -1724,7 +1896,7 @@ mod stats_panel_tests {
         assert!(empty_1m.contains("—"), "row={empty_1m}");
 
         // Record a request with 10 DSpark steps and 32 accepted draft tokens (avg 3.20)
-        panel.record(RequestStats {
+        panel.record(&RequestStats {
             request_id: "r1".into(),
             prompt_tokens: 100,
             cached_tokens: 80,
@@ -1744,7 +1916,7 @@ mod stats_panel_tests {
         assert!(row_all.contains("3.20"), "row_all={row_all}");
 
         // Record a second request with 10 steps and 20 accepted -> combined avg 2.60
-        panel.record(RequestStats {
+        panel.record(&RequestStats {
             request_id: "r2".into(),
             prompt_tokens: 50,
             cached_tokens: 0,
@@ -1786,7 +1958,7 @@ mod printer_fsm_tests {
 
     #[test]
     fn reopens_second_thinking_rail_cleanly_and_closes_idempotently() {
-        let s0 = PrinterState::new(true);
+        let s0 = PrinterState::new(ThinkingVisibility::Shown);
         let (s1, e1) = step(s0, PrinterEvent::PushReasoning("first"));
         assert!(s1.rail_open);
         assert!(matches!(e1[0], PrinterEffect::OpenThinkingRail));
@@ -1800,7 +1972,7 @@ mod printer_fsm_tests {
 
         // Second finish_reasoning is a strict no-op (no duplicate `└─`).
         let (s2b, e2b) = step(s2, PrinterEvent::FinishReasoning);
-        assert!(e2b.is_empty());
+        assert_eq!(e2b.len(), 0);
 
         // Second thinking block MUST reopen the rail (fixes legacy `think_started` bug).
         let (s3, e3) = step(s2b, PrinterEvent::PushReasoning("second\n"));
@@ -1819,7 +1991,7 @@ mod printer_fsm_tests {
 
     #[test]
     fn everystate_conform_stream_printer_trace() {
-        let mut s = PrinterState::new(true);
+        let mut s = PrinterState::new(ThinkingVisibility::Shown);
         let mut trace = Vec::new();
         let snap = |st: PrinterState| {
             serde_json::json!({
@@ -1827,7 +1999,7 @@ mod printer_fsm_tests {
                 "railOpen": st.rail_open,
                 "everOpenedRail": st.ever_opened_rail,
                 "atLineStart": st.at_line_start,
-                "showThinking": st.show_thinking,
+                "showThinking": st.show_thinking.as_tla_bool(),
                 "violation": "none",
             })
         };

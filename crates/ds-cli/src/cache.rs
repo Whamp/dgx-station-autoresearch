@@ -2,6 +2,8 @@
 
 use serde_json::Value;
 
+use crate::nums::{count_u128, count_f64, total_f64};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CacheUsage {
     pub input_tokens: usize,
@@ -37,7 +39,7 @@ impl CacheUsage {
             },
             self.cached_tokens,
             self.input_tokens,
-            percentage(self.cached_tokens as u128, self.input_tokens as u128),
+            percentage(count_f64(self.cached_tokens), count_f64(self.input_tokens)),
         )
     }
 }
@@ -56,8 +58,8 @@ impl CacheTracker {
         if let Some(usage) = usage {
             self.reported_turns += 1;
             self.hit_turns += usize::from(usage.cached_tokens > 0);
-            self.input_tokens += usage.input_tokens as u128;
-            self.cached_tokens += usage.cached_tokens as u128;
+            self.input_tokens += count_u128(usage.input_tokens);
+            self.cached_tokens += count_u128(usage.cached_tokens);
         } else {
             self.unreported_turns += 1;
         }
@@ -68,20 +70,21 @@ impl CacheTracker {
             "Cache session: {}/{} cache-hit turns ({:.1}%) · {}/{} cached input tokens ({:.1}%) · {} unreported turns",
             self.hit_turns,
             self.reported_turns,
-            percentage(self.hit_turns as u128, self.reported_turns as u128),
+            percentage(count_f64(self.hit_turns), count_f64(self.reported_turns)),
             self.cached_tokens,
             self.input_tokens,
-            percentage(self.cached_tokens, self.input_tokens),
+            percentage(total_f64(self.cached_tokens), total_f64(self.input_tokens)),
             self.unreported_turns,
         )
     }
 }
 
-fn percentage(numerator: u128, denominator: u128) -> f64 {
-    if denominator == 0 {
+/// Cache-reuse percentange with an explicit zero for the never-reused case.
+fn percentage(numerator: f64, denominator: f64) -> f64 {
+    if denominator <= 0.0 {
         0.0
     } else {
-        100.0 * numerator as f64 / denominator as f64
+        100.0 * numerator / denominator
     }
 }
 

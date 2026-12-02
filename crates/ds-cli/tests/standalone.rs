@@ -14,16 +14,16 @@ impl ModelFixture {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&path).unwrap();
-        std::fs::create_dir(path.join("models")).unwrap();
+        std::fs::create_dir(&path).expect("the model fixture must be writable and readable");
+        std::fs::create_dir(path.join("models")).expect("the model fixture must be writable and readable");
         // Exercise the production fixed path with no model-path override.
-        std::os::unix::fs::symlink("..", path.join(ds_config::DEFAULT_MODEL_DIR)).unwrap();
+        std::os::unix::fs::symlink("..", path.join(ds_config::DEFAULT_MODEL_DIR)).expect("the model fixture must be writable and readable");
         // Mock generation uses text overrides; a tiny tokenizer suffices for prompts.
         std::fs::write(
             path.join("tokenizer.json"),
             r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#,
         )
-        .unwrap();
+        .expect("the model fixture must be writable and readable");
         Self(path)
     }
 
@@ -49,8 +49,8 @@ impl Drop for ModelFixture {
 }
 
 fn successful_output(output: Output) -> (String, String) {
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stdout = String::from_utf8(output.stdout).expect("the mock engine emitts UTF-8 only");
+    let stderr = String::from_utf8(output.stderr).expect("the mock engine emitts UTF-8 only");
     assert!(
         output.status.success(),
         "stdout: {stdout}\nstderr: {stderr}"
@@ -373,6 +373,11 @@ fn local_and_url_are_mutually_exclusive() {
     }
 }
 
+/// The exact `host:port` prefix the `ds serve` ready banner prints for a loopback bind.
+fn ds_endpoint_prefix() -> &'static str {
+    "http://127.0.0.1:"
+}
+
 struct MockServer {
     child: std::process::Child,
     port: u16,
@@ -387,17 +392,26 @@ impl MockServer {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
-        let mut reader = BufReader::new(child.stderr.take().unwrap());
+            .expect("the model fixture must be writable and readable");
+        let mut reader = BufReader::new(child.stderr.take().expect("the fixture server stderr is piped"));
         let mut line = String::new();
         let port = loop {
             assert_ne!(
-                reader.read_line(&mut line).unwrap(),
+                reader
+                    .read_line(&mut line)
+                    .expect("the fixture server banner must be readable"),
                 0,
                 "server exited: {line}"
             );
-            if let Some(endpoint) = line.trim().strip_prefix("Endpoint: http://127.0.0.1:") {
-                break endpoint.split('/').next().unwrap().parse().unwrap();
+            // The ready banner aligns keys, so match the endpoint by its value, not its padding.
+            if let Some((_, endpoint)) = line.trim().split_once(ds_endpoint_prefix()) {
+                let digits = endpoint
+                    .split('/')
+                    .next()
+                    .expect("the banner endpoint is `host:port/...`");
+                break digits
+                    .parse()
+                    .expect("the banner endpoint carries a parsable port");
             }
             line.clear();
         };
@@ -476,28 +490,35 @@ fn query_and_chat_fall_back_to_in_process_without_a_server() {
 fn fake_pi(model: &ModelFixture) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = model.0.join("fake-pi.mjs");
-    std::fs::write(&path, include_str!("fake_pi.mjs")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&path, include_str!("fake_pi.mjs")).expect("the model fixture must be writable and readable");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("the fake pi binary must be writable and executable");
     path
 }
 
-fn assert_pi_report(model: &ModelFixture, local: bool) {
+/// Which endpoint shape `ds pi` was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointKind {
+    Remote,
+    Local,
+}
+
+fn assert_pi_report(model: &ModelFixture, kind: EndpointKind) {
     let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(model.0.join("pi-report.json")).unwrap()).unwrap();
-    let extension = report["extensionPath"].as_str().unwrap();
+        serde_json::from_slice(&std::fs::read(model.0.join("pi-report.json")).expect("the pi report is valid JSON with the expected fields")).expect("the pi report is valid JSON with the expected fields");
+    let extension = report["extensionPath"].as_str().expect("the pi report is valid JSON with the expected fields");
     assert!(
         !std::path::Path::new(extension).exists(),
         "extension was not cleaned up"
     );
-    if local {
+    if kind == EndpointKind::Local {
         let authority = report["baseUrl"]
             .as_str()
-            .unwrap()
+            .expect("the pi report carries a `baseUrl`")
             .strip_prefix("http://")
-            .unwrap()
+            .expect("the pi provider base URL is an http URL")
             .strip_suffix("/v1")
-            .unwrap();
-        let address = authority.parse().unwrap();
+            .expect("the pi provider base URL is a `/v1` endpoint");
+        let address = authority.parse().expect("the server banner carries a parsable endpoint");
         assert!(
             std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1))
                 .is_err(),
@@ -528,7 +549,7 @@ fn pi_local_owns_an_engine_and_cleans_up_on_success_and_failure() {
             "{stderr}"
         );
         assert!(stderr.contains("private, session-only"), "{stderr}");
-        assert_pi_report(&model, true);
+        assert_pi_report(&model, EndpointKind::Local);
         // The separately running server was not stopped by ds pi --local.
         assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok());
     }
@@ -557,7 +578,7 @@ fn pi_reuses_remote_and_does_not_load_a_local_model() {
         "{stderr}"
     );
     assert!(!stderr.contains("Loading DeepSeek"), "{stderr}");
-    assert_pi_report(&model, false);
+    assert_pi_report(&model, EndpointKind::Remote);
     assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok());
 }
 
@@ -579,7 +600,7 @@ fn pi_falls_back_to_its_own_engine_when_no_server_is_available() {
         stderr.contains("no healthy remote server; loading in-process"),
         "{stderr}"
     );
-    assert_pi_report(&model, true);
+    assert_pi_report(&model, EndpointKind::Local);
 }
 
 #[test]
@@ -718,6 +739,13 @@ fn serve_reload_reexecs_running_server_via_sighup() {
     let model = ModelFixture::new();
     let server = MockServer::start(&model);
     let pid_file = std::env::temp_dir().join(format!("ds-serve-{}.pid", server.port));
+    // The child writes the pid file while its ready banner streams, so wait for it instead of
+    // assuming the write is already visible.
+    let mut waited_ms = 0u64;
+    while !pid_file.exists() && waited_ms < 2_000 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        waited_ms += 10;
+    }
     let before: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&pid_file).expect("pid file written"))
             .unwrap();

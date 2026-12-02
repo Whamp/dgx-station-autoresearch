@@ -8,6 +8,7 @@
 //! - `ds chat ["first"]`      Interactive chat; reuse localhost:8002 or load once in-process (`--local`/`--self` to force)
 
 mod cache;
+mod nums;
 mod ui;
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -63,23 +64,43 @@ mod unix_signals {
         SHUTDOWN.store(false, Ordering::SeqCst);
         RELOAD.store(false, Ordering::SeqCst);
         TRACE_TOGGLE.store(false, Ordering::SeqCst);
-        unsafe {
-            libc::signal(libc::SIGINT, handle_shutdown as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGTERM, handle_shutdown as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGHUP, handle_reload as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGUSR1, handle_trace as *const () as libc::sighandler_t);
-        }
+        register(libc::SIGINT, handle_shutdown);
+        register(libc::SIGTERM, handle_shutdown);
+        register(libc::SIGHUP, handle_reload);
+        register(libc::SIGUSR1, handle_trace);
     }
 
     pub(crate) fn ignore_sigint_for_child() {
+        // SAFETY: restoring/ignoring one signumber only touches this process's disposition and
+        // keeps it consistent with the runtime: the child must outlive the parent's Ctrl+C so its own signals are handled.
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_IGN);
         }
     }
 
     pub(crate) fn restore_default_sigint() {
+        // SAFETY: restoring/ignoring one signumber only touches this process's disposition and
+        // keeps it consistent with the runtime: the CLI must react to Ctrl+C again once the child has exited.
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
+    }
+
+    /// Instal `handeler` for `sig`, keeping each `libc::signal` call in its own unsafe block.
+    ///
+    /// # Panics
+    ///
+    /// Panics never: the helper only registrates a handler and discards `libc::signal`'s return.
+    #[expect(
+        clippy::as_conversions,
+        reason = "a plain `extern \"C\" fn(c_int)` has the C signial-handler adress shape; both casts stay in this one audited place"
+    )]
+    fn register(sig: libc::c_int, handeler: extern "C" fn(libc::c_int)) {
+        let dispostion = handeler as *const () as libc::sighandler_t;
+        // SAFETY: the handler is a plain `extern "C" fn(c_int)` returning nothing, the only shape
+        // `libc::signal` accepts; the process-wide disposition is set once at startup.
+        unsafe {
+            libc::signal(sig, dispostion);
         }
     }
 }
@@ -265,227 +286,477 @@ struct TurnResult {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    match Cli::parse().command {
+        comand @ Command::Serve { .. } => dispatch_serve(comand),
+        comand @ Command::Exec { .. } => dispatch_exec(comand),
+        comand @ Command::Pi { .. } => dispatch_pi(comand),
+        comand @ Command::Query { .. } => dispatch_query(comand),
+        comand @ Command::Chat { .. } => dispatch_chat(comand),
+    }
+}
 
-    match cli.command {
-        Command::Serve {
-            host,
-            port,
-            engine,
-            max_num_seqs,
-            reload,
-            trace,
-        } => {
-            // Keep logs quiet during the startup UI unless RUST_LOG is explicitly set
-            if std::env::var("RUST_LOG").is_ok() {
-                tracing_subscriber::fmt()
-                    .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-                    .init();
-            }
-            cmd_serve(host, port, engine, max_num_seqs, reload, trace)
-        }
-        Command::Exec {
-            host,
-            port,
-            local,
-            engine,
-            max_num_seqs,
-            model,
-            command,
-        } => {
-            if std::env::var("RUST_LOG").is_ok() {
-                tracing_subscriber::fmt()
-                    .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-                    .init();
-            }
-            cmd_exec(
-                host,
-                port,
-                local,
-                engine.into(),
-                max_num_seqs,
-                model,
-                command,
-            )
-        }
-        Command::Pi {
-            host,
-            port,
-            local,
-            engine,
-            max_num_seqs,
-            model,
-            pi_bin,
-            pi_args,
-        } => {
-            if std::env::var("RUST_LOG").is_ok() {
-                tracing_subscriber::fmt()
-                    .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-                    .init();
-            }
-            cmd_pi(
-                host,
-                port,
-                local,
-                engine.into(),
-                max_num_seqs,
-                model,
-                pi_bin,
-                pi_args,
-            )
-        }
-        Command::Query {
-            text,
-            port,
-            url,
-            local,
-            engine,
+/// Install the `tracing` subscriber when `RUST_LOG` asks for logs.
+///
+/// The startup UI and the live stats panel own stderr otherwise, so logging stays off by default.
+fn init_tracing() {
+    if std::env::var("RUST_LOG").is_ok() {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
+    }
+}
+
+/// `ds serve`: destructure the parsedy payload and hand it to the server entry point.
+fn dispatch_serve(comand: Command) -> Result<()> {
+    let Command::Serve {
+        host,
+        port,
+        engine,
+        max_num_seqs,
+        reload,
+        trace,
+    } = comand
+    else {
+        return Err(anyhow::anyhow!("dispatch_serve received a non-serve command"));
+    };
+    init_tracing();
+    cmd_serve(
+        &host,
+        port,
+        engine,
+        max_num_seqs,
+        if reload {
+            ReloadIntent::Reload
+        } else {
+            ReloadIntent::KeapExisting
+        },
+        if trace {
+            TraceIntent::Toggled
+        } else {
+            TraceIntent::Serve
+        },
+    )
+}
+
+/// `ds exec`: destructure the parsedy payload and run the requested child.
+fn dispatch_exec(comand: Command) -> Result<()> {
+    let Command::Exec {
+        host,
+        port,
+        local,
+        engine,
+        max_num_seqs,
+        model,
+        command,
+    } = comand
+    else {
+        return Err(anyhow::anyhow!("dispatch_exec received a non-exec command"));
+    };
+    init_tracing();
+    let spec = SessionSpec {
+        caller_label: "exec",
+        host: &host,
+        port,
+        local: local_policy(local),
+        mode: engine.into(),
+        max_num_seqs,
+        model: &model,
+        banner: Bannner::Hidden,
+    };
+    cmd_exec(&spec, &command)
+}
+
+/// `ds pi`: destructure the parsedy payload and launch Pi on the session endpoint.
+fn dispatch_pi(comand: Command) -> Result<()> {
+    let Command::Pi {
+        host,
+        port,
+        local,
+        engine,
+        max_num_seqs,
+        model,
+        pi_bin,
+        pi_args,
+    } = comand
+    else {
+        return Err(anyhow::anyhow!("dispatch_pi received a non-pi command"));
+    };
+    init_tracing();
+    let spec = SessionSpec {
+        caller_label: "pi",
+        host: &host,
+        port,
+        local: local_policy(local),
+        mode: engine.into(),
+        max_num_seqs,
+        model: &model,
+        banner: Bannner::Shown,
+    };
+    cmd_pi(&spec, &pi_bin, &pi_args)
+}
+
+/// `ds query`: destructure the parsedy payload and stream one turn.
+fn dispatch_query(comand: Command) -> Result<()> {
+    let Command::Query {
+        text,
+        port,
+        url,
+        local,
+        engine,
+        max_tokens,
+        temperature,
+        no_think,
+        hide_think,
+        system,
+    } = comand
+    else {
+        return Err(anyhow::anyhow!("dispatch_query received a non-query command"));
+    };
+    cmd_query(
+        &text,
+        port,
+        url.as_deref(),
+        local_policy(local),
+        engine.into(),
+        cli_turn_options(
+            system.as_deref(),
             max_tokens,
             temperature,
-            no_think,
-            hide_think,
-            system,
-        } => {
-            let prompt = text.join(" ");
-            let mut backend = connect_or_boot(url, port, local, engine.into())?;
-            let turns = vec![ChatTurn {
-                role: "user",
-                text: prompt,
-            }];
-            let _ = run_turn(
-                &mut backend,
-                &turns,
-                system.as_deref(),
-                max_tokens,
-                temperature,
-                !no_think,
-                !hide_think && !no_think,
-            )?;
-            Ok(())
-        }
-        Command::Chat {
-            first_query,
-            port,
-            url,
-            local,
-            engine,
+            if no_think {
+                ReasoninsgMode::Disabed
+            } else {
+                ReasoninsgMode::Enabled
+            },
+            if hide_think {
+                RailHiding::Hide
+            } else {
+                RailHiding::Show
+            },
+        ),
+    )
+}
+
+/// `ds chat`: destructure the parsedy payload and run the interactive session.
+fn dispatch_chat(comand: Command) -> Result<()> {
+    let Command::Chat {
+        first_query,
+        port,
+        url,
+        local,
+        engine,
+        max_tokens,
+        temperature,
+        no_think,
+        hide_think,
+        system,
+    } = comand
+    else {
+        return Err(anyhow::anyhow!("dispatch_chat received a non-chat command"));
+    };
+    cmd_chat(
+        &first_query,
+        port,
+        url.as_deref(),
+        local_policy(local),
+        engine.into(),
+        cli_turn_options(
+            system.as_deref(),
             max_tokens,
             temperature,
-            no_think,
-            hide_think,
-            system,
-        } => {
-            let mut backend = connect_or_boot(url, port, local, engine.into())?;
-            let target = match &backend {
-                Backend::Remote { base_url, .. } => format!("remote · {base_url}"),
-                Backend::Local { engine, .. } => format!("in-process · {:?}", engine.mode()),
-            };
-            let mut thinking = !no_think;
-            let mut show_think = !hide_think && !no_think;
+            if no_think {
+                ReasoninsgMode::Disabed
+            } else {
+                ReasoninsgMode::Enabled
+            },
+            if hide_think {
+                RailHiding::Hide
+            } else {
+                RailHiding::Show
+            },
+        ),
+    )
+}
 
-            print_inline_banner(
-                "DeepSeek-V4.1-Flash Chat",
-                vec![
-                    ("Backend".into(), target),
-                    (
-                        "Controls".into(),
-                        "/think (toggle)  /clear (history)  /cache (stats)  /quit or Ctrl-D".into(),
-                    ),
-                ],
-                Color::Cyan,
-            );
+/// Widen the CLI's `--local`/`--self` flag into the session-local policy.
+///
+/// `clap` models the presence-only flag as a `bool`, so the bool stops exactly here: every caller
+/// above already passes the flag through and every consumer below takes `LocalPolicy`.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "clap hands the presence-only `--local` flag over as a bool; it becomes `LocalPolicy` right here"
+)]
+fn local_policy(force_local: bool) -> LocalPolicy {
+    if force_local {
+        LocalPolicy::ForceLocal
+    } else {
+        LocalPolicy::ReuseRemote
+    }
+}
 
-            let mut cache_tracker = CacheTracker::default();
-            let mut history: Vec<ChatTurn> = Vec::new();
-            if !first_query.is_empty() {
-                let first = first_query.join(" ");
-                history.push(ChatTurn {
-                    role: "user",
-                    text: first,
-                });
-                let reply = run_turn(
-                    &mut backend,
-                    &history,
-                    system.as_deref(),
-                    max_tokens,
-                    temperature,
-                    thinking,
-                    show_think,
-                )?;
+/// Build the turn options from an already-resolved flag pair set.
+fn cli_turn_options(
+    system: Option<&str>,
+    max_tokens: Option<usize>,
+    temperature: f32,
+    reasoninsg: ReasoninsgMode,
+    hiting: RailHiding,
+) -> TurnOptions<'_> {
+    TurnOptions::new(system, max_tokens, temperature, reasoninsg, hiting)
+}
+
+/// One-shot `ds query`: reuse a healthy server or load in-process, then stream one turn.
+fn cmd_query(
+    text: &[String],
+    port: u16,
+    url: Option<&str>,
+    local: LocalPolicy,
+    mode: EngineMode,
+    opts: TurnOptions<'_>,
+) -> Result<()> {
+    let prompt = text.join(" ");
+    let mut backend = connect_or_boot(url, port, local, mode)?;
+    let turns = vec![ChatTurn {
+        role: "user",
+        text: prompt,
+    }];
+    let _ = run_turn(&mut backend, &turns, &opts)?;
+    Ok(())
+}
+
+/// Interactive `ds chat`: reuse a healthy server or load once, then read turns off stdin.
+fn cmd_chat(
+    first_query: &[String],
+    port: u16,
+    url: Option<&str>,
+    local: LocalPolicy,
+    mode: EngineMode,
+    mut opts: TurnOptions<'_>,
+) -> Result<()> {
+    let mut backend = connect_or_boot(url, port, local, mode)?;
+    let target = match &backend {
+        Backend::Remote { base_url, .. } => format!("remote · {base_url}"),
+        Backend::Local { engine, .. } => format!("in-process · {:?}", engine.mode()),
+    };
+
+    print_inline_banner(
+        "DeepSeek-V4.1-Flash Chat",
+        &[
+            ("Backend".into(), target),
+            (
+                "Controls".into(),
+                "/think (toggle)  /clear (history)  /cache (stats)  /quit or Ctrl-D".into(),
+            ),
+        ],
+        Color::Cyan,
+    );
+
+    let mut cache_tracker = CacheTracker::default();
+    let mut history: Vec<ChatTurn> = Vec::new();
+    if !first_query.is_empty() {
+        history.push(ChatTurn {
+            role: "user",
+            text: first_query.join(" "),
+        });
+        let reply = run_turn(&mut backend, &history, &opts)?;
+        cache_tracker.record(reply.cache);
+        push_answer(&mut history, reply.answer);
+    }
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        print_chat_prompt();
+        let Some(line_res) = lines.next() else {
+            let _ = writeln!(io::stdout());
+            break;
+        };
+        let line = line_res?;
+        match ChashDirective::parse(line.trim()) {
+            Some(ChashDirective::Quit) => break,
+            Some(ChashDirective::Clear) => {
+                history.clear();
+                let _ = writeln!(io::stderr(), "  ↺ conversation cleared");
+                continue;
+            }
+            Some(ChashDirective::Cache) => {
+                let _ = writeln!(io::stderr(), "  {}", cache_tracker.summary());
+                continue;
+            }
+            Some(ChashDirective::ToggledThinking) => {
+                opts.toggl_thinking();
+                let _ = writeln!(
+                    io::stderr(),
+                    "  ◆ thinking mode: {}",
+                    if opts.reasoninsg.enabled() {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                );
+                continue;
+            }
+            Some(ChashDirective::Blank) => continue,
+            None => {}
+        }
+
+        history.push(ChatTurn {
+            role: "user",
+            text: line.trim().to_string(),
+        });
+        match run_turn(&mut backend, &history, &opts) {
+            Ok(reply) => {
                 cache_tracker.record(reply.cache);
-                if !reply.answer.is_empty() {
-                    history.push(ChatTurn {
-                        role: "assistant",
-                        text: reply.answer,
-                    });
-                }
+                push_answer(&mut history, reply.answer);
             }
-
-            let stdin = io::stdin();
-            let mut lines = stdin.lock().lines();
-            loop {
-                print_chat_prompt();
-                let Some(line_res) = lines.next() else {
-                    println!();
-                    break;
-                };
-                let line = line_res?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match trimmed {
-                    "/quit" | "/exit" | ":q" => break,
-                    "/clear" | "/reset" => {
-                        history.clear();
-                        eprintln!("  ↺ conversation cleared");
-                        continue;
-                    }
-                    "/cache" => {
-                        eprintln!("  {}", cache_tracker.summary());
-                        continue;
-                    }
-                    "/think" => {
-                        thinking = !thinking;
-                        show_think = thinking && !hide_think;
-                        eprintln!("  ◆ thinking mode: {}", if thinking { "on" } else { "off" });
-                        continue;
-                    }
-                    _ => {}
-                }
-
-                history.push(ChatTurn {
-                    role: "user",
-                    text: trimmed.to_string(),
-                });
-                match run_turn(
-                    &mut backend,
-                    &history,
-                    system.as_deref(),
-                    max_tokens,
-                    temperature,
-                    thinking,
-                    show_think,
-                ) {
-                    Ok(reply) => {
-                        cache_tracker.record(reply.cache);
-                        if !reply.answer.is_empty() {
-                            history.push(ChatTurn {
-                                role: "assistant",
-                                text: reply.answer,
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        history.pop();
-                        eprintln!("\n✗ error: {e}");
-                    }
-                }
+            Err(e) => {
+                history.pop();
+                let _ = writeln!(io::stderr(), "\n✗ error: {e}");
             }
-            eprintln!("  {}", cache_tracker.summary());
-            Ok(())
         }
     }
+    let _ = writeln!(io::stderr(), "  {}", cache_tracker.summary());
+    Ok(())
+}
+
+/// Keep the assistant reply as history context only when the model actually answered.
+fn push_answer(history: &mut Vec<ChatTurn>, answer: String) {
+    if !answer.is_empty() {
+        history.push(ChatTurn {
+            role: "assistant",
+            text: answer,
+        });
+    }
+}
+
+/// A `/slash` directive typed at the `ds chat` promp, or `None` for ordinary text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChashDirective {
+    Blank,
+    Quit,
+    Clear,
+    Cache,
+    ToggledThinking,
+}
+
+impl ChashDirective {
+    /// Classify one trimmed input line; ordinary promp text is `None`.
+    fn parse(trimmed: &str) -> Option<Self> {
+        match trimmed {
+            "" => Some(Self::Blank),
+            "/quit" | "/exit" | ":q" => Some(Self::Quit),
+            "/clear" | "/reset" => Some(Self::Clear),
+            "/cache" => Some(Self::Cache),
+            "/think" => Some(Self::ToggledThinking),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `ds serve` may replace an already-running server on the same port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadIntent {
+    /// Leave a healthy server untouched and refuse to double-serve the port.
+    KeapExisting,
+    /// Reload or replace the running server before serving.
+    Reload,
+}
+
+/// Whether this `ds serve` invocation toggles live trace capture instead of serving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TraceIntent {
+    Serve,
+    Toggled,
+}
+
+/// Whether `reasoning` is requested for a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoninsgMode {
+    Enabled,
+    Disabed,
+}
+
+impl ReasoninsgMode {
+    fn enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    /// Flip the `/think` toggle.
+    fn toggled(self) -> Self {
+        if self == Self::Enabled {
+            Self::Disabed
+        } else {
+            Self::Enabled
+        }
+    }
+}
+
+/// Whether a requested `reasoning` rail is rendered at all (`--hide-think`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RailHiding {
+    Hide,
+    Show,
+}
+
+impl RailHiding {
+    fn hides(self) -> bool {
+        matches!(self, Self::Hide)
+    }
+}
+
+/// Sampling, promp, and renderer options shared by `ds query` and `ds chat`.
+#[derive(Debug, Clone, Copy)]
+struct TurnOptions<'a> {
+    system: Option<&'a str>,
+    max_tokens: Option<usize>,
+    temperature: f32,
+    reasoninsg: ReasoninsgMode,
+    hiting: RailHiding,
+    visibility: ui::printer_fsm::ThinkingVisibility,
+}
+
+impl<'a> TurnOptions<'a> {
+    fn new(
+        system: Option<&'a str>,
+        max_tokens: Option<usize>,
+        temperature: f32,
+        reasoninsg: ReasoninsgMode,
+        hiting: RailHiding,
+    ) -> Self {
+        let mut opts = Self {
+            system,
+            max_tokens,
+            temperature,
+            reasoninsg,
+            hiting,
+            visibility: ui::printer_fsm::ThinkingVisibility::Hidden,
+        };
+        opts.visibility = opts.rail_visibility();
+        opts
+    }
+
+    /// Which rail visibility the current `reasoning` + hide choice implies.
+    fn rail_visibility(self) -> ui::printer_fsm::ThinkingVisibility {
+        if self.reasoninsg == ReasoninsgMode::Enabled && !self.hiting.hides() {
+            ui::printer_fsm::ThinkingVisibility::Shown
+        } else {
+            ui::printer_fsm::ThinkingVisibility::Hidden
+        }
+    }
+
+    /// `/think` flip: the rail reappears only when it is both requested and not hidden.
+    fn toggl_thinking(&mut self) {
+        self.reasoninsg = self.reasoninsg.toggled();
+        self.visibility = self.rail_visibility();
+    }
+}
+
+/// A locally booted engine + `OpenAI` router pair plus the boot time and stats stream that the
+/// `ds serve` live panel consumes.
+struct LocalServer {
+    server: MonoioServerHandle,
+    bound: SocketAddr,
+    stats_rx: flume::Receiver<RequestStats>,
+    metrics: Arc<EngineMetrics>,
 }
 
 fn boot_local_server(
@@ -495,13 +766,7 @@ fn boot_local_server(
     mode: EngineMode,
     max_num_seqs: usize,
     monoio_workers: usize,
-) -> Result<(
-    MonoioServerHandle,
-    SocketAddr,
-    f64,
-    flume::Receiver<RequestStats>,
-    Arc<EngineMetrics>,
-)> {
+ ) -> Result<LocalServer> {
     let model_dir = ds_config::require_model_dir()?;
     // Pre-bind the listening port BEFORE loading 475 GiB of model weights so port conflicts
     // (e.g., Address already in use) fail in <1ms instead of after boot.
@@ -564,8 +829,13 @@ fn boot_local_server(
         }
     };
     let final_addr = server.local_addr();
-    let total_s = startup.finish(Some(&format!("Ready on http://{final_addr}/v1")));
-    Ok((server, final_addr, total_s, stats_rx, metrics))
+    let _total_s = startup.finish(Some(&format!("Ready on http://{final_addr}/v1")));
+    Ok(LocalServer {
+        server,
+        bound: final_addr,
+        stats_rx,
+        metrics,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -599,7 +869,14 @@ impl PidFileGuard {
             "reload_sighup": true,
             "started_ns": started_ns.to_string(),
         });
-        let _ = std::fs::write(&path, body.to_string());
+        if let Err(e) = std::fs::write(&path, body.to_string()) {
+            // `ds serve --reload` would otherwise silently lose the running-server discovery hint.
+            let _ = writeln!(
+                io::stderr(),
+                "warning: could not write the serve pid file {}: {e}",
+                path.display()
+            );
+        }
         Self {
             path,
             pid,
@@ -628,7 +905,7 @@ impl Drop for PidFileGuard {
 fn read_pid_file_info(port: u16) -> Option<RunningServeInfo> {
     let raw = std::fs::read_to_string(serve_pid_file(port)).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
-    let pid = v.get("pid")?.as_u64()? as u32;
+    let pid = nums::pid_u32(v.get("pid")?.as_u64()?)?;
     if pid == std::process::id() || !is_live_ds_serve_pid(pid, None) {
         return None;
     }
@@ -778,21 +1055,274 @@ fn engine_arg_str(a: EngineArg) -> &'static str {
 }
 
 fn cmd_serve(
-    host: String,
+    host: &str,
     port: u16,
     engine_arg: EngineArg,
     max_num_seqs: usize,
-    reload: bool,
-    trace: bool,
+    reload: ReloadIntent,
+    trace: TraceIntent,
 ) -> Result<()> {
     let mode: EngineMode = engine_arg.into();
     let connect_host = if host == "0.0.0.0" || host == "::" {
         "127.0.0.1"
     } else {
-        host.as_str()
+        host
     };
 
-    if trace {
+    if trace == TraceIntent::Toggled {
+        return toggle_trace_capture(connect_host, port);
+    }
+    if reload == ReloadIntent::KeapExisting {
+        let _ = ds_config::require_model_dir()?;
+    }
+    if port != 0 && reconcale_running_serve(connect_host, port, reload)? == ServeReconcile::Done {
+        return Ok(());
+    }
+
+    let server = boot_local_server(
+        "ds serve · DeepSeek-V4.1-Flash-1017",
+        host,
+        port,
+        mode,
+        max_num_seqs,
+        DEFAULT_MONOIO_WORKERS,
+    )?;
+    let pid_guard = PidFileGuard::write(host, server.bound.port());
+    print_serve_banner(&server, mode, max_num_seqs);
+
+    #[cfg(unix)]
+    unix_signals::install_serve_handlers();
+
+    let mut stats_panel = ServeStatsPanel::new(Arc::clone(&server.metrics));
+    serve_stats_loop(&server.stats_rx, &mut stats_panel);
+    server.server.shutdown_and_join();
+    drop(stats_panel);
+    drop(pid_guard);
+
+    #[cfg(unix)]
+    if unix_signals::RELOAD.load(Ordering::SeqCst) {
+        return re_exec_serve(host, server.bound.port(), engine_arg, max_num_seqs);
+    }
+    Ok(())
+}
+
+/// What `ds serve` should do once the running-server state is reconciled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServeReconcile {
+    /// No server holds the port any more: boot a fresh one in this process.
+    BootFresh,
+    /// The running server was reloaded and this invocation is already finished.
+    Done,
+}
+
+/// With `port != 0`, refuse to double-serve an occupied port, reload via `SIGHUP` when the
+/// running server supports it, or stop a legavy server before a fresh boot.
+fn reconcale_running_serve(
+    connect_host: &str,
+    port: u16,
+    reload: ReloadIntent,
+) -> Result<ServeReconcile> {
+    if let Some(running) = find_running_ds_serve(connect_host, port) {
+        if reload == ReloadIntent::KeapExisting {
+            let _ = writeln!(
+                io::stderr(),
+                "ds serve is already running on http://{connect_host}:{port} (pid {}).\nRun `ds serve --reload`{} to reload it.",
+                running.pid,
+                if port == DEFAULT_PORT {
+                    String::new()
+                } else {
+                    format!(" --port {port}")
+                }
+            );
+            bail!(
+                "ds serve is already running on http://{connect_host}:{port} (pid {}); pass --reload to restart it",
+                running.pid
+            );
+        }
+
+        if running.reload_sighup {
+            let t0 = Instant::now();
+            let _ = writeln!(
+                io::stderr(),
+                "Reloading running ds serve on http://{connect_host}:{port} (pid {}) via SIGHUP...",
+                running.pid
+            );
+            send_signal(running.pid, "HUP")?;
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                let reloaded_pid = read_pid_file_info(port).filter(|info| {
+                    info.started_ns != running.started_ns && info.started_ns > 0
+                });
+                if let Some(info) = reloaded_pid
+                    && is_ds_serve_healthy(connect_host, port) {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "Reloaded ds serve (pid {}) on http://{connect_host}:{port} in {:.1}s",
+                            info.pid,
+                            t0.elapsed().as_secs_f64()
+                        );
+                        return Ok(ServeReconcile::Done);
+                    }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out waiting for ds serve (pid {}) on http://{connect_host}:{port} to reload",
+                        running.pid
+                    );
+                }
+            }
+        }
+        let _ = writeln!(
+            io::stderr(),
+            "Stopping legacy ds serve on http://{connect_host}:{port} (pid {}) before starting fresh server...",
+            running.pid
+        );
+        send_signal(running.pid, "TERM")?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while is_live_ds_serve_pid(running.pid, None) {
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out waiting for previous ds serve (pid {}) to exit",
+                    running.pid
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = writeln!(
+            io::stderr(),
+            "Stopped previous ds serve (pid {}); starting fresh server...",
+            running.pid
+        );
+    } else if reload == ReloadIntent::Reload {
+        let _ = writeln!(
+            io::stderr(),
+            "No running ds serve on port {port}; starting fresh server..."
+        );
+    }
+        Ok(ServeReconcile::BootFresh)
+}
+
+/// The `ds serve` ready banner: endpoints, reload hint, model catalog, and engine shape.
+fn print_serve_banner(server: &LocalServer, mode: EngineMode, max_num_seqs: usize) {
+    let reload_hint = if server.bound.port() == DEFAULT_PORT {
+        format!("ds serve --reload (pid {})", std::process::id())
+    } else {
+        format!(
+            "ds serve --reload --port {} (pid {})",
+            server.bound.port(),
+            std::process::id()
+        )
+    };
+
+    print_inline_banner(
+        "DeepSeek-V4.1-Flash Server Ready",
+        &[
+            ("Endpoint".into(), format!("http://{0}/v1/responses", server.bound)),
+            (
+                "Chat API".into(),
+                format!("http://{0}/v1/chat/completions", server.bound),
+            ),
+            ("Metrics".into(), format!("http://{0}/metrics", server.bound)),
+            ("Reload".into(), reload_hint),
+            (
+                "Models".into(),
+                "current · deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
+            ),
+            (
+                "Engine".into(),
+                format!(
+                    "{mode:?} · max_seqs={max_num_seqs} · monoio io_uring ×{}",
+                    server.server.workers()
+                ),
+            ),
+            (
+                "Quick try".into(),
+                format!("ds query -p {} \"Write a Rust ring buffer\"", server.bound.port()),
+            ),
+        ],
+        Color::LightGreen,
+    );
+}
+
+/// Pump the engine's stats stream into the live panel until shutdown or engine disconnect.
+fn serve_stats_loop(stats_rx: &flume::Receiver<RequestStats>, stats_panel: &mut ServeStatsPanel) {
+    let mut last_tick = Instant::now();
+    loop {
+        #[cfg(unix)]
+        {
+            if unix_signals::TRACE_TOGGLE.swap(false, Ordering::SeqCst) {
+                match ds_engine::toggle_trace_capture() {
+                    Ok(res) if res.active => {
+                        tracing::info!(dir = %res.dir.display(), "SIGUSR1: live trace capture STARTED");
+                    }
+                    Ok(res) => {
+                        tracing::info!(
+                            dir = %res.dir.display(),
+                            requests = res.requests_captured,
+                            steps = res.steps_captured,
+                            "SIGUSR1: live trace capture STOPPED (summary.md written)"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "SIGUSR1: failed to toggle trace capture");
+                    }
+                }
+            }
+            if unix_signals::SHUTDOWN.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+
+        match stats_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(stats) => stats_panel.record(&stats),
+            Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => break,
+        }
+        if last_tick.elapsed() >= Duration::from_secs(1) {
+            stats_panel.tick();
+            last_tick = Instant::now();
+        }
+    }
+
+}
+
+/// Re-exec `ds serve` in place after a `SIGHUP` reload request has drained the live server.
+fn re_exec_serve(host: &str, port: u16, engine_arg: EngineArg, max_num_seqs: usize) -> Result<()> {
+
+    #[cfg(unix)]
+    if unix_signals::RELOAD.load(Ordering::SeqCst) {
+        use std::os::unix::process::CommandExt;
+        let exe = resolve_fresh_exe_path();
+        let _ = writeln!(
+            io::stderr(),
+            "\nReloading ds serve in-place ({} serve --host {} --port {} --engine {} --max-num-seqs {})...",
+            exe.display(),
+            host,
+            port,
+            engine_arg_str(engine_arg),
+            max_num_seqs
+        );
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "serve",
+            "--host",
+            host,
+            "--port",
+            &port.to_string(),
+            "--engine",
+            engine_arg_str(engine_arg),
+            "--max-num-seqs",
+            &max_num_seqs.to_string(),
+        ]);
+        let err = cmd.exec();
+        return Err(err).with_context(|| format!("failed to re-exec `{}`", exe.display()));
+    }
+
+    Ok(())
+}
+
+/// `ds serve --trace` on a running server: send `SIGUSR1` and report the capture state.
+fn toggle_trace_capture(connect_host: &str, port: u16) -> Result<()> {
         let Some(running) = find_running_ds_serve(connect_host, port) else {
             bail!("no running ds serve found on http://{connect_host}:{port} to toggle trace capture");
         };
@@ -834,219 +1364,7 @@ fn cmd_serve(
             "Sent SIGUSR1 to ds serve pid {} (/tmp/ds-trace-latest)",
             running.pid
         );
-        return Ok(());
-    }
-
-    if !reload {
-        let _ = ds_config::require_model_dir()?;
-    }
-
-    if port != 0 {
-        if let Some(running) = find_running_ds_serve(connect_host, port) {
-            if !reload {
-                let _ = writeln!(
-                    io::stderr(),
-                    "ds serve is already running on http://{connect_host}:{port} (pid {}).\nRun `ds serve --reload`{} to reload it.",
-                    running.pid,
-                    if port == DEFAULT_PORT {
-                        String::new()
-                    } else {
-                        format!(" --port {port}")
-                    }
-                );
-                bail!(
-                    "ds serve is already running on http://{connect_host}:{port} (pid {}); pass --reload to restart it",
-                    running.pid
-                );
-            }
-
-            if running.reload_sighup {
-                let t0 = Instant::now();
-                let _ = writeln!(
-                    io::stderr(),
-                    "Reloading running ds serve on http://{connect_host}:{port} (pid {}) via SIGHUP...",
-                    running.pid
-                );
-                send_signal(running.pid, "HUP")?;
-                let deadline = Instant::now() + Duration::from_secs(120);
-                loop {
-                    std::thread::sleep(Duration::from_millis(200));
-                    let reloaded_pid = read_pid_file_info(port).filter(|info| {
-                        info.started_ns != running.started_ns && info.started_ns > 0
-                    });
-                    if let Some(info) = reloaded_pid
-                        && is_ds_serve_healthy(connect_host, port) {
-                            let _ = writeln!(
-                                io::stderr(),
-                                "Reloaded ds serve (pid {}) on http://{connect_host}:{port} in {:.1}s",
-                                info.pid,
-                                t0.elapsed().as_secs_f64()
-                            );
-                            return Ok(());
-                        }
-                    if Instant::now() >= deadline {
-                        bail!(
-                            "timed out waiting for ds serve (pid {}) on http://{connect_host}:{port} to reload",
-                            running.pid
-                        );
-                    }
-                }
-            } else {
-                let _ = writeln!(
-                    io::stderr(),
-                    "Stopping legacy ds serve on http://{connect_host}:{port} (pid {}) before starting fresh server...",
-                    running.pid
-                );
-                send_signal(running.pid, "TERM")?;
-                let deadline = Instant::now() + Duration::from_secs(30);
-                while is_live_ds_serve_pid(running.pid, None) {
-                    if Instant::now() >= deadline {
-                        bail!(
-                            "timed out waiting for previous ds serve (pid {}) to exit",
-                            running.pid
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                let _ = writeln!(
-                    io::stderr(),
-                    "Stopped previous ds serve (pid {}); starting fresh server...",
-                    running.pid
-                );
-            }
-        } else if reload {
-            let _ = writeln!(
-                io::stderr(),
-                "No running ds serve on port {port}; starting fresh server..."
-            );
-        }
-    }
-
-    let (server, addr, _boot_s, stats_rx, metrics) = boot_local_server(
-        "ds serve · DeepSeek-V4.1-Flash-1017",
-        &host,
-        port,
-        mode,
-        max_num_seqs,
-        DEFAULT_MONOIO_WORKERS,
-    )?;
-
-    let pid_guard = PidFileGuard::write(&host, addr.port());
-    let reload_hint = if addr.port() == DEFAULT_PORT {
-        format!("ds serve --reload (pid {})", std::process::id())
-    } else {
-        format!(
-            "ds serve --reload --port {} (pid {})",
-            addr.port(),
-            std::process::id()
-        )
-    };
-
-    print_inline_banner(
-        "DeepSeek-V4.1-Flash Server Ready",
-        vec![
-            ("Endpoint".into(), format!("http://{addr}/v1/responses")),
-            (
-                "Chat API".into(),
-                format!("http://{addr}/v1/chat/completions"),
-            ),
-            ("Metrics".into(), format!("http://{addr}/metrics")),
-            ("Reload".into(), reload_hint),
-            (
-                "Models".into(),
-                "current · deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
-            ),
-            (
-                "Engine".into(),
-                format!(
-                    "{mode:?} · max_seqs={max_num_seqs} · monoio io_uring ×{}",
-                    server.workers()
-                ),
-            ),
-            (
-                "Quick try".into(),
-                format!("ds query -p {} \"Write a Rust ring buffer\"", addr.port()),
-            ),
-        ],
-        Color::LightGreen,
-    );
-
-    #[cfg(unix)]
-    unix_signals::install_serve_handlers();
-
-    let mut stats_panel = ServeStatsPanel::new(metrics);
-    let mut last_tick = Instant::now();
-    loop {
-        #[cfg(unix)]
-        {
-            if unix_signals::TRACE_TOGGLE.swap(false, Ordering::SeqCst) {
-                match ds_engine::toggle_trace_capture() {
-                    Ok(res) if res.active => {
-                        tracing::info!(dir = %res.dir.display(), "SIGUSR1: live trace capture STARTED");
-                    }
-                    Ok(res) => {
-                        tracing::info!(
-                            dir = %res.dir.display(),
-                            requests = res.requests_captured,
-                            steps = res.steps_captured,
-                            "SIGUSR1: live trace capture STOPPED (summary.md written)"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "SIGUSR1: failed to toggle trace capture");
-                    }
-                }
-            }
-            if unix_signals::SHUTDOWN.load(Ordering::SeqCst) {
-                break;
-            }
-        }
-
-        match stats_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(stats) => stats_panel.record(stats),
-            Err(flume::RecvTimeoutError::Timeout) => {}
-            Err(flume::RecvTimeoutError::Disconnected) => break,
-        }
-        if last_tick.elapsed() >= Duration::from_secs(1) {
-            stats_panel.tick();
-            last_tick = Instant::now();
-        }
-    }
-
-    server.shutdown_and_join();
-    drop(stats_panel);
-    drop(pid_guard);
-
-    #[cfg(unix)]
-    if unix_signals::RELOAD.load(Ordering::SeqCst) {
-        use std::os::unix::process::CommandExt;
-        let exe = resolve_fresh_exe_path();
-        let _ = writeln!(
-            io::stderr(),
-            "\nReloading ds serve in-place ({} serve --host {} --port {} --engine {} --max-num-seqs {})...",
-            exe.display(),
-            host,
-            addr.port(),
-            engine_arg_str(engine_arg),
-            max_num_seqs
-        );
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.args([
-            "serve",
-            "--host",
-            &host,
-            "--port",
-            &addr.port().to_string(),
-            "--engine",
-            engine_arg_str(engine_arg),
-            "--max-num-seqs",
-            &max_num_seqs.to_string(),
-        ]);
-        let err = cmd.exec();
-        return Err(err).with_context(|| format!("failed to re-exec `{}`", exe.display()));
-    }
-
-    Ok(())
+        Ok(())
 }
 
 struct TempFileGuard(PathBuf);
@@ -1071,8 +1389,8 @@ fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) ->
                 "name": display_name,
                 "reasoning": true,
                 "input": ["text"],
-                "contextWindow": 1048576,
-                "maxTokens": 131072,
+                "contextWindow": 1_048_576,
+                "maxTokens": 131_072,
                 "thinkingLevelMap": {
                     "off": "none",
                     "minimal": Value::Null,
@@ -1104,6 +1422,45 @@ fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) ->
     )
 }
 
+/// How `ds exec` / `ds pi` should treat an already-running server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalPolicy {
+    /// Reuse a healthy server on the requested port when one is running.
+    ReuseRemote,
+    /// Always boot a private session-only engine, even when a server is healthy.
+    ForceLocal,
+}
+
+/// Whether the session banner announces the reused remote endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bannner {
+    Shown,
+    Hidden,
+}
+
+/// How the child process replaces (or waits for) this CLI process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildLaunch {
+    /// `exec` the child in place, so the CLI process becomes the child when nothing local is
+    /// holding the GPU.
+    ExecInPlace,
+    /// Spawn the child and wait, so a private session bridge outlives the model load.
+    SpawnAndWait,
+}
+
+/// Everything one `ds exec` / `ds pi` session needs to resolve its endpoint.
+struct SessionSpec<'a> {
+    caller_label: &'a str,
+    host: &'a str,
+    port: u16,
+    local: LocalPolicy,
+    mode: EngineMode,
+    max_num_seqs: usize,
+    model: &'a str,
+    banner: Bannner,
+}
+
+/// A resolved session endpoint: a reused remote server or a private in-process bridge.
 struct SessionEndpoint {
     connect_host: String,
     port: u16,
@@ -1115,27 +1472,18 @@ struct SessionEndpoint {
 }
 
 impl SessionEndpoint {
-    #[expect(clippy::too_many_arguments)]
-    fn resolve_or_boot(
-        caller_label: &str,
-        host: &str,
-        port: u16,
-        force_local: bool,
-        mode: EngineMode,
-        max_num_seqs: usize,
-        model: &str,
-        show_remote_banner: bool,
-    ) -> Result<Self> {
-        let connect_host = if host == "0.0.0.0" || host == "::" {
+    /// Reuse a healthy server when allowed, otherwise load the model into a private bridge.
+    fn resolve_or_boot(spec: &SessionSpec<'_>) -> Result<Self> {
+        let connect_host = if spec.host == "0.0.0.0" || spec.host == "::" {
             "127.0.0.1".to_string()
         } else {
-            host.to_string()
+            spec.host.to_string()
         };
-        let remote_base = format!("http://{connect_host}:{port}");
+        let remote_base = format!("http://{connect_host}:{}", spec.port);
         let probe_agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_millis(350))
             .build();
-        let remote = if !force_local && port != 0 {
+        let remote = if spec.local == LocalPolicy::ReuseRemote && spec.port != 0 {
             probe_agent
                 .get(&format!("{remote_base}/health"))
                 .call()
@@ -1151,10 +1499,10 @@ impl SessionEndpoint {
 
         let (resolved_host, resolved_port, base_url, base_v1, local_bridge) = if remote {
             let base_v1 = format!("{remote_base}/v1");
-            if show_remote_banner {
+            if spec.banner == Bannner::Shown {
                 print_inline_banner(
-                    &format!("{caller_label} · remote inference (no local model loaded)"),
-                    vec![("Endpoint".into(), base_v1.clone())],
+                    &format!("{} · remote inference (no local model loaded)", spec.caller_label),
+                    &[("Endpoint".into(), base_v1.clone())],
                     Color::Cyan,
                 );
             }
@@ -1172,22 +1520,32 @@ impl SessionEndpoint {
                     .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
                     .collect();
             }
-            (connect_host, port, remote_base, base_v1, None)
+            (connect_host, spec.port, remote_base, base_v1, None)
         } else {
-            if !model_ids.contains(&model.to_string()) {
+            if !model_ids.contains(&spec.model.to_string()) {
                 bail!(
-                    "unknown local model {model:?}; expected {}",
+                    "unknown local model {:?}; expected {}",
+                    spec.model,
                     model_ids.join(" or ")
                 );
             }
-            let title = if force_local {
-                format!("ds {caller_label} · in-process inference (--local)")
+            let title = if spec.local == LocalPolicy::ForceLocal {
+                format!("ds {} · in-process inference (--local)", spec.caller_label)
             } else {
-                format!("ds {caller_label} · no healthy remote server; loading in-process")
+                format!(
+                    "ds {} · no healthy remote server; loading in-process",
+                    spec.caller_label
+                )
             };
-            let (server, bound_addr, _boot_s, _stats_rx, _metrics) =
-                boot_local_server(&title, "127.0.0.1", 0, mode, max_num_seqs, 1)?;
-            let bound_port = bound_addr.port();
+            let local = boot_local_server(
+                &title,
+                "127.0.0.1",
+                0,
+                spec.mode,
+                spec.max_num_seqs,
+                1,
+            )?;
+            let bound_port = local.bound.port();
             let base = format!("http://127.0.0.1:{bound_port}");
             let base_v1 = format!("{base}/v1");
             (
@@ -1195,12 +1553,15 @@ impl SessionEndpoint {
                 bound_port,
                 base,
                 base_v1,
-                Some(server),
+                Some(local.server),
             )
         };
 
-        if !model_ids.iter().any(|m| m == model) {
-            bail!("model {model:?} is not advertised by {base_v1}/models");
+        if !model_ids.iter().any(|m| m == spec.model) {
+            bail!(
+                "model {:?} is not advertised by {base_v1}/models",
+                spec.model
+            );
         }
 
         Ok(Self {
@@ -1232,12 +1593,12 @@ impl SessionEndpoint {
         program: &str,
         args: &[String],
         model: &str,
-        use_unix_exec_when_remote: bool,
+        launch: ChildLaunch,
     ) -> Result<std::process::ExitStatus> {
         let envs = self.env_pairs(model);
 
         #[cfg(unix)]
-        if use_unix_exec_when_remote && self.local_bridge.is_none() {
+        if launch == ChildLaunch::ExecInPlace && self.local_bridge.is_none() {
             use std::os::unix::process::CommandExt;
             let mut cmd = std::process::Command::new(program);
             cmd.args(args);
@@ -1276,59 +1637,23 @@ impl SessionEndpoint {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn cmd_exec(
-    host: String,
-    port: u16,
-    force_local: bool,
-    mode: EngineMode,
-    max_num_seqs: usize,
-    model: String,
-    command: Vec<String>,
-) -> Result<()> {
+/// `ds exec -- <cmd...>`: run any program against a reused or private session endpoint.
+fn cmd_exec(spec: &SessionSpec<'_>, command: &[String]) -> Result<()> {
     let (program, args) = command
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("ds exec requires a command to execute"))?;
 
-    let ep = SessionEndpoint::resolve_or_boot(
-        "exec",
-        &host,
-        port,
-        force_local,
-        mode,
-        max_num_seqs,
-        &model,
-        false,
-    )?;
-
-    let status = ep.run_child(program, args, &model, true)?;
+    let ep = SessionEndpoint::resolve_or_boot(spec)?;
+    let status = ep.run_child(program, args, spec.model, ChildLaunch::ExecInPlace)?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
-fn cmd_pi(
-    host: String,
-    port: u16,
-    force_local: bool,
-    mode: EngineMode,
-    max_num_seqs: usize,
-    model: String,
-    pi_bin: String,
-    pi_args: Vec<String>,
-) -> Result<()> {
-    let ep = SessionEndpoint::resolve_or_boot(
-        "pi",
-        &host,
-        port,
-        force_local,
-        mode,
-        max_num_seqs,
-        &model,
-        true,
-    )?;
+/// `ds pi`: launch Pi against a reused or private session endpoint through a generated provider.
+fn cmd_pi(spec: &SessionSpec<'_>, pi_bin: &str, pi_args: &[String]) -> Result<()> {
+    let ep = SessionEndpoint::resolve_or_boot(spec)?;
 
     let ext_path = std::env::temp_dir().join(format!(
         "ds-pi-provider-{}-{}.mjs",
@@ -1342,17 +1667,17 @@ fn cmd_pi(
             ext_path.display()
         )
     })?;
-    let _ext_guard = TempFileGuard(ext_path.clone());
+    let ext_guard = TempFileGuard(ext_path.clone());
 
     print_inline_banner(
         "Launching Pi on Local DeepSeek-V4.1-Flash",
-        vec![
+        &[
             (
                 "Engine".into(),
                 if ep.remote {
                     "remote · existing server".into()
                 } else {
-                    format!("in-process · {mode:?}")
+                    format!("in-process · {:?}", spec.mode)
                 },
             ),
             (
@@ -1368,7 +1693,7 @@ fn cmd_pi(
                     }
                 ),
             ),
-            ("Model".into(), format!("ds/{model}")),
+            ("Model".into(), format!("ds/{}", spec.model)),
             ("Catalog".into(), ep.model_ids.join(" · ")),
         ],
         Color::Cyan,
@@ -1380,18 +1705,18 @@ fn cmd_pi(
         "--provider".to_string(),
         "ds".to_string(),
         "--model".to_string(),
-        model.clone(),
+        spec.model.to_string(),
         "--api-key".to_string(),
         "ds-local".to_string(),
     ];
-    full_args.extend(pi_args);
+    full_args.extend_from_slice(pi_args);
 
     let status = ep
-        .run_child(&pi_bin, &full_args, &model, false)
+        .run_child(pi_bin, &full_args, spec.model, ChildLaunch::SpawnAndWait)
         .with_context(|| {
             format!("failed to launch `{pi_bin}` (override with --pi-bin or DS_PI_BIN)")
         })?;
-    drop(_ext_guard);
+    drop(ext_guard);
 
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
@@ -1399,18 +1724,18 @@ fn cmd_pi(
     Ok(())
 }
 
+/// Pick the remote server for `ds query` / `ds chat`, or load the model in this process.
 fn connect_or_boot(
-    url: Option<String>,
+    url: Option<&str>,
     port: u16,
-    force_local: bool,
+    local: LocalPolicy,
     mode: EngineMode,
 ) -> Result<Backend> {
-    if !force_local {
-        let base_url = url
-            .clone()
-            .unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
-            .trim_end_matches('/')
-            .to_string();
+    if local == LocalPolicy::ReuseRemote {
+        let base_url = match url {
+            Some(u) => u.trim_end_matches('/').to_string(),
+            None => format!("http://127.0.0.1:{port}"),
+        };
         let probe = ureq::AgentBuilder::new()
             .timeout(Duration::from_millis(350))
             .build();
@@ -1418,6 +1743,7 @@ fn connect_or_boot(
             .get(&format!("{base_url}/health"))
             .call()
             .is_ok_and(|r| r.status() == 200);
+
         if health_ok || url.is_some() {
             if !health_ok {
                 bail!("server at {base_url} did not respond to /health");
@@ -1427,7 +1753,7 @@ fn connect_or_boot(
                 .build();
             print_inline_banner(
                 "Remote inference · no model loaded in this process",
-                vec![("Endpoint".into(), base_url.clone())],
+                &[("Endpoint".into(), base_url.clone())],
                 Color::Cyan,
             );
             return Ok(Backend::Remote { base_url, agent });
@@ -1437,7 +1763,7 @@ fn connect_or_boot(
     let model_dir = ds_config::require_model_dir()?;
     let startup = StartupSequence::start(
         "ds · DeepSeek-V4.1-Flash-1017",
-        if force_local {
+        if local == LocalPolicy::ForceLocal {
             format!("In-process inference (--local) · {mode:?}")
         } else {
             format!("No healthy server on :{port} — in-process inference · {mode:?}")
@@ -1475,54 +1801,32 @@ fn connect_or_boot(
     })
 }
 
-fn run_turn(
-    backend: &mut Backend,
-    history: &[ChatTurn],
-    system: Option<&str>,
-    max_tokens: Option<usize>,
-    temperature: f32,
-    thinking: bool,
-    show_thinking: bool,
-) -> Result<TurnResult> {
+fn run_turn(backend: &mut Backend, history: &[ChatTurn], opts: &TurnOptions<'_>) -> Result<TurnResult> {
     match backend {
-        Backend::Remote { base_url, agent } => run_turn_remote(
-            agent,
-            base_url,
-            history,
-            system,
-            max_tokens,
-            temperature,
-            thinking,
-            show_thinking,
-        ),
+        Backend::Remote { base_url, agent } => run_turn_remote(agent, base_url, history, opts),
         Backend::Local {
             engine,
             tokenizer,
             arena,
-        } => run_turn_local(
-            engine,
-            tokenizer,
-            arena,
-            history,
-            system,
-            max_tokens,
-            temperature,
-            thinking,
-            show_thinking,
-        ),
+        } => run_turn_local(engine, tokenizer, arena, history, opts),
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+/// Turn accumulators that both the remote SSE driver and the local stream driver fill in.
+#[derive(Default)]
+struct TurnAccumulator {
+    answer: String,
+    prompt_tokens: usize,
+    output_tokens: usize,
+    cache: Option<CacheUsage>,
+}
+
+/// POST one turn to a remote server's `/v1/responses` and stream the SSE answer back.
 fn run_turn_remote(
     agent: &ureq::Agent,
     base_url: &str,
     history: &[ChatTurn],
-    system: Option<&str>,
-    max_tokens: Option<usize>,
-    temperature: f32,
-    thinking: bool,
-    show_thinking: bool,
+    opts: &TurnOptions<'_>,
 ) -> Result<TurnResult> {
     let input_items: Vec<Value> = history
         .iter()
@@ -1539,13 +1843,13 @@ fn run_turn_remote(
         "model": "current",
         "input": input_items,
         "stream": true,
-        "temperature": temperature,
-        "reasoning": { "effort": if thinking { "medium" } else { "none" } }
+        "temperature": opts.temperature,
+        "reasoning": { "effort": if opts.reasoninsg.enabled() { "medium" } else { "none" } }
     });
-    if let Some(n) = max_tokens {
+    if let Some(n) = opts.max_tokens {
         body["max_output_tokens"] = json!(n);
     }
-    if let Some(sys) = system {
+    if let Some(sys) = opts.system {
         body["instructions"] = json!(sys);
     }
 
@@ -1563,16 +1867,25 @@ fn run_turn_remote(
         }
     };
 
-    let mut printer = StreamPrinter::new(show_thinking);
-    printer.print_header(base_url);
+    let mut printer = StreamPrinter::new(opts.visibility);
+    StreamPrinter::print_header(base_url);
+    let mut acc = TurnAccumulator::default();
+    drain_sse(resp.into_reader(), &mut printer, &mut acc)?;
+    printer.finish(acc.prompt_tokens, acc.output_tokens, acc.cache);
+    Ok(TurnResult {
+        answer: acc.answer,
+        cache: acc.cache,
+    })
+}
 
-    let mut answer_acc = String::new();
-    let mut prompt_tokens = 0usize;
-    let mut output_tokens = 0usize;
-    let mut cache_usage = None;
+/// Drain one Responses API SSE stream into the printer and the turn accumulators.
+fn drain_sse(
+    body: Box<dyn std::io::Read + Send + Sync>,
+    printer: &mut StreamPrinter,
+    acc: &mut TurnAccumulator,
+) -> Result<()> {
     let mut cur_event = String::new();
-
-    let reader = BufReader::new(resp.into_reader());
+    let reader = BufReader::new(body);
     for line_res in reader.lines() {
         let line = line_res?;
         let line = line.trim_end_matches('\r');
@@ -1584,77 +1897,78 @@ fn run_turn_remote(
             cur_event = ev.trim().to_string();
             continue;
         }
-        if let Some(data) = line.strip_prefix("data:") {
-            let data = data.trim();
-            if data == "[DONE]" {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            let ev_type = if cur_event.is_empty() {
-                v.get("type").and_then(|t| t.as_str()).unwrap_or("")
-            } else {
-                cur_event.as_str()
-            };
-            match ev_type {
-                "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
-                    if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
-                        printer.output_tokens += 1;
-                        printer.push_reasoning(d);
-                    }
-                }
-                "response.reasoning_text.done" | "response.reasoning_summary_text.done" => {
-                    printer.finish_reasoning();
-                }
-                "response.output_text.delta" => {
-                    if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
-                        printer.output_tokens += 1;
-                        printer.push_text(d);
-                        answer_acc.push_str(d);
-                    }
-                }
-                "response.completed" | "response.incomplete" => {
-                    if let Some(u) = v.pointer("/response/usage") {
-                        prompt_tokens =
-                            u.get("input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
-                        output_tokens =
-                            u.get("output_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
-                        cache_usage = CacheUsage::from_response_usage(u);
-                    }
-                }
-                "response.failed" => {
-                    let msg = v
-                        .pointer("/error/message")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("unknown server error");
-                    bail!("{msg}");
-                }
-                _ => {}
-            }
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            continue;
         }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        let ev_type = if cur_event.is_empty() {
+            v.get("type").and_then(|t| t.as_str()).unwrap_or("")
+        } else {
+            cur_event.as_str()
+        };
+        apply_sse_event(ev_type, &v, printer, acc)?;
     }
-
-    printer.finish(prompt_tokens, output_tokens, cache_usage);
-    Ok(TurnResult {
-        answer: answer_acc,
-        cache: cache_usage,
-    })
+    Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
-fn run_turn_local(
-    engine: &EngineHandle,
-    tokenizer: &DeepSeekTokenizer,
-    arena: &mut BumpArena,
-    history: &[ChatTurn],
-    system: Option<&str>,
-    max_tokens: Option<usize>,
-    temperature: f32,
-    thinking: bool,
-    show_thinking: bool,
-) -> Result<TurnResult> {
-    arena.reset();
+/// Fold one parsed SSE event into the printer and the turn accumulators.
+fn apply_sse_event(
+    ev_type: &str,
+    v: &Value,
+    printer: &mut StreamPrinter,
+    acc: &mut TurnAccumulator,
+) -> Result<()> {
+    match ev_type {
+        "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+            if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
+                printer.output_tokens += 1;
+                printer.push_reasoning(d);
+            }
+        }
+        "response.reasoning_text.done" | "response.reasoning_summary_text.done" => {
+            printer.finish_reasoning();
+        }
+        "response.output_text.delta" => {
+            if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
+                printer.output_tokens += 1;
+                printer.push_text(d);
+                acc.answer.push_str(d);
+            }
+        }
+        "response.completed" | "response.incomplete" => {
+            if let Some(u) = v.pointer("/response/usage") {
+                acc.prompt_tokens = u
+                    .get("input_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(0, nums::tokens_usize);
+                acc.output_tokens = u
+                    .get("output_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(0, nums::tokens_usize);
+                acc.cache = CacheUsage::from_response_usage(u);
+            }
+        }
+        "response.failed" => {
+            let msg = v
+                .pointer("/error/message")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown server error");
+            bail!("{msg}");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// One in-process turn: tokenize the native prompt, submit it, and parse the token stream.
+/// Build the native `Responses` request for one in-process turn.
+fn local_responses_request(history: &[ChatTurn], opts: &TurnOptions<'_>) -> ResponsesRequest {
     let items: Vec<ResponseInputItem> = history
         .iter()
         .map(|t| ResponseInputItem::Message {
@@ -1663,20 +1977,27 @@ fn run_turn_local(
         })
         .collect();
 
-    let req = ResponsesRequest {
+    ResponsesRequest {
         model: Some("deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string()),
-        instructions: system.map(std::string::ToString::to_string),
+        instructions: opts.system.map(std::string::ToString::to_string),
         input: ResponsesInput::Items(items),
         tools: Vec::new(),
         tool_choice: None,
         parallel_tool_calls: true,
         reasoning: Some(ResponsesReasoning {
-            effort: Some(if thinking { "medium" } else { "none" }.to_string()),
+            effort: Some(
+                if opts.reasoninsg.enabled() {
+                    "medium"
+                } else {
+                    "none"
+                }
+                .to_string(),
+            ),
             summary: None,
         }),
         stream: Some(true),
-        max_output_tokens: max_tokens,
-        temperature: Some(temperature),
+        max_output_tokens: opts.max_tokens,
+        temperature: Some(opts.temperature),
         top_p: Some(1.0),
         seed: None,
         stop: None,
@@ -1684,19 +2005,30 @@ fn run_turn_local(
         user: None,
         store: None,
         ignore_eos: Some(false),
-    };
+    }
+}
 
+fn run_turn_local(
+    engine: &EngineHandle,
+    tokenizer: &DeepSeekTokenizer,
+    arena: &mut BumpArena,
+    history: &[ChatTurn],
+    opts: &TurnOptions<'_>,
+) -> Result<TurnResult> {
+    arena.reset();
+    let req = local_responses_request(history, opts);
     let (prompt_str, thinking_enabled) = format_deepseek_v41_prompt(&req, arena);
     let prompt_tokens = tokenizer.encode(prompt_str.as_str())?;
     let prompt_len = prompt_tokens.len();
-    let max_tokens =
-        max_tokens.unwrap_or(ds_engine::available_output_tokens(engine.mode(), prompt_len));
+    let max_tokens = opts
+        .max_tokens
+        .unwrap_or(ds_engine::available_output_tokens(engine.mode(), prompt_len));
 
     let gen_req = GenerationRequest {
         request_id: "cli-local".to_string(),
         prompt_tokens,
         max_output_tokens: max_tokens,
-        temperature,
+        temperature: opts.temperature,
         top_p: req.top_p.unwrap_or(1.0),
         seed: req.seed,
         ignore_eos: false,
@@ -1708,14 +2040,11 @@ fn run_turn_local(
     let rx = engine.submit(gen_req)?;
     let mut decoder = tokenizer.incremental_decoder();
     let mut parser = DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled));
-    let mut printer = StreamPrinter::new(show_thinking);
-    printer.print_header(&format!("in-process ({:?})", engine.mode()));
+    let mut printer = StreamPrinter::new(opts.visibility);
+    StreamPrinter::print_header(&format!("in-process ({:?})", engine.mode()));
 
-    let mut answer_acc = String::new();
-    let mut out_toks = 0usize;
-    let mut cache_usage = None;
+    let mut acc = TurnAccumulator::default();
     let mut parsed_events: Vec<ParsedEvent> = Vec::with_capacity(8);
-
     while let Ok(ev) = rx.recv() {
         match ev {
             StreamEvent::PromptStats { .. } => {}
@@ -1723,8 +2052,8 @@ fn run_turn_local(
                 token_id,
                 text_override,
             } => {
-                out_toks += 1;
-                printer.output_tokens = out_toks;
+                acc.output_tokens += 1;
+                printer.output_tokens = acc.output_tokens;
                 let piece = match text_override {
                     Some(t) => t,
                     None => decoder.push_token(token_id),
@@ -1734,17 +2063,7 @@ fn run_turn_local(
                 }
                 parsed_events.clear();
                 parser.push(&piece, &mut parsed_events);
-                for pe in parsed_events.drain(..) {
-                    match pe {
-                        ParsedEvent::ReasoningDelta(d) => printer.push_reasoning(&d),
-                        ParsedEvent::ReasoningDone => printer.finish_reasoning(),
-                        ParsedEvent::TextDelta(d) => {
-                            printer.push_text(&d);
-                            answer_acc.push_str(&d);
-                        }
-                        _ => {}
-                    }
-                }
+                apply_parded_events(&mut parsed_events, &mut printer, &mut acc);
             }
             StreamEvent::Finished {
                 prompt_tokens,
@@ -1752,34 +2071,43 @@ fn run_turn_local(
                 cached_tokens,
                 ..
             } => {
-                out_toks = output_tokens;
-                cache_usage = CacheUsage::new(prompt_tokens, cached_tokens);
+                acc.output_tokens = output_tokens;
+                acc.cache = CacheUsage::new(prompt_tokens, cached_tokens);
                 let tail = decoder.flush();
                 parsed_events.clear();
                 if !tail.is_empty() {
                     parser.push(&tail, &mut parsed_events);
                 }
                 parser.finish(&mut parsed_events);
-                for pe in parsed_events.drain(..) {
-                    match pe {
-                        ParsedEvent::ReasoningDelta(d) => printer.push_reasoning(&d),
-                        ParsedEvent::ReasoningDone => printer.finish_reasoning(),
-                        ParsedEvent::TextDelta(d) => {
-                            printer.push_text(&d);
-                            answer_acc.push_str(&d);
-                        }
-                        _ => {}
-                    }
-                }
+                apply_parded_events(&mut parsed_events, &mut printer, &mut acc);
                 break;
             }
             StreamEvent::Error(e) => bail!("{e}"),
         }
     }
 
-    printer.finish(prompt_len, out_toks, cache_usage);
+    printer.finish(prompt_len, acc.output_tokens, acc.cache);
     Ok(TurnResult {
-        answer: answer_acc,
-        cache: cache_usage,
+        answer: acc.answer,
+        cache: acc.cache,
     })
+}
+
+/// Render every parsed output event of one token chunk and keep the answer text.
+fn apply_parded_events(
+    events: &mut Vec<ParsedEvent>,
+    printer: &mut StreamPrinter,
+    acc: &mut TurnAccumulator,
+) {
+    for parsed in events.drain(..) {
+        match parsed {
+            ParsedEvent::ReasoningDelta(d) => printer.push_reasoning(&d),
+            ParsedEvent::ReasoningDone => printer.finish_reasoning(),
+            ParsedEvent::TextDelta(d) => {
+                printer.push_text(&d);
+                acc.answer.push_str(&d);
+            }
+            ParsedEvent::ToolCall { .. } => {}
+        }
+    }
 }
