@@ -60,6 +60,83 @@ pub struct ResponsesRequest {
     #[serde(default)]
     /// Optional ignore eos.
     pub ignore_eos: Option<bool>,
+    #[serde(default)]
+    /// Optional structured text output format (`text.format`).
+    pub text: Option<ResponseTextConfig>,
+    #[serde(default)]
+    /// Optional `OpenAI`-style `response_format` (`json_object` / `json_schema`).
+    pub response_format: Option<ResponseFormat>,
+    #[serde(default)]
+    /// Optional `vLLM`-style `guided_json` JSON Schema value.
+    pub guided_json: Option<Value>,
+}
+
+/// Normalized structured-output constraint passed to the inference engine.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum StructuredOutputSpec {
+    /// Any valid JSON object (`{"type": "json_object"}`).
+    JsonObject,
+    /// JSON matching an explicit JSON Schema (`json_schema` / `guided_json`).
+    JsonSchema(Value),
+}
+
+/// `OpenAI` Responses API `text` configuration block (`{"format": ...}`).
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ResponseTextConfig {
+    #[serde(default)]
+    /// Optional output format constraint.
+    pub format: Option<ResponseFormat>,
+}
+
+/// `OpenAI` `response_format` / `text.format` payload (`text`, `json_object`, or `json_schema`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResponseFormat {
+    /// Format type: `"text"`, `"json_object"`, or `"json_schema"`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    /// Top-level schema (Responses API `text.format.schema`).
+    pub schema: Option<Value>,
+    #[serde(default)]
+    /// Nested schema object (Chat Completions `response_format.json_schema`).
+    pub json_schema: Option<ResponseJsonSchema>,
+}
+
+/// Nested `json_schema` object inside `response_format`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResponseJsonSchema {
+    #[serde(default)]
+    /// Optional schema name.
+    pub name: Option<String>,
+    #[serde(default)]
+    /// JSON Schema definition.
+    pub schema: Option<Value>,
+}
+
+impl ResponseFormat {
+    /// Resolves this format into a [`StructuredOutputSpec`], returning `None` for plain text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if `type` is unsupported or `json_schema` lacks a `schema` object.
+    pub fn to_structured_spec(&self) -> Result<Option<StructuredOutputSpec>, String> {
+        match self.kind.as_str() {
+            "text" | "" => Ok(None),
+            "json_object" => Ok(Some(StructuredOutputSpec::JsonObject)),
+            "json_schema" => {
+                let schema = self
+                    .schema
+                    .clone()
+                    .or_else(|| self.json_schema.as_ref().and_then(|j| j.schema.clone()))
+                    .ok_or_else(|| {
+                        "json_schema format requires a `schema` JSON Schema object".to_string()
+                    })?;
+                Ok(Some(StructuredOutputSpec::JsonSchema(schema)))
+            }
+            other => Err(format!("unsupported response_format type: `{other}`")),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -67,6 +144,24 @@ fn default_true() -> bool {
 }
 
 impl ResponsesRequest {
+    /// Resolves `text.format`, `response_format`, or `guided_json` into a [`StructuredOutputSpec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the requested format is unsupported or malformed.
+    pub fn structured_output_spec(&self) -> Result<Option<StructuredOutputSpec>, String> {
+        if let Some(ref schema) = self.guided_json {
+            return Ok(Some(StructuredOutputSpec::JsonSchema(schema.clone())));
+        }
+        if let Some(fmt) = self.text.as_ref().and_then(|t| t.format.as_ref()) {
+            return fmt.to_structured_spec();
+        }
+        if let Some(ref fmt) = self.response_format {
+            return fmt.to_structured_spec();
+        }
+        Ok(None)
+    }
+
     /// Collect all `input_image` / `image_url` strings in reading order across all message items.
     pub fn collect_image_urls(&self) -> Vec<String> {
         let mut urls = Vec::new();
@@ -718,6 +813,12 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     /// Optional ignore eos.
     pub ignore_eos: Option<bool>,
+    #[serde(default)]
+    /// Optional `OpenAI` `response_format` (`text` / `json_object` / `json_schema`).
+    pub response_format: Option<ResponseFormat>,
+    #[serde(default)]
+    /// Optional `vLLM`-style `guided_json` JSON Schema value.
+    pub guided_json: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -802,6 +903,9 @@ impl ChatCompletionRequest {
             user: self.user.clone(),
             store: None,
             ignore_eos: self.ignore_eos,
+            text: None,
+            response_format: self.response_format.clone(),
+            guided_json: self.guided_json.clone(),
         })
     }
 

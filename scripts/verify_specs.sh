@@ -87,6 +87,7 @@ check_pass "D1Sidecar (liveness)"     specs/D1SidecarLiveness.cfg      specs/D1S
 check_pass "RtxSidecarMux"            specs/RtxSidecarMux.cfg          specs/RtxSidecarMux.tla       auto
 check_pass "RtxSidecarMux (liveness)" specs/RtxSidecarMuxLiveness.cfg  specs/RtxSidecarMux.tla       1
 check_pass "VisionCache"              specs/VisionCache.cfg            specs/VisionCache.tla         auto
+check_pass "StructuredOutput"         specs/StructuredOutput.cfg       specs/StructuredOutput.tla    auto
 
 # 2. Broken-mutation configs must keep catching their exact real-world bugs.
 check_expected_fail "Gb300EngineDeadlock"            specs/Gb300EngineDeadlock.cfg            specs/Gb300Engine.tla         11 deadlock
@@ -115,5 +116,6 @@ check_expected_fail "RtxSidecarMuxBrokenKillBusy"    specs/RtxSidecarMuxBrokenKi
 check_expected_fail "RtxSidecarMuxBrokenGpuMix"      specs/RtxSidecarMuxBrokenGpuMix.cfg        specs/RtxSidecarMux.tla       12 invariant
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
+check_expected_fail "StructuredOutputBroken"         specs/StructuredOutputBroken.cfg           specs/StructuredOutput.tla    12 invariant
 
-echo "=== All 22 specs (15 modules + 7 liveness) + 26 mutation checks verified ==="
+echo "=== All 23 specs (16 modules + 7 liveness) + 27 mutation checks verified ==="

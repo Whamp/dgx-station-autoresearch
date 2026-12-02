@@ -14,9 +14,13 @@ ds-engram.workspace = true
 ds-frontend.workspace = true
 ds-weights.workspace = true
 half.workspace = true
+llguidance.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true
+serde_json.workspace = true
 flume.workspace = true
+toktrie.workspace = true
+toktrie_hf_tokenizers.workspace = true
 tracing.workspace = true
 
 [lints]

@@ -99,6 +99,8 @@ pub struct GenerationRequest {
     pub thinking_enabled: bool,
     /// Pre-encoded images whose aligner spans are spliced into the prompt.
     pub images: Vec<ds_frontend::PreparedImage>,
+    /// Optional JSON / JSON-Schema structured-output constraint (`response_format` / `text.format` / `guided_json`).
+    pub structured_output: Option<ds_frontend::StructuredOutputSpec>,
 }
 
 /// Native checkpoint context window (`config.json` `max_position_embeddings`).
@@ -298,6 +300,7 @@ struct ActiveSeq {
     prompt_stats_sent: bool,
     scripted_chunks: Option<VecDeque<String>>,
     encoded_images: Vec<crate::vision::EncodedImage>,
+    constraint: Option<crate::structured::StructuredConstraint>,
 }
 
 struct EngineCore {
@@ -534,6 +537,16 @@ impl EngineHandle {
 
         let engram_hasher_for_thread = runner.as_ref().and_then(|r| r.engram_hasher.clone());
         let tok_for_thread = tokenizer.map(Arc::new);
+
+        let think_close_id = tok_for_thread
+            .as_ref()
+            .and_then(|t| t.encode("</think>").ok())
+            .and_then(|ids| ids.last().copied());
+        let structured_factory = crate::structured::StructuredFactory::from_tokenizer_file(
+            &model_dir.join("tokenizer.json"),
+            think_close_id,
+        )
+        .ok();
 
         let join = thread::Builder::new()
             .name("ds-engine-core".to_string())
@@ -979,7 +992,29 @@ impl EngineHandle {
                                 // Exact distribution-preserving DSpark-5 fast path for single decoding stream
                                 // (greedy when temperature <= 1e-4; probabilistic drafting + exact rejection
                                 // sampling when temperature > 1e-4 per J-M-Recipes Card BR4!).
-                                if decode_indices.len() == 1 && r.has_dspark() && max_batch >= 6 {
+                                // Lazily compile any structured-output constraint before checking DSpark eligibility.
+                                for &d_idx in &decode_indices {
+                                    if active[d_idx].constraint.is_none()
+                                        && let Some(ref spec) = active[d_idx].req.structured_output
+                                        && let Some(ref sf) = structured_factory
+                                    {
+                                        let tmode = if active[d_idx].req.thinking_enabled {
+                                            crate::structured::ThinkingMode::Enabled
+                                        } else {
+                                            crate::structured::ThinkingMode::Disabled
+                                        };
+                                        match sf.build_constraint(spec, tmode) {
+                                            Ok(c) => active[d_idx].constraint = Some(c),
+                                            Err(e) => {
+                                                tracing::warn!(error = %e, "structured output compile failed");
+                                            }
+                                        }
+                                    }
+                                }
+                                let any_constrained = decode_indices
+                                    .iter()
+                                    .any(|&i| active[i].constraint.is_some());
+                                if !any_constrained && decode_indices.len() == 1 && r.has_dspark() && max_batch >= 6 {
                                     let d_idx = decode_indices[0];
                                     let seq = &active[d_idx];
                                     let max_emit =
@@ -1079,7 +1114,8 @@ impl EngineHandle {
                                 // Batched multi-stream exact DSpark speculative decode for `B in 2..=6`
                                 // (B=2 -> k=5 [12]; B=3 -> k=4 [15]; B=4 -> k=3 [16];
                                 //  B=5 -> k=2 [15]; B=6 -> k=1 [12]) so C=1..6 coding agents stay inside DSpark!
-                                if (2..=6).contains(&decode_indices.len())
+                                if !any_constrained
+                                    && (2..=6).contains(&decode_indices.len())
                                     && r.has_dspark()
                                     && max_batch >= 16
                                 {
@@ -1262,6 +1298,23 @@ impl EngineHandle {
                                         slot_dspark_synced[seq.seq_slot] = false;
                                     }
                                 }
+                                // Stage per-row llguidance allowed-token bitmasks when any sequence is constrained.
+                                let mut owned_masks: Vec<Option<Vec<u32>>> =
+                                    Vec::with_capacity(decode_indices.len());
+                                for &d_idx in &decode_indices {
+                                    let m = if let Some(ref mut c) = active[d_idx].constraint {
+                                        c.compute_mask()
+                                            .ok()
+                                            .flatten()
+                                            .map(<[u32]>::to_vec)
+                                    } else {
+                                        None
+                                    };
+                                    owned_masks.push(m);
+                                }
+                                let mask_refs: Vec<Option<&[u32]>> =
+                                    owned_masks.iter().map(|o| o.as_deref()).collect();
+                                r.set_batch_logit_masks(&mask_refs);
                                 let res = r.forward_real_step_per_seq_rng(
                                     &batch_tids,
                                     &batch_pos,
@@ -1320,10 +1373,25 @@ impl EngineHandle {
                                         step_arena.reset();
                                         // Emit & retire in reverse active index order so swap_remove is safe!
                                         for (bi, &idx) in decode_indices.iter().enumerate().rev() {
+                                            let tok = toks[bi];
+                                            let mut forced_eos = false;
+                                            if let Some(ref mut c) = active[idx].constraint {
+                                                let _ = c.on_token(tok);
+                                                if c.phase() == crate::structured::ConstraintPhase::Done
+                                                    && tok != ds41::EOS_TOKEN_ID
+                                                {
+                                                    forced_eos = true;
+                                                }
+                                            }
+                                            let emit_slice: &[u32] = if forced_eos {
+                                                &[tok, ds41::EOS_TOKEN_ID]
+                                            } else {
+                                                &[tok]
+                                            };
                                             emit_gb300_tokens_and_retire(
                                                 &mut active,
                                                 idx,
-                                                &[toks[bi]],
+                                                emit_slice,
                                                 &mut kv,
                                                 &mut free_slots,
                                                 &mut reserved_decode_blocks,
@@ -1809,6 +1877,7 @@ fn admit_waiting_sequences(
             prompt_stats_sent: false,
             scripted_chunks: scripted,
             encoded_images: Vec::new(),
+            constraint: None,
         });
     }
 
@@ -2342,6 +2411,8 @@ mod tests {
                 has_tools: false,
                 thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
             })
             .unwrap();
         let mut cached1 = None;
@@ -2364,6 +2435,8 @@ mod tests {
                 has_tools: false,
                 thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
             })
             .unwrap();
         let mut cached2 = None;
@@ -2399,6 +2472,8 @@ mod tests {
                 has_tools: false,
                 thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
             },
             tx: active_tx,
             kv_blocks: vec![b0, b1],
@@ -2418,6 +2493,8 @@ mod tests {
             prompt_stats_sent: false,
             scripted_chunks: None,
             encoded_images: Vec::new(),
+
+            constraint: None,
         }];
 
         // Queue two waiting requests while batch is saturated; drop the first waiting receiver.
@@ -2435,6 +2512,8 @@ mod tests {
                 has_tools: false,
                 thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
             },
             tx: wait_drop_tx,
             queued_at: Instant::now(),
@@ -2451,6 +2530,8 @@ mod tests {
                 has_tools: false,
                 thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
             },
             tx: wait_live_tx,
             queued_at: Instant::now(),
@@ -2476,6 +2557,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "two-sequence retirement test builds both ActiveSeq fixtures inline"
+    )]
     fn deliver_step_and_retire_preserves_token_index_when_first_row_finishes() {
         let mut kv = PagedKvAllocator::new(8);
         let mut free_slots: VecDeque<usize> = VecDeque::new();
@@ -2498,6 +2583,8 @@ mod tests {
                     has_tools: false,
                     thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
                 },
                 tx: tx_a,
                 kv_blocks: vec![ba],
@@ -2517,6 +2604,8 @@ mod tests {
                 prompt_stats_sent: false,
                 scripted_chunks: None,
             encoded_images: Vec::new(),
+
+            constraint: None,
             },
             ActiveSeq {
                 req: GenerationRequest {
@@ -2530,6 +2619,8 @@ mod tests {
                     has_tools: false,
                     thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
                 },
                 tx: tx_b,
                 kv_blocks: vec![bb],
@@ -2549,6 +2640,8 @@ mod tests {
                 prompt_stats_sent: false,
                 scripted_chunks: None,
             encoded_images: Vec::new(),
+
+            constraint: None,
             },
         ];
 
@@ -2637,6 +2730,8 @@ mod tests {
                         has_tools: false,
                         thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
                     },
                     tx,
                     queued_at: Instant::now(),
@@ -2772,6 +2867,8 @@ mod tests {
                 has_tools: false,
                 thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
             },
             tx,
             kv_blocks: vec![b0],
@@ -2791,6 +2888,8 @@ mod tests {
             prompt_stats_sent: false,
             scripted_chunks: None,
             encoded_images: Vec::new(),
+
+            constraint: None,
         }];
 
         deliver_step_and_retire(
@@ -2833,6 +2932,8 @@ mod tests {
                 has_tools: false,
                 thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
             },
             tx: tx_zero,
             queued_at: Instant::now(),
@@ -2849,6 +2950,8 @@ mod tests {
                 has_tools: false,
                 thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
             },
             tx: tx_peer,
             queued_at: Instant::now(),
@@ -2903,6 +3006,8 @@ mod tests {
                         has_tools: false,
                         thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
                     },
                     tx,
                     queued_at: Instant::now(),
@@ -2960,6 +3065,8 @@ mod tests {
                 has_tools: false,
                 thinking_enabled: false,
                 images: Vec::new(),
+
+                structured_output: None,
             })
             .expect("mock submit must accept usize::MAX");
 

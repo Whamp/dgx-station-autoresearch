@@ -585,6 +585,8 @@ pub struct ScratchBuffers {
     pub d_sample_top_ps: UvaPinnedBuf<f32>,
     /// `[B]`
     pub d_sample_rng_u: UvaPinnedBuf<f32>,
+    /// `[B, ceil(VOCAB_SIZE / 32)]` optional structured-output allowed-token bitmask (Grace UVA, 0 HBM).
+    pub d_logit_mask: UvaPinnedBuf<u32>,
     /// `[B]`
     pub d_token_ids: UvaPinnedBuf<u32>,
     /// `[B]`
@@ -729,6 +731,7 @@ impl ScratchBuffers {
             d_sample_temps: UvaPinnedBuf::alloc(max_batch)?,
             d_sample_top_ps: UvaPinnedBuf::alloc(max_batch)?,
             d_sample_rng_u: UvaPinnedBuf::alloc(max_batch)?,
+            d_logit_mask: UvaPinnedBuf::alloc(max_batch * crate::structured::LOGIT_MASK_WORDS)?,
             d_token_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_pos_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_init_pre: DeviceBuf::alloc(max_batch * hc)?,
@@ -1914,6 +1917,8 @@ pub struct Gb300ModelRunner {
     pub in_warmup: bool,
     /// Monotonic step clock the hot-swap policy stamps evictions with.
     pub swap_step_clock: u32,
+    /// Non-zero when at least one row in `scratch.d_logit_mask` is armed for the next decode step.
+    logit_mask_rows: usize,
     /// Deferred post-boot CUDA Graph / cuBLASLt warmup queue drained incrementally on idle ticks.
     idle_warmup_queue: VecDeque<IdleWarmupTask>,
     /// Cumulative observed GPU expert hits `[num_layers][384]` persisted to
@@ -2894,6 +2899,7 @@ impl Gb300ModelRunner {
             is_probe_mode: true,
             in_warmup: false,
             swap_step_clock: 0,
+            logit_mask_rows: 0,
             idle_warmup_queue: VecDeque::new(),
             cumulative_expert_hits: Vec::new(),
             loaded_hbm_experts: hbm_exp,
@@ -3295,6 +3301,7 @@ impl Gb300ModelRunner {
             is_probe_mode: false,
             in_warmup: false,
             swap_step_clock: 0,
+            logit_mask_rows: 0,
             idle_warmup_queue: VecDeque::new(),
             cumulative_expert_hits: seed_cache
                 .unwrap_or_else(|| vec![vec![0u64; ds41::N_ROUTED_EXPERTS]; ds41::NUM_HIDDEN_LAYERS]),

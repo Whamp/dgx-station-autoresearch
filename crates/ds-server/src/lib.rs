@@ -330,6 +330,15 @@ fn sub_generation(
     admitted: AdmittedRequest,
 ) -> std::result::Result<(flume::Receiver<StreamEvent>, usize, bool), HttpResponse> {
     let prompt_len = admitted.prompt_tokens.len();
+    let structured_output = req.structured_output_spec().map_err(|msg| {
+        error_response(
+            400,
+            msg,
+            "invalid_request_error",
+            Some("response_format"),
+            "invalid_response_format",
+        )
+    })?;
     let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let gen_req = GenerationRequest {
         request_id: admitted.request_id,
@@ -342,6 +351,7 @@ fn sub_generation(
         has_tools: tools_allowed && !req.tools.is_empty(),
         thinking_enabled: admitted.thinking_enabled,
         images: admitted.images,
+        structured_output,
     };
     let rx = state.engine.submit(gen_req).map_err(|e| {
         error_response(

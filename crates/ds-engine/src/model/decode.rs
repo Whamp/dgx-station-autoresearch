@@ -372,6 +372,31 @@ impl Gb300ModelRunner {
         )
     }
 
+    /// Stages optional per-row `llguidance` allowed-token bitmasks for the upcoming decode batch.
+    pub fn set_batch_logit_masks(&mut self, masks: &[Option<&[u32]>]) {
+        let any = masks.iter().any(Option::is_some);
+        self.logit_mask_rows = if any { masks.len() } else { 0 };
+        if !any {
+            return;
+        }
+        let words = crate::structured::LOGIT_MASK_WORDS;
+        let dst = self.scratch.d_logit_mask.as_mut_slice();
+        for (row, mask_opt) in masks.iter().enumerate() {
+            let base = row * words;
+            if base + words > dst.len() {
+                break;
+            }
+            if let Some(m) = mask_opt {
+                let n = m.len().min(words);
+                dst[base..base + n].copy_from_slice(&m[..n]);
+                dst[base + n..base + words].fill(0);
+            } else {
+                dst[base..base + words].fill(u32::MAX);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    }
+
     /// Per-sequence-RNG variant of [`Self::forward_real_step`] so concurrent requests with
     /// explicit `seed` values draw independent, deterministic RNG streams regardless of batching.
     /// # Errors
@@ -380,7 +405,8 @@ impl Gb300ModelRunner {
     #[expect(
         clippy::too_many_arguments,
         reason = "the per-row decode step needs the row shape, positions, KV table and stream in one call site"
-    )]    #[expect(
+    )]
+    #[expect(
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
@@ -547,7 +573,26 @@ impl Gb300ModelRunner {
         }
 
         let mut next_tokens = vec![0u32; b];
+        let masked = self.logit_mask_rows > 0;
+        self.logit_mask_rows = 0;
         if self.head_weight.is_some() {
+            if masked {
+                let s = self.stream.raw();
+                let logits_ptr = self.scratch.logits.as_ptr().cast_mut();
+                let mask_ptr = self.scratch.d_logit_mask.as_ptr();
+                let b_i32 = crate::nums::count_i32(b);
+                let vocab_i32 = crate::nums::count_i32(ds41::VOCAB_SIZE);
+                // SAFETY: `logits_ptr` holds `[b, VOCAB_SIZE]` F32 on HBM and `mask_ptr` holds `[b, LOGIT_MASK_WORDS]` U32 in Grace UVA.
+                let rc = unsafe { ffi::ds_apply_logit_mask_f32(logits_ptr, mask_ptr, b_i32, vocab_i32, s) };
+                check_cuda(rc, "apply_logit_mask_f32")?;
+                if temperatures.iter().all(|&t| t <= 1e-4) {
+                    let out_ptr = self.scratch.out_ids.as_mut_ptr();
+                    // SAFETY: `logits_ptr` and `out_ptr` are valid for `b` rows on `s`.
+                    let rc_am = unsafe { ffi::ds_argmax_f32(logits_ptr, out_ptr, b_i32, vocab_i32, s) };
+                    check_cuda(rc_am, "argmax_masked")?;
+                    self.stream.sync()?;
+                }
+            }
             if temperatures.iter().all(|&t| t <= 1e-4) {
                 next_tokens.copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
                 self.validate_output_tokens("forward_real_step", &next_tokens)?;

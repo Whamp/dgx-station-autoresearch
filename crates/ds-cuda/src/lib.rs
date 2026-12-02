@@ -1311,6 +1311,14 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// Applies a `[m, ceil(vocab / 32)]` allowed-token bitmask to `logits` in place, setting disallowed entries to `-inf`.
+        pub fn ds_apply_logit_mask_f32(
+            logits: *mut f32,
+            mask_bits: *const u32,
+            m: i32,
+            vocab: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Single-draft (greedy) rejection sample: accepts the draft token or falls back to the target draw.
         pub fn ds_dspark_reject_sample_f32(
             target_logits: *const f32,

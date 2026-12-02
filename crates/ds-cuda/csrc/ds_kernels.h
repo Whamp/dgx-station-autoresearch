@@ -1107,6 +1107,13 @@ int ds_dspark_reject_sample_k_reuse_f32(
     int vocab,
     ds_stream_t stream);
 
+int ds_apply_logit_mask_f32(
+    float* logits,
+    const uint32_t* mask_bits,
+    int m,
+    int vocab,
+    ds_stream_t stream);
+
 int ds_dspark_reject_sample_f32(
     const float* target_logits,  // [6, vocab]
     const float* draft_logits,   // [5, vocab]

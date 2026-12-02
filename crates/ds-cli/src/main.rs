@@ -2005,6 +2005,9 @@ fn local_responses_request(history: &[ChatTurn], opts: &TurnOptions<'_>) -> Resp
         user: None,
         store: None,
         ignore_eos: Some(false),
+        text: None,
+        response_format: None,
+        guided_json: None,
     }
 }
 
@@ -2035,6 +2038,7 @@ fn run_turn_local(
         has_tools: false,
         thinking_enabled,
         images: Vec::new(),
+        structured_output: None,
     };
 
     let rx = engine.submit(gen_req)?;

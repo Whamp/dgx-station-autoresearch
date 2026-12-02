@@ -7522,6 +7522,36 @@ extern "C" int ds_dspark_reject_sample_k_reuse_f32(
         target_logits, draft_logits, draft_ids, params, out_tokens, out_count, k_drafts, vocab, stream);
 }
 
+// Apply per-token bitmask to logits [m, vocab]: sets logits[row, v] = -INFINITY where bit v is 0.
+// `mask_bits` has layout [m, (vocab + 31) / 32] (u32 bitset in Grace UVA / HBM).
+__global__ void apply_logit_mask_f32_kernel(
+    float* __restrict__ logits,
+    const uint32_t* __restrict__ mask_bits,
+    int vocab,
+    int mask_words) {
+    int row = static_cast<int>(blockIdx.y);
+    int v = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (v >= vocab) return;
+    uint32_t word = mask_bits[static_cast<size_t>(row) * mask_words + (v >> 5)];
+    if (((word >> (v & 31)) & 1u) == 0u) {
+        logits[static_cast<size_t>(row) * vocab + v] = -INFINITY;
+    }
+}
+
+extern "C" int ds_apply_logit_mask_f32(
+    float* logits,
+    const uint32_t* mask_bits,
+    int m,
+    int vocab,
+    ds_stream_t stream) {
+    if (m <= 0 || vocab <= 0) return 0;
+    int mask_words = (vocab + 31) >> 5;
+    dim3 grid((vocab + 255) / 256, m);
+    apply_logit_mask_f32_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, mask_bits, vocab, mask_words);
+    return static_cast<int>(cudaGetLastError());
+}
+
 extern "C" int ds_dspark_reject_sample_f32(
     const float* target_logits,
     const float* draft_logits,

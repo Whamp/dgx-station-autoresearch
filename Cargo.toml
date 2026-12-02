@@ -31,6 +31,7 @@ half = { version = "2.7", features = ["bytemuck"] }
 httparse = "1.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 libc = "0.2"
+llguidance = "1.9.1"
 memmap2 = "0.9"
 monoio = { version = "0.2", features = ["sync"] }
 parking_lot = "0.12"
@@ -40,6 +41,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sonic-rs = "0.5"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+toktrie = "1.9.1"
+toktrie_hf_tokenizers = "1.9.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 unicode-normalization = "0.1"

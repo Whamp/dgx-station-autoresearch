@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod nums;
 pub mod model;
 pub mod scheduler;
+pub mod structured;
 pub mod trace_dump;
 pub mod vision;
 
