@@ -23,8 +23,12 @@
 use std::collections::HashMap;
 
 use crate::kv_cache::PrefixHash;
+use crate::nums::{id_usize, token_u32};
 
 const NONE: u32 = u32::MAX;
+
+/// Prefix hash -> block id index the allocator owns (named so no call site spells the map out).
+pub type PrefixIndex = HashMap<PrefixHash, usize>;
 
 /// O(1) intrusive doubly-linked LRU free list over dense block IDs `0..capacity`.
 ///
@@ -41,6 +45,7 @@ pub struct IntrusiveFreeList {
 }
 
 impl IntrusiveFreeList {
+    /// Creates an empty free list whose dense id space starts at `capacity`.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             prev: vec![NONE; capacity],
@@ -53,11 +58,13 @@ impl IntrusiveFreeList {
     }
 
     #[inline]
+    /// Ids currently on the list.
     pub fn len(&self) -> usize {
         self.len
     }
 
     #[inline]
+    /// Reports whether no id is on the list.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -73,18 +80,19 @@ impl IntrusiveFreeList {
     }
 
     #[inline]
+    /// Appends `id` to the LRU tail (idempotent: an already-present id is left alone).
     pub fn push_back(&mut self, id: usize) {
         self.ensure_capacity(id);
         if self.present[id] {
             return;
         }
-        let id_u = id as u32;
+        let id_u = token_u32(id);
         self.prev[id] = self.tail;
         self.next[id] = NONE;
         if self.tail == NONE {
             self.head = id_u;
         } else {
-            self.next[self.tail as usize] = id_u;
+            self.next[id_usize(self.tail)] = id_u;
         }
         self.tail = id_u;
         self.present[id] = true;
@@ -92,17 +100,18 @@ impl IntrusiveFreeList {
     }
 
     #[inline]
+    /// Pops the LRU head, or `None` when the list is empty.
     pub fn pop_front(&mut self) -> Option<usize> {
         if self.head == NONE {
             return None;
         }
-        let id = self.head as usize;
+        let id = id_usize(self.head);
         let next = self.next[id];
         self.head = next;
         if next == NONE {
             self.tail = NONE;
         } else {
-            self.prev[next as usize] = NONE;
+            self.prev[id_usize(next)] = NONE;
         }
         self.prev[id] = NONE;
         self.next[id] = NONE;
@@ -112,6 +121,7 @@ impl IntrusiveFreeList {
     }
 
     #[inline]
+    /// Unlinks `id` from wherever it sits (idempotent: an absent id is left alone).
     pub fn remove_id(&mut self, id: usize) {
         if id >= self.present.len() || !self.present[id] {
             return;
@@ -121,12 +131,12 @@ impl IntrusiveFreeList {
         if p == NONE {
             self.head = n;
         } else {
-            self.next[p as usize] = n;
+            self.next[id_usize(p)] = n;
         }
         if n == NONE {
             self.tail = p;
         } else {
-            self.prev[n as usize] = p;
+            self.prev[id_usize(n)] = p;
         }
         self.prev[id] = NONE;
         self.next[id] = NONE;
@@ -134,8 +144,9 @@ impl IntrusiveFreeList {
         self.len -= 1;
     }
 
+    /// Iterates the list from the LRU head, front to back (test/diagnostic only).
     #[cfg(test)]
-    pub fn iter(&self) -> IntrusiveFreeListIter<'_> {
+    pub fn iter_ids(&self) -> IntrusiveFreeListIter<'_> {
         IntrusiveFreeListIter {
             list: self,
             cur: self.head,
@@ -143,6 +154,8 @@ impl IntrusiveFreeList {
     }
 }
 
+/// Walks the intrusive list from the LRU head (test/diagnostic only).
+#[derive(Debug)]
 #[cfg(test)]
 pub struct IntrusiveFreeListIter<'a> {
     list: &'a IntrusiveFreeList,
@@ -156,7 +169,7 @@ impl Iterator for IntrusiveFreeListIter<'_> {
         if self.cur == NONE {
             return None;
         }
-        let id = self.cur as usize;
+        let id = usize::try_from(self.cur).unwrap_or(0);
         self.cur = self.list.next[id];
         Some(id)
     }
@@ -165,21 +178,32 @@ impl Iterator for IntrusiveFreeListIter<'_> {
 /// Everything one block must remember to decide what happens next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct State {
+    /// The block's single mutually-exclusive phase.
     pub phase: Phase,
 }
 
 /// Mutually exclusive block phases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "`specs/KvCachePool.tla` proves the pool over exactly these three phases, so an unhandled future phase has to be a compile error"
+)]
 pub enum Phase {
     /// Never used, or evicted: on the free list and not reachable through the prefix index.
     Free,
     /// Unreferenced but reachable through the prefix index; on the free list in LRU order.
     Cached(PrefixHash),
     /// Referenced by `refs >= 1` sequences; `hash` is `Some` when it carries a cached prefix.
-    InUse { hash: Option<PrefixHash>, refs: u32 },
+    InUse {
+        /// Cached prefix hash, when this block can still serve a shared prefix.
+        hash: Option<PrefixHash>,
+        /// Live reference count from the sequences holding this block.
+        refs: u32,
+    },
 }
 
 impl State {
+    /// The never-used/evicted phase every block starts in.
     #[inline]
     pub fn free() -> Self {
         Self {
@@ -190,6 +214,10 @@ impl State {
 
 /// Inputs to the block machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "`specs/KvCachePool.tla` proves the transition function over exactly these inputs, so an unhandled future event has to be a compile error"
+)]
 pub enum Event {
     /// A prompt matched this block's prefix hash (the allocator found it in the index).
     Match,
@@ -201,7 +229,12 @@ pub enum Event {
 
 /// Free-list membership change requested by a transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the effect language is exactly {unchanged, push, pull}; adding a fourth membership change must be a compile error"
+)]
 pub enum FreeList {
+    /// Keep the block's free-list membership as it is.
     Unchanged,
     /// Append to the LRU tail (block became unreferenced).
     Push,
@@ -216,10 +249,12 @@ pub struct Effect {
     pub unindex: Option<PrefixHash>,
     /// Prefix-index entry to insert for this block.
     pub index: Option<PrefixHash>,
+    /// Free-list membership change this transition requests.
     pub free_list: FreeList,
 }
 
 impl Effect {
+    /// The transition that changes no container.
     #[inline]
     pub fn none() -> Self {
         Self {
@@ -240,129 +275,146 @@ impl Effect {
 /// refcount arithmetic.
 pub fn step(state: State, event: Event) -> (State, Effect) {
     match state.phase {
-        Phase::Free => match event {
-            Event::Match => {
-                // Unreachable through the prefix index (which never holds `Free` blocks).
-                debug_assert!(false);
-                (
-                    State {
-                        phase: Phase::InUse {
-                            hash: None,
-                            refs: 1,
-                        },
-                    },
-                    Effect::none(),
-                )
-            }
-            Event::Allocate(hash) => (
-                State {
-                    phase: Phase::InUse { hash, refs: 1 },
-                },
-                Effect {
-                    unindex: None,
-                    index: hash,
-                    free_list: FreeList::Unchanged,
-                },
-            ),
-            Event::Release => {
-                debug_assert!(false);
-                (state, Effect::none())
-            }
-        },
-        Phase::Cached(old) => match event {
-            Event::Match => (
+        Phase::Free => step_free(event),
+        Phase::Cached(old) => step_cached(old, event),
+        Phase::InUse { hash, refs } => step_in_use(hash, refs, event),
+    }
+}
+
+/// Transition out of `Phase::Free`: only an alloccation is reachable (a `Free` block is
+/// never reachable through the prefix index), so the guards are debug asserts.
+fn step_free(event: Event) -> (State, Effect) {
+    match event {
+        Event::Match => {
+            // Unreachable through the prefix index (which never holds `Free` blocks).
+            debug_assert!(false, "unreachable block transition: the allocator broke a phase invariant");
+            (
                 State {
                     phase: Phase::InUse {
-                        hash: Some(old),
+                        hash: None,
+                        refs: 1,
+                    },
+                },
+                Effect::none(),
+            )
+        }
+        Event::Allocate(hash) => (
+            State {
+                phase: Phase::InUse { hash, refs: 1 },
+            },
+            Effect {
+                unindex: None,
+                index: hash,
+                free_list: FreeList::Unchanged,
+            },
+        ),
+        Event::Release => {
+            debug_assert!(false, "unreachable block transition: the allocator broke a phase invariant");
+            (State { phase: Phase::Free }, Effect::none())
+        }
+    }
+}
+
+/// Transition out of `Phase::Cached`: a match resurrects the block, a release keeps it cached.
+fn step_cached(old: PrefixHash, event: Event) -> (State, Effect) {
+    match event {
+        Event::Match => (
+            State {
+                phase: Phase::InUse {
+                    hash: Some(old),
+                    refs: 1,
+                },
+            },
+            Effect {
+                unindex: None,
+                index: None,
+                free_list: FreeList::Pull,
+            },
+        ),
+        Event::Allocate(hash) => (
+            State {
+                phase: Phase::InUse { hash, refs: 1 },
+            },
+            Effect {
+                unindex: Some(old),
+                index: hash,
+                free_list: FreeList::Unchanged,
+            },
+        ),
+        Event::Release => {
+            debug_assert!(false, "unreachable block transition: the allocator broke a phase invariant");
+            (State { phase: Phase::Cached(old) }, Effect::none())
+        }
+    }
+}
+
+/// Transition out of `Phase::InUse`: a match shares it, a release drops one reference.
+fn step_in_use(hash: Option<PrefixHash>, refs: u32, event: Event) -> (State, Effect) {
+    match event {
+        Event::Match => (
+            State {
+                phase: Phase::InUse {
+                    hash,
+                    refs: refs.saturating_add(1),
+                },
+            },
+            Effect::none(),
+        ),
+        Event::Allocate(next_hash) => {
+            // Unreachable: the allocator only hands out free-list blocks, which are
+            // never referenced. Preserved as the previous unconditional `refs = 1`.
+            debug_assert!(false, "unreachable block transition: the allocator broke a phase invariant");
+            (
+                State {
+                    phase: Phase::InUse {
+                        hash: next_hash,
                         refs: 1,
                     },
                 },
                 Effect {
-                    unindex: None,
-                    index: None,
-                    free_list: FreeList::Pull,
-                },
-            ),
-            Event::Allocate(hash) => (
-                State {
-                    phase: Phase::InUse { hash, refs: 1 },
-                },
-                Effect {
-                    unindex: Some(old),
-                    index: hash,
+                    unindex: hash,
+                    index: next_hash,
                     free_list: FreeList::Unchanged,
                 },
-            ),
-            Event::Release => {
-                debug_assert!(false);
-                (state, Effect::none())
-            }
-        },
-        Phase::InUse { hash, refs } => match event {
-            Event::Match => (
-                State {
-                    phase: Phase::InUse {
-                        hash,
-                        refs: refs.saturating_add(1),
-                    },
-                },
-                Effect::none(),
-            ),
-            Event::Allocate(next_hash) => {
-                // Unreachable: the allocator only hands out free-list blocks, which are
-                // never referenced. Preserved as the previous unconditional `refs = 1`.
-                debug_assert!(false);
+            )
+        }
+        Event::Release => {
+            if refs > 1 {
                 (
                     State {
                         phase: Phase::InUse {
-                            hash: next_hash,
-                            refs: 1,
+                            hash,
+                            refs: refs - 1,
                         },
                     },
+                    Effect::none(),
+                )
+            } else {
+                // Last reference: keep the prefix hash cached on the LRU free list so a
+                // later agentic turn can reuse it, exactly as before.
+                let phase = match hash {
+                    Some(h) => Phase::Cached(h),
+                    None => Phase::Free,
+                };
+                (
+                    State { phase },
                     Effect {
-                        unindex: hash,
-                        index: next_hash,
-                        free_list: FreeList::Unchanged,
+                        unindex: None,
+                        index: None,
+                        free_list: FreeList::Push,
                     },
                 )
             }
-            Event::Release => {
-                if refs > 1 {
-                    (
-                        State {
-                            phase: Phase::InUse {
-                                hash,
-                                refs: refs - 1,
-                            },
-                        },
-                        Effect::none(),
-                    )
-                } else {
-                    // Last reference: keep the prefix hash cached on the LRU free list so a
-                    // later agentic turn can reuse it, exactly as before.
-                    let phase = match hash {
-                        Some(h) => Phase::Cached(h),
-                        None => Phase::Free,
-                    };
-                    (
-                        State { phase },
-                        Effect {
-                            unindex: None,
-                            index: None,
-                            free_list: FreeList::Push,
-                        },
-                    )
-                }
-            }
-        },
+        }
     }
 }
+
 
 /// Executes the bookkeeping a transition requested. No policy lives here.
 pub fn perform(
     effect: Effect,
     block_id: usize,
-    prefix_index: &mut HashMap<PrefixHash, usize>,
+    prefix_index: &mut PrefixIndex,
     free_list: &mut IntrusiveFreeList,
 ) {
     if let Some(old) = effect.unindex
@@ -531,7 +583,7 @@ mod tests {
             &mut free_list,
         );
         assert_eq!(free_list.len(), 2);
-        assert_eq!(free_list.iter().collect::<Vec<usize>>(), vec![0, 9]);
+        assert_eq!(free_list.iter_ids().collect::<Vec<usize>>(), vec![0, 9]);
     }
 
     #[test]

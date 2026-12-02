@@ -20,6 +20,10 @@
 
 /// The lane one scheduler iteration runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "`specs/SchedulerLane.tla` proves this machine over exactly these arms, so an unhandled future arm has to be a compile error rather than a silent default"
+)]
 pub enum Lane {
     /// One chunked prefill for the sequence furthest into its prompt.
     Prefill,
@@ -31,16 +35,30 @@ pub enum Lane {
 
 /// Which lane gets the tie when both lanes have work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "`specs/SchedulerLane.tla` proves this machine over exactly these arms, so an unhandled future arm has to be a compile error rather than a silent default"
+)]
 pub enum Turn {
+    /// The next iteration prefers the chunked prefill lane.
     PrefillNext,
+    /// The next iteration prefers the decode lane (a prefill chunk just ran).
     DecodeNext,
 }
 
 /// Everything the machine remembers between iterations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct State {
+    /// Which lane gets the tie on the next iteration.
     pub turn: Turn,
+    /// The lane the machine chose for this iteration.
     pub chosen: Lane,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl State {
@@ -57,7 +75,9 @@ impl State {
 /// What work exists this iteration. Passed in, never read inside `step`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Event {
+    /// Whether at least one sequence still has prompt tokens to prefill.
     pub has_prefill: bool,
+    /// Whether at least one sequence is ready to decode.
     pub has_decode: bool,
 }
 
@@ -91,6 +111,10 @@ pub fn step(state: State, event: Event) -> State {
 /// This replaces four scattered `prefill_idx < promt_tokens.len()` comparisons so
 /// "is this request still prefilling?" has one answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "`specs/SchedulerLane.tla` proves this machine over exactly these arms, so an unhandled future arm has to be a compile error rather than a silent default"
+)]
 pub enum SeqPhase {
     /// Prompt tokens are still being written into the KV window.
     Prefilling,
@@ -98,6 +122,7 @@ pub enum SeqPhase {
     Decoding,
 }
 
+/// Reports whether a sequence is still writing its prompt into the KV window.
 #[inline]
 pub fn seq_phase(prefill_idx: usize, promt_tokens: usize) -> SeqPhase {
     if prefill_idx < promt_tokens {
@@ -111,10 +136,35 @@ pub fn seq_phase(prefill_idx: usize, promt_tokens: usize) -> SeqPhase {
 mod tests {
     use super::*;
 
-    fn ev(has_prefill: bool, has_decode: bool) -> Event {
+    /// Both lanes have work.
+    fn both_lanes() -> Event {
         Event {
-            has_prefill,
-            has_decode,
+            has_prefill: true,
+            has_decode: true,
+        }
+    }
+
+    /// Only the prefill lane has work.
+    fn prefill_only() -> Event {
+        Event {
+            has_prefill: true,
+            has_decode: false,
+        }
+    }
+
+    /// Only the decode lane has work.
+    fn decode_only() -> Event {
+        Event {
+            has_prefill: false,
+            has_decode: true,
+        }
+    }
+
+    /// Neither lane has work.
+    fn no_work() -> Event {
+        Event {
+            has_prefill: false,
+            has_decode: false,
         }
     }
 
@@ -129,7 +179,7 @@ mod tests {
     fn prefill_only_work_keeps_prefilling() {
         let mut state = State::new();
         for _ in 0..3 {
-            state = step(state, ev(true, false));
+            state = step(state, prefill_only());
             assert_eq!(state.chosen, Lane::Prefill);
         }
         assert_eq!(state.turn, Turn::DecodeNext, "turn is set even with no decoder present");
@@ -139,7 +189,7 @@ mod tests {
     fn decode_only_work_keeps_decoding() {
         let mut state = State::new();
         for _ in 0..3 {
-            state = step(state, ev(false, true));
+            state = step(state, decode_only());
             assert_eq!(state.chosen, Lane::Decode);
         }
         assert_eq!(state.turn, Turn::PrefillNext);
@@ -150,7 +200,7 @@ mod tests {
         let mut state = State::new();
         let mut lanes = Vec::new();
         for _ in 0..6 {
-            state = step(state, ev(true, true));
+            state = step(state, both_lanes());
             lanes.push(state.chosen);
         }
         assert_eq!(
@@ -168,13 +218,13 @@ mod tests {
 
     #[test]
     fn no_work_falls_through_to_the_batched_step_and_keeps_turn() {
-        let after_prefill = step(State::new(), ev(true, false));
-        let idled = step(after_prefill, ev(false, false));
+        let after_prefill = step(State::new(), prefill_only());
+        let idled = step(after_prefill, no_work());
         assert_eq!(idled.chosen, Lane::Batched);
         assert_eq!(idled.turn, Turn::DecodeNext, "an idle iteration must not steal fairness");
 
         // A decoder arriving after the idle iteration is served immediately.
-        let next = step(idled, ev(true, true));
+        let next = step(idled, both_lanes());
         assert_eq!(next.chosen, Lane::Decode);
     }
 
@@ -216,7 +266,7 @@ mod tests {
             lane_str(s.chosen),
         ));
         // PrefillFinish slot 1 (synced=true)
-        s = step(s, ev(true, false));
+        s = step(s, prefill_only());
         assert_eq!(s.chosen, Lane::Prefill);
         lines.push(format!(
             r#"{{"action":"PrefillFinish","params":[1,true],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0}}}}"#,
@@ -224,7 +274,7 @@ mod tests {
             lane_str(s.chosen),
         ));
         // DecodeDsparkB1 slot 1 (only active slot, dsparkSynced=true)
-        s = step(s, ev(false, true));
+        s = step(s, decode_only());
         assert_eq!(s.chosen, Lane::Decode);
         lines.push(format!(
             r#"{{"action":"DecodeDsparkB1","params":[1],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0,"dsparkViolation":false}}}}"#,
@@ -238,7 +288,7 @@ mod tests {
             lane_str(s.chosen),
         ));
         // Interleaved: PrefillChunk slot 2 -> yields turn to Decode
-        s = step(s, ev(true, true));
+        s = step(s, both_lanes());
         assert_eq!(s.chosen, Lane::Prefill);
         lines.push(format!(
             r#"{{"action":"PrefillChunk","params":[2],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":1}}}}"#,
@@ -246,7 +296,7 @@ mod tests {
             lane_str(s.chosen),
         ));
         // Next tick MUST serve DecodeBatched -> resets prefillStreak to 0
-        s = step(s, ev(true, true));
+        s = step(s, both_lanes());
         assert_eq!(s.chosen, Lane::Decode);
         lines.push(format!(
             r#"{{"action":"DecodeBatched","state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0}}}}"#,

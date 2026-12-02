@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::nums::{signed_u64, total_u64, unix_i64, wide_f64};
 const MAX_TRACE_STEPS: usize = 8_000;
 const MAX_TRACE_REQUESTS: usize = 500;
 const MAX_TRACE_SECS: u64 = 180;
@@ -28,11 +29,13 @@ fn state_lock() -> &'static Mutex<Option<ActiveTrace>> {
     TRACE_STATE.get_or_init(|| Mutex::new(None))
 }
 
+/// Reports whether live trace capture is current ly active.
 #[inline]
 pub fn is_trace_active() -> bool {
     TRACE_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Path of the active capture directory, or `None` when capture is off.
 pub fn active_trace_dir() -> Option<String> {
     if !is_trace_active() {
         return None;
@@ -42,32 +45,56 @@ pub fn active_trace_dir() -> Option<String> {
 }
 
 #[derive(Debug, Clone)]
+/// Outcome of one `SIGUSR1` trace toggle.
 pub struct TraceToggleResult {
+    /// Whether capture is active after the toggle.
     pub active: bool,
+    /// Directory the reciepts landed in (or would land in, when just stopped).
     pub dir: PathBuf,
+    /// Engine steps captured by the capture that just ended.
     pub steps_captured: usize,
+    /// HTTP requests captured by the capture that just ended.
     pub requests_captured: usize,
 }
 
 #[derive(Debug, Clone)]
+/// One scheduler step as it is written into `steps.jsonl`.
 pub struct StepTraceEvent {
+    /// Wall-clock duration of the step in microseconds.
     pub dur_us: u64,
+    /// Step kind the scheduler ran (`decode_dspark_b1`, `prefill_chunk`, ...).
     pub kind: &'static str,
+    /// Sequences the scheduler considered active.
     pub active: usize,
+    /// Sequences still waiting for admittance.
     pub waiting: usize,
+    /// Sequences with decode work ready this step.
     pub decode_ready: usize,
+    /// Sequences with prefill work ready this step.
     pub prefill_ready: usize,
+    /// Rows the batched step packed.
     pub batch: usize,
+    /// Highest position the step wrote.
     pub pos_max: usize,
+    /// Prompt tokens the packed rows carried.
     pub prompt_tokens: usize,
+    /// Prefix-cached tokens the packed rows reused.
     pub cached_tokens: usize,
+    /// Sampling temperatures of the packed rows.
     pub temps: Vec<f32>,
+    /// DSpark-5 drafts that passed the target verify unchanged.
     pub dspark_synced: usize,
+    /// Draft tokens the verifier emitted for this step.
     pub dspark_emitted: usize,
+    /// Draft tokens the verifier accepted for this step.
     pub dspark_accepted: usize,
+    /// Why the step skipp ed DSpark-5, when it did.
     pub dspark_skip_reason: Option<&'static str>,
+    /// Microseconds the draft stage took.
     pub draft_us: u64,
+    /// Microseconds the verify stage took.
     pub verify_us: u64,
+    /// Free HBM in MiB observed by the Step-0/Node-1 probe, when one ran.
     pub node1_hbm_free_mib: Option<f64>,
 }
 
@@ -146,12 +173,12 @@ impl ActiveTrace {
     }
 
     fn finalize_and_write_summary(&mut self) {
+        use std::fmt::Write as _;
         let _ = self.steps_file.flush();
         let _ = self.requests_file.flush();
         let wall_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
 
         let mut md = String::with_capacity(4096);
-        use std::fmt::Write as _;
         let _ = writeln!(md, "# Live Trace Capture Summary\n");
         let _ = writeln!(md, "- **Directory**: `{}`", self.dir.display());
         let _ = writeln!(md, "- **Duration**: `{wall_ms:.1} ms`");
@@ -163,7 +190,7 @@ impl ActiveTrace {
         let _ = writeln!(
             md,
             "- **Max decode-to-decode gap**: `{:.1} ms`",
-            self.max_decode_gap_us as f64 / 1000.0
+            wide_f64(self.max_decode_gap_us) / 1000.0
         );
         if self.total_dspark_emitted > 0 {
             let steps_dspark = self
@@ -196,7 +223,7 @@ impl ActiveTrace {
                 0
             };
             let max_v = st.durs_us.last().copied().unwrap_or(0);
-            let tot_ms = st.total_us as f64 / 1000.0;
+            let tot_ms = wide_f64(st.total_us) / 1000.0;
             let pct = if wall_ms > 0.0 {
                 (tot_ms / wall_ms) * 100.0
             } else {
@@ -208,9 +235,9 @@ impl ActiveTrace {
                 st.count,
                 tot_ms,
                 pct,
-                p50 as f64 / 1000.0,
-                p95 as f64 / 1000.0,
-                max_v as f64 / 1000.0
+                wide_f64(p50) / 1000.0,
+                wide_f64(p95) / 1000.0,
+                wide_f64(max_v) / 1000.0
             );
         }
         if !self.dspark_skip_counts.is_empty() {
@@ -230,6 +257,10 @@ impl ActiveTrace {
 }
 
 /// Toggle live trace capture on/off (invoked from `SIGUSR1` handler).
+///
+/// # Errors
+///
+/// Propagates the I/O error of writing the capture's summary and closing its files.
 pub fn toggle_trace_capture() -> std::io::Result<TraceToggleResult> {
     let mut guard = state_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(mut active) = guard.take() {
@@ -264,11 +295,14 @@ pub fn trace_elapsed_ms() -> Option<u64> {
     let guard = state_lock().lock().ok()?;
     guard
         .as_ref()
-        .map(|t| t.started_at.elapsed().as_millis() as u64)
+        .map(|t| total_u64(t.started_at.elapsed().as_millis()))
 }
 
 /// Record one completed HTTP API query for exact replay (`requests.jsonl`).
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the recorded fields are the HTTP reciept schema itself; a struct wrapper would rename them at both ends with no safer shape"
+)]
 pub fn record_http_request(
     endpoint: &str,
     arrival_ms: u64,
@@ -314,7 +348,7 @@ pub fn record_http_request(
 }
 
 /// Record one GPU engine scheduler step (`steps.jsonl`).
-pub fn record_engine_step(ev: StepTraceEvent) {
+pub fn record_engine_step(ev: &StepTraceEvent) {
     if !is_trace_active() {
         return;
     }
@@ -324,7 +358,7 @@ pub fn record_engine_step(ev: StepTraceEvent) {
         return;
     };
 
-    let ts_us = tr.started_at.elapsed().as_micros() as u64;
+    let ts_us = total_u64(tr.started_at.elapsed().as_micros());
     if ev.kind.starts_with("decode_") {
         if let Some(prev) = tr.last_decode_ts_us {
             let gap = ts_us.saturating_sub(prev);
@@ -400,16 +434,16 @@ pub fn record_engine_step(ev: StepTraceEvent) {
 
 fn format_utc_stamp(unix_secs: u64) -> String {
     // Civil date from Unix epoch (Howard Hinnant algorithm, zero external deps).
-    let days = (unix_secs / 86_400) as i64;
+    let days = unix_i64(unix_secs / 86_400);
     let rem = unix_secs % 86_400;
     let hh = rem / 3600;
     let mm = (rem % 3600) / 60;
     let ss = rem % 60;
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
+    let doe = signed_u64(z - era * 146_097);
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
+    let y = unix_i64(yoe) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;

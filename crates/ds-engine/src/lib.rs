@@ -5,6 +5,7 @@ pub mod kv_block;
 pub mod kv_cache;
 pub mod lane;
 pub mod metrics;
+pub mod nums;
 pub mod model;
 pub mod scheduler;
 pub mod trace_dump;
