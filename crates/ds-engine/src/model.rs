@@ -2526,15 +2526,45 @@ impl Gb300ModelRunner {
 
         on_phase("Preparing 40-layer weight staging (HBM + Grace UVA)");
         store.advise_engram_random();
-        // Reserve 2 expert slots/layer (1.40 GiB HBM3e) to quadruple per-slot HBM3e hot MLA KV
-        // capacity from 8k -> 32k tokens across all 16 slots (524k HBM KV tokens; 32k..1M on Grace)!
-        let hot_per_layer = ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8);
-        // ONE reusable pinned staging buffer across all 40 layers -> 1 NVLink-C2C H2D memcpy/layer!
+        // Global-optimal water-filling per-layer HBM expert budget from `hot-experts-v1.bin`:
+        // ranks all 40*384 experts globally by observed hit count and pins the top `total_hbm_budget`
+        // (12,880 = same HBM as flat 40x322, clamped to [256, 384] per layer -> mathematically
+        // minimizes total cold Grace-C2C expert misses across all 40 layers, 100% lossless!).
+        let total_hbm_budget: usize = ds41::NUM_HIDDEN_LAYERS
+            * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8);
         let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
-        if seed_cache.is_some() {
-            info!("Seeding 330/384 HBM hot-expert boot placement from ~/.cache/deepseek-scratch/hot-experts-v1.bin");
+        let mut per_layer_hot = [ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8);
+            ds41::NUM_HIDDEN_LAYERS];
+        if let Some(ref counts) = seed_cache {
+            const MIN_HOT: usize = 256;
+            per_layer_hot = [MIN_HOT; ds41::NUM_HIDDEN_LAYERS];
+            let mut extra: Vec<(u64, usize)> = Vec::with_capacity(
+                ds41::NUM_HIDDEN_LAYERS * (ds41::N_ROUTED_EXPERTS - MIN_HOT),
+            );
+            for (lid, row) in counts.iter().enumerate() {
+                let mut sorted = row.clone();
+                sorted.sort_unstable_by(|a, b| b.cmp(a));
+                for &hits in &sorted[MIN_HOT..ds41::N_ROUTED_EXPERTS] {
+                    extra.push((hits, lid));
+                }
+            }
+            extra.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let rem_budget = total_hbm_budget.saturating_sub(ds41::NUM_HIDDEN_LAYERS * MIN_HOT);
+            for &(_, lid) in extra.iter().take(rem_budget) {
+                per_layer_hot[lid] += 1;
+            }
+            let full_cnt = per_layer_hot
+                .iter()
+                .filter(|&&h| h == ds41::N_ROUTED_EXPERTS)
+                .count();
+            info!(
+                total_hbm_budget,
+                full_384_layers = full_cnt,
+                min_layer_hot = per_layer_hot.iter().copied().min().unwrap_or(0),
+                "Seeding global-optimal water-filling HBM hot-expert placement from hot-experts-v1.bin"
+            );
         }
-        let mut staging = UvaPinnedBuf::<u8>::alloc(hot_per_layer * EXP_STRIDE)?;
+        let mut staging = UvaPinnedBuf::<u8>::alloc(ds41::N_ROUTED_EXPERTS * EXP_STRIDE)?;
         let mut layers = Vec::with_capacity(ds41::NUM_HIDDEN_LAYERS);
         let mut hbm_total = 0usize;
         let mut uva_total = 0usize;
@@ -2543,11 +2573,12 @@ impl Gb300ModelRunner {
             if lid + 2 < ds41::NUM_HIDDEN_LAYERS {
                 store.prefetch_layer(lid + 2);
             }
+            let layer_hot = per_layer_hot[lid];
             let (lw, h, u) = load_layer_slabs(
                 store,
                 lid,
                 ds41::N_ROUTED_EXPERTS,
-                hot_per_layer,
+                layer_hot,
                 seed_cache.as_ref().map(|c| c[lid].as_slice()),
                 &mut staging,
                 &stream,
