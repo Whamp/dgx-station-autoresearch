@@ -17,3 +17,6 @@ parking_lot.workspace = true
 rayon.workspace = true
 flume.workspace = true
 tracing.workspace = true
+
+[lints]
+workspace = true
