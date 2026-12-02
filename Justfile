@@ -18,9 +18,9 @@ test-conform:
     cargo test --release -p d1-decision everystate_conform_ -- --nocapture
     cargo test --release -p ds-cli --bin ds printer_fsm_tests -- --nocapture
 
-# Strict BeautifulRust clippy (-D warnings) on all 8 clean crates (ratchet; expand as remaining 4 finish).
+# Strict BeautifulRust clippy (-D warnings) on all 11 clean crates (only ds-engine remaining).
 clippy:
-    cargo clippy --no-deps -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-cuda -p ds-server -p ds-cli --all-targets -- -D warnings
+    cargo clippy --no-deps -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-cuda -p ds-server -p ds-cli -p ds-bench -p d1-decision -p qwen3-embed --all-targets -- -D warnings
 
 # Strict BeautifulRust clippy (-D warnings) across the entire workspace.
 clippy-all:
