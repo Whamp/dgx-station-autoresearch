@@ -1983,7 +1983,25 @@ impl Gb300ModelRunner {
             flight.set_subop(FlightSubop::WinBounceDrain);
             self.flush_pending_win_blocks()?;
             self.prefill_async_in_flight = false;
+            let masked = self.logit_mask_rows > 0;
+            self.logit_mask_rows = 0;
             if self.head_weight.is_some() {
+                if masked {
+                    let s = self.stream.raw();
+                    let logits_ptr = self.scratch.logits.as_ptr().cast_mut();
+                    let mask_ptr = self.scratch.d_logit_mask.as_ptr();
+                    let vocab_i32 = crate::nums::count_i32(ds41::VOCAB_SIZE);
+                    // SAFETY: `logits_ptr` holds `[1, VOCAB_SIZE]` F32 on HBM and `mask_ptr` holds `[1, LOGIT_MASK_WORDS]` U32 in Grace UVA.
+                    let rc = unsafe { ffi::ds_apply_logit_mask_f32(logits_ptr, mask_ptr, 1, vocab_i32, s) };
+                    check_cuda(rc, "prefill_apply_logit_mask_f32")?;
+                    if temperature <= 1e-4 {
+                        let out_ptr = self.scratch.out_ids.as_mut_ptr();
+                        // SAFETY: `logits_ptr` and `out_ptr` are valid for 1 row on `s`.
+                        let rc_am = unsafe { ffi::ds_argmax_f32(logits_ptr, out_ptr, 1, vocab_i32, s) };
+                        check_cuda(rc_am, "prefill_argmax_masked")?;
+                        self.stream.sync()?;
+                    }
+                }
                 if temperature <= 1e-4 {
                     pred_tok = self.scratch.out_ids.as_slice()[0];
                     self.validate_output_tokens("forward_real_prefill_large", &[pred_tok])?;

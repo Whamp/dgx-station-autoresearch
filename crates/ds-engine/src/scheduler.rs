@@ -764,6 +764,25 @@ impl EngineHandle {
                                         }
                                     }
                                 }
+                                if active[p_idx].constraint.is_none()
+                                    && let Some(ref spec) = active[p_idx].req.structured_output
+                                    && let Some(ref sf) = structured_factory
+                                {
+                                    let tmode = if active[p_idx].req.thinking_enabled {
+                                        crate::structured::ThinkingMode::Enabled
+                                    } else {
+                                        crate::structured::ThinkingMode::Disabled
+                                    };
+                                    if let Ok(c) = sf.build_constraint(spec, tmode) {
+                                        active[p_idx].constraint = Some(c);
+                                    }
+                                }
+                                let prefill_mask: Option<Vec<u32>> = active[p_idx]
+                                    .constraint
+                                    .as_mut()
+                                    .and_then(|c| c.compute_mask().ok().flatten())
+                                    .map(<[u32]>::to_vec);
+                                r.set_batch_logit_masks(&[prefill_mask.as_deref()]);
                                 let seq = &active[p_idx];
                                 let plen = seq.req.prompt_tokens.len();
                                 let cur = seq.prefill_idx;
@@ -944,6 +963,9 @@ impl EngineHandle {
                                             let pred_tok = pred_tok_opt.expect(
                                                 "final prefill chunk must return predicted token",
                                             );
+                                            if let Some(ref mut c) = active[p_idx].constraint {
+                                                let _ = c.on_token(pred_tok);
+                                            }
                                             slot_dspark_synced[slot_u] = slot_dspark_synced[slot_u]
                                                 || active[p_idx].cached_tokens == 0
                                                 || plen.saturating_sub(active[p_idx].cached_tokens)
