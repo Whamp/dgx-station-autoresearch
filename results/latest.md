@@ -1,231 +1,258 @@
-# Autoresearch Cycle 9B on server60
+# Cycle 10 · Native SM 8.6 prefill and target verification
 
-**DSpark K=4 remains the default.** It led the two drafters on the 16K
-Mix-128G generation fixture and both Maya-S Fibonacci fixtures. AR=1 led
-every long-generation comparison. Each mode passed exact retrieval at
-every tested length, including 16K on both checkpoints.
+Mix-128G cold prefill rose from **132.34 to 420.73 tok/s at 4K** and
+from **135.85 to 404.55 tok/s at 16K**. The matched 1,024-row
+profile put GPU 1 resident MoE at **44.61 ms/layer**, from
+**43.92 ms/layer**. All cold and restored retrievals returned 47. The previous default with
+DMA reached 381.53 and 377.18 tok/s on these fixtures.
 
-Cycle 9B used four RTX 3090s with native SM 8.6 kernels and layer
-placement 11/8/11/10. All timed modes used the same release binary
-(`db5cb12ac82233b9ebfe698c4010b2373d6019ca8f32684bc845f7273b2cdee4`),
-built from `af626ab6369f5c302b3ab5f37c55687008db9a59` and the Cycles
-1–9 worktree. The trace-only parity change came after the binary was frozen.
-[Installed GGUF manifest](cycle9b-evidence/checkpoint-files.txt).
-[Cycle 8 baseline](cycle9-evidence/cycle8-baseline.md).
+Base revision 669b896 and the Cycle 10 worktree ran on server60 with four
+RTX 3090s, fixed [11, 8, 11, 10] layer placement, and GPU 1 at PCIe Gen4 ×8.
+The checkpoint was DeepSeek-V4.1-Flash-1017 abliterated Mix-128G.
+The matched long-prefill control and the final candidate use mapped
+cold-expert weights. Live tests used loopback Responses SSE, reasoning disabled, and seed 42 on single
+requests. Sampling was greedy or T=0.7, p=0.9 as labeled.
 
-Timed requests used Responses SSE, greedy temperature 0, top-p 1, and
-reasoning disabled. Decode rate spans the first through last visible SSE
-delta and excludes the first output token from the numerator. TTFT includes
-admission and prefill. Median SSE inter-token latency reflects burst delivery
-during speculation. Acceptance uses four attempted proposals per DSpark
-step and five per DFly2 step. Mean emitted tokens per decode step includes
-single-token fallbacks and excludes the first token emitted at prefill.
-OS page cache was uncontrolled.
+[Hypothesis](cycle10-evidence/hypothesis.md) · [Checkpoint files](cycle10-evidence/checkpoint-files.txt)
+· [Binary hashes](cycle10-evidence/binary.sha256) · [Source hashes](cycle10-evidence/source.sha256)
+· [Metrics JSON](cycle10-evidence/metrics.json).
+All tests and benchmarks ran through the 300-second cycle runner.
 
-## Mix-128G short decode
+## Kernel probes
 
-| Mode | Fixture | Output tokens | Decode tok/s | SSE ITL p50 (ms) | TTFT (ms) | Draft / verify p50 (ms) | Accepted / proposed | Emitted / step |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| AR=1 | Fibonacci 96 | 96 | 36.09 | 27.57 | 570.44 | — | — | 1.00 |
-| AR=1 | Fibonacci 208 | 208 | 33.95 | 28.91 | 403.45 | — | — | 1.00 |
-| AR=1 | Counting 64 | 64 | 33.89 | 29.41 | 359.67 | — | — | 1.00 |
-| DSpark K=4 | Fibonacci 96 | 96 | 36.53 | 0.02 | 5414.64 | 10.00 / 107.52 | 73/88 (83.0%) | 4.32 |
-| DSpark K=4 | Fibonacci 208 | 208 | 32.91 | 0.03 | 459.56 | 10.05 / 113.47 | 156/204 (76.5%) | 4.06 |
-| DSpark K=4 | Counting 64 | 64 | 29.33 | 0.02 | 406.54 | 9.93 / 107.46 | 45/72 (62.5%) | 3.50 |
-| DFly2 B=6 | Fibonacci 96 | 96 | 39.96 | 0.02 | 652.39 | 14.78 / 120.09 | 77/85 (90.6%) | 5.28 |
-| DFly2 B=6 | Fibonacci 208 | 208 | 30.15 | 0.03 | 455.30 | 14.67 / 129.19 | 159/240 (66.2%) | 4.31 |
-| DFly2 B=6 | Counting 64 | 64 | 30.46 | 0.03 | 406.47 | 14.34 / 125.22 | 49/75 (65.3%) | 4.20 |
+Base → Cycle 10 on GPU 0 with warm synthetic weights, N=2,304 and K=5,120.
+The separate precision gate used real weights.
 
-The three modes matched exact text on the short prompts. The Fibonacci
-208 code passed `fib(10) == 55` and four additional values in all modes.
-The first AR=1 run completed the short prompts, then the fixture generator
-failed to parse the Maya tokenizer descriptor. A separate successful AR=1
-cycle used the Cycle 8 tokenizer for the 16K prompts. Its repeated short
-rates were 29.21, 34.21, and 34.08 tok/s. A static-analysis compile
-overlapped its short run and the start of prefill. The table uses the
-original short run. The DSpark Fibonacci 96 first-request TTFT had a 5.41 s
-startup outlier. Both observations remain in the raw traces.
+| Format | M=64 (µs) | M=256 (µs) | M=1024 (µs) |
+| --- | --- | --- | --- |
+| IQ1_S | 130.3 → 108.7 | 313.4 → 144.6 | 1,376.4 → 512.2 |
+| IQ1_M | 184.3 → 113.5 | 501.9 → 175.5 | 1,997.0 → 603.7 |
+| IQ2_XXS | 158.2 → 137.9 | 312.6 → 243.6 | 1,147.1 → 803.1 |
+| Q4_K | 175.5 → 166.4 | 402.7 → 264.3 | 1,418.0 → 821.0 |
+| Q5_K | 189.3 → 188.9 | 473.2 → 271.3 | 2,136.1 → 1,073.2 |
+| Q6_K | 288.9 → 251.8 | 665.1 → 263.9 | 2,800.0 → 1,044.7 |
+| Q8_0 | 155.2 → 152.5 | 250.0 → 243.8 | 883.1 → 869.6 |
 
-## Mix-128G 16,384-token generation
+| Format | M=1 (µs) | M=2 (µs) | M=4 (µs) | M=5 (µs) | M=6 (µs) | M=8 (µs) |
+| --- | --- | --- | --- | --- | --- | --- |
+| IQ1_S | 12.5 → 12.5 | 26.6 → 26.6 | 32.4 → 28.5 | 32.5 → 28.7 | 32.6 → 28.9 | 33.3 → 29.4 |
+| IQ1_M | 15.3 → 15.7 | 27.1 → 27.7 | 42.9 → 35.1 | 50.9 → 35.2 | 50.0 → 35.4 | 51.2 → 35.6 |
+| IQ2_XXS | 16.8 → 17.2 | 28.4 → 29.1 | 43.5 → 44.2 | 53.0 → 43.9 | 60.7 → 44.0 | 56.0 → 44.4 |
+| Q4_K | 21.1 → 21.1 | 44.0 → 44.1 | 50.7 → 51.3 | 51.1 → 51.4 | 51.4 → 51.8 | 52.6 → 52.9 |
+| Q5_K | 21.6 → 21.6 | 45.8 → 45.9 | 57.3 → 57.5 | 80.6 → 68.4 | 76.4 → 76.5 | 67.5 → 67.6 |
+| Q6_K | 20.9 → 21.0 | 32.9 → 32.9 | 47.8 → 47.9 | 57.5 → 57.6 | 65.4 → 65.5 | 65.3 → 65.7 |
+| Q8_0 | 20.8 → 20.9 | 30.7 → 30.8 | 46.0 → 46.4 | 55.6 → 56.1 | 63.0 → 63.4 | 63.9 → 64.1 |
 
-| Mode | Output tokens | Decode tok/s | SSE ITL p50 (ms) | TTFT (ms) | Draft / verify p50 (ms) | Accepted / proposed | Emitted / step |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| AR=1 | 112 | 33.01 | 30.23 | 43364.60 | — | — | 1.00 |
-| DSpark K=4 | 112 | 23.54 | 0.03 | 43785.82 | 10.00 / 121.24 | 75/144 (52.1%) | 3.08 |
-| DFly2 B=6 | 112 | 16.60 | 0.03 | 43438.96 | 15.26 / 136.73 | 68/220 (30.9%) | 2.52 |
+[Base probe](cycle10-evidence/baseline-probe.log) · [Cycle 10 probe](cycle10-evidence/final-probe.log)
+· [Forced MMA sweep](cycle10-evidence/final-forced-probe.log).
 
-Each answer started with `47` and used the ledger facts. The three greedy
-continuations diverged after the shared opening. DFly2 used the target's
-compressed KV and index picks, with lower acceptance than DSpark on this
-prompt.
+The selected paths stage packed blocks with warp-cooperative loads. IQ1
+uses exact BF16 grid values and aligned matrix loads for both MMA
+operands in prefill. Large IQ1 dense prefill uses eight warps. Q4_K and
+Q5_K use the direct weight path for narrow dense batches. Small-batch IQ1
+and IQ2_XXS use staged weights at four rows and up. Grouped wo_a uses a
+16-token staged Q5_K MMA tile at 16–32 rows, then a 32-token tile.
+The default MoE path loads packed expert weights from GPU memory or
+mapped host memory. The staged transfer-bank path remains opt-in
+with DS_GGUF_PREFILL_DMA=1 and uses the direct weight kernels.
 
-## Mix-128G 16,384-token exact retrieval
+| Kernel | Threads per block | Registers per thread | Shared memory per block |
+| --- | ---: | ---: | ---: |
+| IQ1_S dense prefill, eight warps | 256 | 72 | 18,944 B |
+| IQ1_S routed gate/up, four warps | 128 | 80 | 13,632 B |
+| IQ2_XXS routed down, four warps | 128 | 60 | 9,280 B |
 
-| Mode | Cold / restored answer | Cached prompt tokens | Cold / restored TTFT (ms) | Cold prefill (tok/s) |
-| --- | --- | ---: | ---: | ---: |
-| AR=1 | 47 / 47 | 16,383 | 43720.96 / 74.21 | 375.93 |
-| DSpark K=4 | 47 / 47 | 16,383 | 43882.95 / 84.83 | 374.74 |
-| DFly2 B=6 | 47 / 47 | 16,383 | 43814.47 / 81.90 | 375.32 |
+At eight groups, K=4,096, and rank 1,024, grouped Q5_K wo_a took
+215.77 µs at 16 rows, compared with 349.69 µs for the earlier fallback.
+[Grouped projection probe](cycle10-evidence/grouped-qualified-probe.log).
 
-DFly2 replayed the final prompt row after restoring the shared target
-cache. Drafter KV seed time was **0.00 ms**. The trace shows 20.47 ms
-for target prefix restore. The single visible text delta on each
-retrieval cannot establish a decode rate or median ITL.
+Double-buffered activation copies increased several kernel times. Packed
+BF16 conversion and matrix staging on other weight formats lacked a
+consistent gain. The routed verify probe favored MMA when six experts
+handled nearly every row. With sparse routes, the scalar grouped path
+usually won, so verify keeps that path. The pair-per-warp gate/up
+prototype saved 768 B per block and lowered the 16-route gate/up time
+from 2.774 to 2.520 ms. At four routes it took 2.475 ms, from 2.185 ms.
+Eight separate warps took 2.630 ms at 16 routes with 23,040 B of shared
+memory. The production 16-route kernel uses four separate warps.
 
-## DFly2 sampling and concurrency on Mix-128G
+[Sync layout](cycle10-evidence/layout-sync-ordered.log)
+· [Async layout](cycle10-evidence/layout-async-only-ordered.log)
+· [Grouped Q5_K](cycle10-evidence/grouped-qualified-probe.log)
+· [Routed verify scalar](cycle10-evidence/spec-moe-scalar.log)
+· [Routed verify MMA](cycle10-evidence/spec-moe-packed.log)
+· [Gate/up](cycle10-evidence/paired-gate-up.log).
 
-The 0.7 temperature, 0.9 top-p, seed-42 request completed 64 output tokens
-without a server error. It counted from 1 through 22, accepted 53/55
-proposals over 11 verification steps, and decoded at 41.56 tok/s.
-Mean emitted tokens per step was 5.73. Draft and verify medians were
-14.27 ms and 123.28 ms.
+## Cold and restored Mix-128G retrieval
 
-| Streams | Aggregate decode tok/s | Aggregate end-to-end tok/s | Steady tok/s | Tick p50 (ms) | Per-stream decode tok/s |
-| ---: | ---: | ---: | ---: | ---: | --- |
-| 4 | 55.32 | 51.44 | 81.44 | 11.83 | 15.00, 20.21, 17.87, 16.12 |
-| 8 | 58.55 | 56.79 | 97.99 | 19.77 | 8.35, 11.17, 12.13, 9.74, 9.17, 10.37, 8.71, 8.21 |
+Cold throughput counts native prefill rows divided by scheduler prefill
+time. TTFT measures the first SSE text delta. Save and restore are
+scheduler spans. The cache repeat uses the same prompt.
 
-All twelve streams returned 64 tokens and passed the counting sequence
-checks. Steady throughput covers ticks with all streams decoding. The
-server uses batched target decoding during overlapping streams and DFly2
-for a single eligible stream. Both concurrency batches reserved eight
-slots at 1,048,576 tokens each, for 8,388,608 tokens and 25.00 GiB of pinned
-native BF16 KV and index payload. The allocation supports these configured
-limits. Live prompt quality was exercised up to 16,384 tokens.
+| Prompt tokens | Build | Cold tok/s | Cold TTFT ms | Restored TTFT ms | Save ms | Restore ms | Cached tokens | Cold / restored |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1,317 | 669b896 | 105.19 | 12,665.49 | 52.14 | 107.46 | 16.53 | 1,316 | 47 / 47 |
+| 1,317 | Cycle 10 | 251.58 | 5,378.15 | 50.73 | 96.32 | 16.16 | 1,316 | 47 / 47 |
+| 4,096 | 669b896 | 132.34 | 31,084.83 | 51.01 | 103.83 | 14.25 | 4,095 | 47 / 47 |
+| 4,096 | Cycle 10 | 420.73 | 9,887.27 | 51.56 | 114.53 | 16.50 | 4,095 | 47 / 47 |
+| 16,384 | 669b896 | 135.85 | 120,771.51 | 65.62 | 117.60 | 17.47 | 16,383 | 47 / 47 |
+| 16,384 | Cycle 10 | 404.55 | 40,670.58 | 66.04 | 114.45 | 17.97 | 16,383 | 47 / 47 |
 
-| Streams | GPU 0 used/free (MiB) | GPU 1 | GPU 2 | GPU 3 | Host used/available (GiB) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 | 23664/514 | 22700/1478 | 23658/520 | 23674/504 | 71.36/52.28 |
-| 8 | 23666/512 | 22702/1476 | 23660/518 | 23676/502 | 71.47/52.16 |
+The same Cycle 10 retrieval fixtures were repeated with the scheduler
+trace disabled.
 
-Host use is `MemTotal - MemAvailable`. Other per-mode residency and
-per-stream TTFT are in the [raw metrics](cycle9b-evidence/metrics.json).
+| Prompt tokens | Cold TTFT ms | Restored TTFT ms |
+| --- | --- | --- |
+| 1,317 | 5,385.38 | 50.76 |
+| 4,096 | 9,951.48 | 52.75 |
+| 16,384 | 40,812.81 | 68.69 |
 
-## Maya-S short decode and 4,096-token generation
+The isolated MoE profile runs one 1,024-row stage serially on the same
+calibration prompt before and after. Time is the mean per layer.
+In the mapped-weight run, the reported tensor MoE phase includes mapped
+experts on GPUs 0, 2, and 3. GPU 1 uses resident weights in both runs.
 
-Maya-S is the non-abliterated checkpoint. Every mode used one 1,048,576-token
-slot and reserved 3.125 GiB of pinned BF16 KV and index data. Both Fibonacci
-fixtures returned matching text across all modes and passed the five-value
-execution check, including `fib(10) == 55`. AR=1 had a 6.07 s decode step
-on Fibonacci 96. The measured throughput includes that stall.
+| GPU | Layers | Route plan ms | Sparse ms | Resident ms | Cold path ms |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 11 | 0.31 → 0.27 | 7.81 → 6.65 | 47.91 → 62.41 | 7.47 → 0.00 |
+| 1 | 8 | 0.29 → 0.26 | 4.69 → 4.24 | 43.92 → 44.61 | 0.00 → 0.00 |
+| 2 | 11 | 0.31 → 0.26 | 11.91 → 10.53 | 55.42 → 54.87 | 8.51 → 0.00 |
+| 3 | 10 | 0.34 → 0.26 | 9.19 → 8.28 | 51.04 → 49.11 | 2.86 → 0.00 |
 
-| Mode | Fixture | Output tokens | Decode tok/s | SSE ITL p50 (ms) | TTFT (ms) | Draft / verify p50 (ms) | Accepted / proposed | Emitted / step |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| AR=1 | Fibonacci 96 | 96 | 6.49 | 98.27 | 880.18 | — | — | 1.00 |
-| AR=1 | Fibonacci 208 | 208 | 11.24 | 90.39 | 841.18 | — | — | 1.00 |
-| AR=1 | 4K generation | 96 | 14.40 | 69.90 | 13937.50 | — | — | 1.00 |
-| DSpark K=4 | Fibonacci 96 | 96 | 16.00 | 0.02 | 931.97 | 9.14 / 272.18 | 74/88 (84.1%) | 4.32 |
-| DSpark K=4 | Fibonacci 208 | 208 | 14.59 | 0.03 | 908.69 | 9.57 / 252.97 | 153/216 (70.8%) | 3.83 |
-| DSpark K=4 | 4K generation | 96 | 12.29 | 0.03 | 13970.64 | 9.31 / 230.86 | 63/128 (49.2%) | 2.97 |
-| DFly2 B=6 | Fibonacci 96 | 96 | 15.45 | 0.02 | 928.31 | 14.79 / 305.17 | 75/95 (78.9%) | 4.75 |
-| DFly2 B=6 | Fibonacci 208 | 208 | 13.48 | 0.03 | 902.62 | 15.03 / 283.02 | 157/255 (61.6%) | 4.06 |
-| DFly2 B=6 | 4K generation | 96 | 9.52 | 0.03 | 14009.75 | 15.57 / 256.95 | 59/180 (32.8%) | 2.64 |
+[Base mapped-weight serving](cycle10-evidence/baseline-mapped-ar1.log)
+· [Base default DMA serving](cycle10-evidence/baseline-ar1.log)
+· [Cycle 10 serving](cycle10-evidence/final-ar1.log)
+· [Base MoE profile](cycle10-evidence/baseline-moe-profile/serve.log)
+· [Cycle 10 MoE profile](cycle10-evidence/final-moe-profile/serve.log).
 
-| Mode | Cold / restored answer | Cached prompt tokens | Cold / restored TTFT (ms) | Cold prefill (tok/s) |
-| --- | --- | ---: | ---: | ---: |
-| AR=1 | 47 / 47 | 4,095 | 13844.78 / 75.92 | 298.46 |
-| DSpark K=4 | 47 / 47 | 4,095 | 13910.24 / 83.69 | 297.02 |
-| DFly2 B=6 | 47 / 47 | 4,095 | 13954.24 / 83.37 | 296.06 |
+## Decode and concurrency
 
-All three 4K generation replies used the correct value. DSpark and DFly2
-produced the same text. AR=1 produced a different continuation.
+Decode throughput, SSE ITL and TTFT come from runs with scheduler
+tracing disabled. Draft and verify phase medians come from the
+matched scheduler records.
 
-| Mode | GPU 0 used/free (MiB) | GPU 1 | GPU 2 | GPU 3 | Host used/available (GiB) | Lowest available (GiB) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| AR=1 | 23654/524 | 23706/472 | 23660/518 | 23668/510 | 99.48/24.16 | 24.13 |
-| DSpark K=4 | 23656/522 | 23714/464 | 23658/520 | 23680/498 | 107.59/16.05 | 16.02 |
-| DFly2 B=6 | 23654/524 | 23714/464 | 23670/508 | 23672/506 | 107.46/16.17 | 16.04 |
+| Mode | Fixture | Output tokens | Decode tok/s | SSE ITL p50 ms | TTFT ms | Draft p50 ms | Verify p50 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| AR=1 | Fibonacci 96 | 96 | 36.20 | 27.57 | 381.38 | not measured | not measured |
+| AR=1 | Fibonacci 208 | 208 | 34.13 | 28.64 | 383.48 | not measured | not measured |
+| AR=1 | Counting 64 | 64 | 34.52 | 28.87 | 336.67 | not measured | not measured |
+| AR=1 | Stochastic counting 64 | 64 | 35.34 | 27.95 | 335.70 | not measured | not measured |
+| DSpark K=4 | Fibonacci 96 | 96 | 38.09 | 0.03 | 457.80 | 9.91 | 109.00 |
+| DSpark K=4 | Fibonacci 208 | 208 | 32.45 | 0.03 | 464.04 | 9.97 | 113.64 |
+| DSpark K=4 | Counting 64 | 64 | 29.03 | 0.02 | 395.78 | 9.86 | 109.10 |
+| DSpark K=4 | Stochastic counting 64 | 64 | 42.55 | 0.02 | 394.13 | 9.57 | 126.69 |
+| DSpark K=5 | Fibonacci 96 | 96 | 39.17 | 0.02 | 456.59 | 10.09 | 124.08 |
+| DSpark K=5 | Fibonacci 208 | 208 | 32.96 | 0.03 | 459.71 | 10.17 | 130.02 |
+| DSpark K=5 | Counting 64 | 64 | 27.66 | 0.03 | 391.54 | 10.18 | 123.49 |
+| DFly2 B=6 | Fibonacci 96 | 96 | 38.68 | 0.03 | 458.25 | 14.39 | 120.14 |
+| DFly2 B=6 | Fibonacci 208 | 208 | 31.76 | 0.03 | 458.52 | 14.55 | 127.36 |
+| DFly2 B=6 | Counting 64 | 64 | 30.76 | 0.02 | 393.22 | 14.34 | 125.16 |
+| DFly2 B=6 | Stochastic counting 64 | 64 | 41.65 | 0.01 | 391.26 | 14.22 | 123.36 |
 
-The host reported zero swap and at least 113.6 GiB available before each
-4K load. The 100 ms watchdog used an 8 GiB abort threshold. Actual cold
-expert slabs occupied 77.88, 86.12, and 85.52 GiB of pinned host RAM in
-the three modes. The loader initialized an empty prefix snapshot vector.
-It applies a 16 GiB cap when saving snapshots as requests arrive.
+The eager per-GPU decode profile uses a warmup request and sums the
+four stage measurements. Serving used the engine's own timing and
+scheduler records.
 
-## Maya-S 16,384-token generation and shared-prefix retrieval
+| Target rows | Total ms | Dense attention, norms and mHC ms | Routed MoE ms |
+| --- | --- | --- | --- |
+| 1 | 30.71 | 11.61 | 9.90 |
+| 5 | 101.32 | 28.60 | 60.43 |
+| 6 | 116.81 | 30.71 | 71.70 |
 
-Each cycle ran one cold 16K generation request and one same-length
-retrieval request with a different suffix. Every retrieval returned
-`47` from 16,328 shared prompt tokens. The distinct-suffix retrieval
-TTFT was 1292.85 ms for AR=1, 1390.03 ms for DSpark, and 1375.95 ms for
-DFly2. Separating the 4K and 16K evaluations kept each run within the
-300-second cap. Lowest available host RAM was 24.53, 16.03, and 16.52 GiB.
+Each stream generated 64 tokens. Steady throughput uses ticks when all
+streams can decode and the scheduler has no pending prefill.
 
-| Mode | Output tokens | Decode tok/s | SSE ITL p50 (ms) | TTFT (ms) | Draft / verify p50 (ms) | Accepted / proposed | Emitted / step |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| AR=1 | 96 | 14.62 | 68.44 | 55098.87 | — | — | 1.00 |
-| DSpark K=4 | 96 | 7.58 | 0.03 | 52163.32 | 9.74 / 235.58 | 64/120 (53.3%) | 3.06 |
-| DFly2 B=6 | 96 | 9.64 | 0.03 | 52363.88 | 15.51 / 276.16 | 62/170 (36.5%) | 2.79 |
+| Mode | C | Aggregate decode tok/s | Steady tok/s | Tick p50 ms | Per stream decode tok/s / TTFT ms |
+| --- | --- | --- | --- | --- | --- |
+| 669b896 AR=1 | 4 | 62.43 | 101.56 | 9.41 | 21.0 / 1,467.5<br>16.2 / 474.2<br>18.4 / 983.9<br>24.9 / 1,984.3 |
+| 669b896 AR=1 | 8 | 62.51 | not measured | not measured | 10.7 / 2,499.8<br>11.7 / 3,058.0<br>8.8 / 979.1<br>14.4 / 4,163.2<br>10.0 / 2,004.1<br>9.3 / 1,485.6<br>12.9 / 3,598.8<br>8.4 / 472.7 |
+| Cycle 10 AR=1 | 4 | 69.66 | 100.74 | 9.58 | 19.9 / 691.1<br>18.2 / 334.2<br>25.1 / 1,441.5<br>22.1 / 1,062.6 |
+| Cycle 10 AR=1 | 8 | 70.88 | 115.13 | 17.09 | 9.9 / 683.5<br>9.6 / 330.1<br>10.9 / 1,429.7<br>10.4 / 1,053.5<br>12.3 / 2,233.2<br>11.5 / 1,818.4<br>13.3 / 2,654.6<br>14.4 / 3,078.8 |
+| Cycle 10 DSpark K=4 | 4 | 53.42 | 76.11 | 12.75 | 16.9 / 1,350.9<br>19.0 / 1,800.8<br>15.4 / 904.2<br>13.9 / 397.0 |
+| Cycle 10 DSpark K=4 | 8 | 57.00 | 91.81 | 21.23 | 10.6 / 3,244.1<br>8.1 / 902.6<br>11.5 / 3,753.8<br>9.3 / 2,258.5<br>8.8 / 1,791.0<br>8.4 / 1,336.6<br>9.9 / 2,737.8<br>7.7 / 400.3 |
 
-The three generation replies used `47` and produced different greedy
-continuations. The DSpark run includes a 5.18 s single-token fallback on
-its final token. Its median verify time reflects the speculative steps.
+The SSE runs below used scheduler tracing disabled.
 
-## DFly2 latency and default selection
+| Mode | C | Aggregate decode tok/s | Per-stream decode tok/s | Per-stream TTFT ms |
+| --- | --- | --- | --- | --- |
+| AR=1 | 4 | 69.63 | 18.2, 19.9, 22.1, 25.0 | 336.1, 691.3, 1,060.1, 1,439.1 |
+| AR=1 | 8 | 71.06 | 9.6, 10.0, 10.4, 11.6, 10.9, 12.3, 14.5, 13.3 | 331.7, 686.6, 1,053.7, 1,819.9, 1,432.4, 2,221.7, 3,073.3, 2,650.3 |
+| DSpark K=4 | 4 | 53.46 | 14.0, 19.0, 16.9, 15.4 | 393.3, 1,795.7, 1,341.9, 900.6 |
+| DSpark K=4 | 8 | 56.92 | 8.4, 7.7, 8.1, 10.6, 11.4, 8.8, 9.3, 9.9 | 1,348.9, 391.6, 905.4, 3,239.4, 3,742.4, 1,797.8, 2,257.2, 2,744.0 |
 
-On Mix-128G, median draft time was 14.34–15.26 ms in the
-greedy fixtures. Twelve warmed replays on the real 923-token target
-trace measured 14.81 ms median end to end across the draft graphs.
-The stage medians were 2.79 ms on GPU 0, 2.62 ms on GPU 2, 2.54 ms on
-GPU 3, and 6.92 ms for the correction graph and LM head on GPU 3.
-This trace times the existing synchronization points with context
-keys already gathered. The synthetic replay measured 18.83 ms median.
-Both CUPTI attempts initialized but emitted no kernel activity records,
-so per-kernel device timings and hardware counters remain unmeasured.
-[Real trace and stage timings](cycle9b-evidence/trace-target-final.log).
-[Synthetic trace and stage timings](cycle9b-evidence/trace-synthetic-final.log).
+[AR=1](cycle10-evidence/final-ar1.log) · [DSpark K=4](cycle10-evidence/final-dspark.log)
+· [DSpark K=5](cycle10-evidence/final-dspark-k5.log) · [DFly2](cycle10-evidence/final-dfly2.log).
+[Clean AR=1](cycle10-evidence/clean-ar1.log) · [Clean K=4](cycle10-evidence/clean-dspark/c1.json)
+· [Clean K=5](cycle10-evidence/clean-dspark-k5/c1.json) · [Clean DFly2](cycle10-evidence/clean-dfly2/c1.json).
 
-DSpark used less total decode time across the four Mix-128G fixtures.
-DFly2 led on Mix-128G Fibonacci 96 and on the Maya-S 16K comparison
-between drafters, which included the DSpark fallback stall. Set
-`DS_DRAFTER=dfly2` to select DFly2. The four warmed graphs replayed as
-intended. The timing evidence supports retaining the measured kernels.
+## Memory and correctness
 
-## Parity and verification
+The runtime reserved **25.00 GiB native BF16 KV** across eight slots of
+1,048,576 tokens each, with 16-token prefix pages. The profile below
+shows actual loaded headroom. Host available memory includes reclaimable
+cache.
 
-The AngelSpec gate checks same-input layer-0 operations and the five
-synthetic correction steps below 0.25% relative RMS. It checks every
-full-chain activation and logit comparison below 3.0% on the synthetic
-and real traces. The actual native argmax, saved proposal, and oracle
-argmax must agree at every proposal slot.
+| Mode | GPU 0 used/free MiB | GPU 1 | GPU 2 | GPU 3 | Minimum host available GiB |
+| --- | --- | --- | --- | --- | --- |
+| AR=1 | 23,658/520 | 22,684/1,494 | 23,662/516 | 23,666/512 | 59.97 |
+| DSpark K=4 | 23,672/506 | 22,704/1,474 | 23,666/512 | 23,676/502 | 53.49 |
+| DSpark K=5 | 23,666/512 | 22,696/1,482 | 23,658/520 | 23,670/508 | 53.77 |
+| DFly2 B=6 | 23,662/516 | 22,696/1,482 | 23,656/522 | 23,666/512 | 53.72 |
 
-| Check | Synthetic trace | Real Mix-128G trace |
-| --- | ---: | ---: |
-| Largest layer-0 same-input RMS | 0.0232% | 0.0249% |
-| Largest correction RMS with the same backbone output | 0.1088% | 0.4838% |
-| Largest full-chain RMS | 2.7512% | 1.6645% |
-| Exact greedy proposal IDs | 5/5 | 5/5 |
+- Maximum real-weight FP32 relative RMS was **3.43e-07** across seven
+  formats and 11 batch sizes. The test forces small-batch MMA and compares
+  with independent single-row native FP32 projections.
+  [Projection parity](cycle10-evidence/final-real-parity.log).
+- **158** workspace tests passed with **7** ignored. All **19**
+  CUDA unit tests passed. All **17** formal configurations and **20** broken
+  mutations passed. [Workspace](cycle10-evidence/final-workspace.log)
+  · [CUDA](cycle10-evidence/final-cuda-tests.log) · [Formal](cycle10-evidence/final-formal.log).
+- The GGUF and DFly2 compiler reports show zero spill stores and loads.
+  [Compiler audit](cycle10-evidence/final-ptxas-audit.txt).
+- The Rust static scan reported zero errors and no findings on the edited
+  lines. [Static scan](cycle10-evidence/qualified-aislop.log).
+- The cancellation fixture received a delta, disconnected, and finished a
+  concurrent survivor and its replacement at 48 tokens each. A separate
+  concise Fibonacci prompt under the 96-token cap and the 208-token
+  fixtures executed fib(10) == 55. [Cancellation](cycle10-evidence/final-ar1/live-cancellation.json)
+  · [Fibonacci 96 check](cycle10-evidence/final-ar1/fibonacci-96-smoke-check.json).
+- **Not measured** in Cycle 10 are 512K and 1M retrieval, multi-turn tool
+  quality, 131K prefill, and hardware stall counters. The live fixtures
+  exercised contexts through 16,384 tokens.
 
-The real same-input correction replay still runs the entire nested
-correction graph. Three of its five replays exceeded 0.25%. The
-0.25% correction gate applies to the synthetic qualification fixture.
-The real trace reproduced the expected five proposal IDs. Each proposal's
-top-five set matched. Two IDs swapped rank within one set. The maximum
-absolute difference for a matching top-five ID was 0.1121 logits.
-[Synthetic oracle](cycle9b-evidence/parity-synthetic-gate.log).
-[Real Mix-128G oracle](cycle9b-evidence/parity-target-gate.log).
+### Serial and pipelined 4K logit parity
 
-- Workspace tests passed 158, with seven ignored. Both ignored real-weight
-  DFly2 trace fixtures ran as separate cycles and passed. [Workspace](cycle9b-evidence/workspace-handback.log).
-  [Synthetic trace](cycle9b-evidence/trace-synthetic-final.log). [Real trace](cycle9b-evidence/trace-target-final.log).
-  A final synthetic replay after the test-only lint cleanup produced identical
-  proposal IDs and binary logits. [Final synthetic replay](cycle9b-evidence/trace-synthetic-handback.log).
-- CUDA unit tests passed 19, with two ignored. All 17 formal configurations
-  and 20 broken mutations passed. [CUDA](cycle9b-evidence/cuda-tests.log). [Formal specs](cycle9b-evidence/formal.log).
-- The seven DFly2 SM 8.6 kernels in the dedicated translation unit compiled
-  with zero spill stores or loads. The release report contains 14 legacy
-  spill-reporting functions. [DFly2 ptxas](cycle9b-evidence/ptxas.log).
-- Clippy completed with warnings from the broader codebase. The scoped
-  static analysis reported three size warnings and zero errors.
-  The parity harness and draft stage remain grouped around the trace flow.
-  Ruff, ty and targeted Rust formatting passed. [Clippy](cycle9b-evidence/clippy-handback.log).
-  [Scope and diagnostics](cycle9b-evidence/aislop-final.json).
+| Build and configuration | Maximum absolute difference | Gate | Receipt |
+| --- | --- | --- | --- |
+| Cycle 8 historical debug test | 0.000000000 | passed | [Log](cycle10-evidence/../cycle8-evidence/four-stage-logits.log) |
+| 669b896 exact release control | 0.000000000 | passed | [Log](cycle10-evidence/base-669b896-logit.log) |
+| Pre-Cycle-10 release binary | 10.625781059 | failed | [Log](cycle10-evidence/baseline-logit-same-checkpoint.log) |
+| First candidate, debug | 3.267667532 | failed | [Log](cycle10-evidence/dma-regression/final-serial-pipelined.log) |
+| First candidate, release | 2.780743122 | failed | [Log](cycle10-evidence/candidate-logit-release.log) |
+| First candidate, expert DMA disabled | 0.000000000 | passed | [Log](cycle10-evidence/candidate-logit-no-dma.log) |
+| Original MoE kernel, DMA on | 1.436721802 | failed | [Log](cycle10-evidence/repaired-serial-pipelined.log) |
+| Cycle 10 default, mapped weights | 0.000000000 | passed | [Log](cycle10-evidence/qualified-serial-pipelined.log) |
 
-## Clean handback
+The logit check uses the same 4,096-token fixture and requires maximum
+absolute difference below 0.001 in the existing test. The Cycle 10
+research target is below 0.0001. The first candidate failed with
+cold-expert DMA enabled. Restoring the original MoE arithmetic
+alone also failed. The final default uses mapped cold-expert weights.
+The DMA-enabled timings remain experimental.
 
-Every serving process exited with status zero. The target symlink was
-restored after each Maya-S run and resolves to Mix-128G. All four RTX 3090s
-show 1 MiB used and zero compute applications. Project Maya stayed stopped
-throughout. [Final GPU state](cycle9b-evidence/gpu-final.csv).
-[Final checkpoint link](cycle9b-evidence/model-symlink-final.txt).
-[Final host memory](cycle9b-evidence/host-final.txt).
+All final serving processes exited with status zero. The mapped baseline
+finished its requests and wrote its timing data before the cycle reached
+its deadline during shutdown. The passive check then found all four GPUs
+idle. All four cards returned to **1 MiB used and zero compute applications**
+after the final run. Project Maya stayed
+stopped. [Final GPU state](cycle10-evidence/gpu-final.csv).
+
+## Project Maya and Cycle 9B
+
+Project Maya's historical Mix-128G references are about 37.9 tok/s
+without draft, 48.1 tok/s with DSpark at 131K, and 1,821 prefill tok/s
+at 131K. The 63.4 tok/s calibration figure uses a separate workload.
+Cycle 8 reached 379.15 and 373.80 cold prefill tok/s at 4K and 16K.
+The Cycle 9B Mix-128G Fibonacci 96 figures were 36.09 AR=1,
+36.53 DSpark K=4, and 39.96 DFly2 B=6. These Maya values are historical
+references. [Cycle 9B receipt](cycle10-evidence/cycle9b.md).

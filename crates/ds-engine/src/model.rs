@@ -759,8 +759,9 @@ impl GpuExecCtx {
                     ds41::N_ROUTED_EXPERTS as i32,
                 )
             })?,
+            // Mapped expert weights pass the serial/pipeline logit gate.
             prefill_dma: (std::env::var_os("DS_GGUF_PREFILL_DMA").as_deref()
-                != Some(std::ffi::OsStr::new("0")))
+                == Some(std::ffi::OsStr::new("1")))
             .then(GgufPrefillDma::new)
             .transpose()?,
             stream,

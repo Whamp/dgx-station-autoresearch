@@ -873,14 +873,78 @@ constexpr bool small_batch_mma_format = Format == DS_GGUF_Q8_0 || Format == DS_G
     Format == DS_GGUF_Q5_K || Format == DS_GGUF_Q4_K || Format == DS_GGUF_IQ1_S ||
     Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS;
 
-// Six-row Q5_K grouped attention needs the scalar path on the 3090.
 template <DsGgufType Format>
-constexpr int mma_min_rows = Format == DS_GGUF_IQ1_S || Format == DS_GGUF_Q4_K ? 4 :
-    Format == DS_GGUF_IQ1_M ? 6 : 8;
+constexpr bool mma_iq1_format = Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M;
+
+template <DsGgufType Format>
+constexpr bool small_batch_stage_weights = mma_iq1_format<Format> || Format == DS_GGUF_IQ2_XXS;
+
+template <DsGgufType Format>
+constexpr bool mma_has_minimum = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K;
+
+// Six-row Q5_K grouped attention favors GEMV at its narrower projection shape.
+template <DsGgufType Format>
+constexpr int mma_min_rows = small_batch_stage_weights<Format> || Format == DS_GGUF_Q4_K ? 4 : 8;
 
 template <DsGgufType Format>
 constexpr int mma_scale_span =
     Format == DS_GGUF_Q6_K || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_S ? 16 : 32;
+
+constexpr int kMmaChannels = 16;
+
+template <DsGgufType Format, bool StageWeights>
+struct GgufMmaWeights {
+    // The odd word stride distributes rows across shared banks.
+    static constexpr int stride = ((block_bytes<Format> + 3) / 4) | 1;
+    uint32_t packed[StageWeights ? kMmaChannels : 1][StageWeights ? stride : 1];
+
+    __device__ const uint8_t* row(int index) const {
+        return reinterpret_cast<const uint8_t*>(packed[index]);
+    }
+};
+
+template <DsGgufType Format>
+__device__ __forceinline__ void stage_mma_weights(
+    GgufMmaWeights<Format, true>& tile, const uint8_t* weights, int first_row, int n, int k, int base, int lane) {
+    constexpr int bytes = block_bytes<Format>;
+    constexpr int lanes_per_row = 8;
+    const int row_lane = lane % lanes_per_row;
+    __syncwarp();
+    for (int row = lane / lanes_per_row; row < kMmaChannels; row += kWarpSize / lanes_per_row) {
+        const auto* src = weight_row<Format>(weights, min(first_row + row, n - 1), k) +
+            base / block_values<Format> * block_bytes<Format>;
+        const bool halfword_aligned = reinterpret_cast<uintptr_t>(src) % alignof(uint16_t) == 0;
+        const bool word_aligned = reinterpret_cast<uintptr_t>(src) % alignof(uint32_t) == 0;
+#pragma unroll
+        for (int offset = 0; offset < bytes; offset += lanes_per_row * 4) {
+            const int byte = offset + 4 * row_lane;
+            if (byte >= bytes) continue;
+            uint32_t bits;
+            if constexpr (bytes % 4 == 0) {
+                if (word_aligned) {
+                    tile.packed[row][byte / 4] = __ldg(reinterpret_cast<const uint32_t*>(src + byte));
+                    continue;
+                }
+            }
+            if (halfword_aligned) {
+                const auto* halves = reinterpret_cast<const uint16_t*>(src + byte);
+                bits = __ldg(halves);
+                if (byte + 2 < bytes) bits |= static_cast<uint32_t>(__ldg(halves + 1)) << 16;
+            } else {
+                bits = load_le16(src + byte);
+                if (byte + 2 < bytes) bits |= load_le16(src + byte + 2) << 16;
+            }
+            tile.packed[row][byte / 4] = bits;
+        }
+    }
+    __syncwarp();
+}
+
+template <bool Staged>
+__device__ __forceinline__ unsigned load_mma_halfword(const uint8_t* p) {
+    if constexpr (Staged) return *reinterpret_cast<const uint16_t*>(p);
+    else return load_le16(p);
+}
 
 __device__ __forceinline__ unsigned pack_bf16_pair(float x, float y) {
     unsigned packed;
@@ -888,104 +952,167 @@ __device__ __forceinline__ unsigned pack_bf16_pair(float x, float y) {
     return packed;
 }
 
-template <DsGgufType Format>
+template <DsGgufType Format, bool Staged>
 __device__ __forceinline__ KQuantScales mma_quant_scales(const uint8_t* block, int col) {
     if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
         return k_quant_scales(block, col / 32);
     } else if constexpr (Format == DS_GGUF_Q6_K) {
-        return {load_f16(block + 208) * static_cast<int8_t>(block[192 + col / 16]), 0.0f};
+        const float delta = half_bits_to_float(load_mma_halfword<Staged>(block + 208));
+        return {delta * static_cast<int8_t>(block[192 + col / 16]), 0.0f};
     } else if constexpr (Format == DS_GGUF_Q8_0) {
-        return {load_f16(block), 0.0f};
+        return {half_bits_to_float(load_mma_halfword<Staged>(block)), 0.0f};
     } else {
         const auto grid = decode_iq_grid<Format, false>(block, col / 8);
-        constexpr bool iq1 = Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M;
-        constexpr float factor = iq1 ? 0.125f : 1.0f;
-        return {grid.scale * factor, 0.0f};
+        constexpr float scale = !Staged && mma_iq1_format<Format> ? 0.125f : 1.0f;
+        return {grid.scale * scale, 0.0f};
     }
 }
 
-template <DsGgufType Format>
+template <DsGgufType Format, bool Staged>
 __device__ __forceinline__ unsigned mma_quant_pair(const uint8_t* block, int col) {
     int q0, q1;
     if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
         constexpr int offset = Format == DS_GGUF_Q5_K ? 48 : 16;
         const int stripe = col / 32;
-        const int low = load_le16(block + offset + 32 * (stripe / 2) + (col & 31));
-        const int high = Format == DS_GGUF_Q5_K ? load_le16(block + 16 + (col & 31)) : 0;
+        const int low = load_mma_halfword<Staged>(block + offset + 32 * (stripe / 2) + (col & 31));
+        const int high = Format == DS_GGUF_Q5_K ? load_mma_halfword<Staged>(block + 16 + (col & 31)) : 0;
         const int pair = ((low >> (4 * (stripe & 1))) & 0x0f0f) |
                          (((high >> stripe) & 0x0101) << 4);
         q0 = pair & 255;
         q1 = pair >> 8;
     } else if constexpr (Format == DS_GGUF_Q6_K) {
         const int stripe = col / 32;
-        const int low = load_le16(block + 64 * (stripe / 4) + 32 * (stripe & 1) + (col & 31));
-        const int high = load_le16(block + 128 + 32 * (stripe / 4) + (col & 31));
+        const int low = load_mma_halfword<Staged>(block + 64 * (stripe / 4) + 32 * (stripe & 1) + (col & 31));
+        const int high = load_mma_halfword<Staged>(block + 128 + 32 * (stripe / 4) + (col & 31));
         const int pair = ((low >> (4 * ((stripe >> 1) & 1))) & 0x0f0f) |
                          (((high >> (2 * (stripe & 3))) & 0x0303) << 4);
         q0 = (pair & 255) - 32;
         q1 = (pair >> 8) - 32;
     } else if constexpr (Format == DS_GGUF_Q8_0) {
-        const int pair = load_le16(block + 2 + col);
+        const int pair = load_mma_halfword<Staged>(block + 2 + col);
         q0 = static_cast<int8_t>(pair);
         q1 = static_cast<int8_t>(pair >> 8);
     } else {
         const auto grid = decode_iq_grid<Format, false>(block, col / 8);
         const int index = col & 7;
-        if constexpr (Format != DS_GGUF_IQ1_S && Format != DS_GGUF_IQ1_M) {
-            q0 = (grid.codes >> (8 * index)) & 255;
-            q1 = (grid.codes >> (8 * (index + 1))) & 255;
-            if ((grid.signs >> index) & 1) q0 = -q0;
-            if ((grid.signs >> (index + 1)) & 1) q1 = -q1;
-        } else {
-            // Absorb the exact +/-1/8 offset into the integer fragment.
+        if constexpr (mma_iq1_format<Format>) {
+            // The direct-load path keeps the original integer fragment.
             const unsigned codes = iq1_ternary_lut.codes[grid.codes];
             const int bias = grid.signs ? -9 : -7;
             q0 = 8 * static_cast<int>((codes >> (2 * index)) & 3) + bias;
             q1 = 8 * static_cast<int>((codes >> (2 * (index + 1))) & 3) + bias;
+        } else {
+            q0 = (grid.codes >> (8 * index)) & 255;
+            q1 = (grid.codes >> (8 * (index + 1))) & 255;
+            if ((grid.signs >> index) & 1) q0 = -q0;
+            if ((grid.signs >> (index + 1)) & 1) q1 = -q1;
         }
     }
     return pack_bf16_pair(static_cast<float>(q0), static_cast<float>(q1));
+}
+
+struct MmaWeightFragment {
+    unsigned a0, a1, a2, a3;
+};
+
+struct MmaActivationFragment {
+    unsigned b0, b1;
+};
+
+struct alignas(16) MmaIq1Tile {
+    uint4 rows[kMmaChannels][2];
+};
+
+template <DsGgufType Format, bool Staged>
+__device__ __forceinline__ MmaWeightFragment load_mma_weight_fragment(
+    MmaIq1Tile& unpacked, const GgufMmaWeights<Format, Staged>& packed,
+    const uint8_t* p0, const uint8_t* p1, int offset, int lane) {
+    if constexpr (Staged && mma_iq1_format<Format>) {
+        // One lane expands one eight-element GGUF grid. The XOR places
+        // the eight row addresses of each ldmatrix in distinct bank groups.
+        const int row = lane & 15;
+        const int half = lane >> 4;
+        const int column = half ^ ((row & 4) >> 2);
+        const auto grid = decode_iq_grid<Format, false>(packed.row(row), offset / 8 + half);
+        __syncwarp();
+        unpacked.rows[row][column] = load_iq1_dot_values(grid);
+        __syncwarp();
+        const auto address = static_cast<unsigned>(
+            __cvta_generic_to_shared(&unpacked.rows[row][column]));
+        MmaWeightFragment fragment;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(fragment.a0), "=r"(fragment.a1), "=r"(fragment.a2), "=r"(fragment.a3)
+            : "r"(address) : "memory");
+        return fragment;
+    } else {
+        const int col = offset + 2 * (lane & 3);
+        return {
+            mma_quant_pair<Format, Staged>(p0, col),
+            mma_quant_pair<Format, Staged>(p1, col),
+            mma_quant_pair<Format, Staged>(p0, col + 8),
+            mma_quant_pair<Format, Staged>(p1, col + 8),
+        };
+    }
+}
+
+__device__ __forceinline__ MmaActivationFragment load_mma_activation_fragment(const uint16_t* p) {
+    const auto address = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    MmaActivationFragment fragment;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+        : "=r"(fragment.b0), "=r"(fragment.b1) : "r"(address) : "memory");
+    return fragment;
+}
+
+__device__ __forceinline__ void accumulate_gguf_mma(
+    float4& dot, MmaWeightFragment a, MmaActivationFragment b) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(dot.x), "+f"(dot.y), "+f"(dot.z), "+f"(dot.w)
+        : "r"(a.a0), "r"(a.a1), "r"(a.a2), "r"(a.a3), "r"(b.b0), "r"(b.b1));
 }
 
 // The integer quants fit in BF16. Apply the checkpoint scales to each
 // subblock's FP32 dot so tensor-core inputs never round a scaled weight.
 template <DsGgufType Format>
 __device__ __forceinline__ float4 gguf_small_batch_mma_dot(
-    const uint16_t* token_input, const uint8_t* weights, int row, int n, int k,
-    int begin, int end, int lane) {
+    GgufMmaWeights<Format, small_batch_stage_weights<Format>>& packed,
+    MmaIq1Tile& unpacked, const uint16_t* token_input, const uint8_t* weights,
+    int first_row, int n, int k, int begin, int end, int lane) {
     constexpr int span = mma_scale_span<Format>;
-    constexpr bool k_min = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K;
+    constexpr bool staged = small_batch_stage_weights<Format>;
+    constexpr bool k_min = mma_has_minimum<Format>;
     const int token = 2 * (lane & 3);
-    const int col = token;
-    const int upper = min(row + 8, n - 1);
-    const auto* w0 = weight_row<Format>(weights, min(row, n - 1), k);
-    const auto* w1 = weight_row<Format>(weights, upper, k);
+    const int row = lane >> 2;
+    const auto* w0 = weight_row<Format>(weights, min(first_row + row, n - 1), k);
+    const auto* w1 = weight_row<Format>(weights, min(first_row + row + 8, n - 1), k);
     float4 result{};
     for (int base = begin; base < end; base += span) {
         const int offset = base % block_values<Format>;
-        const int packed = base / block_values<Format> * block_bytes<Format>;
-        const auto* p0 = w0 + packed;
-        const auto* p1 = w1 + packed;
-        const auto s0 = mma_quant_scales<Format>(p0, offset);
-        const auto s1 = mma_quant_scales<Format>(p1, offset);
+        const uint8_t* p0;
+        const uint8_t* p1;
+        if constexpr (staged) {
+            if (offset == 0) stage_mma_weights(packed, weights, first_row, n, k, base, lane);
+            p0 = packed.row(row);
+            p1 = packed.row(row + 8);
+        } else {
+            const int packed_offset = base / block_values<Format> * block_bytes<Format>;
+            p0 = w0 + packed_offset;
+            p1 = w1 + packed_offset;
+        }
+        const auto s0 = mma_quant_scales<Format, staged>(p0, offset);
+        const auto s1 = mma_quant_scales<Format, staged>(p1, offset);
         float4 dot{};
         float x_sum = 0.0f;
 #pragma unroll
         for (int j = 0; j < span; j += 16) {
             unsigned b0 = 0, b1 = 0;
             if (token_input) {
-                const auto* x = reinterpret_cast<const unsigned*>(token_input + base + j + col);
+                const auto* x = reinterpret_cast<const unsigned*>(token_input + base + j + token);
                 b0 = __ldg(x);
                 b1 = __ldg(x + 4);
             }
-            const unsigned a0 = mma_quant_pair<Format>(p0, offset + j + col);
-            const unsigned a1 = mma_quant_pair<Format>(p1, offset + j + col);
-            const unsigned a2 = mma_quant_pair<Format>(p0, offset + j + col + 8);
-            const unsigned a3 = mma_quant_pair<Format>(p1, offset + j + col + 8);
-            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                : "+f"(dot.x), "+f"(dot.y), "+f"(dot.z), "+f"(dot.w)
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            const auto a = load_mma_weight_fragment(unpacked, packed, p0, p1, offset + j, lane);
+            accumulate_gguf_mma(dot, a, {b0, b1});
             if constexpr (k_min) {
                 x_sum += __uint_as_float(b0 << 16) + __uint_as_float(b0 & 0xffff0000u) +
                          __uint_as_float(b1 << 16) + __uint_as_float(b1 & 0xffff0000u);
@@ -1009,64 +1136,84 @@ __device__ __forceinline__ float4 gguf_small_batch_mma_dot(
     return result;
 }
 
-// Four warps share the input panel, with a separate 16-channel weight tile
-// per warp. Every packed weight fragment serves Tiles independent MMA calls.
+// Each warp owns a 16-channel weight tile and reuses it across token tiles.
 constexpr int kMmaPanelK = 128;
 constexpr int kMmaPanelStride = kMmaPanelK + 8;
-constexpr int kMmaChannels = 16;
 
-template <int Tiles>
+template <bool MatrixLoad>
+__device__ __forceinline__ int mma_activation_index(int token, int col) {
+    if constexpr (MatrixLoad) return token * kMmaPanelK + (col ^ ((token & 7) * 8));
+    else return token * kMmaPanelStride + col;
+}
+
+template <DsGgufType Format, int Tiles, int Warps, bool Staged>
 struct GgufMmaPanel {
-    alignas(16) uint16_t activation[Tiles * 8 * kMmaPanelStride];
+    static constexpr bool matrix_load = Staged && mma_iq1_format<Format>;
+    static constexpr int stride = matrix_load ? kMmaPanelK : kMmaPanelStride;
+    alignas(16) uint16_t activation[Tiles * 8 * stride];
+    GgufMmaWeights<Format, Staged> weights[Staged ? Warps : 1];
+    MmaIq1Tile unpacked[mma_iq1_format<Format> ? Warps : 1];
 };
 
-template <DsGgufType Format, int Tiles, typename Read, typename Finish>
+template <DsGgufType Format, int Tiles, int Warps, bool Staged, typename Read, typename Finish>
 __device__ __forceinline__ void gguf_prefill_mma_dot(
-    GgufMmaPanel<Tiles>& panel, const uint8_t* weights, int first_row, int n, int k,
-    int count, Read read, Finish finish) {
+    GgufMmaPanel<Format, Tiles, Warps, Staged>& panel,
+    const uint8_t* weights, int first_row, int n, int k, int count, Read read, Finish finish) {
     constexpr int span = mma_scale_span<Format>;
-    constexpr bool k_min = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K;
+    constexpr bool k_min = mma_has_minimum<Format>;
+    constexpr bool matrix_load = Staged && mma_iq1_format<Format>;
     const int lane = threadIdx.x & 31;
     const int row = first_row + (lane >> 2);
     const int token = 2 * (lane & 3);
     const auto* w0 = weight_row<Format>(weights, min(row, n - 1), k);
     const auto* w1 = weight_row<Format>(weights, min(row + 8, n - 1), k);
+    const int warp = threadIdx.x / kWarpSize;
+    auto& packed = panel.weights[Staged ? warp : 0];
+    auto& unpacked = panel.unpacked[mma_iq1_format<Format> ? warp : 0];
     float4 result[Tiles]{};
 
     for (int panel_k = 0; panel_k < k; panel_k += kMmaPanelK) {
-        for (int i = threadIdx.x; i < Tiles * 8 * (kMmaPanelK / 8); i += kThreads) {
+        for (int i = threadIdx.x; i < Tiles * 8 * (kMmaPanelK / 8); i += Warps * kWarpSize) {
             const int t = i / (kMmaPanelK / 8);
             const int col = (i % (kMmaPanelK / 8)) * 8;
             const uint4 value = t < count ?
                 *reinterpret_cast<const uint4*>(read(t) + panel_k + col) : uint4{};
-            *reinterpret_cast<uint4*>(panel.activation + t * kMmaPanelStride + col) = value;
+            *reinterpret_cast<uint4*>(panel.activation + mma_activation_index<matrix_load>(t, col)) = value;
         }
         __syncthreads();
+        if constexpr (Staged) {
+            if (panel_k % block_values<Format> == 0) {
+                stage_mma_weights(packed, weights, first_row, n, k, panel_k, lane);
+            }
+        }
         for (int base = 0; base < kMmaPanelK; base += span) {
             const int offset = (panel_k + base) % block_values<Format>;
-            const int packed = (panel_k + base) / block_values<Format> * block_bytes<Format>;
-            const auto* p0 = w0 + packed;
-            const auto* p1 = w1 + packed;
-            const auto s0 = mma_quant_scales<Format>(p0, offset);
-            const auto s1 = mma_quant_scales<Format>(p1, offset);
+            const int packed_offset = (panel_k + base) / block_values<Format> * block_bytes<Format>;
+            const auto* p0 = Staged ? packed.row(lane >> 2) : w0 + packed_offset;
+            const auto* p1 = Staged ? packed.row((lane >> 2) + 8) : w1 + packed_offset;
+            const auto s0 = mma_quant_scales<Format, Staged>(p0, offset);
+            const auto s1 = mma_quant_scales<Format, Staged>(p1, offset);
             float4 dot[Tiles]{};
             float x_sum[Tiles]{};
 #pragma unroll
             for (int j = 0; j < span; j += 16) {
-                const unsigned a0 = mma_quant_pair<Format>(p0, offset + j + token);
-                const unsigned a1 = mma_quant_pair<Format>(p1, offset + j + token);
-                const unsigned a2 = mma_quant_pair<Format>(p0, offset + j + token + 8);
-                const unsigned a3 = mma_quant_pair<Format>(p1, offset + j + token + 8);
+                const auto a = load_mma_weight_fragment(unpacked, packed, p0, p1, offset + j, lane);
 #pragma unroll
                 for (int t = 0; t < Tiles; ++t) {
-                    const auto* x = reinterpret_cast<const unsigned*>(panel.activation +
-                        ((lane >> 2) + 8 * t) * kMmaPanelStride + base + j + token);
-                    const unsigned b0 = x[0];
-                    const unsigned b1 = x[4];
-                    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                        : "+f"(dot[t].x), "+f"(dot[t].y), "+f"(dot[t].z), "+f"(dot[t].w)
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    MmaActivationFragment b;
+                    if constexpr (matrix_load) {
+                        // Activations are rows of K values, which form the columns of MMA B.
+                        const int activation = mma_activation_index<true>(
+                            8 * t + (lane & 7), base + j + (lane & 8));
+                        b = load_mma_activation_fragment(panel.activation + activation);
+                    } else {
+                        const int activation = mma_activation_index<false>(
+                            8 * t + (lane >> 2), base + j + token);
+                        const auto* x = reinterpret_cast<const unsigned*>(panel.activation + activation);
+                        b = {x[0], x[4]};
+                    }
+                    accumulate_gguf_mma(dot[t], a, b);
+                    const auto [b0, b1] = b;
                     if constexpr (k_min) {
                         x_sum[t] += __uint_as_float(b0 << 16) + __uint_as_float(b0 & 0xffff0000u) +
                                     __uint_as_float(b1 << 16) + __uint_as_float(b1 & 0xffff0000u);
@@ -1105,16 +1252,15 @@ __device__ __forceinline__ void gguf_prefill_mma_dot(
     }
 }
 
-template <DsGgufType Format, typename Output, typename Slices>
+template <DsGgufType Format, int Tiles, int Warps, bool Staged, typename Output, typename Slices>
 __global__ void gguf_prefill_mma_kernel(
     const uint16_t* input, const __grid_constant__ Slices slices,
     Output* output, int m, int n, int k, int groups) {
-    constexpr int tiles = 4;
-    __shared__ GgufMmaPanel<tiles> panel;
+    __shared__ GgufMmaPanel<Format, Tiles, Warps, Staged> panel;
     const int group = blockIdx.z;
-    const int first_token = blockIdx.y * 8 * tiles;
-    const int count = min(m - first_token, 8 * tiles);
-    const int row = (blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5)) * kMmaChannels;
+    const int first_token = blockIdx.y * 8 * Tiles;
+    const int count = min(m - first_token, 8 * Tiles);
+    const int row = (blockIdx.x * Warps + (threadIdx.x >> 5)) * kMmaChannels;
     const uint8_t* weights;
     if constexpr (std::is_same_v<Slices, const uint8_t*>) weights = slices;
     else weights = slices.slices[group];
@@ -1139,16 +1285,32 @@ bool prefill_mma_enabled() {
 template <DsGgufType Format, typename Output, typename Slices>
 int launch_prefill_mma(const uint16_t* input, Slices slices, Output* output,
                        int m, int n, int k, int groups, ds_stream_t stream) {
-    constexpr unsigned channels = kWarpsPerBlock * kMmaChannels;
-    const dim3 grid((static_cast<unsigned>(n) + channels - 1) / channels, (m + 31) / 32, groups);
-    gguf_prefill_mma_kernel<Format><<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        input, slices, output, m, n, k, groups);
-    return cudaGetLastError();
+    const auto launch = [&]<int Tiles, int Warps, bool Staged>() {
+        constexpr unsigned channels = Warps * kMmaChannels;
+        constexpr int tokens = Tiles * 8;
+        const dim3 grid((static_cast<unsigned>(n) + channels - 1) / channels, (m + tokens - 1) / tokens, groups);
+        gguf_prefill_mma_kernel<Format, Tiles, Warps, Staged>
+            <<<grid, Warps * kWarpSize, 0, static_cast<cudaStream_t>(stream)>>>(
+                input, slices, output, m, n, k, groups);
+        return cudaGetLastError();
+    };
+    if constexpr (mma_iq1_format<Format>) {
+        if (m >= 256) return launch.template operator()<4, 8, true>();
+    }
+    if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs>) {
+        if constexpr (Format == DS_GGUF_Q5_K) {
+            if (m <= 32) return launch.template operator()<2, 4, true>();
+        }
+    } else if constexpr (mma_has_minimum<Format>) {
+        if (m < 128) return launch.template operator()<4, 4, false>();
+    }
+    return launch.template operator()<4, 4, Format != DS_GGUF_Q8_0>();
 }
 
-template <DsGgufType Format>
+template <DsGgufType Format, bool Grouped = false>
 bool prefill_mma_shape(const uint16_t* input, int m, int k) {
-    constexpr int min_rows = Format == DS_GGUF_Q5_K || Format == DS_GGUF_Q6_K ? 32 : 16;
+    constexpr bool use_larger_tile = !Grouped && (Format == DS_GGUF_Q5_K || Format == DS_GGUF_Q6_K);
+    constexpr int min_rows = use_larger_tile ? 32 : 16;
     return m >= min_rows && m <= kMaxGridY * 32 && k % kMmaPanelK == 0 &&
            reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0;
 }
@@ -1157,10 +1319,10 @@ template <DsGgufType Format, typename Output, typename Slices>
 __global__ void gguf_small_batch_mma_kernel(
     const uint16_t* input, const __grid_constant__ Slices slices,
     Output* output, int m, int n, int k, int groups) {
-    constexpr int span = mma_scale_span<Format>;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const int row = blockIdx.x * 16 + (lane >> 2);
+    const int first_row = blockIdx.x * kMmaChannels;
+    const int row = first_row + (lane >> 2);
     const int group = blockIdx.y;
     const int input_token = lane >> 2;
     const uint8_t* weights;
@@ -1173,9 +1335,17 @@ __global__ void gguf_small_batch_mma_kernel(
     }
     const auto* source = input_token < m ?
         input + (static_cast<size_t>(input_token) * groups + group) * k : nullptr;
-    const int tiles = k / span;
-    const float4 result = gguf_small_batch_mma_dot<Format>(source, weights, row, n, k,
-        (tiles * warp / kWarpsPerBlock) * span, (tiles * (warp + 1) / kWarpsPerBlock) * span, lane);
+    // Share complete GGUF blocks among the warp's sixteen output channels.
+    constexpr bool staged = small_batch_stage_weights<Format>;
+    constexpr int span = staged ? block_values<Format> : mma_scale_span<Format>;
+    const int blocks = k / span;
+    __shared__ GgufMmaWeights<Format, staged> packed[staged ? kWarpsPerBlock : 1];
+    __shared__ MmaIq1Tile unpacked[mma_iq1_format<Format> ? kWarpsPerBlock : 1];
+    const float4 result = gguf_small_batch_mma_dot<Format>(
+        packed[staged ? warp : 0], unpacked[mma_iq1_format<Format> ? warp : 0],
+        source, weights, first_row, n, k,
+        (blocks * warp / kWarpsPerBlock) * span,
+        (blocks * (warp + 1) / kWarpsPerBlock) * span, lane);
     __shared__ float4 partials[kWarpsPerBlock][kWarpSize];
     partials[warp][lane] = result;
     __syncthreads();
@@ -2004,13 +2174,13 @@ __global__ void gguf_tensor_expert_kernel(
 constexpr int kMoeMmaTiles = 2;
 constexpr int kMoeMmaRows = 8 * kMoeMmaTiles;
 
-template <DsGgufType Format, bool Down>
+template <DsGgufType Format, bool Down, bool StagedWeights = Format != DS_GGUF_Q8_0>
 __global__ void gguf_moe_mma_kernel(
     const uint16_t* input, const DsGgufExpertPtrs* experts, int32_t* plan, void* output,
     int routes, int top_k, int n, int k, float limit,
     bool resident_only, DsGgufExpertPtrs staged, ExpertGroup staged_group) {
     constexpr int channels = kMmaChannels * (Down ? kWarpsPerBlock : kWarpsPerBlock / 2);
-    __shared__ GgufMmaPanel<kMoeMmaTiles> panel;
+    __shared__ GgufMmaPanel<Format, kMoeMmaTiles, kWarpsPerBlock, StagedWeights> panel;
     __shared__ int route[kMoeMmaRows];
     __shared__ float gate_up[Down ? 1 : 2][Down ? 1 : kMoeMmaRows * channels];
     const int thread = threadIdx.x;
@@ -2494,10 +2664,16 @@ int launch_moe_mma_prefill(
                 const unsigned jobs = group.count == 0 ? groups_y :
                     (group.count + kMoeMmaRows - 1) / kMoeMmaRows;
                 const dim3 grid((static_cast<unsigned>(n) + channels - 1) / channels, jobs);
-                gguf_moe_mma_kernel<Format, Down><<<grid, kThreads, 0, stream>>>(
-                    Down ? intermediate : input, experts, plan,
-                    Down ? static_cast<void*>(partials) : static_cast<void*>(intermediate),
-                    routes, top_k, n, k, limit, overlap && group.count == 0, expert, group);
+                const auto project = [&]<bool StagedWeights>() {
+                    gguf_moe_mma_kernel<Format, Down, StagedWeights><<<grid, kThreads, 0, stream>>>(
+                        Down ? intermediate : input, experts, plan,
+                        Down ? static_cast<void*>(partials) : static_cast<void*>(intermediate),
+                        routes, top_k, n, k, limit, overlap && group.count == 0, expert, group);
+                };
+                // The exact serial/pipeline parity gate qualifies the direct
+                // kernels when the cold-expert transfer banks are in use.
+                if (overlap) project.template operator()<false>();
+                else project.template operator()<Format != DS_GGUF_Q8_0>();
                 return cudaGetLastError();
             }
         });
@@ -2599,7 +2775,7 @@ int launch_grouped(
         if (k % block_values<Format>) return cudaErrorInvalidValue;
         if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs> &&
                       (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K)) {
-            if (prefill_mma_enabled() && prefill_mma_shape<Format>(input, m, k)) {
+            if (prefill_mma_enabled() && prefill_mma_shape<Format, true>(input, m, k)) {
                 return launch_prefill_mma<Format>(input, slices, output, m, rank, k, groups, stream);
             }
         }

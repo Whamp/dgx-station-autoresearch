@@ -46,7 +46,31 @@ tokens. DFly2 reused the target KV and index picks with zero drafter KV
 seeding. On non-abliterated Maya-S at 16K, DSpark accepted 64/120 proposals
 (53.3%) and DFly2 accepted 62/170 (36.5%). The DSpark measurement includes
 a 5.18 s single-token fallback. TTFT, ITL, acceptance, kernel timings, and
-memory measurements are in the [Cycle 9B receipt](results/latest.md).
+memory measurements are in the [Cycle 9B receipt](results/cycle10-evidence/cycle9b.md).
+
+### Cycle 10 Mix-128G kernel and serving results
+
+Cycle 10 stages packed GGUF blocks cooperatively and uses exact BF16
+tensor-core fragments with FP32 scales. The runs use four RTX 3090s,
+[11, 8, 11, 10] layers, and eight 1M-token KV slots. Cold-expert
+prefill defaults to mapped host weights. DS_GGUF_PREFILL_DMA=1 enables
+the experimental transfer-bank path.
+
+| Measure | Cycle 8 or 9B | Cycle 10 | Project Maya reference |
+| --- | ---: | ---: | ---: |
+| Cold prefill, 4K | 379.15 tok/s | 420.73 tok/s | 1,821 tok/s at 131K |
+| Cold prefill, 16K | 373.80 tok/s | 404.55 tok/s | 1,821 tok/s at 131K |
+| GPU 1 resident MoE, 1,024 rows | 43.90 ms/layer | 44.61 ms/layer | — |
+| Fibonacci 96, AR=1 | 36.09 tok/s | 36.20 tok/s | ~37.9 tok/s |
+| Fibonacci 96, DSpark K=4 | 36.53 tok/s | 38.09 tok/s | ~48.1 tok/s at 131K |
+| Fibonacci 96, DFly2 B=6 | 39.96 tok/s | 38.68 tok/s | — |
+
+The Project Maya figures use the reference workloads in the baseline table.
+On the matched 669b896 control, native prefill was 132.34 and
+135.85 tok/s at 4K and 16K. Every cold and restored retrieval
+through 16K returned 47. The worst real-weight FP32 relative RMS was
+3.43e-07. The [Cycle 10 receipt](results/latest.md) includes the
+projection sweep, TTFT, target verification, concurrency, and parity.
 
 ## Hardware
 

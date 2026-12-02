@@ -3872,7 +3872,7 @@ mod tests {
         let rig = RigCluster::init()?;
         rig.set_device(0)?;
         let stream = rig.create_stream()?;
-        const ROWS: [usize; 6] = [16, 32, 64, 65, 256, 1024];
+        const ROWS: [usize; 11] = [2, 4, 5, 6, 8, 16, 32, 64, 65, 256, 1024];
         const MAX_ROWS: usize = 1024;
         for (dtype, format) in [
             (DType::Q4_K, DsGgufType::Q4_K),
@@ -3972,7 +3972,7 @@ mod tests {
                     tensor.name
                 );
                 assert!(
-                    native_rms < 1e-4,
+                    native_rms < 1e-5,
                     "{format:?} M={m} FP32 relative RMS {native_rms}"
                 );
                 assert!(
