@@ -31,10 +31,10 @@ struct VisionScratchArena {
 }
 
 impl VisionScratchArena {
-    /// 160 MiB Grace UVA slab covers max 1024-token images (~9216 `ViT` patches) with zero HBM cost.
+    /// 400 MiB Grace UVA slab covers max 1024-token images (~9216 `ViT` patches, ~366 MiB peak) with zero HBM cost.
     fn alloc() -> Result<Self> {
         Ok(Self {
-            slab: UvaPinnedBuf::<u16>::alloc(80 * 1024 * 1024)?, // 160 MiB
+            slab: UvaPinnedBuf::<u16>::alloc(200 * 1024 * 1024)?, // 400 MiB
             cursor: 0,
         })
     }
