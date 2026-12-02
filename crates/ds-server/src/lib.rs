@@ -481,13 +481,43 @@ fn model_card(state: &AppState, id: &str, created: u64) -> Value {
     })
 }
 
+/// Auxiliary RTX PRO 2000 sidecar models exposed alongside the primary GB300 model in `/v1/models`.
+const SIDECAR_MODELS: [(&str, &str, usize, &str); 2] = [
+    ("LiquidAI/d1-3B", "liquid-ai", 32_768, "/v1/decisions"),
+    ("Qwen/Qwen3-Embedding-8B", "qwen", 32_768, "/v1/embeddings"),
+];
+
+fn sidecar_model_card(
+    id: &str,
+    owned_by: &str,
+    max_model_len: usize,
+    endpoint: &str,
+    created: u64,
+) -> Value {
+    json!({
+        "id": id,
+        "object": "model",
+        "created": created,
+        "owned_by": owned_by,
+        "root": id,
+        "parent": Value::Null,
+        "max_model_len": max_model_len,
+        "endpoint": endpoint,
+    })
+}
+
 fn list_models(state: &AppState) -> HttpResponse {
     let now = unix_ts();
-    let data: Vec<Value> = state
+    let mut data: Vec<Value> = state
         .served_models
         .iter()
         .map(|id| model_card(state, id, now))
         .collect();
+    for &(id, owned_by, max_len, endpoint) in &SIDECAR_MODELS {
+        if !state.served_models.iter().any(|m| m == id) {
+            data.push(sidecar_model_card(id, owned_by, max_len, endpoint, now));
+        }
+    }
     HttpResponse::json(
         200,
         &json!({
@@ -500,16 +530,23 @@ fn list_models(state: &AppState) -> HttpResponse {
 fn get_model(state: &AppState, id: &str) -> HttpResponse {
     let requested = id.trim_start_matches('/');
     if let Some(found) = state.served_models.iter().find(|m| m.as_str() == requested) {
-        HttpResponse::json(200, &model_card(state, found, unix_ts()))
-    } else {
-        error_response(
-            404,
-            format!("The model '{requested}' does not exist"),
-            "invalid_request_error",
-            Some("model"),
-            "model_not_found",
-        )
+        return HttpResponse::json(200, &model_card(state, found, unix_ts()));
     }
+    if let Some(&(sid, owned_by, max_len, endpoint)) =
+        SIDECAR_MODELS.iter().find(|&&(sid, _, _, _)| sid == requested)
+    {
+        return HttpResponse::json(
+            200,
+            &sidecar_model_card(sid, owned_by, max_len, endpoint, unix_ts()),
+        );
+    }
+    error_response(
+        404,
+        format!("The model '{requested}' does not exist"),
+        "invalid_request_error",
+        Some("model"),
+        "model_not_found",
+    )
 }
 
 async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchResult {
