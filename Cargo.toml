@@ -23,6 +23,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 anyhow = "1.0"
 base64 = "0.22"
+bytemuck = "1.25"
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = "0.28"
 flume = "0.11"

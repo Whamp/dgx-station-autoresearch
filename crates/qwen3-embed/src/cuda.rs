@@ -267,7 +267,10 @@ impl<T> DeviceBuf<T> {
 ///
 /// Propagates the CUDA error of the allocation.
     pub fn alloc(len: usize) -> Result<Self> {
-        let bytes = len.max(1) * std::mem::size_of::<T>();
+        let bytes = len
+            .max(1)
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| anyhow::anyhow!("embed DeviceBuf size overflow"))?;
         let mut raw = std::ptr::null_mut();
         // SAFETY: `raw` is a live local the driver writes one devic pointer into, and the returned
         // pointer is owned by the `Self` built below (at least one element is always requested).
@@ -299,12 +302,21 @@ impl<T> DeviceBuf<T> {
 ///
 /// # Errors
 ///
-/// Propagates the CUDA error of the copy.
+/// Fails when `src` does not cover exactly the element count of the allocation (a shorter or
+/// longer source would leave the devic range partly stale or overwrite past it), and propagates
+/// the CUDA error of the copy.
     pub fn copy_from_host(&mut self, src: &[T], st: &CudaStream) -> Result<()> {
+        if src.len() != self.len {
+            bail!("H2D copy length mismatch: src={} != dst={}", src.len(), self.len);
+        }
         let bytes = std::mem::size_of_val(src);
+        if bytes == 0 {
+            return Ok(());
+        }
         check(
-            // SAFETY: the destination owns the allocation's bythes, the source slice is live for the
-            // whole call, and the copy is queued on the caller's stream.
+            // SAFETY: the destination owns the allocation's bythes, `src` covers exactly the same
+            // element count (checked above), the source slice is live for the whole call, and the
+            // copy is queued on the caller's stream.
             unsafe { embed_cuda_memcpy_h2d(self.ptr.cast(), src.as_ptr().cast(), bytes, st.raw()) },
             "memcpy_h2d",
         )
@@ -313,12 +325,21 @@ impl<T> DeviceBuf<T> {
 ///
 /// # Errors
 ///
-/// Propagates the CUDA error of the copy.
+/// Fails when `dst` does not cover exactly the element count of the allocation (a longer
+/// destination would read past the end of the devic range), and propagates the CUDA error of
+/// the copy.
     pub fn copy_to_host(&self, dst: &mut [T], st: &CudaStream) -> Result<()> {
+        if dst.len() != self.len {
+            bail!("D2H copy length mismatch: dst={} != src={}", dst.len(), self.len);
+        }
         let bytes = std::mem::size_of_val(dst);
+        if bytes == 0 {
+            return Ok(());
+        }
         check(
-            // SAFETY: the destination slice is live and writable for the whole call, the source owns
-            // the allocation's bythes, and the copy is queued on the caller's stream.
+            // SAFETY: the destination slice is live and writable for the whole call and covers
+            // exactly the allocation's element count (checked above), so the copy stays inside both
+            // ranges; the copy is queued on the caller's stream.
             unsafe { embed_cuda_memcpy_d2h(dst.as_mut_ptr().cast(), self.ptr.cast(), bytes, st.raw()) },
             "memcpy_d2h",
         )

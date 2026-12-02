@@ -1,6 +1,7 @@
 //! DeepSeek-V4.1-Flash-1017 inference engine: prefix-cached paged MLA KV allocator,
 //! GB300 SM103 GPU model runner, and continuous-batching scheduler.
 
+pub mod alined;
 pub mod kv_block;
 pub mod kv_cache;
 pub mod lane;

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytemuck.workspace = true
 ds-arena.workspace = true
 ds-config.workspace = true
 ds-cuda.workspace = true

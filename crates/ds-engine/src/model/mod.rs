@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::alined::alined_slice;
 use crate::nums::{count_i32, dim_i16, id_f32, idx_usize, size_f32, size_f64, token_u32, wide_f32};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -1269,10 +1270,10 @@ impl WinBlockBouncePool {
             let window_kv = self
                 .free_win_bufs
                 .pop()
-                .unwrap_or_else(|| alloc_u16_uninit_thp(win_blk_elems));
+                .unwrap_or_else(|| alloc_u16_uninit_cap_thp(win_blk_elems));
             let mtp_window_kv = p
                 .mtp_bounce_slot
-                .map(|_| alloc_u16_uninit_thp(mtp_blk_elems));
+                .map(|_| alloc_u16_uninit_cap_thp(mtp_blk_elems));
             jobs.push((p, window_kv, mtp_window_kv));
         }
 
@@ -1282,18 +1283,18 @@ impl WinBlockBouncePool {
         if jobs.len() >= 2 {
             jobs.par_iter_mut().for_each(|(p, window_kv, mtp_window_kv)| {
                 let w_off = p.bounce_slot * win_blk_elems;
-                window_kv.copy_from_slice(&win_sl[w_off..w_off + win_blk_elems]);
+                fill_u16_vec(window_kv, &win_sl[w_off..w_off + win_blk_elems]);
                 if let (Some(ms), Some(buf)) = (p.mtp_bounce_slot, mtp_window_kv.as_mut()) {
                     let m_off = ms * mtp_blk_elems;
-                    buf.copy_from_slice(&mtp_sl[m_off..m_off + mtp_blk_elems]);
+                    fill_u16_vec(buf, &mtp_sl[m_off..m_off + mtp_blk_elems]);
                 }
             });
         } else if let Some((p, window_kv, mtp_window_kv)) = jobs.first_mut() {
             let w_off = p.bounce_slot * win_blk_elems;
-            par_copy_u16(window_kv, &win_sl[w_off..w_off + win_blk_elems]);
+            fill_u16_vec(window_kv, &win_sl[w_off..w_off + win_blk_elems]);
             if let (Some(ms), Some(buf)) = (p.mtp_bounce_slot, mtp_window_kv.as_mut()) {
                 let m_off = ms * mtp_blk_elems;
-                buf.copy_from_slice(&mtp_sl[m_off..m_off + mtp_blk_elems]);
+                fill_u16_vec(buf, &mtp_sl[m_off..m_off + mtp_blk_elems]);
             }
         }
 
@@ -1337,32 +1338,74 @@ impl WinBlockBouncePool {
     }
 }
 
-/// Allocate an uninitialized `Vec<u16>` backed by 2 MiB transparent hugepages (`MADV_HUGEPAGE`)
-/// for buffers >= 2 MiB, eliminating single-threaded zero-fill and 4 KiB page-fault churn before
-/// full-buffer parallel memcpy.
+/// Allocates a `u16` buffer whose `len` slots are *uninitialised* capacity, backed by 2 MiB
+/// transparent hugepages (`MADV_HUGEPAGE`) for buffers >= 2 MiB, eliminating the single-threaded
+/// zero-fill and 4 KiB page-fault churn before a full-buffer parallel memcpy.
+///
+/// The vector comes back with `len` of capacity and **no** element: [`fill_u16_vec`] initialises
+/// the range before `Vec::set_len` promotes the length, so no uninitialised element is ever
+/// reachable. Reading an element of the returned vector is a use of uninitialised memory.
 #[inline]
-fn alloc_u16_uninit_thp(len: usize) -> Vec<u16> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let mut v = Vec::with_capacity(len);
+fn alloc_u16_uninit_cap_thp(len: usize) -> Vec<u16> {
+    let v = Vec::with_capacity(len);
     let bytes = len * std::mem::size_of::<u16>();
     if bytes >= 2 * 1024 * 1024 {
         unsafe extern "C" {
             fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
         }
         const MADV_HUGEPAGE: i32 = 14;
-        let ptr = v.as_mut_ptr() as usize;
+        let ptr = v.as_ptr() as usize;
         let page_aligned = ptr & !4095usize;
         let adj_len = bytes + (ptr - page_aligned);
         unsafe {
             let _ = madvise(page_aligned as *mut core::ffi::c_void, adj_len, MADV_HUGEPAGE);
         }
     }
-    // SAFETY: Caller overwrites every element before reading; `u16` has no invalid bit patterns.
-    unsafe {
-        v.set_len(len);
+    v
+}
+
+/// Initialises the whole capacity of `dst` from `src` — 72-core `par_chunks` for buffers >= 1 MiB
+/// — and only then promotes the vector's length, so `set_len` never claims an uninitialised
+/// element.
+///
+/// A `dst` that already holds `src.len()` elements (a recycled window block) is overwritten in
+/// place instead of grown.
+///
+/// # Panics
+///
+/// Panics when an empty `dst` has less spare capacity than `src.len()` elements.
+#[inline]
+fn fill_u16_vec(dst: &mut Vec<u16>, src: &[u16]) {
+    if dst.is_empty() {
+        const PAR_THRESHOLD: usize = 512 * 1024; // 1 MiB
+        const CHUNK: usize = 128 * 1024; // 256 KiB per rayon task
+        let spare = &mut dst.spare_capacity_mut()[..src.len()];
+        if src.len() < PAR_THRESHOLD {
+            spare.write_copy_of_slice(src);
+        } else {
+            spare
+                .par_chunks_mut(CHUNK)
+                .zip(src.par_chunks(CHUNK))
+                .for_each(|(d, s)| {
+                    d.write_copy_of_slice(s);
+                });
+        }
+        // SAFETY: the copy above initialised exactly `src.len()` elements of the former spare
+        // capacity, so `set_len` promotes only initialised elements.
+        unsafe {
+            dst.set_len(src.len());
+        }
+    } else {
+        debug_assert_eq!(dst.len(), src.len());
+        par_copy_u16(dst.as_mut_slice(), src);
     }
+}
+
+/// Allocates a hugepage-backed `u16` snapshot buffer and fills it from `src` in one step.
+#[inline]
+fn u16_copy_alloc_thp(src: &[u16]) -> Vec<u16> {
+    let mut v = alloc_u16_uninit_cap_thp(src.len());
+    fill_u16_vec(&mut v, src);
     v
 }
 
@@ -1622,27 +1665,19 @@ impl Drop for Gb300ModelRunner {
 
 fn load_u16_hbm(store: &SafetensorsStore, name: &str, stream: &CudaStream) -> Result<DeviceBuf<u16>> {
     let bytes = store.tensor_bytes(name)?;
-    let slice: &[u16] = unsafe {
-        std::slice::from_raw_parts(bytes.as_ptr().cast::<u16>(), bytes.len() / 2)
-    };
+    let slice: &[u16] = alined_slice(bytes).with_context(|| format!("BF16 tensor {name}"))?;
     DeviceBuf::from_slice(slice, stream)
 }
 
 fn load_u16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u16>> {
     let bytes = store.tensor_bytes(name)?;
-    let n = bytes.len() / 2;
-    let mut buf = UvaPinnedBuf::<u16>::alloc(n)?;
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().cast::<u8>(), bytes.len());
-    }
-    Ok(buf)
+    let slice: &[u16] = alined_slice(bytes).with_context(|| format!("BF16 tensor {name}"))?;
+    UvaPinnedBuf::from_slice(slice)
 }
 
 fn load_f32_hbm(store: &SafetensorsStore, name: &str, stream: &CudaStream) -> Result<DeviceBuf<f32>> {
     let bytes = store.tensor_bytes(name)?;
-    let slice: &[f32] = unsafe {
-        std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), bytes.len() / 4)
-    };
+    let slice: &[f32] = alined_slice(bytes).with_context(|| format!("f32 tensor {name}"))?;
     DeviceBuf::from_slice(slice, stream)
 }
 
@@ -1765,12 +1800,10 @@ fn load_layer_slabs(
             store.tensor_bytes(&format!("{p}.ffn.gate.bias")),
             store.tensor_bytes(&format!("{p}.ffn.gate.weight")),
         ) {
-            let biases: &[f32] = unsafe {
-                std::slice::from_raw_parts(bias_bytes.as_ptr().cast::<f32>(), bias_bytes.len() / 4)
-            };
-            let w_u16: &[u16] = unsafe {
-                std::slice::from_raw_parts(w_bytes.as_ptr().cast::<u16>(), w_bytes.len() / 2)
-            };
+            let biases: &[f32] = alined_slice(bias_bytes)
+                .with_context(|| format!("{p}.ffn.gate.bias"))?;
+            let w_u16: &[u16] = alined_slice(w_bytes)
+                .with_context(|| format!("{p}.ffn.gate.weight"))?;
             let d = ds41::HIDDEN_SIZE;
             let scores: Vec<f32> = (0..max_experts)
                 .into_par_iter()
@@ -2144,12 +2177,10 @@ impl DsparkState {
                 store.tensor_bytes(&format!("{p}.ffn.gate.bias")),
                 store.tensor_bytes(&format!("{p}.ffn.gate.weight")),
             ) {
-                let biases: &[f32] = unsafe {
-                    std::slice::from_raw_parts(bias_bytes.as_ptr().cast::<f32>(), bias_bytes.len() / 4)
-                };
-                let w_u16: &[u16] = unsafe {
-                    std::slice::from_raw_parts(w_bytes.as_ptr().cast::<u16>(), w_bytes.len() / 2)
-                };
+                let biases: &[f32] = alined_slice(bias_bytes)
+                    .with_context(|| format!("{p}.ffn.gate.bias"))?;
+                let w_u16: &[u16] = alined_slice(w_bytes)
+                    .with_context(|| format!("{p}.ffn.gate.weight"))?;
                 let d = ds41::HIDDEN_SIZE;
                 let scores: Vec<f32> = (0..n_exp)
                     .into_par_iter()

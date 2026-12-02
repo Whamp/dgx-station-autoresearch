@@ -1,3 +1,4 @@
+use crate::alined::alined_slice_mut;
 use crate::nums::{count_i32, dim_usize, dim_i16};
 
 use super::*;
@@ -399,9 +400,8 @@ impl Gb300ModelRunner {
             };
             let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
                 [..b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
-            let out_bf16: &mut [bf16] = unsafe {
-                std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
-            };
+            let out_bf16: &mut [bf16] =
+                alined_slice_mut(out_u16).context("engram bf16 gather destination")?;
             hasher.hash_and_gather_dequant_bf16(
                 eng_idx,
                 token_ids,
@@ -572,9 +572,8 @@ impl Gb300ModelRunner {
             };
             let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
                 [..b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
-            let out_bf16: &mut [bf16] = unsafe {
-                std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
-            };
+            let out_bf16: &mut [bf16] =
+                alined_slice_mut(out_u16).context("engram bf16 gather destination")?;
             hasher.hash_and_gather_dequant_bf16(
                 eng_idx,
                 token_ids,
@@ -723,9 +722,8 @@ impl Gb300ModelRunner {
             };
             let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
                 [..b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
-            let out_bf16: &mut [bf16] = unsafe {
-                std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
-            };
+            let out_bf16: &mut [bf16] =
+                alined_slice_mut(out_u16).context("engram bf16 gather destination")?;
             hasher.hash_and_gather_dequant_bf16(
                 eng_idx,
                 token_ids,

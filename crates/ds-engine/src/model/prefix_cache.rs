@@ -1,3 +1,4 @@
+use crate::alined::{alined_slice, alined_slice_mut};
 use crate::nums::{count_i32};
 
 use super::*;
@@ -243,12 +244,9 @@ impl Gb300ModelRunner {
         self.stream.sync()?;
 
         let bounce_sl = self.prefix_bounce_u16.as_ref().unwrap().as_slice();
-        let mut window_kv = alloc_u16_uninit_thp(win_total);
-        par_copy_u16(&mut window_kv, &bounce_sl[..win_total]);
+        let window_kv = u16_copy_alloc_thp(&bounce_sl[..win_total]);
         let mtp_window_kv = if has_mtp {
-            let mut v = alloc_u16_uninit_thp(mtp_total);
-            par_copy_u16(&mut v, &bounce_sl[win_total..win_total + mtp_total]);
-            Some(v)
+            Some(u16_copy_alloc_thp(&bounce_sl[win_total..win_total + mtp_total]))
         } else {
             None
         };
@@ -261,10 +259,12 @@ impl Gb300ModelRunner {
                 ..st_base_u16 + (2 * src + 2) * st_u16_elems];
             let mut kvs = vec![0.0f32; st_elems];
             let mut scs = vec![0.0f32; st_elems];
-            unsafe {
-                std::ptr::copy_nonoverlapping(kv_u16.as_ptr().cast::<f32>(), kvs.as_mut_ptr(), st_elems);
-                std::ptr::copy_nonoverlapping(sc_u16.as_ptr().cast::<f32>(), scs.as_mut_ptr(), st_elems);
-            }
+            kvs.copy_from_slice(
+                alined_slice(kv_u16).with_context(|| format!("comp_kv_state slot {src}"))?,
+            );
+            scs.copy_from_slice(
+                alined_slice(sc_u16).with_context(|| format!("comp_sc_state slot {src}"))?,
+            );
             comp_kv_state.push(kvs);
             comp_sc_state.push(scs);
         }
@@ -283,16 +283,15 @@ impl Gb300ModelRunner {
             let c_elems = comp_len * ds41::HEAD_DIM;
             let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
             approx_bytes += (c_elems + i_elems) * 2;
-            let mut c_buf = alloc_u16_uninit_thp(c_elems);
-            let mut i_buf = alloc_u16_uninit_thp(i_elems);
-            if comp_len > 0 {
+            let (c_buf, i_buf) = if comp_len > 0 {
                 let c_src_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
                 let i_src_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
                 let c_src = &self.scratch.compress_kv[src].as_slice()[c_src_off..c_src_off + c_elems];
                 let i_src = &self.scratch.index_k[src].as_slice()[i_src_off..i_src_off + i_elems];
-                par_copy_u16(&mut c_buf, c_src);
-                par_copy_u16(&mut i_buf, i_src);
-            }
+                (u16_copy_alloc_thp(c_src), u16_copy_alloc_thp(i_src))
+            } else {
+                (Vec::new(), Vec::new())
+            };
             compress_kv.push(c_buf);
             index_k.push(i_buf);
         }
@@ -482,20 +481,19 @@ impl Gb300ModelRunner {
             }
         }
         if best_exact {
-            let b_ptr = bounce_sl.as_mut_ptr();
             for src in 0..3 {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        snap.comp_kv_state[src].as_ptr().cast::<u16>(),
-                        b_ptr.add(st_base_u16 + (2 * src) * st_u16_elems),
-                        st_u16_elems,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        snap.comp_sc_state[src].as_ptr().cast::<u16>(),
-                        b_ptr.add(st_base_u16 + (2 * src + 1) * st_u16_elems),
-                        st_u16_elems,
-                    );
-                }
+                let kv_dst = alined_slice_mut(
+                    &mut bounce_sl[st_base_u16 + (2 * src) * st_u16_elems
+                        ..st_base_u16 + (2 * src + 1) * st_u16_elems],
+                )
+                .with_context(|| format!("bounce comp_kv_state slot {src}"))?;
+                kv_dst.copy_from_slice(&snap.comp_kv_state[src]);
+                let sc_dst = alined_slice_mut(
+                    &mut bounce_sl[st_base_u16 + (2 * src + 1) * st_u16_elems
+                        ..st_base_u16 + (2 * src + 2) * st_u16_elems],
+                )
+                .with_context(|| format!("bounce comp_sc_state slot {src}"))?;
+                sc_dst.copy_from_slice(&snap.comp_sc_state[src]);
             }
         }
         let bounce_ptr = self.prefix_bounce_u16.as_ref().unwrap().as_ptr();

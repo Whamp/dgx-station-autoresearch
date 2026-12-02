@@ -7,12 +7,13 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ds_config::ds41;
 use ds_cuda::{CudaStream, UvaPinnedBuf, check_cuda, ffi};
 use ds_frontend::PreparedImage;
 use ds_weights::SafetensorsStore;
 
+use crate::alined::alined_slice;
 use crate::nums::{count_i32, size_f32};
 
 struct VisionBlockWeights {
@@ -135,13 +136,17 @@ fn load_bf16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u1
     let raw = store
         .tensor_bytes(name)
         .with_context(|| format!("missing vision tensor {name}"))?;
-    let n = raw.len() / 2;
-    let mut buf = UvaPinnedBuf::<u16>::alloc(n)?;
-    // SAFETY: the block touches only buffers whose residency this function owns.
-    unsafe {
-        std::ptr::copy_nonoverlapping(raw.as_ptr(), buf.as_mut_ptr().cast::<u8>(), raw.len());
-    }
-    Ok(buf)
+    // A BF16 tensor is two bythes per element: an odd byth count would leave the last element
+    // half-copied, so it is rejected before any view is formed.
+    ensure!(
+        raw.len().is_multiple_of(2),
+        "odd byth count for the BF16 vision tensor {name}"
+    );
+    // SAFETY: the check above plus `alined_slice` (`bytemuck`'s checked cast) prove the bythes are
+    // a whole number of `u16` elements and that the mmapped start meets `u16`'s alignment, so the
+    // pinned copy covers exactly the tensor.
+    let bf16_sl: &[u16] = alined_slice(raw).with_context(|| format!("vision tensor {name}"))?;
+    UvaPinnedBuf::from_slice(bf16_sl)
 }
 
 impl VisionState {
