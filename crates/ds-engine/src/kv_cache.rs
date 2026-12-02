@@ -20,7 +20,7 @@ impl PrefixHash {
         // Fast FNV-1a / splitmix64 mixing for 16-token KV blocks
         let mut h = parent ^ 0x9E37_79B9_7F4A_7C15u64;
         for &tok in block_tokens {
-            h ^= tok as u64;
+            h ^= u64::from(tok);
             h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
             h ^= h >> 31;
         }
@@ -145,7 +145,7 @@ impl PagedKvAllocator {
                 kv_block::Phase::InUse { .. } => return false, // referanced but free-listed
             }
         }
-        for (&h, &id) in self.prefix_index.iter() {
+        for (&h, &id) in &self.prefix_index {
             match self.blocks[id].state.phase {
                 kv_block::Phase::Cached(own) => {
                     if own != h {
@@ -202,7 +202,7 @@ mod tests {
         }
 
         // Second concurrent agent shares the exact 64-token prefix + unique suffix
-        let mut seq2 = shared_prefix.clone();
+        let mut seq2 = shared_prefix;
         seq2.extend_from_slice(&[999, 1000, 1001]);
         let (matched, cached_tokens) = alloc.match_prefix(&seq2);
         assert_eq!(matched, seq1_blocks);
@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(alloc.block_phase(first), kv_block::Phase::Cached(h0));
 
         // A prompt starting with those tokens now hits the cached block.
-        let mut promt: Vec<u32> = first_block_tokens.clone();
+        let mut promt: Vec<u32> = first_block_tokens;
         promt.extend_from_slice(&(200..232).collect::<Vec<u32>>()); // 3 blocks total
         let (matched, cached) = alloc.match_prefix(&promt);
         assert_eq!(matched, vec![first]);
@@ -285,7 +285,7 @@ mod tests {
         let mut alloc = PagedKvAllocator::new(8);
         let h = PrefixHash(7);
         let block = alloc.alloc_block(Some(h)).unwrap();
-        let (matched, _) = alloc.match_prefix(&(0..32).collect::<Vec<u32>>().clone());
+        let (matched, _) = alloc.match_prefix(&(0..32).collect::<Vec<u32>>());
         assert_eq!(matched.len(), 0, "no preffix was cached for those tokens");
 
         // Two sequences share one physical block: two matches, then releases.
@@ -354,8 +354,7 @@ mod tests {
             hashes
                 .iter()
                 .position(|&x| x == h)
-                .map(|i| i + 1)
-                .unwrap_or(0)
+                .map_or(0, |i| i + 1)
         };
 
         let mut seq_held: [BTreeSet<usize>; 2] = [BTreeSet::new(), BTreeSet::new()];
@@ -381,7 +380,7 @@ mod tests {
                     }
                     kv_block::Phase::InUse { hash, refs } => {
                         ref_count.push(refs as usize);
-                        block_hash.push(hash.map(hash_to_id).unwrap_or(0));
+                        block_hash.push(hash.map_or(0, hash_to_id));
                     }
                 }
             }
@@ -416,7 +415,7 @@ mod tests {
         trace.push(format!("{{\"action\":\"ReleaseBlock\",\"state\":{}}}", snap(&alloc, &seq_held)));
 
         // 2. Seq 2 hits cached h1 via match_prefix (0->1: removes from IntrusiveFreeList in O(1)!)
-        let mut p1 = tok1.clone();
+        let mut p1 = tok1;
         p1.push(999);
         let (m2, _) = alloc.match_prefix(&p1);
         assert_eq!(m2, vec![b_h1]);

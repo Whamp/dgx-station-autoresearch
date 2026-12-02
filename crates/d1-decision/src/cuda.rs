@@ -196,20 +196,18 @@ pub fn check_cuda(code: i32, op: &str) -> Result<()> {
 /// Rejects conflicting GB300 UUID or ATS modality; otherwise pins `CUDA_VISIBLE_DEVICES`
 /// exclusively to `RTX2000_UUID` so this process can never touch GB300.
 pub fn enforce_rtx2000_env() -> Result<()> {
-    if let Ok(vis) = std::env::var("CUDA_VISIBLE_DEVICES") {
-        if vis.contains(GB300_UUID) {
+    if let Ok(vis) = std::env::var("CUDA_VISIBLE_DEVICES")
+        && vis.contains(GB300_UUID) {
             bail!(
                 "refusing to start d1-decision with GB300 in CUDA_VISIBLE_DEVICES ({vis});                  d1-decision runs exclusively on RTX PRO 2000 ({RTX2000_UUID})"
             );
         }
-    }
-    if let Ok(mod_val) = std::env::var("CUDA_DEVICE_MODALITY") {
-        if mod_val.eq_ignore_ascii_case("ATS") {
+    if let Ok(mod_val) = std::env::var("CUDA_DEVICE_MODALITY")
+        && mod_val.eq_ignore_ascii_case("ATS") {
             bail!(
                 "refusing to start d1-decision with CUDA_DEVICE_MODALITY=ATS;                  never mix GB300 ATS with RTX PRO 2000 HMM"
             );
         }
-    }
     // SAFETY: called once at startup before any threads or CUDA contexts exist.
     unsafe {
         std::env::set_var("CUDA_VISIBLE_DEVICES", RTX2000_UUID);
@@ -229,7 +227,7 @@ impl Rtx2000Device {
         let mut dev = -1i32;
         let mut free_b = 0usize;
         let mut total_b = 0usize;
-        let code = unsafe { ffi::d1_cuda_init_rtx2000(&mut dev, &mut free_b, &mut total_b) };
+        let code = unsafe { ffi::d1_cuda_init_rtx2000(&raw mut dev, &raw mut free_b, &raw mut total_b) };
         if code == -2 {
             bail!(
                 "NVIDIA RTX PRO 2000 Blackwell (SM 12.0, UUID {RTX2000_UUID}) not visible as sole CUDA device"
@@ -247,7 +245,7 @@ impl Rtx2000Device {
         let mut free_b = 0usize;
         let mut total_b = 0usize;
         check_cuda(
-            unsafe { ffi::d1_cuda_mem_info(&mut free_b, &mut total_b) },
+            unsafe { ffi::d1_cuda_mem_info(&raw mut free_b, &raw mut total_b) },
             "d1_cuda_mem_info",
         )?;
         Ok((free_b, total_b))
@@ -264,7 +262,7 @@ unsafe impl Sync for CudaStream {}
 impl CudaStream {
     pub fn new() -> Result<Self> {
         let mut raw = std::ptr::null_mut();
-        check_cuda(unsafe { ffi::d1_cuda_stream_create(&mut raw) }, "stream_create")?;
+        check_cuda(unsafe { ffi::d1_cuda_stream_create(&raw mut raw) }, "stream_create")?;
         Ok(Self { raw })
     }
 
@@ -303,10 +301,10 @@ impl<T: Copy> DeviceBuf<T> {
             .ok_or_else(|| anyhow::anyhow!("DeviceBuf size overflow"))?;
         let mut raw: *mut c_void = std::ptr::null_mut();
         if bytes > 0 {
-            check_cuda(unsafe { ffi::d1_cuda_malloc(&mut raw, bytes) }, "cudaMalloc")?;
+            check_cuda(unsafe { ffi::d1_cuda_malloc(&raw mut raw, bytes) }, "cudaMalloc")?;
         }
         Ok(Self {
-            ptr: raw as *mut T,
+            ptr: raw.cast::<T>(),
             len,
             _marker: PhantomData,
         })
@@ -328,15 +326,15 @@ impl<T: Copy> DeviceBuf<T> {
         if src.len() > self.len {
             bail!("H2D copy overflow: src={} > dst={}", src.len(), self.len);
         }
-        let bytes = src.len() * std::mem::size_of::<T>();
+        let bytes = std::mem::size_of_val(src);
         if bytes == 0 {
             return Ok(());
         }
         check_cuda(
             unsafe {
                 ffi::d1_cuda_memcpy_h2d(
-                    self.ptr as *mut c_void,
-                    src.as_ptr() as *const c_void,
+                    self.ptr.cast::<c_void>(),
+                    src.as_ptr().cast::<c_void>(),
                     bytes,
                     stream.raw(),
                 )
@@ -356,8 +354,8 @@ impl<T: Copy> DeviceBuf<T> {
         check_cuda(
             unsafe {
                 ffi::d1_cuda_memcpy_h2d(
-                    self.ptr as *mut c_void,
-                    src.as_ptr() as *const c_void,
+                    self.ptr.cast::<c_void>(),
+                    src.as_ptr().cast::<c_void>(),
                     src.len(),
                     stream.raw(),
                 )
@@ -370,14 +368,14 @@ impl<T: Copy> DeviceBuf<T> {
         if dst.len() > self.len {
             bail!("D2H copy overflow: dst={} > src={}", dst.len(), self.len);
         }
-        let bytes = dst.len() * std::mem::size_of::<T>();
+        let bytes = std::mem::size_of_val(dst);
         if bytes == 0 {
             return Ok(());
         }
         check_cuda(
             unsafe {
                 ffi::d1_cuda_memcpy_d2h(
-                    dst.as_mut_ptr() as *mut c_void,
+                    dst.as_mut_ptr().cast::<c_void>(),
                     self.ptr as *const c_void,
                     bytes,
                     stream.raw(),
@@ -392,7 +390,7 @@ impl<T: Copy> Drop for DeviceBuf<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                let _ = ffi::d1_cuda_free(self.ptr as *mut c_void);
+                let _ = ffi::d1_cuda_free(self.ptr.cast::<c_void>());
             }
         }
     }

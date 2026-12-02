@@ -1,4 +1,4 @@
-//! Lock-free vLLM-compatible Prometheus / OpenMetrics telemetry for `ds serve`.
+//! Lock-free vLLM-compatible Prometheus / `OpenMetrics` telemetry for `ds serve`.
 //!
 //! Designed for zero contention on the decode hot path (relaxed atomics only) and
 //! direct scraping by OpenTelemetry Collector's `prometheus` receiver (`GET /metrics`).
@@ -267,8 +267,7 @@ impl EngineMetrics {
     pub fn new() -> Self {
         let start_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
+            .map_or(0.0, |d| d.as_secs_f64());
         Self {
             started_at: Instant::now(),
             start_unix_secs,
@@ -949,7 +948,7 @@ impl EngineMetrics {
         let _ = writeln!(
             out,
             "ds_engine_step_layer{{{labels}}} {}",
-            snap.layer.map(|l| l as i32).unwrap_or(-1)
+            snap.layer.map_or(-1, i32::from)
         );
         let _ = writeln!(
             out,
@@ -1035,7 +1034,7 @@ fn read_proc_rss_bytes() -> Option<u64> {
 }
 
 fn read_proc_open_fds() -> Option<usize> {
-    std::fs::read_dir("/proc/self/fd").ok().map(|it| it.count())
+    std::fs::read_dir("/proc/self/fd").ok().map(std::iter::Iterator::count)
 }
 
 /// Read `MemFree` (in bytes) for a Linux NUMA node directly from sysfs (`/sys/devices/system/node/nodeN/meminfo`).

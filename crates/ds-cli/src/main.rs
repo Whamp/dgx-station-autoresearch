@@ -1,7 +1,7 @@
 //! `ds` — DeepSeek-V4.1-Flash-1017 CLI for NVIDIA DGX Station GB300.
 //!
 //! Subcommands:
-//! - `ds serve`               Start the OpenAI Responses API HTTP/SSE server (default port 8002, `-p/--port`)
+//! - `ds serve`               Start the `OpenAI` Responses API HTTP/SSE server (default port 8002, `-p/--port`)
 //! - `ds exec -- <cmd...>`    Run a command with `PORT` and `OPENAI_*` pointing at :8002 or a private `--local`/`--self` server
 //! - `ds pi [-- <pi-args>]`   Launch Pi via the same session bridge (reuses :8002 or `--local`/`--self`)
 //! - `ds query "text"`        Stream a query; reuse localhost:8002 or load in-process (`--local`/`--self` to force)
@@ -43,9 +43,9 @@ use ui::{
 mod unix_signals {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-    pub static RELOAD: AtomicBool = AtomicBool::new(false);
-    pub static TRACE_TOGGLE: AtomicBool = AtomicBool::new(false);
+    pub(crate) static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+    pub(crate) static RELOAD: AtomicBool = AtomicBool::new(false);
+    pub(crate) static TRACE_TOGGLE: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn handle_shutdown(_sig: libc::c_int) {
         SHUTDOWN.store(true, Ordering::SeqCst);
@@ -58,7 +58,7 @@ mod unix_signals {
         TRACE_TOGGLE.store(true, Ordering::SeqCst);
     }
 
-    pub fn install_serve_handlers() {
+    pub(crate) fn install_serve_handlers() {
         SHUTDOWN.store(false, Ordering::SeqCst);
         RELOAD.store(false, Ordering::SeqCst);
         TRACE_TOGGLE.store(false, Ordering::SeqCst);
@@ -70,13 +70,13 @@ mod unix_signals {
         }
     }
 
-    pub fn ignore_sigint_for_child() {
+    pub(crate) fn ignore_sigint_for_child() {
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_IGN);
         }
     }
 
-    pub fn restore_default_sigint() {
+    pub(crate) fn restore_default_sigint() {
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
         }
@@ -115,7 +115,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Start the OpenAI Responses API HTTP/SSE protocol server.
+    /// Start the `OpenAI` Responses API HTTP/SSE protocol server.
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -189,7 +189,7 @@ enum Command {
         text: Vec<String>,
         #[arg(short = 'p', long, default_value_t = DEFAULT_PORT)]
         port: u16,
-        /// Explicit server base URL (e.g. http://127.0.0.1:8001).
+        /// Explicit server base URL (e.g. <http://127.0.0.1:8001>).
         #[arg(long)]
         url: Option<String>,
         /// Force running the engine locally in-process instead of connecting to a server.
@@ -218,7 +218,7 @@ enum Command {
         first_query: Vec<String>,
         #[arg(short = 'p', long, default_value_t = DEFAULT_PORT)]
         port: u16,
-        /// Explicit server base URL (e.g. http://127.0.0.1:8001).
+        /// Explicit server base URL (e.g. <http://127.0.0.1:8001>).
         #[arg(long)]
         url: Option<String>,
         /// Force running the engine locally in-process instead of connecting to a server.
@@ -526,7 +526,7 @@ fn boot_local_server(
 
     let engine = match EngineHandle::spawn_with_progress(
         mode,
-        model_dir.clone(),
+        model_dir,
         max_num_seqs,
         Some(tokenizer.clone()),
         |phase| startup.phase(phase),
@@ -590,8 +590,7 @@ impl PidFileGuard {
         let pid = std::process::id();
         let started_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_nanos());
         let body = json!({
             "pid": pid,
             "port": port,
@@ -610,9 +609,9 @@ impl PidFileGuard {
 
 impl Drop for PidFileGuard {
     fn drop(&mut self) {
-        if let Ok(raw) = std::fs::read_to_string(&self.path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                let same_pid = v.get("pid").and_then(Value::as_u64) == Some(self.pid as u64);
+        if let Ok(raw) = std::fs::read_to_string(&self.path)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let same_pid = v.get("pid").and_then(Value::as_u64) == Some(u64::from(self.pid));
                 let same_ts = v
                     .get("started_ns")
                     .and_then(Value::as_str)
@@ -622,7 +621,6 @@ impl Drop for PidFileGuard {
                     let _ = std::fs::remove_file(&self.path);
                 }
             }
-        }
     }
 }
 
@@ -690,11 +688,10 @@ fn is_live_ds_serve_pid(pid: u32, expected_port: Option<u16>) -> bool {
             i += 2;
             continue;
         }
-        if let Some(rest) = argv[i].strip_prefix("--port=") {
-            if let Ok(p) = rest.parse::<u16>() {
+        if let Some(rest) = argv[i].strip_prefix("--port=")
+            && let Ok(p) = rest.parse::<u16>() {
                 parsed_port = p;
             }
-        }
         i += 1;
     }
     parsed_port == want_port
@@ -714,8 +711,7 @@ fn is_ds_serve_healthy(connect_host: &str, port: u16) -> bool {
         return false;
     }
     resp.into_json::<Value>()
-        .map(|v| v.get("engine_mode").is_some() && v.get("model").is_some())
-        .unwrap_or(false)
+        .is_ok_and(|v| v.get("engine_mode").is_some() && v.get("model").is_some())
 }
 
 fn find_running_ds_serve(connect_host: &str, port: u16) -> Option<RunningServeInfo> {
@@ -807,11 +803,10 @@ fn cmd_serve(
         if let Ok(resp) = agent
             .get(&format!("http://{connect_host}:{port}/health"))
             .call()
-        {
-            if let Ok(v) = resp.into_json::<Value>() {
+            && let Ok(v) = resp.into_json::<Value>() {
                 let active = v
                     .get("trace_active")
-                    .and_then(|x| x.as_bool())
+                    .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
                 if active {
                     let dir = v
@@ -833,7 +828,6 @@ fn cmd_serve(
                 }
                 return Ok(());
             }
-        }
         let _ = writeln!(
             io::stderr(),
             "Sent SIGUSR1 to ds serve pid {} (/tmp/ds-trace-latest)",
@@ -879,8 +873,8 @@ fn cmd_serve(
                     let reloaded_pid = read_pid_file_info(port).filter(|info| {
                         info.started_ns != running.started_ns && info.started_ns > 0
                     });
-                    if let Some(info) = reloaded_pid {
-                        if is_ds_serve_healthy(connect_host, port) {
+                    if let Some(info) = reloaded_pid
+                        && is_ds_serve_healthy(connect_host, port) {
                             let _ = writeln!(
                                 io::stderr(),
                                 "Reloaded ds serve (pid {}) on http://{connect_host}:{port} in {:.1}s",
@@ -889,7 +883,6 @@ fn cmd_serve(
                             );
                             return Ok(());
                         }
-                    }
                     if Instant::now() >= deadline {
                         bail!(
                             "timed out waiting for ds serve (pid {}) on http://{connect_host}:{port} to reload",
@@ -1121,7 +1114,7 @@ struct SessionEndpoint {
 }
 
 impl SessionEndpoint {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn resolve_or_boot(
         caller_label: &str,
         host: &str,
@@ -1145,8 +1138,7 @@ impl SessionEndpoint {
             probe_agent
                 .get(&format!("{remote_base}/health"))
                 .call()
-                .map(|r| r.status() == 200)
-                .unwrap_or(false)
+                .is_ok_and(|r| r.status() == 200)
         } else {
             false
         };
@@ -1283,7 +1275,7 @@ impl SessionEndpoint {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn cmd_exec(
     host: String,
     port: u16,
@@ -1315,7 +1307,7 @@ fn cmd_exec(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn cmd_pi(
     host: String,
     port: u16,
@@ -1424,8 +1416,7 @@ fn connect_or_boot(
         let health_ok = probe
             .get(&format!("{base_url}/health"))
             .call()
-            .map(|r| r.status() == 200)
-            .unwrap_or(false);
+            .is_ok_and(|r| r.status() == 200);
         if health_ok || url.is_some() {
             if !health_ok {
                 bail!("server at {base_url} did not respond to /health");
@@ -1521,7 +1512,7 @@ fn run_turn(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_turn_remote(
     agent: &ureq::Agent,
     base_url: &str,
@@ -1600,10 +1591,10 @@ fn run_turn_remote(
             let Ok(v) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
-            let ev_type = if !cur_event.is_empty() {
-                cur_event.as_str()
-            } else {
+            let ev_type = if cur_event.is_empty() {
                 v.get("type").and_then(|t| t.as_str()).unwrap_or("")
+            } else {
+                cur_event.as_str()
             };
             match ev_type {
                 "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
@@ -1625,9 +1616,9 @@ fn run_turn_remote(
                 "response.completed" | "response.incomplete" => {
                     if let Some(u) = v.pointer("/response/usage") {
                         prompt_tokens =
-                            u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                            u.get("input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
                         output_tokens =
-                            u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                            u.get("output_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
                         cache_usage = CacheUsage::from_response_usage(u);
                     }
                 }
@@ -1650,7 +1641,7 @@ fn run_turn_remote(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_turn_local(
     engine: &EngineHandle,
     tokenizer: &DeepSeekTokenizer,
@@ -1673,7 +1664,7 @@ fn run_turn_local(
 
     let req = ResponsesRequest {
         model: Some("deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string()),
-        instructions: system.map(|s| s.to_string()),
+        instructions: system.map(std::string::ToString::to_string),
         input: ResponsesInput::Items(items),
         tools: Vec::new(),
         tool_choice: None,

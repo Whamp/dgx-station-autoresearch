@@ -127,7 +127,7 @@ pub fn decode_image_url(url: &str) -> Result<Vec<u8>> {
         .context("invalid base64 image payload")
 }
 
-/// Preprocess raw encoded image bytes (PNG/JPEG/WebP/GIF/BMP) into ViT BF16 patches.
+/// Preprocess raw encoded image bytes (PNG/JPEG/WebP/GIF/BMP) into `ViT` BF16 patches.
 pub fn preprocess_image_bytes(bytes: &[u8]) -> Result<PreparedImage> {
     let dyn_img = image::load_from_memory(bytes).context("failed to decode image bytes")?;
     let rgb = dyn_img.to_rgb8();
@@ -135,15 +135,15 @@ pub fn preprocess_image_bytes(bytes: &[u8]) -> Result<PreparedImage> {
     let (n_llm_h, n_llm_w, best_h, best_w) = plan_image_grid(orig_w as usize, orig_h as usize);
 
     // Aspect-preserving pad centered on (127, 127, 127), matching PIL ImageOps.pad!
-    let scale = (best_w as f64 / orig_w as f64).min(best_h as f64 / orig_h as f64);
-    let new_w = ((orig_w as f64 * scale).round() as u32).clamp(1, best_w as u32);
-    let new_h = ((orig_h as f64 * scale).round() as u32).clamp(1, best_h as u32);
+    let scale = (best_w as f64 / f64::from(orig_w)).min(best_h as f64 / f64::from(orig_h));
+    let new_w = ((f64::from(orig_w) * scale).round() as u32).clamp(1, best_w as u32);
+    let new_h = ((f64::from(orig_h) * scale).round() as u32).clamp(1, best_h as u32);
     let resized = image::imageops::resize(&rgb, new_w, new_h, FilterType::Triangle);
 
     let mut canvas = RgbImage::from_pixel(best_w as u32, best_h as u32, Rgb([127, 127, 127]));
     let off_x = (best_w as u32 - new_w) / 2;
     let off_y = (best_h as u32 - new_h) / 2;
-    image::imageops::overlay(&mut canvas, &resized, off_x as i64, off_y as i64);
+    image::imageops::overlay(&mut canvas, &resized, i64::from(off_x), i64::from(off_y));
 
     let p = ds41::VISION_PATCH_SIZE;
     let n_vit_h = best_h / p;
@@ -158,7 +158,7 @@ pub fn preprocess_image_bytes(bytes: &[u8]) -> Result<PreparedImage> {
                     let y = (vh * p + py) as u32;
                     for px in 0..p {
                         let x = (vw * p + px) as u32;
-                        let v = canvas.get_pixel(x, y)[c] as f32 / 255.0;
+                        let v = f32::from(canvas.get_pixel(x, y)[c]) / 255.0;
                         let norm = (v - 0.5) / 0.5;
                         patches_bf16.push(bf16::from_f32(norm).to_bits());
                     }

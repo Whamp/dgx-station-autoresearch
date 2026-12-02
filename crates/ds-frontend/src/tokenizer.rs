@@ -1,4 +1,4 @@
-//! Direct HuggingFace `tokenizer.json` wrapper with incremental UTF-8 streaming decoder.
+//! Direct `HuggingFace` `tokenizer.json` wrapper with incremental UTF-8 streaming decoder.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -57,7 +57,7 @@ impl DeepSeekTokenizer {
     }
 }
 
-/// UTF-8 safe incremental token-by-token decoder preserving DeepSeek special markers
+/// UTF-8 safe incremental token-by-token decoder preserving `DeepSeek` special markers
 /// (`<think>`, `</think>`, `｜DSML｜`) so the streaming parser sees exact boundaries.
 pub struct IncrementalDecoder {
     tokenizer: DeepSeekTokenizer,

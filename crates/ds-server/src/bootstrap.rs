@@ -6,11 +6,11 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::http::{HttpRequest, HttpResponse};
 
-pub const PI_VERSION: &str = "1.6.1";
-pub const BUN_VERSION: &str = "1.4.5";
+pub(crate) const PI_VERSION: &str = "1.6.1";
+pub(crate) const BUN_VERSION: &str = "1.4.5";
 const INSTALLER: &str = include_str!("../web/pi.sh");
 
-pub fn index() -> HttpResponse {
+pub(crate) fn index() -> HttpResponse {
     HttpResponse::html(include_str!("../web/index.html"))
 }
 
@@ -94,7 +94,7 @@ fn configuration(state: &AppState, origin: &str) -> Value {
     }}})
 }
 
-pub fn installer(state: &Arc<AppState>, req: &HttpRequest) -> HttpResponse {
+pub(crate) fn installer(state: &Arc<AppState>, req: &HttpRequest) -> HttpResponse {
     if state.served_models.is_empty() {
         return HttpResponse::text(503, "text/plain; charset=utf-8", "No models available");
     }
@@ -132,7 +132,7 @@ pub fn installer(state: &Arc<AppState>, req: &HttpRequest) -> HttpResponse {
         .with_header("Cache-Control", "no-store")
 }
 
-pub fn status(state: &Arc<AppState>) -> HttpResponse {
+pub(crate) fn status(state: &Arc<AppState>) -> HttpResponse {
     let actual = ds_engine::actual_max_context_tokens(state.engine.mode());
     HttpResponse::json(
         200,

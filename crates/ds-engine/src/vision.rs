@@ -1,7 +1,7 @@
-//! Native GB300 SM103 DeepSeek-V4.1 ViT + 3x3 Aligner vision encoder.
+//! Native GB300 SM103 DeepSeek-V4.1 `ViT` + 3x3 Aligner vision encoder.
 //!
 //! All 259 BF16 weights (~0.95 GiB) live in ATS-coherent Grace UVA (`UvaPinnedBuf<u16>`),
-//! costing **0 bytes of GB300 HBM3e** when idle and leaving hot-expert residency untouched.
+//! costing **0 bytes of GB300 `HBM3e`** when idle and leaving hot-expert residency untouched.
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -24,14 +24,14 @@ struct VisionBlockWeights {
     mlp_w2: UvaPinnedBuf<u16>,
 }
 
-/// Reusable Grace-UVA bump arena for transient ViT + Aligner activations (0 bytes HBM3e, 0 per-image cudaMalloc!).
+/// Reusable Grace-UVA bump arena for transient `ViT` + Aligner activations (0 bytes `HBM3e`, 0 per-image cudaMalloc!).
 struct VisionScratchArena {
     slab: UvaPinnedBuf<u16>,
     cursor: usize,
 }
 
 impl VisionScratchArena {
-    /// 160 MiB Grace UVA slab covers max 1024-token images (~9216 ViT patches) with zero HBM cost.
+    /// 160 MiB Grace UVA slab covers max 1024-token images (~9216 `ViT` patches) with zero HBM cost.
     fn alloc() -> Result<Self> {
         Ok(Self {
             slab: UvaPinnedBuf::<u16>::alloc(80 * 1024 * 1024)?, // 160 MiB
@@ -59,7 +59,7 @@ impl VisionScratchArena {
     }
 }
 
-/// Grace-UVA-resident DeepSeek-V4.1 ViT (32 layers, D=1024) + 3x3 Aligner (9216->5120->5120).
+/// Grace-UVA-resident DeepSeek-V4.1 `ViT` (32 layers, D=1024) + 3x3 Aligner (9216->5120->5120).
 pub struct VisionState {
     patch_w: UvaPinnedBuf<u16>,
     patch_b: UvaPinnedBuf<u16>,
@@ -113,7 +113,7 @@ fn load_bf16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u1
 }
 
 impl VisionState {
-    /// Load all 259 BF16 vision + aligner + delimiter tensors into Grace UVA (0 bytes HBM3e).
+    /// Load all 259 BF16 vision + aligner + delimiter tensors into Grace UVA (0 bytes `HBM3e`).
     pub fn load(store: &SafetensorsStore) -> Result<Option<Self>> {
         if store.tensor_bytes("vision.patch_embed.proj.weight").is_err() {
             return Ok(None);
@@ -160,7 +160,7 @@ impl VisionState {
         }))
     }
 
-    /// Encode one `PreparedImage` through the 32-layer ViT + 3x3 Aligner on GB300 SM103
+    /// Encode one `PreparedImage` through the 32-layer `ViT` + 3x3 Aligner on GB300 SM103
     /// (returns an `Arc`-shared cached entry in 0ms if the same image was already encoded).
     pub fn encode_image(&self, img: &PreparedImage, stream: &CudaStream) -> Result<EncodedImage> {
         let key = hash_prepared_image(img);
@@ -611,12 +611,12 @@ mod tests {
             p_sorted.dedup();
             let c_str = cache
                 .iter()
-                .map(|x| x.to_string())
+                .map(std::string::ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
             let p_str = p_sorted
                 .iter()
-                .map(|x| x.to_string())
+                .map(std::string::ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
             format!(

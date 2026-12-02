@@ -5,7 +5,7 @@
 //!   - `requests.jsonl`: exact incoming HTTP API queries (`/v1/responses`, `/v1/chat/completions`)
 //!     with relative arrival offsets, timings, and token counts for faithful replay (`scripts/replay_trace.py`).
 //!   - `steps.jsonl`: per-step GPU scheduler trace (prefill/decode/DSpark timings, temperatures,
-//!     active concurrency, DSpark skip reasons, and free HBM3e).
+//!     active concurrency, `DSpark` skip reasons, and free `HBM3e`).
 //!   - `summary.md`: human-readable latency & bottleneck summary written automatically on stop.
 //!   - `/tmp/ds-trace-latest` symlink pointing to the active/most recent trace directory.
 
@@ -96,8 +96,7 @@ impl ActiveTrace {
     fn open_new() -> std::io::Result<Self> {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs());
         let stamp = format_utc_stamp(now_secs);
         let base_dir = PathBuf::from("results/traces");
         let dir = if fs::create_dir_all(&base_dir).is_ok() {
@@ -170,13 +169,11 @@ impl ActiveTrace {
             let steps_dspark = self
                 .kind_stats
                 .get("decode_dspark_b1")
-                .map(|s| s.count)
-                .unwrap_or(0)
+                .map_or(0, |s| s.count)
                 + self
                     .kind_stats
                     .get("decode_dspark_b2")
-                    .map(|s| s.count)
-                    .unwrap_or(0);
+                    .map_or(0, |s| s.count);
             let _ = writeln!(
                 md,
                 "- **DSpark**: `{}` emitted tokens (`{}` accepted drafts across `{}` DSpark steps)",
@@ -234,7 +231,7 @@ impl ActiveTrace {
 
 /// Toggle live trace capture on/off (invoked from `SIGUSR1` handler).
 pub fn toggle_trace_capture() -> std::io::Result<TraceToggleResult> {
-    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(mut active) = guard.take() {
         TRACE_ACTIVE.store(false, Ordering::Release);
         active.finalize_and_write_summary();
@@ -271,7 +268,7 @@ pub fn trace_elapsed_ms() -> Option<u64> {
 }
 
 /// Record one completed HTTP API query for exact replay (`requests.jsonl`).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn record_http_request(
     endpoint: &str,
     arrival_ms: u64,
@@ -286,7 +283,7 @@ pub fn record_http_request(
     if !is_trace_active() {
         return;
     }
-    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(ref mut tr) = *guard else {
         TRACE_ACTIVE.store(false, Ordering::Relaxed);
         return;
@@ -302,10 +299,9 @@ pub fn record_http_request(
     let _ = tr.requests_file.flush();
     tr.requests_captured += 1;
 
-    if tr.requests_captured >= MAX_TRACE_REQUESTS
-        || tr.started_at.elapsed().as_secs() >= MAX_TRACE_SECS
-    {
-        if let Some(mut finished) = guard.take() {
+    if (tr.requests_captured >= MAX_TRACE_REQUESTS
+        || tr.started_at.elapsed().as_secs() >= MAX_TRACE_SECS)
+        && let Some(mut finished) = guard.take() {
             TRACE_ACTIVE.store(false, Ordering::Release);
             finished.finalize_and_write_summary();
             tracing::info!(
@@ -315,7 +311,6 @@ pub fn record_http_request(
                 "Auto-stopped trace capture at safety cap"
             );
         }
-    }
 }
 
 /// Record one GPU engine scheduler step (`steps.jsonl`).
@@ -323,7 +318,7 @@ pub fn record_engine_step(ev: StepTraceEvent) {
     if !is_trace_active() {
         return;
     }
-    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(ref mut tr) = *guard else {
         TRACE_ACTIVE.store(false, Ordering::Relaxed);
         return;
@@ -389,10 +384,9 @@ pub fn record_engine_step(ev: StepTraceEvent) {
     );
     tr.steps_captured += 1;
 
-    if tr.steps_captured >= MAX_TRACE_STEPS
-        || tr.started_at.elapsed().as_secs() >= MAX_TRACE_SECS
-    {
-        if let Some(mut finished) = guard.take() {
+    if (tr.steps_captured >= MAX_TRACE_STEPS
+        || tr.started_at.elapsed().as_secs() >= MAX_TRACE_SECS)
+        && let Some(mut finished) = guard.take() {
             TRACE_ACTIVE.store(false, Ordering::Release);
             finished.finalize_and_write_summary();
             tracing::info!(
@@ -402,7 +396,6 @@ pub fn record_engine_step(ev: StepTraceEvent) {
                 "Auto-stopped trace capture at safety cap"
             );
         }
-    }
 }
 
 fn format_utc_stamp(unix_secs: u64) -> String {

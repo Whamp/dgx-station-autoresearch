@@ -172,7 +172,7 @@ fn longest_suffix_prefix(haystack: &str, needle: &str) -> usize {
     0
 }
 
-/// Structural `</｜DSML｜ invoke>` matcher (per J-M-Recipes 08650ec / TensorFold 0052):
+/// Structural `</｜DSML｜ invoke>` matcher (per J-M-Recipes 08650ec / `TensorFold` 0052):
 /// accepts an invoke closer only when followed by whitespace + `<｜DSML｜ invoke`,
 /// `</｜DSML｜ calls>`, or EOF. Literal closers inside tool arguments are preserved verbatim!
 fn find_structural_invoke_end(buf: &str, eof: bool) -> Option<usize> {
@@ -239,8 +239,7 @@ fn parse_dsml_invoke(block: &str) -> Option<(String, String)> {
         let raw_val = &p_body[..val_end];
         if let Some(p_name) = extract_attr(p_header, "name") {
             let is_str = extract_attr(p_header, "string")
-                .map(|s| s == "true")
-                .unwrap_or(true);
+                .is_none_or(|s| s == "true");
             let value = if is_str {
                 Value::String(raw_val.to_string())
             } else {

@@ -1,4 +1,4 @@
-//! OpenAI Responses API wire types (`/v1/responses`), adapted cleanly for DeepSeek-V4.1-Flash.
+//! `OpenAI` Responses API wire types (`/v1/responses`), adapted cleanly for DeepSeek-V4.1-Flash.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -54,15 +54,14 @@ impl ResponsesRequest {
         let mut urls = Vec::new();
         if let ResponsesInput::Items(items) = &self.input {
             for item in items {
-                if let ResponseInputItem::Message { content, .. } = item {
-                    if let ResponseMessageContent::Parts(parts) = content {
+                if let ResponseInputItem::Message { content, .. } = item
+                    && let ResponseMessageContent::Parts(parts) = content {
                         for p in parts {
                             if let Some(u) = p.image_url_str() {
                                 urls.push(u.to_owned());
                             }
                         }
                     }
-                }
             }
         }
         urls
@@ -422,7 +421,7 @@ impl OutputTextPart {
 }
 
 /// Accepts either a single stop string (`"END"`) or an array of stop strings (`["END", "\n\n"]`),
-/// matching both OpenAI `/v1/responses` and `/v1/chat/completions`.
+/// matching both `OpenAI` `/v1/responses` and `/v1/chat/completions`.
 #[derive(Debug, Clone)]
 pub enum StopSequences {
     Single(String),
@@ -666,8 +665,8 @@ impl ChatCompletionRequest {
         if let Some(kwargs) = &self.chat_template_kwargs {
             let explicit_off = kwargs
                 .get("thinking")
-                .and_then(|v| v.as_bool())
-                .or_else(|| kwargs.get("enable_thinking").and_then(|v| v.as_bool()));
+                .and_then(serde_json::Value::as_bool)
+                .or_else(|| kwargs.get("enable_thinking").and_then(serde_json::Value::as_bool));
             if explicit_off == Some(false) {
                 reasoning = Some(ResponsesReasoning {
                     effort: Some("none".into()),

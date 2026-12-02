@@ -176,7 +176,7 @@ fn rtx2000_numerical_parity_and_bench() {
         let tok_s = (prep.input_tokens as f64) / (p50 / 1000.0);
         println!("[rtx2000] BENCH {:<32} tokens={:<5} p50={:.3} ms min={:.3} ms ({:.0} tok/s)", case.name, prep.input_tokens, p50, min, tok_s);
     }
-    println!("[rtx2000] ALL 6 REFERENCE CASES PASSED | global_max_abs_prob_diff={:.5}", max_abs_diff);
+    println!("[rtx2000] ALL 6 REFERENCE CASES PASSED | global_max_abs_prob_diff={max_abs_diff:.5}");
 }
 
 #[test]

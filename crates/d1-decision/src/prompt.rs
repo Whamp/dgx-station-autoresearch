@@ -134,7 +134,7 @@ impl D1Tokenizer {
         if !labs.is_empty()
             && labs
                 .iter()
-                .all(|k| k.chars().count() == 1 && k.chars().all(|c| c.is_alphabetic()))
+                .all(|k| k.chars().count() == 1 && k.chars().all(char::is_alphabetic))
         {
             return labs;
         }
@@ -338,7 +338,7 @@ pub fn readout_probs(logits: &[f32], groups: &[Vec<usize>]) -> Vec<f64> {
         .iter()
         .map(|g| {
             g.iter()
-                .map(|&tid| logits[tid] as f64)
+                .map(|&tid| f64::from(logits[tid]))
                 .fold(f64::NEG_INFINITY, f64::max)
         })
         .collect();
@@ -476,7 +476,7 @@ impl PreparedDecision {
     }
 }
 
-/// Tree metadata arrays passed to SM120a ShortConv and Attention kernels.
+/// Tree metadata arrays passed to `SM120a` `ShortConv` and Attention kernels.
 #[derive(Debug, Clone)]
 pub struct TreeSchedule {
     pub trunk_len: usize,
@@ -492,7 +492,7 @@ pub struct TreeSchedule {
 impl TreeSchedule {
     pub fn from_trunk_and_branches(trunk: &[i32], branches: &[Vec<i32>]) -> Self {
         let p = trunk.len();
-        let total: usize = p + branches.iter().map(|b| b.len()).sum::<usize>();
+        let total: usize = p + branches.iter().map(std::vec::Vec::len).sum::<usize>();
         let mut token_ids = Vec::with_capacity(total);
         let mut positions = Vec::with_capacity(total);
         let mut prev1 = Vec::with_capacity(total);
@@ -559,7 +559,7 @@ impl TreeSchedule {
         if rows.len() == 1 {
             return Self::from_trunk_and_branches(&[], rows);
         }
-        let min_len = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+        let min_len = rows.iter().map(std::vec::Vec::len).min().unwrap_or(0);
         let mut shared = 0usize;
         while shared + 1 < min_len {
             let first = rows[0][shared];
@@ -581,5 +581,5 @@ pub fn uniform_probs(n: usize) -> Vec<f64> {
     vec![p; n]
 }
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 pub fn _unused_map_guard(_: &HashMap<String, Value>) {}

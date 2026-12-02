@@ -1,4 +1,4 @@
-//! Pure `State`/`Event`/`Effect`/`step` machine for OpenAI `/v1/responses` SSE streaming.
+//! Pure `State`/`Event`/`Effect`/`step` machine for `OpenAI` `/v1/responses` SSE streaming.
 //!
 //! Formally verified against `specs/ResponsesSse.tla` via `everystate`:
 //!   - `SingleOpenItem`: `OpenItem` enum makes simultaneous open reasoning + message items
@@ -673,7 +673,7 @@ mod tests {
             {
                 let mut f = std::fs::File::create(&tmp).unwrap();
                 for line in &trace {
-                    writeln!(f, "{}", line).unwrap();
+                    writeln!(f, "{line}").unwrap();
                 }
             }
             let out = std::process::Command::new("everystate")

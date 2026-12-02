@@ -48,7 +48,7 @@ pub fn resolve_v41_reasoning_effort(effort: Option<&str>) -> (bool, u8) {
     }
 }
 
-/// Format an OpenAI Responses API request directly into DeepSeek-V4.1 prompt text
+/// Format an `OpenAI` Responses API request directly into DeepSeek-V4.1 prompt text
 /// inside the caller's reusable [`BumpArena`], matching `encoding/encoding.py`.
 ///
 /// Returns `(prompt, thinking_enabled)`.

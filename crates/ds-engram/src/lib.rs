@@ -1,7 +1,7 @@
 //! Exact DeepSeek-V4.1-Flash Engram n-gram hashing and zero-HBM Grace CPU lookup.
 //!
 //! Keeps all 189.1 GiB of Engram tables (`layers.1.engram.embed.*`, `layers.14.engram.embed.*`)
-//! in Grace LPDDR5x (zero HBM3e usage). On each prefill/decode step, Grace Neoverse-V2 cores
+//! in Grace `LPDDR5x` (zero `HBM3e` usage). On each prefill/decode step, Grace Neoverse-V2 cores
 //! hash token n-grams in an arena buffer, gather 24 x 256 FP8+UE8M0 rows directly from mmap/RAM,
 //! and dequantize to BF16 into a coherent NVLink-C2C staging buffer for the GB300 `wkv` GEMM.
 
@@ -53,7 +53,7 @@ pub fn ue8m0_to_f32(byte: u8) -> f32 {
     } else if byte == 0 {
         f32::from_bits(1u32 << 23) * 0.5 // 2^-127
     } else {
-        f32::from_bits((byte as u32) << 23)
+        f32::from_bits(u32::from(byte) << 23)
     }
 }
 
@@ -238,7 +238,7 @@ fn dequant_block32(
     debug_assert_eq!(dst_blk.len(), 32);
 
     if (10..=245).contains(&s_byte) {
-        let exp_delta = ((s_byte as i32 - 127) << 7) as i16 as u16;
+        let exp_delta = ((i32::from(s_byte) - 127) << 7) as i16 as u16;
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::{
@@ -484,7 +484,7 @@ impl EngramHasher {
     /// Parallel Grace-CPU gather + FP8/UE8M0 -> BF16 dequant directly from the mmap'd
     /// `layers.{1,14}.engram.embed.{weight,scale}` tables.
     ///
-    /// Uses AArch64 software prefetching (`prfm pldl1keep`, 4-row lookahead) + bit-exact NEON
+    /// Uses `AArch64` software prefetching (`prfm pldl1keep`, 4-row lookahead) + bit-exact NEON
     /// integer-exponent BF16 dequantization, and scales dynamically across all 72 Grace
     /// Neoverse-V2 cores for multi-token batches.
     ///
@@ -615,7 +615,7 @@ impl EngramHasher {
     }
 }
 
-/// Zero-copy views of the two Engram tables in Grace LPDDR5x / mmap.
+/// Zero-copy views of the two Engram tables in Grace `LPDDR5x` / mmap.
 pub struct EngramTables<'a> {
     pub weight: [&'a [u8]; 2],
     pub scale: [&'a [u8]; 2],
@@ -661,7 +661,7 @@ mod tests {
         let mut arena = BumpArena::new(1024 * 1024);
         let ids = hasher.hash_sequence_in(0, &[hasher.pad_compressed_id; 3], &[0, 100, 200, 300], &arena);
         assert_eq!(ids.len(), 4 * ds41::ENGRAM_HASH_COLS);
-        for &r in ids.iter() {
+        for &r in &ids {
             assert!((r as usize) < ds41::ENGRAM_NUM_EMBEDDINGS[0]);
         }
 
@@ -740,7 +740,7 @@ mod tests {
             }
             let mut ref_out = vec![bf16::ZERO; m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
             for (dst, &row_u64) in ref_out
-                .chunks_exact_mut(ds41::ENGRAM_HEAD_DIM)
+                .as_chunks_mut::<{ ds41::ENGRAM_HEAD_DIM }>().0.iter_mut()
                 .zip(ref_hashes.iter())
             {
                 let row = row_u64 as usize;

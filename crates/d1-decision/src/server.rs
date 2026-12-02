@@ -70,8 +70,7 @@ pub struct AppState {
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl AppState {
@@ -225,8 +224,8 @@ fn validate_and_prepare(
     state: &AppState,
     req: &DecisionRequest,
 ) -> Result<PreparedDecision, HttpResponse> {
-    if let Some(imgs) = &req.images {
-        if !imgs.is_empty() {
+    if let Some(imgs) = &req.images
+        && !imgs.is_empty() {
             state.metrics.admission_rejects.fetch_add(1, Ordering::Relaxed);
             return Err(HttpResponse::error(
                 400,
@@ -234,7 +233,6 @@ fn validate_and_prepare(
                 "image inputs are not yet supported on ds-d1; send text/JSON state only",
             ));
         }
-    }
     match PreparedDecision::prepare(&state.service.tokenizer, &req.state, &req.questions) {
         Ok(p) => Ok(p),
         Err(e) => {
@@ -617,15 +615,14 @@ async fn read_http_request(
             if let Ok(s) = std::str::from_utf8(h.value) {
                 content_length = s.trim().parse().unwrap_or(0);
             }
-        } else if h.name.eq_ignore_ascii_case("connection") {
-            if let Ok(s) = std::str::from_utf8(h.value) {
+        } else if h.name.eq_ignore_ascii_case("connection")
+            && let Ok(s) = std::str::from_utf8(h.value) {
                 if s.eq_ignore_ascii_case("close") {
                     keep_alive = false;
                 } else if s.eq_ignore_ascii_case("keep-alive") {
                     keep_alive = true;
                 }
             }
-        }
     }
 
     if content_length > MAX_BODY_BYTES {

@@ -1,4 +1,4 @@
-//! OpenAI Responses API (`POST /v1/responses`) and Chat Completions API
+//! `OpenAI` Responses API (`POST /v1/responses`) and Chat Completions API
 //! (`POST /v1/chat/completions`), plus `GET /v1/models`, `GET /health`, `GET /metrics`,
 //! and Pi bootstrap — running on pure Monoio (`io_uring`) + `sonic-rs` SIMD JSON + `ds-arena`
 //! with zero Tokio or Axum dependencies.
@@ -430,8 +430,7 @@ async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchR
     let stop_sequences = req
         .stop
         .as_ref()
-        .map(|s| s.as_non_empty_vec())
-        .unwrap_or_default();
+        .map_or_default(ds_frontend::StopSequences::as_non_empty_vec);
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
     let created_at = unix_ts();
 
@@ -472,7 +471,7 @@ async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchR
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn collect_non_streaming_response(
     response_id: String,
     created_at: u64,
@@ -926,8 +925,7 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
 pub(crate) fn unix_ts() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

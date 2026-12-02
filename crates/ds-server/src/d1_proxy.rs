@@ -72,14 +72,13 @@ impl RtxSidecarMux {
 
     fn resolve_binary(kind: SidecarKind) -> Result<PathBuf> {
         let name = kind.bin_name();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent() {
                 let sibling = dir.join(name);
                 if sibling.is_file() {
                     return Ok(sibling);
                 }
             }
-        }
         let fallback = PathBuf::from(format!("./target/release/{name}"));
         if fallback.is_file() {
             return Ok(fallback);
@@ -89,15 +88,14 @@ impl RtxSidecarMux {
 
     fn is_kind_alive(&self, kind: SidecarKind) -> bool {
         let mut guard = self.active.lock().unwrap();
-        if let Some(act) = guard.as_mut() {
-            if act.kind == kind {
+        if let Some(act) = guard.as_mut()
+            && act.kind == kind {
                 if matches!(act.child.try_wait(), Ok(None)) {
                     return true;
                 }
                 let _ = act.child.wait();
                 *guard = None;
             }
-        }
         false
     }
 
@@ -149,12 +147,11 @@ impl RtxSidecarMux {
             if probe_health(port) {
                 return Ok(());
             }
-            if let Some(act) = guard.as_mut() {
-                if let Ok(Some(status)) = act.child.try_wait() {
+            if let Some(act) = guard.as_mut()
+                && let Ok(Some(status)) = act.child.try_wait() {
                     *guard = None;
                     bail!("{} exited during startup with status {status}", kind.bin_name());
                 }
-            }
             std::thread::sleep(Duration::from_millis(50));
         }
         bail!(

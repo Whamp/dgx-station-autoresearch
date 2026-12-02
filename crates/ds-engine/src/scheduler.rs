@@ -59,7 +59,7 @@ fn seed_sequence_rng(seed: Option<u64>) -> u64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineMode {
-    /// Full 40-layer DeepSeek-V4.1-Flash-1017 on GB300 HBM3e + Grace C2C UVA.
+    /// Full 40-layer DeepSeek-V4.1-Flash-1017 on GB300 `HBM3e` + Grace C2C UVA.
     Gb300Full,
     /// Real Layer-0 DeepSeek-V4.1 SM103 GPU execution (<1.2 GiB HBM, safe alongside vllm-current).
     Gb300Probe,
@@ -254,11 +254,10 @@ impl Drop for EngineCore {
         // Close the submission channel first so ds-engine-core exits its loop and drops
         // GPU/CUDA resources cleanly before process exit / libcudart atexit teardown.
         self.submit_tx.take();
-        if let Some(handle) = self.join.take() {
-            if handle.thread().id() != thread::current().id() {
+        if let Some(handle) = self.join.take()
+            && handle.thread().id() != thread::current().id() {
                 let _ = handle.join();
             }
-        }
     }
 }
 
@@ -415,14 +414,14 @@ impl EngineHandle {
                                     f,
                                     "{{\"phase\":\"{}\",\"layer\":{},\"subop\":\"{}\",\"batch\":{},\"step_seq\":{},\"inflight_ms\":{},\"running\":{},\"waiting\":{},\"node1_hbm_free_bytes\":{}}}",
                                     snap.phase.as_str(),
-                                    snap.layer.map(|l| l.to_string()).unwrap_or_else(|| "null".into()),
+                                    snap.layer.map_or_else(|| "null".into(), |l| l.to_string()),
                                     snap.subop.as_str(),
                                     snap.batch,
                                     snap.step_seq,
                                     snap.inflight_ms,
                                     snap.running,
                                     snap.waiting,
-                                    snap.node1_hbm_free_bytes.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
+                                    snap.node1_hbm_free_bytes.map_or_else(|| "null".into(), |b| b.to_string()),
                                 );
                             }
                         }
@@ -453,13 +452,12 @@ impl EngineHandle {
                 let mut lane_state = lane::State::new();
                 let pad_cid = engram_hasher_for_thread
                     .as_ref()
-                    .map(|h| h.pad_compressed_id())
-                    .unwrap_or(2);
+                    .map_or(2, |h| h.pad_compressed_id());
 
                 info!(?mode, max_batch, "ds-engine continuous-batching scheduler started");
 
                 loop {
-                    let snaps = runner.as_ref().map(|r| r.prefix_cache_len()).unwrap_or(0);
+                    let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
                     metrics_thread.update_scheduler_gauges(
                         active.len(),
                         waiting.len(),
@@ -525,7 +523,7 @@ impl EngineHandle {
                             prefill_ready: prev_wait,
                             batch: prev_wait.saturating_sub(waiting.len()),
                             pos_max: active.iter().map(|s| s.req.prompt_tokens.len()).max().unwrap_or(0),
-                            prompt_tokens: active.last().map(|s| s.req.prompt_tokens.len()).unwrap_or(0),
+                            prompt_tokens: active.last().map_or(0, |s| s.req.prompt_tokens.len()),
                             cached_tokens: 0,
                             temps: Vec::new(),
                             dspark_synced: 0,
@@ -546,7 +544,7 @@ impl EngineHandle {
                         &mut reserved_decode_blocks,
                     );
 
-                    let snaps = runner.as_ref().map(|r| r.prefix_cache_len()).unwrap_or(0);
+                    let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
                     metrics_thread.update_scheduler_gauges(
                         active.len(),
                         waiting.len(),
@@ -562,8 +560,8 @@ impl EngineHandle {
                     // Full GB300 fast path: Grace-UVA prefix snapshot reuse + power-of-2 causal
                     // chunked prefill (<=16 tokens/step) + lossless greedy DSpark-5 speculative
                     // decode at B=1 + interleaved batched decode for continuous batching!
-                    if mode == EngineMode::Gb300Full {
-                        if let Some(ref mut r) = runner {
+                    if mode == EngineMode::Gb300Full
+                        && let Some(ref mut r) = runner {
                             // 1. Try restoring any newly admitted sequence (prefill_idx == 0) from Grace-UVA prefix cache
                             for seq in &mut active {
                                 if seq.prefill_idx == 0 && seq.pos == 0 {
@@ -667,7 +665,9 @@ impl EngineHandle {
                                 }
                                 let k = choose_prefill_chunk(stop_at - cur, max_prefill_chunk);
                                 let is_final = cur + k >= plen;
-                                let next_tokens = if !is_final {
+                                let next_tokens = if is_final {
+                                    None
+                                } else {
                                     let rem_after = stop_at.saturating_sub(cur + k);
                                     if rem_after >= 64 && max_prefill_chunk >= 64 {
                                         let next_k = choose_prefill_chunk(rem_after, max_prefill_chunk);
@@ -675,8 +675,6 @@ impl EngineHandle {
                                     } else {
                                         None
                                     }
-                                } else {
-                                    None
                                 };
                                 let temp = if is_final { seq.req.temperature } else { 0.0 };
                                 let top_p = if is_final { seq.req.top_p } else { 1.0 };
@@ -746,7 +744,7 @@ impl EngineHandle {
                                         active[p_idx].prefill_idx = new_pos;
                                         active[p_idx].pos = new_pos;
                                         active[p_idx].engram_hist = new_hist;
-                                        if k <= 16 && new_pos % 128 == 0 && new_pos < plen {
+                                        if k <= 16 && new_pos.is_multiple_of(128) && new_pos < plen {
                                             let capture_mtp = prefill_block_has_dspark_seed(
                                                 new_pos,
                                                 plen,
@@ -1043,8 +1041,7 @@ impl EngineHandle {
                                                         batch_out.iter().map(|r| r.2).sum();
                                                     let (d_us, v_us) = batch_out
                                                         .first()
-                                                        .map(|r| (r.3[0], r.3[1]))
-                                                        .unwrap_or((0, 0));
+                                                        .map_or((0, 0), |r| (r.3[0], r.3[1]));
                                                     crate::trace_dump::record_engine_step(
                                                         crate::trace_dump::StepTraceEvent {
                                                             dur_us: t0.elapsed().as_micros() as u64,
@@ -1202,8 +1199,7 @@ impl EngineHandle {
                                             let consumed_tok = batch_tids[bi];
                                             let cid = engram_hasher_for_thread
                                                 .as_deref()
-                                                .map(|h| h.compress_id(consumed_tok))
-                                                .unwrap_or(pad_cid);
+                                                .map_or(pad_cid, |h| h.compress_id(consumed_tok));
                                             let seq = &mut active[idx];
                                             seq.engram_hist[0] = seq.engram_hist[1];
                                             seq.engram_hist[1] = seq.engram_hist[2];
@@ -1259,7 +1255,6 @@ impl EngineHandle {
                                 continue;
                             }
                         }
-                    }
 
                     // Build batch arrays inside O(1)-reset StepArena (std::alloc::Allocator)
                     let mut batch_tids = step_arena.new_vec_with_capacity::<u32>(active.len());
@@ -1340,8 +1335,7 @@ impl EngineHandle {
                             let consumed_tok = batch_tids[idx];
                             let cid = engram_hasher_for_thread
                                 .as_deref()
-                                .map(|h| h.compress_id(consumed_tok))
-                                .unwrap_or(pad_cid);
+                                .map_or(pad_cid, |h| h.compress_id(consumed_tok));
                             seq.engram_hist[0] = seq.engram_hist[1];
                             seq.engram_hist[1] = seq.engram_hist[2];
                             seq.engram_hist[2] = cid;
@@ -1488,7 +1482,7 @@ fn effective_output_budget(mode: EngineMode, req: &GenerationRequest) -> usize {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn admit_waiting_sequences(
     waiting: &mut VecDeque<PendingJob>,
     active: &mut Vec<ActiveSeq>,
@@ -1957,7 +1951,7 @@ fn compute_shared_prefix_target(
     best_shared.or(Some(plen - 1))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_gb300_tokens_and_retire(
     active: &mut Vec<ActiveSeq>,
     idx: usize,
@@ -2182,7 +2176,7 @@ mod tests {
             })
             .unwrap();
         let mut cached1 = None;
-        while let Some(ev) = rx1.recv().ok() {
+        while let Ok(ev) = rx1.recv() {
             if let StreamEvent::Finished { cached_tokens, .. } = ev {
                 cached1 = Some(cached_tokens);
             }
@@ -2204,7 +2198,7 @@ mod tests {
             })
             .unwrap();
         let mut cached2 = None;
-        while let Some(ev) = rx2.recv().ok() {
+        while let Ok(ev) = rx2.recv() {
             if let StreamEvent::Finished { cached_tokens, .. } = ev {
                 cached2 = Some(cached_tokens);
             }
@@ -2409,7 +2403,7 @@ mod tests {
 
         match rx_b.try_recv().unwrap() {
             StreamEvent::Token { token_id, .. } => {
-                assert_eq!(token_id, 222, "B must receive its own token 222, not A's token 111")
+                assert_eq!(token_id, 222, "B must receive its own token 222, not A's token 111");
             }
             other => panic!("expected token 222 for B, got {other:?}"),
         }
@@ -2480,12 +2474,12 @@ mod tests {
 
         // 1. Impossible request (needs 5 blocks > 4-block pool) must be rejected immediately
         // without deadlocking the queue.
-        let (job_too_big, mut rx_too_big) = make_job("too-big", 65, 1);
+        let (job_too_big, rx_too_big) = make_job("too-big", 65, 1);
         // 2. Request A: prompt=16 (1 block) + max_out=32 (2 decode blocks reserved) = 3 blocks total.
-        let (job_a, mut rx_a) = make_job("A", 16, 32);
+        let (job_a, rx_a) = make_job("A", 16, 32);
         // 3. Request B: prompt=16 (1 block) + max_out=16 (1 decode block reserved) = 2 blocks total.
         // Together A+B need 5 blocks > 4, so B must be deferred (not admitted with missing blocks!).
-        let (job_b, mut rx_b) = make_job("B", 16, 16);
+        let (job_b, rx_b) = make_job("B", 16, 16);
 
         waiting.push_back(job_too_big);
         waiting.push_back(job_a);
@@ -2747,9 +2741,9 @@ mod tests {
         // A holds 2 blocks (1 prompt + 1 decode), leaving 2 blocks free.
         let (job_a, _rx_a) = make_job("A", 16, 16);
         // B needs 3 blocks -> must be deferred (2 free < 3).
-        let (job_b, mut rx_b) = make_job("B-deferred", 16, 32);
+        let (job_b, rx_b) = make_job("B-deferred", 16, 32);
         // C needs 5 blocks (> 4 pool total) -> must be rejected immediately despite B ahead of it.
-        let (job_c, mut rx_c) = make_job("C-impossible", 65, 1);
+        let (job_c, rx_c) = make_job("C-impossible", 65, 1);
         // D needs 2 blocks -> fits in remaining 2 free blocks despite B deferred ahead of it!
         let (job_d, _rx_d) = make_job("D-small", 16, 16);
 
@@ -2797,7 +2791,7 @@ mod tests {
             .expect("mock submit must accept usize::MAX");
 
         let mut finished = false;
-        while let Some(ev) = rx.recv().ok() {
+        while let Ok(ev) = rx.recv() {
             match ev {
                 StreamEvent::Error(e) => panic!("mock must not error on usize::MAX: {e}"),
                 StreamEvent::Finished { output_tokens, .. } => {

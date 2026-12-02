@@ -3,20 +3,20 @@
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CacheUsage {
+pub(crate) struct CacheUsage {
     pub input_tokens: usize,
     pub cached_tokens: usize,
 }
 
 impl CacheUsage {
-    pub fn new(input_tokens: usize, cached_tokens: usize) -> Option<Self> {
+    pub(crate) fn new(input_tokens: usize, cached_tokens: usize) -> Option<Self> {
         (cached_tokens <= input_tokens).then_some(Self {
             input_tokens,
             cached_tokens,
         })
     }
 
-    pub fn from_response_usage(usage: &Value) -> Option<Self> {
+    pub(crate) fn from_response_usage(usage: &Value) -> Option<Self> {
         let input = usize::try_from(usage.get("input_tokens")?.as_u64()?).ok()?;
         let cached = usize::try_from(
             usage
@@ -27,7 +27,7 @@ impl CacheUsage {
         Self::new(input, cached)
     }
 
-    pub fn label(self) -> String {
+    pub(crate) fn label(self) -> String {
         format!(
             "cache {} {}/{} tokens ({:.1}%)",
             if self.cached_tokens > 0 {
@@ -43,7 +43,7 @@ impl CacheUsage {
 }
 
 #[derive(Default)]
-pub struct CacheTracker {
+pub(crate) struct CacheTracker {
     reported_turns: usize,
     hit_turns: usize,
     unreported_turns: usize,
@@ -52,7 +52,7 @@ pub struct CacheTracker {
 }
 
 impl CacheTracker {
-    pub fn record(&mut self, usage: Option<CacheUsage>) {
+    pub(crate) fn record(&mut self, usage: Option<CacheUsage>) {
         if let Some(usage) = usage {
             self.reported_turns += 1;
             self.hit_turns += usize::from(usage.cached_tokens > 0);
@@ -63,7 +63,7 @@ impl CacheTracker {
         }
     }
 
-    pub fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         format!(
             "Cache session: {}/{} cache-hit turns ({:.1}%) · {}/{} cached input tokens ({:.1}%) · {} unreported turns",
             self.hit_turns,

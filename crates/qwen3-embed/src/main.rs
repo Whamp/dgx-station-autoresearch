@@ -1,4 +1,4 @@
-//! `ds-embed` — Native BF16 `Qwen/Qwen3-Embedding-8B` server on RTX PRO 2000 Blackwell (SM120a).
+//! `ds-embed` — Native BF16 `Qwen/Qwen3-Embedding-8B` server on RTX PRO 2000 Blackwell (`SM120a`).
 
 use std::net::SocketAddr;
 

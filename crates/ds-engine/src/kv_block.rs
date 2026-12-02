@@ -81,10 +81,10 @@ impl IntrusiveFreeList {
         let id_u = id as u32;
         self.prev[id] = self.tail;
         self.next[id] = NONE;
-        if self.tail != NONE {
-            self.next[self.tail as usize] = id_u;
-        } else {
+        if self.tail == NONE {
             self.head = id_u;
+        } else {
+            self.next[self.tail as usize] = id_u;
         }
         self.tail = id_u;
         self.present[id] = true;
@@ -99,10 +99,10 @@ impl IntrusiveFreeList {
         let id = self.head as usize;
         let next = self.next[id];
         self.head = next;
-        if next != NONE {
-            self.prev[next as usize] = NONE;
-        } else {
+        if next == NONE {
             self.tail = NONE;
+        } else {
+            self.prev[next as usize] = NONE;
         }
         self.prev[id] = NONE;
         self.next[id] = NONE;
@@ -118,15 +118,15 @@ impl IntrusiveFreeList {
         }
         let p = self.prev[id];
         let n = self.next[id];
-        if p != NONE {
-            self.next[p as usize] = n;
-        } else {
+        if p == NONE {
             self.head = n;
-        }
-        if n != NONE {
-            self.prev[n as usize] = p;
         } else {
+            self.next[p as usize] = n;
+        }
+        if n == NONE {
             self.tail = p;
+        } else {
+            self.prev[n as usize] = p;
         }
         self.prev[id] = NONE;
         self.next[id] = NONE;
@@ -365,11 +365,10 @@ pub fn perform(
     prefix_index: &mut HashMap<PrefixHash, usize>,
     free_list: &mut IntrusiveFreeList,
 ) {
-    if let Some(old) = effect.unindex {
-        if prefix_index.get(&old) == Some(&block_id) {
+    if let Some(old) = effect.unindex
+        && prefix_index.get(&old) == Some(&block_id) {
             prefix_index.remove(&old);
         }
-    }
     if let Some(h) = effect.index {
         prefix_index.insert(h, block_id);
     }

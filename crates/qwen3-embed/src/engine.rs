@@ -1,4 +1,4 @@
-//! Native BF16 `Qwen/Qwen3-Embedding-8B` engine on RTX PRO 2000 Blackwell (SM120a).
+//! Native BF16 `Qwen/Qwen3-Embedding-8B` engine on RTX PRO 2000 Blackwell (`SM120a`).
 //!
 //! Memory layout (~12.62 GiB VRAM + 1.18 GiB host mmap):
 //! - `embed_tokens.weight` (151,665 x 4,096 BF16 = 1.18 GiB) stays in host mmap RAM;
@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use half::bf16;
 use memmap2::Mmap;
 use serde_json::Value;
@@ -118,7 +118,7 @@ impl SafetensorsDir {
             .get(name)
             .with_context(|| format!("missing tensor `{name}`"))?;
         let bytes = &self.mmaps[loc.shard_idx][loc.offset..loc.offset + loc.len];
-        ensure!(bytes.len() % 2 == 0, "odd byte length for u16 tensor {name}");
+        ensure!(bytes.len().is_multiple_of(2), "odd byte length for u16 tensor {name}");
         Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u16>(), bytes.len() / 2) })
     }
 }
@@ -232,7 +232,7 @@ impl Qwen3EmbedGpu {
         let qkv_dim = (NUM_Q_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM;
         let mut free_b = 0usize;
         let mut total_b = 0usize;
-        let _ = unsafe { cuda::embed_cuda_mem_info(&mut free_b, &mut total_b) };
+        let _ = unsafe { cuda::embed_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
         info!(
             free_mib = format_args!("{:.1}", free_b as f64 / (1024.0 * 1024.0)),
             total_mib = format_args!("{:.1}", total_b as f64 / (1024.0 * 1024.0)),
@@ -487,7 +487,7 @@ impl Qwen3EmbedGpu {
         let mut norm_sq = 0.0f64;
         for &bits in &last_bf16[..dim] {
             let v = bf16::from_bits(bits).to_f32();
-            norm_sq += (v as f64) * (v as f64);
+            norm_sq += f64::from(v) * f64::from(v);
             out.push(v);
         }
         let inv = if norm_sq > 0.0 {
@@ -522,7 +522,7 @@ impl EmbedBackend {
                 let dim = dimensions.unwrap_or(HIDDEN_SIZE).clamp(32, HIDDEN_SIZE);
                 let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
                 for b in text.as_bytes() {
-                    h ^= *b as u64;
+                    h ^= u64::from(*b);
                     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
                 }
                 let mut v = Vec::with_capacity(dim);
@@ -532,7 +532,7 @@ impl EmbedBackend {
                     let mut z = h;
                     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
                     let f = ((z >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
-                    norm_sq += (f as f64) * (f as f64);
+                    norm_sq += f64::from(f) * f64::from(f);
                     v.push(f);
                 }
                 let inv = (1.0 / norm_sq.sqrt().max(1e-12)) as f32;

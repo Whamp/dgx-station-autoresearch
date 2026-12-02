@@ -1,9 +1,9 @@
 //! 5-minute-capped benchmark & verification harness for `deepseek-scratch` on DGX Station GB300.
 //!
 //! Measures:
-//! 1. SM103 GB300 kernel microbenchmarks (non-mock modes only: HBM3e vs Grace NVLink-C2C UVA
+//! 1. SM103 GB300 kernel microbenchmarks (non-mock modes only: `HBM3e` vs Grace NVLink-C2C UVA
 //!    MXFP4 GEMV, FP8 GEMV, Sparse MLA Attention, and real DeepSeek-V4.1 Layer-0 forward pass).
-//! 2. OpenAI Responses API (`/v1/responses`) single-stream & concurrent agentic coding throughput
+//! 2. `OpenAI` Responses API (`/v1/responses`) single-stream & concurrent agentic coding throughput
 //!    (default C=1, 4, 6, 8 with shared long system+repo prefix + DSML tool calls + `<think>`),
 //!    separating TTFT, ITL, decode TPS, and end-to-end TPS without fabricating absent values.
 
@@ -47,7 +47,7 @@ struct Args {
     max_seconds: u64,
     #[arg(long, value_enum, default_value_t = ModeArg::Probe)]
     mode: ModeArg,
-    /// Optional external Responses API URL (e.g. http://127.0.0.1:8080/v1/responses).
+    /// Optional external Responses API URL (e.g. <http://127.0.0.1:8080/v1/responses>).
     #[arg(long)]
     url: Option<String>,
     #[arg(long, default_value = "results")]
@@ -60,28 +60,28 @@ struct Args {
     /// Only run SM103 GPU kernel + real Layer-0 probe benchmarks (skip HTTP Responses API sweep).
     #[arg(long, default_value_t = false)]
     gpu_only: bool,
-    /// Only run the OpenAI Responses API Python script coherence check (AST + execution).
+    /// Only run the `OpenAI` Responses API Python script coherence check (AST + execution).
     #[arg(long, default_value_t = false)]
     coherence_only: bool,
-    /// Optional YYYYMMDD-HHMMSS cycle stamp (normally supplied by scripts/run_test_cycle.sh).
+    /// Optional YYYYMMDD-HHMMSS cycle stamp (normally supplied by `scripts/run_test_cycle.sh`).
     #[arg(long)]
     cycle_stamp: Option<String>,
-    /// Optional runner start epoch seconds (supplied by scripts/run_test_cycle.sh for whole-cycle elapsed).
+    /// Optional runner start epoch seconds (supplied by `scripts/run_test_cycle.sh` for whole-cycle elapsed).
     #[arg(long)]
     cycle_start_unix: Option<u64>,
-    /// Optional whole-cycle cap seconds (supplied by scripts/run_test_cycle.sh; must be 1..=300).
+    /// Optional whole-cycle cap seconds (supplied by `scripts/run_test_cycle.sh`; must be 1..=300).
     #[arg(long)]
     cycle_cap_seconds: Option<u64>,
-    /// Stage status passed by scripts/run_test_cycle.sh (pass|fail|not_run|timeout).
+    /// Stage status passed by `scripts/run_test_cycle.sh` (`pass|fail|not_run|timeout`).
     #[arg(long, default_value = "not_run")]
     build_status: String,
-    /// Stage status passed by scripts/run_test_cycle.sh (pass|fail|not_run|timeout).
+    /// Stage status passed by `scripts/run_test_cycle.sh` (`pass|fail|not_run|timeout`).
     #[arg(long, default_value = "not_run")]
     unit_tests_status: String,
-    /// Stage status passed by scripts/run_test_cycle.sh (pass|fail|not_run|timeout).
+    /// Stage status passed by `scripts/run_test_cycle.sh` (`pass|fail|not_run|timeout`).
     #[arg(long, default_value = "not_run")]
     cuda_tests_status: String,
-    /// Optional detail string explaining cuda_tests_status.
+    /// Optional detail string explaining `cuda_tests_status`.
     #[arg(long)]
     cuda_tests_detail: Option<String>,
 }
@@ -304,12 +304,12 @@ impl SseStreamTracker {
             if let Some(resp_obj) = val.get("response").and_then(|v| v.as_object()) {
                 self.saw_terminal_ok = true;
                 if let Some(u) = resp_obj.get("usage") {
-                    if let Some(ot) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+                    if let Some(ot) = u.get("output_tokens").and_then(serde_json::Value::as_u64) {
                         self.output_tokens = Some(ot as usize);
                     }
                     if let Some(ct) = u
                         .pointer("/input_tokens_details/cached_tokens")
-                        .and_then(|v| v.as_u64())
+                        .and_then(serde_json::Value::as_u64)
                     {
                         self.cached_tokens = Some(ct as usize);
                     }
@@ -327,7 +327,7 @@ impl SseStreamTracker {
         let mut saw_delta_in_chunk = false;
         while let Some(pos) = self.buf.find('\n') {
             let line = self.buf[..pos].trim_end_matches('\r').to_string();
-            self.buf.drain(..pos + 1);
+            self.buf.drain(..=pos);
             if line.is_empty() {
                 if self.dispatch_event(chunk_req_s, chunk_wall_s) {
                     saw_delta_in_chunk = true;
@@ -446,7 +446,7 @@ fn sanitize_url_for_receipt(raw: &str) -> String {
 
 fn validate_max_seconds(max_seconds: u64) -> Result<u64> {
     ensure!(
-        max_seconds >= 1 && max_seconds <= HARD_MAX_CYCLE_SECONDS,
+        (1..=HARD_MAX_CYCLE_SECONDS).contains(&max_seconds),
         "--max-seconds must be within 1..={HARD_MAX_CYCLE_SECONDS} (got {max_seconds})"
     );
     Ok(max_seconds)
@@ -482,7 +482,7 @@ fn parse_concurrencies(raw: &str) -> Result<Vec<usize>> {
 /// - `itl_ms` & `decode_tps`: `None` unless `output_tokens` is `Some(n > 1)`, first and last
 ///   delta chunk timestamps were observed across distinct chunks, and `last - first > 0.0`.
 /// - `e2e_tps`: `None` unless `output_tokens` is `Some(n > 0)` and `total_s > 0.0`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn compute_request_metrics(
     first_token_s: Option<f64>,
     last_token_s: Option<f64>,
@@ -554,7 +554,7 @@ fn p95_opt(vals: &[f64]) -> Option<f64> {
         return None;
     }
     let mut sorted = vals.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
+    sorted.sort_by(f64::total_cmp);
     let rank = (sorted.len() * 95).div_ceil(100);
     let idx = rank.saturating_sub(1).min(sorted.len() - 1);
     Some(sorted[idx])
@@ -658,14 +658,13 @@ fn current_cycle_stamp(provided: Option<&str>, ts_unix: u64) -> String {
             return trimmed.to_string();
         }
     }
-    if let Ok(out) = Command::new("date").arg("+%Y%m%d-%H%M%S").output() {
-        if out.status.success() {
+    if let Ok(out) = Command::new("date").arg("+%Y%m%d-%H%M%S").output()
+        && out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !s.is_empty() {
                 return s;
             }
         }
-    }
     format!("{ts_unix}")
 }
 
@@ -724,8 +723,8 @@ fn query_gb300_hbm_passive() -> HardwareState {
         .output()
         .ok();
 
-    if let Some(out) = out {
-        if out.status.success() {
+    if let Some(out) = out
+        && out.status.success() {
             let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let nums: Vec<f64> = raw
                 .split(',')
@@ -750,7 +749,6 @@ fn query_gb300_hbm_passive() -> HardwareState {
                 nvidia_smi_raw: if raw.is_empty() { None } else { Some(raw) },
             };
         }
-    }
 
     HardwareState {
         compute_gpu_uuid: ds_config::GB300_UUID,
@@ -812,11 +810,10 @@ fn run_python_coherence_check(
     let has_reasoning = resp
         .get("output")
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .is_some_and(|arr| {
             arr.iter()
                 .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("reasoning"))
-        })
-        .unwrap_or(false);
+        });
 
     let Some(code) = extract_python_block(output_text) else {
         return Ok(CoherenceResult {
@@ -941,7 +938,7 @@ fn gol_step_100x100(grid: &[Vec<u8>]) -> Vec<Vec<u8>> {
                 }
             }
             next[r][c] = match (grid[r][c], neighbors) {
-                (1, 2) | (1, 3) | (0, 3) => 1,
+                (1, 2 | 3) | (0, 3) => 1,
                 _ => 0,
             };
         }
@@ -1026,16 +1023,15 @@ fn run_ruby_gol_longform_check(
         .unwrap_or("");
     let output_tokens = resp
         .pointer("/usage/output_tokens")
-        .and_then(|v| v.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .map(|n| n as usize);
     let has_reasoning = resp
         .get("output")
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .is_some_and(|arr| {
             arr.iter()
                 .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("reasoning"))
-        })
-        .unwrap_or(false);
+        });
 
     let Some(code) = extract_ruby_block(output_text) else {
         let snippet: String = output_text.chars().take(300).collect();
@@ -1450,7 +1446,7 @@ fn bench_real_layer0_probe(deadline: Instant) -> Result<Vec<LayerProbeResult>> {
         println!("| Op | B=1 (us) | B=8 (us) |");
         println!("|----|---------:|---------:|");
         for (idx, (name, u1)) in prof1.iter().enumerate() {
-            let u8 = prof8.get(idx).map(|x| x.1).unwrap_or(0.0);
+            let u8 = prof8.get(idx).map_or(0.0, |x| x.1);
             println!("| `{name}` | {u1:.1} | {u8:.1} |");
         }
         println!();
@@ -1659,9 +1655,7 @@ fn render_markdown(report: &CycleReport) -> String {
     ));
     let native_ctx_str = report
         .validation
-        .native_context_length
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "unknown".into());
+        .native_context_length.map_or_else(|| "unknown".into(), |n| n.to_string());
     md.push_str(&format!(
         "- **Full Context**: `{}` (checkpoint native_context_length=`{}`, tested=`{:?}`)\n",
         report.validation.full_context, native_ctx_str, report.validation.tested_context_lengths
@@ -1685,9 +1679,7 @@ fn render_markdown(report: &CycleReport) -> String {
         md.push_str("|--------|------|-----------------:|--------------------:|\n");
         for k in &report.kernels {
             let bw = k
-                .effective_gb_s
-                .map(|v| format!("{v:.1}"))
-                .unwrap_or_else(|| "not measured".into());
+                .effective_gb_s.map_or_else(|| "not measured".into(), |v| format!("{v:.1}"));
             md.push_str(&format!(
                 "| `{}` | {} | {:.1} | {} |\n",
                 k.name, k.tier, k.avg_us, bw
@@ -1800,8 +1792,7 @@ fn run_main() -> Result<u8> {
     let deadline = start + Duration::from_secs(max_seconds);
     let ts_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let cycle_stamp = current_cycle_stamp(args.cycle_stamp.as_deref(), ts_unix);
 
     let is_mock = args.mode == ModeArg::Mock;
@@ -1963,8 +1954,7 @@ fn run_main() -> Result<u8> {
                         if res.requests_failed > 0 {
                             let sample_err = errs
                                 .first()
-                                .map(|s| format!(" ({s})"))
-                                .unwrap_or_default();
+                                .map_or_default(|s| format!(" ({s})"));
                             row_failures.push(format!(
                                 "C={c}: {}/{} ok{sample_err}",
                                 res.requests_ok, res.requests_attempted
@@ -2009,17 +1999,12 @@ fn run_main() -> Result<u8> {
     };
     let exit_code = if timed_out {
         124
-    } else if failure.is_some() {
-        1
-    } else {
-        0
-    };
+    } else { i32::from(failure.is_some()) };
 
     let bench_elapsed = start.elapsed().as_secs_f64();
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(ts_unix);
+        .map_or(ts_unix, |d| d.as_secs());
     let whole_cycle_elapsed = match args.cycle_start_unix {
         Some(s) if now_unix >= s => (now_unix - s) as f64,
         _ => bench_elapsed,
@@ -2121,16 +2106,12 @@ fn run_main() -> Result<u8> {
             format!(
                 "{} supported (native={}, full-1M quality NOT YET VALIDATED)",
                 ds_engine::GB300_ACTUAL_MAX_CONTEXT_TOKENS,
-                native_context_length
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "unknown".into())
+                native_context_length.map_or_else(|| "unknown".into(), |n| n.to_string())
             )
         } else {
             format!(
                 "NOT VALIDATED (native={})",
-                native_context_length
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "unknown".into())
+                native_context_length.map_or_else(|| "unknown".into(), |n| n.to_string())
             )
         },
         kv_capacity: if is_real_model {
@@ -2203,7 +2184,7 @@ fn run_main() -> Result<u8> {
         let step_ms = p6.projected_40_layer_ms * 1.10;
         let dspark5_tps = (3.8 * 1000.0) / step_ms;
         println!("METRIC layer0_b6_us={:.2}", p6.layer0_ms * 1000.0);
-        println!("METRIC proj_c1_dspark5_tps={:.3}", dspark5_tps);
+        println!("METRIC proj_c1_dspark5_tps={dspark5_tps:.3}");
     }
     if let Some(p8) = report.layer0_probe.iter().find(|p| p.batch_size == 8) {
         println!("METRIC layer0_b8_us={:.2}", p8.layer0_ms * 1000.0);
@@ -2216,17 +2197,17 @@ fn run_main() -> Result<u8> {
     for k in &report.kernels {
         if k.name.starts_with("mxfp4_expert_w1") && k.tier == "HBM3e" {
             if let Some(bw) = k.effective_gb_s {
-                println!("METRIC mxfp4_hbm_gbs={:.2}", bw);
+                println!("METRIC mxfp4_hbm_gbs={bw:.2}");
             }
             println!("METRIC mxfp4_hbm_us={:.2}", k.avg_us);
         } else if k.name.starts_with("mxfp4_expert_w1") && k.tier == "Grace-C2C-UVA" {
             if let Some(bw) = k.effective_gb_s {
-                println!("METRIC mxfp4_uva_gbs={:.2}", bw);
+                println!("METRIC mxfp4_uva_gbs={bw:.2}");
             }
             println!("METRIC mxfp4_uva_us={:.2}", k.avg_us);
         } else if k.name.starts_with("fp8_block32_wq_b") {
             if let Some(bw) = k.effective_gb_s {
-                println!("METRIC fp8_wqb_gbs={:.2}", bw);
+                println!("METRIC fp8_wqb_gbs={bw:.2}");
             }
             println!("METRIC fp8_wqb_us={:.2}", k.avg_us);
         } else if k.name.starts_with("sparse_mla_attn") {

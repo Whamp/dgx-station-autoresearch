@@ -193,11 +193,10 @@ fn chat_does_not_count_unreported_remote_usage_as_a_miss() {
                 if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
                     break;
                 }
-                if let Some((k, v)) = h.split_once(':') {
-                    if k.eq_ignore_ascii_case("content-length") {
+                if let Some((k, v)) = h.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length") {
                         content_len = v.trim().parse().unwrap_or(0);
                     }
-                }
             }
             if content_len > 0 {
                 let mut body = vec![0u8; content_len];

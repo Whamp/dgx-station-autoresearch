@@ -1278,7 +1278,7 @@ impl Gb300Device {
         let mut dev = -1i32;
         let mut free_b = 0usize;
         let mut total_b = 0usize;
-        let code = unsafe { ffi::ds_cuda_init_gb300(&mut dev, &mut free_b, &mut total_b) };
+        let code = unsafe { ffi::ds_cuda_init_gb300(&raw mut dev, &raw mut free_b, &raw mut total_b) };
         if code == -2 {
             bail!(
                 "NVIDIA GB300 (SM 10.3) not found! Set CUDA_VISIBLE_DEVICES={} or CUDA_DEVICE_MODALITY=ATS",
@@ -1297,7 +1297,7 @@ impl Gb300Device {
         let mut free_b = 0usize;
         let mut total_b = 0usize;
         check_cuda(
-            unsafe { ffi::ds_cuda_mem_info(&mut free_b, &mut total_b) },
+            unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) },
             "ds_cuda_mem_info",
         )?;
         Ok((free_b, total_b))
@@ -1323,14 +1323,14 @@ unsafe impl Sync for CudaStream {}
 impl CudaStream {
     pub fn new() -> Result<Self> {
         let mut raw: ffi::DsStream = std::ptr::null_mut();
-        check_cuda(unsafe { ffi::ds_cuda_stream_create(&mut raw) }, "stream_create")?;
+        check_cuda(unsafe { ffi::ds_cuda_stream_create(&raw mut raw) }, "stream_create")?;
         Ok(Self { raw })
     }
 
     pub fn new_with_priority(high_priority: bool) -> Result<Self> {
         let mut raw: ffi::DsStream = std::ptr::null_mut();
         check_cuda(
-            unsafe { ffi::ds_cuda_stream_create_priority(&mut raw, if high_priority { 1 } else { 0 }) },
+            unsafe { ffi::ds_cuda_stream_create_priority(&raw mut raw, i32::from(high_priority)) },
             "stream_create_priority",
         )?;
         Ok(Self { raw })
@@ -1378,7 +1378,7 @@ unsafe impl Sync for CudaEvent {}
 impl CudaEvent {
     pub fn new() -> Result<Self> {
         let mut raw: ffi::DsEvent = std::ptr::null_mut();
-        check_cuda(unsafe { ffi::ds_cuda_event_create(&mut raw) }, "event_create")?;
+        check_cuda(unsafe { ffi::ds_cuda_event_create(&raw mut raw) }, "event_create")?;
         Ok(Self { raw })
     }
 
@@ -1448,7 +1448,7 @@ impl CudaGraphExec {
         )?;
         let res = record(stream);
         let mut raw: ffi::DsGraphExec = std::ptr::null_mut();
-        let end_code = unsafe { ffi::ds_cuda_graph_end_capture(stream.raw(), &mut raw) };
+        let end_code = unsafe { ffi::ds_cuda_graph_end_capture(stream.raw(), &raw mut raw) };
         res?;
         check_cuda(end_code, "cudaStreamEndCapture")?;
         Ok(Self { raw })
@@ -1473,7 +1473,7 @@ impl Drop for CudaGraphExec {
     }
 }
 
-/// RAII buffer in GB300 HBM3e device memory.
+/// RAII buffer in GB300 `HBM3e` device memory.
 pub struct DeviceBuf<T: Copy> {
     ptr: *mut T,
     len: usize,
@@ -1487,7 +1487,7 @@ impl<T: Copy> DeviceBuf<T> {
         let bytes = len.checked_mul(std::mem::size_of::<T>()).expect("overflow");
         let mut raw: *mut c_void = std::ptr::null_mut();
         if bytes > 0 {
-            check_cuda(unsafe { ffi::ds_cuda_malloc(&mut raw, bytes) }, "cudaMalloc")?;
+            check_cuda(unsafe { ffi::ds_cuda_malloc(&raw mut raw, bytes) }, "cudaMalloc")?;
         }
         Ok(Self {
             ptr: raw.cast::<T>(),
@@ -1592,7 +1592,7 @@ impl<T: Copy> Drop for DeviceBuf<T> {
     }
 }
 
-/// RAII buffer in Grace LPDDR5x coherent NVLink-C2C UVA pinned memory (`cudaHostAllocMapped`).
+/// RAII buffer in Grace `LPDDR5x` coherent NVLink-C2C UVA pinned memory (`cudaHostAllocMapped`).
 /// Directly accessible from both Grace Neoverse-V2 CPU cores AND GB300 SM103 GPU kernels!
 pub struct UvaPinnedBuf<T: Copy> {
     ptr: *mut T,
@@ -1608,7 +1608,7 @@ impl<T: Copy> UvaPinnedBuf<T> {
         let mut raw: *mut c_void = std::ptr::null_mut();
         if bytes > 0 {
             check_cuda(
-                unsafe { ffi::ds_cuda_malloc_uva_pinned(&mut raw, bytes) },
+                unsafe { ffi::ds_cuda_malloc_uva_pinned(&raw mut raw, bytes) },
                 "cudaHostAllocMapped",
             )?;
         }
@@ -1673,10 +1673,10 @@ impl<T: Copy> Drop for UvaPinnedBuf<T> {
     }
 }
 
-/// RAII demand-paged Grace LPDDR5x buffer backed by anonymous `mmap` + `MADV_HUGEPAGE`.
+/// RAII demand-paged Grace `LPDDR5x` buffer backed by anonymous `mmap` + `MADV_HUGEPAGE`.
 /// Under `CUDA_DEVICE_MODALITY=ATS` on GB300, Grace CPU and SM103 GPU share unified ATS
 /// hardware page tables over NVLink-C2C: reserving multi-GiB KV virtual address space takes
-/// microseconds, consumes zero physical RAM until touched, and uses zero HBM3e.
+/// microseconds, consumes zero physical RAM until touched, and uses zero `HBM3e`.
 pub struct UvaAtsBuf<T: Copy> {
     ptr: *mut T,
     len: usize,
@@ -1725,11 +1725,11 @@ impl<T: Copy> UvaAtsBuf<T> {
     }
 
     /// Bind an element sub-range `[elem_offset .. elem_offset + elem_count)` strictly to Linux
-    /// NUMA Node 0 (Grace LPDDR5x) via `mbind(MPOL_BIND)` so ATS GPU first-touch on long contexts
-    /// (`>= 8,192` tokens) demand-pages into 494 GiB Grace RAM instead of draining HBM3e (Node 1).
+    /// NUMA Node 0 (Grace `LPDDR5x`) via `mbind(MPOL_BIND)` so ATS GPU first-touch on long contexts
+    /// (`>= 8,192` tokens) demand-pages into 494 GiB Grace RAM instead of draining `HBM3e` (Node 1).
     ///
     /// Aligns the start UP and end DOWN to the OS page size so adjacent hot pages (e.g. `0..8192`
-    /// prefaulted in HBM3e) are never touched or remigrated. No physical pages are faulted.
+    /// prefaulted in `HBM3e`) are never touched or remigrated. No physical pages are faulted.
     pub fn bind_range_node0(&self, elem_offset: usize, elem_count: usize) -> Result<usize> {
         if self.ptr.is_null() || elem_count == 0 || elem_offset >= self.len {
             return Ok(0);
@@ -1755,7 +1755,7 @@ impl<T: Copy> UvaAtsBuf<T> {
                 aligned_start as *mut libc::c_void,
                 bind_len,
                 MPOL_BIND,
-                &nodemask as *const libc::c_ulong,
+                &raw const nodemask,
                 (std::mem::size_of::<libc::c_ulong>() * 8) as libc::c_ulong,
                 0u32,
             )
@@ -1820,7 +1820,7 @@ impl<T: Copy> Drop for UvaAtsBuf<T> {
 
 /// A [`BumpArena`] (`std::alloc::Allocator`) backed by coherent Grace-Blackwell NVLink-C2C UVA
 /// pinned memory! Allocations from `&PinnedArena` (`Vec<u16, &BumpArena>`, etc.) can be written by
-/// Grace CPU cores (e.g. Engram gather, pos_ids, topk_idxs) and passed directly to SM103 GPU kernels
+/// Grace CPU cores (e.g. Engram gather, `pos_ids`, `topk_idxs`) and passed directly to SM103 GPU kernels
 /// with zero `cudaMemcpy`.
 pub struct PinnedArena {
     arena: BumpArena,
@@ -1865,7 +1865,7 @@ impl DerefMut for PinnedArena {
     }
 }
 
-/// Unified GPU-readable weight pointer living in either GB300 HBM3e or Grace LPDDR5x NVLink-C2C UVA.
+/// Unified GPU-readable weight pointer living in either GB300 `HBM3e` or Grace `LPDDR5x` NVLink-C2C UVA.
 pub enum TieredBuf<T: Copy> {
     Hbm(DeviceBuf<T>),
     GraceUva(UvaPinnedBuf<T>),
@@ -1899,7 +1899,7 @@ impl<T: Copy> TieredBuf<T> {
     }
 }
 
-/// Precompute DeepSeek-V4.1 YaRN RoPE interleaved `(cos, sin)` table `[max_pos, rope_dim]`.
+/// Precompute DeepSeek-V4.1 `YaRN` `RoPE` interleaved `(cos, sin)` table `[max_pos, rope_dim]`.
 pub fn precompute_yarn_cos_sin(
     rope_dim: usize,
     max_pos: usize,
@@ -2721,7 +2721,7 @@ mod tests {
                 unsafe {
                     ffi::ds_argmax_f32(
                         d_logits.as_ptr(),
-                        d_base.as_ptr() as *mut u32,
+                        d_base.as_ptr().cast_mut(),
                         1,
                         vocab as i32,
                         stream.raw(),
@@ -2733,11 +2733,11 @@ mod tests {
             check_cuda(
                 unsafe {
                     ffi::ds_dspark_markov_add_argmax_f32(
-                        d_logits.as_ptr() as *mut f32,
+                        d_logits.as_ptr().cast_mut(),
                         d_embed.as_ptr(),
                         d_head.as_ptr(),
                         d_prev.as_ptr(),
-                        d_out_ref.as_ptr() as *mut u32,
+                        d_out_ref.as_ptr().cast_mut(),
                         vocab as i32,
                         rank as i32,
                         stream.raw(),
@@ -2755,7 +2755,7 @@ mod tests {
                         d_head_norm.as_ptr(),
                         d_prev.as_ptr(),
                         d_base.as_ptr(),
-                        d_out_pruned.as_ptr() as *mut u32,
+                        d_out_pruned.as_ptr().cast_mut(),
                         vocab as i32,
                         rank as i32,
                         stream.raw(),
@@ -2803,7 +2803,7 @@ mod tests {
                 unsafe {
                     ffi::ds_argmax_f32(
                         d_logits.as_ptr(),
-                        d_out.as_ptr() as *mut u32,
+                        d_out.as_ptr().cast_mut(),
                         3,
                         vocab as i32,
                         stream.raw(),
@@ -2858,11 +2858,11 @@ mod tests {
             check_cuda(
                 unsafe {
                     ffi::ds_dspark_markov_add_argmax_f32(
-                        (d_chain_logits.as_ptr() as *mut f32).add(i * vocab),
+                        d_chain_logits.as_ptr().cast_mut().add(i * vocab),
                         d_embed.as_ptr(),
                         d_head.as_ptr(),
                         d_chain_ids.as_ptr().add(i),
-                        (d_chain_ids.as_ptr() as *mut u32).add(i + 1),
+                        d_chain_ids.as_ptr().cast_mut().add(i + 1),
                         vocab as i32,
                         rank as i32,
                         stream.raw(),
@@ -2895,7 +2895,7 @@ mod tests {
                     d_head_norm.as_ptr(),
                     d_bad_tok.as_ptr(),
                     d_good_tok.as_ptr(),
-                    d_pruned_out.as_ptr() as *mut u32,
+                    d_pruned_out.as_ptr().cast_mut(),
                     vocab as i32,
                     rank as i32,
                     stream.raw(),
@@ -2914,11 +2914,11 @@ mod tests {
         check_cuda(
             unsafe {
                 ffi::ds_dspark_markov_add_argmax_f32(
-                    d_chain_logits.as_ptr() as *mut f32,
+                    d_chain_logits.as_ptr().cast_mut(),
                     d_embed.as_ptr(),
                     d_head.as_ptr(),
                     d_good_tok.as_ptr(),
-                    d_ref_out.as_ptr() as *mut u32,
+                    d_ref_out.as_ptr().cast_mut(),
                     vocab as i32,
                     rank as i32,
                     stream.raw(),
@@ -2936,7 +2936,7 @@ mod tests {
                     d_head_norm.as_ptr(),
                     d_good_tok.as_ptr(),
                     d_base.as_ptr(),
-                    d_pruned_out.as_ptr() as *mut u32,
+                    d_pruned_out.as_ptr().cast_mut(),
                     vocab as i32,
                     rank as i32,
                     stream.raw(),
@@ -3063,10 +3063,10 @@ mod tests {
                         ats_index_k.as_ptr(),
                         d_pos.as_ptr(),
                         d_slot.as_ptr(),
-                        d_scores.as_ptr() as *mut f32,
-                        d_blk_scores.as_ptr() as *mut f32,
-                        d_cand_blocks.as_ptr() as *mut i32,
-                        d_out20.as_ptr() as *mut i32,
+                        d_scores.as_ptr().cast_mut(),
+                        d_blk_scores.as_ptr().cast_mut(),
+                        d_cand_blocks.as_ptr().cast_mut(),
+                        d_out20.as_ptr().cast_mut(),
                         1,
                         window_size as i32,
                         ring_cap as i32,
@@ -3092,10 +3092,10 @@ mod tests {
                         ats_index_k.as_ptr(),
                         d_pos.as_ptr(),
                         d_slot.as_ptr(),
-                        d_scores.as_ptr() as *mut f32,
-                        d_blk_scores.as_ptr() as *mut f32,
-                        d_cand_blocks.as_ptr() as *mut i32,
-                        d_out24.as_ptr() as *mut i32,
+                        d_scores.as_ptr().cast_mut(),
+                        d_blk_scores.as_ptr().cast_mut(),
+                        d_cand_blocks.as_ptr().cast_mut(),
+                        d_out24.as_ptr().cast_mut(),
                         1,
                         window_size as i32,
                         ring_cap as i32,
@@ -3318,7 +3318,7 @@ mod tests {
             // Sample draft[0..5] from q_true
             let ids = d_ids.as_mut_slice();
             for k in 0..5 {
-                let u = next_u(&mut rng) as f64;
+                let u = f64::from(next_u(&mut rng));
                 ids[k] = if u < q_true[0] {
                     0
                 } else if u < q_true[0] + q_true[1] {

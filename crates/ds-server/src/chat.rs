@@ -1,4 +1,4 @@
-//! OpenAI Chat Completions API (`POST /v1/chat/completions`) and shared streaming
+//! `OpenAI` Chat Completions API (`POST /v1/chat/completions`) and shared streaming
 //! stop-sequence matcher for both `/v1/responses` and `/v1/chat/completions`, running
 //! natively on Monoio `io_uring` without Tokio or Axum.
 
@@ -31,9 +31,9 @@ pub(crate) struct StopSequenceMatcher {
 }
 
 impl StopSequenceMatcher {
-    pub fn new(stops: Vec<String>) -> Self {
+    pub(crate) fn new(stops: Vec<String>) -> Self {
         let stops: Vec<String> = stops.into_iter().filter(|s| !s.is_empty()).collect();
-        let max_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+        let max_len = stops.iter().map(std::string::String::len).max().unwrap_or(0);
         Self {
             stops,
             max_len,
@@ -42,12 +42,12 @@ impl StopSequenceMatcher {
         }
     }
 
-    pub fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stopped
     }
 
     /// Push a visible text delta. Returns `(safe_to_emit, hit_stop)`.
-    pub fn push(&mut self, delta: &str) -> (String, bool) {
+    pub(crate) fn push(&mut self, delta: &str) -> (String, bool) {
         if self.stopped || delta.is_empty() {
             return (String::new(), self.stopped);
         }
@@ -87,7 +87,7 @@ impl StopSequenceMatcher {
     }
 
     /// Flush any remaining buffered text when the stream finishes without hitting a stop sequence.
-    pub fn flush(&mut self) -> String {
+    pub(crate) fn flush(&mut self) -> String {
         if self.stopped {
             self.pending.clear();
             return String::new();
@@ -154,8 +154,7 @@ pub(crate) async fn create_chat_completion_route(
     let stop_sequences = resp_req
         .stop
         .as_ref()
-        .map(|s| s.as_non_empty_vec())
-        .unwrap_or_default();
+        .map_or_default(ds_frontend::StopSequences::as_non_empty_vec);
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_ts();
 
@@ -195,7 +194,7 @@ pub(crate) async fn create_chat_completion_route(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn collect_non_streaming_chat_completion(
     completion_id: String,
     created: u64,

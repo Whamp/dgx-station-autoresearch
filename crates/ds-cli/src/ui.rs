@@ -41,11 +41,10 @@ struct StartupState {
 
 impl StartupState {
     fn seal_phase(&mut self, now: Instant) {
-        if let Some(prev) = self.phases.last_mut() {
-            if prev.elapsed_done.is_none() {
+        if let Some(prev) = self.phases.last_mut()
+            && prev.elapsed_done.is_none() {
                 prev.elapsed_done = Some(prev.elapsed_before + now.duration_since(prev.started_at));
             }
-        }
     }
 
     fn advance_phase(&mut self, label: String, now: Instant) {
@@ -55,8 +54,7 @@ impl StartupState {
             .phases
             .iter()
             .position(|p| p.label == label)
-            .map(|idx| self.phases.remove(idx).elapsed_done.unwrap_or_default())
-            .unwrap_or_default();
+            .map_or_default(|idx| self.phases.remove(idx).elapsed_done.unwrap_or_default());
         self.phases.push(PhaseEntry {
             label,
             started_at: now,
@@ -68,7 +66,7 @@ impl StartupState {
 
 /// Live inline `ratatui` startup tree with grouped cumulative elapsed times
 /// without entering the alternate screen.
-pub struct StartupSequence {
+pub(crate) struct StartupSequence {
     state: Arc<Mutex<StartupState>>,
     stop_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -76,7 +74,7 @@ pub struct StartupSequence {
 }
 
 impl StartupSequence {
-    pub fn start(title: impl Into<String>, subtitle: impl Into<String>) -> Self {
+    pub(crate) fn start(title: impl Into<String>, subtitle: impl Into<String>) -> Self {
         // Avoid fighting tracing logs over stderr cursor positioning when RUST_LOG is enabled.
         let is_tty = io::stderr().is_terminal() && std::env::var_os("RUST_LOG").is_none();
         let state = Arc::new(Mutex::new(StartupState {
@@ -149,7 +147,7 @@ impl StartupSequence {
 
     /// Advance the internal phase timer without printing each transition.
     /// The live tree rolls these timings into three stable branches.
-    pub fn phase(&self, label: impl Into<String>) {
+    pub(crate) fn phase(&self, label: impl Into<String>) {
         let label = label.into();
         let now = Instant::now();
         let mut guard = self.state.lock();
@@ -157,7 +155,7 @@ impl StartupSequence {
     }
 
     /// Complete the startup sequence cleanly and return total elapsed seconds.
-    pub fn finish(mut self, ready_note: Option<&str>) -> f64 {
+    pub(crate) fn finish(mut self, ready_note: Option<&str>) -> f64 {
         let now = Instant::now();
         let total = {
             let mut guard = self.state.lock();
@@ -183,7 +181,7 @@ impl StartupSequence {
         total
     }
 
-    pub fn fail(mut self, err: &str) {
+    pub(crate) fn fail(mut self, err: &str) {
         let now = Instant::now();
         {
             let mut guard = self.state.lock();
@@ -309,18 +307,14 @@ fn startup_tree(st: &StartupState, tick: usize, now: Instant) -> Vec<Line<'stati
     for phase in &st.phases {
         let branch = startup_branch(&phase.label);
         seen[branch] = true;
-        if let Some(chip) = phase_chip(&phase.label) {
-            if !chips[branch].contains(&chip) {
+        if let Some(chip) = phase_chip(&phase.label)
+            && !chips[branch].contains(&chip) {
                 chips[branch].push(chip);
             }
-        }
-        let duration = match phase.elapsed_done {
-            Some(duration) => duration,
-            None => {
-                active_branch = Some(branch);
-                active_raw_label = Some(phase.label.as_str());
-                phase.elapsed_before + now.saturating_duration_since(phase.started_at)
-            }
+        let duration = if let Some(duration) = phase.elapsed_done { duration } else {
+            active_branch = Some(branch);
+            active_raw_label = Some(phase.label.as_str());
+            phase.elapsed_before + now.saturating_duration_since(phase.started_at)
         };
         elapsed[branch] += duration;
     }
@@ -412,8 +406,7 @@ fn startup_tree(st: &StartupState, tick: usize, now: Instant) -> Vec<Line<'stati
         let phase = st
             .phases
             .last()
-            .map(|p| p.label.as_str())
-            .unwrap_or("Startup");
+            .map_or("Startup", |p| p.label.as_str());
         lines.push(Line::styled(
             format!("  ✗ {phase}: {err}"),
             Style::default().fg(Color::LightRed),
@@ -423,7 +416,7 @@ fn startup_tree(st: &StartupState, tick: usize, now: Instant) -> Vec<Line<'stati
 }
 
 /// Render content-sized metadata rows for `ds chat` or `ds serve` (stays in scrollback).
-pub fn print_inline_banner(title: &str, lines_in: Vec<(String, String)>, accent: Color) {
+pub(crate) fn print_inline_banner(title: &str, lines_in: Vec<(String, String)>, accent: Color) {
     if !io::stderr().is_terminal() || std::env::var_os("RUST_LOG").is_some() {
         for line in metadata_lines(title, &lines_in, accent) {
             let _ = writeln!(io::stderr(), "{line}");
@@ -510,7 +503,7 @@ struct SecBucket {
 /// Live inline `ratatui` stats panel for `ds serve` with multi-horizon summaries (`1m`, `5m`,
 /// `15m`, `all`) and 60-second sparkline histograms for requests, throughput, cache hit rate,
 /// and concurrency.
-pub struct ServeStatsPanel {
+pub(crate) struct ServeStatsPanel {
     terminal: Option<Terminal<CrosstermBackend<io::Stderr>>>,
     metrics: Arc<EngineMetrics>,
     started_at: Instant,
@@ -536,7 +529,7 @@ impl ServeStatsPanel {
     const SPARK_SECS: usize = 60;
     const PANEL_HEIGHT: u16 = 14;
 
-    pub fn new(metrics: Arc<EngineMetrics>) -> Self {
+    pub(crate) fn new(metrics: Arc<EngineMetrics>) -> Self {
         let rust_log_set = std::env::var_os("RUST_LOG").is_some();
         let is_tty = io::stderr().is_terminal() && !rust_log_set;
         let terminal = if is_tty {
@@ -601,7 +594,7 @@ impl ServeStatsPanel {
             }
         }
         let cutoff = Instant::now()
-            .checked_sub(Duration::from_secs(15 * 60))
+            .checked_sub(Duration::from_mins(15))
             .unwrap_or(self.started_at);
         while let Some(front) = self.events.front() {
             if front.at < cutoff {
@@ -613,7 +606,7 @@ impl ServeStatsPanel {
     }
 
     /// Periodic 1 Hz tick: advances sparklines & samples live scheduler concurrency / KV usage.
-    pub fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         let running = self.metrics.requests_running.load(Ordering::Relaxed);
         let waiting = self.metrics.requests_waiting.load(Ordering::Relaxed);
         let live_conc = running + waiting;
@@ -628,7 +621,7 @@ impl ServeStatsPanel {
     }
 
     /// Record a completed request and redraw immediately.
-    pub fn record(&mut self, stats: RequestStats) {
+    pub(crate) fn record(&mut self, stats: RequestStats) {
         let now = Instant::now();
         let now_sec = self.current_sec();
         let running = self.metrics.requests_running.load(Ordering::Relaxed);
@@ -648,7 +641,7 @@ impl ServeStatsPanel {
         } else {
             let mut h: u64 = 0xcbf29ce484222325;
             for b in stats.request_id.as_bytes() {
-                h ^= *b as u64;
+                h ^= u64::from(*b);
                 h = h.wrapping_mul(0x100000001b3);
             }
             h & !1
@@ -863,8 +856,8 @@ impl ServeStatsPanel {
         let uptime_s = self.started_at.elapsed().as_secs();
 
         let row_1m = self.window_row("1m", Some(Duration::from_secs(60)));
-        let row_5m = self.window_row("5m", Some(Duration::from_secs(5 * 60)));
-        let row_15m = self.window_row("15m", Some(Duration::from_secs(15 * 60)));
+        let row_5m = self.window_row("5m", Some(Duration::from_mins(5)));
+        let row_15m = self.window_row("15m", Some(Duration::from_mins(15)));
         let row_all = self.window_row("all", None);
 
         let req_series: Vec<u64> = self.sec_buckets.iter().map(|b| b.reqs).collect();
@@ -1043,7 +1036,7 @@ impl Drop for ServeStatsPanel {
 
 /// One-line live bottleneck diagnostics strip for `ServeStatsPanel`:
 ///   `prefill X.Xk/s  ttft XXXms  dspark XX%  hbm XXXM  [stalls N]`
-/// Surfaces prefill throughput, TTFT, DSpark coverage (catches AR=1 fallback!), and HBM headroom.
+/// Surfaces prefill throughput, TTFT, `DSpark` coverage (catches AR=1 fallback!), and HBM headroom.
 fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
     let prompt_tot = metrics.prompt_tokens_total.load(Ordering::Relaxed);
     let cache_hits = metrics.prefix_cache_hits_total.load(Ordering::Relaxed);
@@ -1216,9 +1209,9 @@ fn short_req_id(id: &str) -> String {
 /// Pure `State`/`Event`/`Effect`/`step` machine for `StreamPrinter`, formally verified
 /// against `specs/StreamPrinter.tla` via `everystate` (`NoFormatViolation`,
 /// `NoRailOpenDuringAnswerOrFinish`, `HiddenThinkingNeverOpensRail`).
-pub mod printer_fsm {
+pub(crate) mod printer_fsm {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum PrinterPhase {
+    pub(crate) enum PrinterPhase {
         Idle,
         Thinking,
         Answering,
@@ -1238,7 +1231,7 @@ pub mod printer_fsm {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct PrinterState {
+    pub(crate) struct PrinterState {
         pub phase: PrinterPhase,
         pub rail_open: bool,
         pub ever_opened_rail: bool,
@@ -1247,7 +1240,7 @@ pub mod printer_fsm {
     }
 
     impl PrinterState {
-        pub fn new(show_thinking: bool) -> Self {
+        pub(crate) fn new(show_thinking: bool) -> Self {
             Self {
                 phase: PrinterPhase::Idle,
                 rail_open: false,
@@ -1259,7 +1252,7 @@ pub mod printer_fsm {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum PrinterEvent<'a> {
+    pub(crate) enum PrinterEvent<'a> {
         PushReasoning(&'a str),
         FinishReasoning,
         PushText(&'a str),
@@ -1267,7 +1260,7 @@ pub mod printer_fsm {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum PrinterEffect {
+    pub(crate) enum PrinterEffect {
         OpenThinkingRail,
         WriteThinkingChunk { text: String, started_at_line_start: bool },
         CloseThinkingRail { needs_leading_newline: bool },
@@ -1276,7 +1269,7 @@ pub mod printer_fsm {
     }
 
     /// Pure deterministic transition matching `specs/StreamPrinter.tla`.
-    pub fn step(mut state: PrinterState, event: PrinterEvent<'_>) -> (PrinterState, Vec<PrinterEffect>) {
+    pub(crate) fn step(mut state: PrinterState, event: PrinterEvent<'_>) -> (PrinterState, Vec<PrinterEffect>) {
         let mut effects = Vec::new();
         if state.phase == PrinterPhase::Finished {
             return (state, effects);
@@ -1345,7 +1338,7 @@ pub mod printer_fsm {
 }
 
 /// Non-alt-screen streaming output printer with styled `<think>` rail and crisp answer text.
-pub struct StreamPrinter {
+pub(crate) struct StreamPrinter {
     fsm: printer_fsm::PrinterState,
     started_at: Instant,
     first_token_at: Option<Instant>,
@@ -1353,7 +1346,7 @@ pub struct StreamPrinter {
 }
 
 impl StreamPrinter {
-    pub fn new(show_thinking: bool) -> Self {
+    pub(crate) fn new(show_thinking: bool) -> Self {
         Self {
             fsm: printer_fsm::PrinterState::new(show_thinking),
             started_at: Instant::now(),
@@ -1362,11 +1355,11 @@ impl StreamPrinter {
         }
     }
 
-    pub fn print_header(&self, subtitle: &str) {
+    pub(crate) fn print_header(&self, subtitle: &str) {
         let mut out = io::stdout();
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "{}{}◆ DeepSeek-V4.1-Flash{} {}· {}{}\n",
+            "{}{}◆ DeepSeek-V4.1-Flash{} {}· {}{}",
             SetForegroundColor(CtColor::Cyan),
             SetAttribute(Attribute::Bold),
             ResetColor,
@@ -1385,9 +1378,9 @@ impl StreamPrinter {
         for eff in effects {
             match eff {
                 printer_fsm::PrinterEffect::OpenThinkingRail => {
-                    let _ = write!(
+                    let _ = writeln!(
                         out,
-                        "{}┌─ thinking{}\n",
+                        "{}┌─ thinking{}",
                         SetForegroundColor(CtColor::DarkCyan),
                         ResetColor
                     );
@@ -1428,9 +1421,9 @@ impl StreamPrinter {
                     if needs_leading_newline {
                         let _ = writeln!(out);
                     }
-                    let _ = write!(
+                    let _ = writeln!(
                         out,
-                        "{}└─{}\n",
+                        "{}└─{}",
                         SetForegroundColor(CtColor::DarkCyan),
                         ResetColor
                     );
@@ -1444,7 +1437,7 @@ impl StreamPrinter {
         let _ = out.flush();
     }
 
-    pub fn push_reasoning(&mut self, delta: &str) {
+    pub(crate) fn push_reasoning(&mut self, delta: &str) {
         if delta.is_empty() {
             return;
         }
@@ -1457,14 +1450,14 @@ impl StreamPrinter {
         self.perform_effects(effects);
     }
 
-    pub fn finish_reasoning(&mut self) {
+    pub(crate) fn finish_reasoning(&mut self) {
         let (next, effects) =
             printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::FinishReasoning);
         self.fsm = next;
         self.perform_effects(effects);
     }
 
-    pub fn push_text(&mut self, delta: &str) {
+    pub(crate) fn push_text(&mut self, delta: &str) {
         if delta.is_empty() {
             return;
         }
@@ -1477,7 +1470,7 @@ impl StreamPrinter {
         self.perform_effects(effects);
     }
 
-    pub fn finish(
+    pub(crate) fn finish(
         &mut self,
         prompt_tokens: usize,
         output_tokens: usize,
@@ -1489,12 +1482,10 @@ impl StreamPrinter {
         let total_s = self.started_at.elapsed().as_secs_f64();
         let ttft_ms = self
             .first_token_at
-            .map(|t| t.duration_since(self.started_at).as_secs_f64() * 1000.0)
-            .unwrap_or(total_s * 1000.0);
+            .map_or(total_s * 1000.0, |t| t.duration_since(self.started_at).as_secs_f64() * 1000.0);
         let decode_s = self
             .first_token_at
-            .map(|t| t.elapsed().as_secs_f64())
-            .unwrap_or(total_s)
+            .map_or(total_s, |t| t.elapsed().as_secs_f64())
             .max(1e-4);
         let out_toks = output_tokens.max(self.output_tokens);
         let tps = if out_toks > 1 {
@@ -1507,9 +1498,7 @@ impl StreamPrinter {
         let _ = writeln!(out);
         let cache_str = format!(
             " · {}",
-            cache
-                .map(CacheUsage::label)
-                .unwrap_or_else(|| "cache unreported".into()),
+            cache.map_or_else(|| "cache unreported".into(), CacheUsage::label),
         );
         let _ = writeln!(
             out,
@@ -1893,7 +1882,7 @@ mod printer_fsm_tests {
     }
 }
 
-pub fn print_chat_prompt() {
+pub(crate) fn print_chat_prompt() {
     let mut out = io::stdout();
     let _ = write!(
         out,

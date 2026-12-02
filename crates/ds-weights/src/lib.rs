@@ -1,16 +1,16 @@
-//! Zero-copy `mmap` safetensors loader and GB300 HBM3e / Grace LPDDR5x tiered residency planner.
+//! Zero-copy `mmap` safetensors loader and GB300 `HBM3e` / Grace `LPDDR5x` tiered residency planner.
 //!
 //! DeepSeek-V4.1-Flash-1017 ships as 48 safetensors shards (475.24 GiB, 96,085 tensors):
-//! - Dense / attention / shared experts / norms / HC / embed / head (~8.2 GiB) -> HBM3e pinned
+//! - Dense / attention / shared experts / norms / HC / embed / head (~8.2 GiB) -> `HBM3e` pinned
 //! - Hot routed MXFP4 experts (`hw::DEFAULT_HOT_EXPERTS_PER_LAYER` = 330/384 per layer,
-//!   231.1 GiB at `18,800,640 B`/expert) -> HBM3e pinned
-//! - Cold routed MXFP4 experts (54/384 per layer, ~37.8 GiB) -> Grace LPDDR5x UVA (NVLink-C2C coherent)
-//! - DSpark-5 MTP experts (up to 128/128, ~7.2 GiB) -> HBM3e as far as free HBM allows at load
-//! - Engram tables (layers 1 & 14, 189.1 GiB) -> Grace LPDDR5x mmap/host (0 HBM!)
+//!   231.1 GiB at `18,800,640 B`/expert) -> `HBM3e` pinned
+//! - Cold routed MXFP4 experts (54/384 per layer, ~37.8 GiB) -> Grace `LPDDR5x` UVA (NVLink-C2C coherent)
+//! - DSpark-5 MTP experts (up to 128/128, ~7.2 GiB) -> `HBM3e` as far as free HBM allows at load
+//! - Engram tables (layers 1 & 14, 189.1 GiB) -> Grace `LPDDR5x` mmap/host (0 HBM!)
 //!
 //! MLA KV is *not* tiered here: it is one ATS-coherent Grace UVA allocation per slot
 //! (`ds-engine` `ScratchBuffers::alloc`), 3.12 GiB per 1,048,576-token request, with only the
-//! first 8,192 tokens/slot GPU-first-touched into HBM3e. See
+//! first 8,192 tokens/slot GPU-first-touched into `HBM3e`. See
 //! `docs/knowledge/memory-and-expert-residency.md`.
 
 use std::collections::HashMap;
@@ -91,9 +91,9 @@ impl DType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryTier {
-    /// Pinned directly in GB300 HBM3e (256.7 GiB total).
+    /// Pinned directly in GB300 `HBM3e` (256.7 GiB total).
     HbmPinned,
-    /// Pinned in coherent Grace LPDDR5x accessible via NVLink-C2C UVA from SM103 kernels.
+    /// Pinned in coherent Grace `LPDDR5x` accessible via NVLink-C2C UVA from SM103 kernels.
     GraceUva,
     /// Kept in Grace host RAM / mmap for CPU-side parallel gather (Engram 189 GiB tables).
     GraceHostCpu,
@@ -236,10 +236,10 @@ impl SafetensorsStore {
     }
 
     /// Spawn a polite background thread to warm any non-resident pages of the 189 GiB Engram
-    /// shards (`layers.{1,14}.engram.embed.*`) into Grace LPDDR5x page cache without delaying
+    /// shards (`layers.{1,14}.engram.embed.*`) into Grace `LPDDR5x` page cache without delaying
     /// server boot. Uses `mincore` to skip already-resident 64 MiB chunks (zero I/O on warm
     /// reloads) and stops immediately if `MemAvailable < 64 GiB` so Grace RAM is never pressured.
-    /// Eliminates multi-millisecond NVMe page-fault stalls inside `wait_uva_flag_u32_kernel`!
+    /// Eliminates multi-millisecond `NVMe` page-fault stalls inside `wait_uva_flag_u32_kernel`!
     pub fn warm_engram_page_cache_bg(&self) {
         let mut jobs: Vec<(File, usize)> = Vec::new();
         for (idx, file) in self.shard_files.iter().enumerate() {
@@ -266,11 +266,10 @@ impl SafetensorsStore {
                     let fd = file.as_raw_fd();
                     let mut off = 0usize;
                     while off < len {
-                        if let Some(avail) = host_mem_available_bytes() {
-                            if avail < PAGE_CACHE_DROP_THRESHOLD_BYTES {
+                        if let Some(avail) = host_mem_available_bytes()
+                            && avail < PAGE_CACHE_DROP_THRESHOLD_BYTES {
                                 return;
                             }
-                        }
                         let chunk = (len - off).min(CHUNK_BYTES);
                         let mut need_read = true;
                         if let Ok(probe_mm) = unsafe {
@@ -304,7 +303,7 @@ impl SafetensorsStore {
                                 let got = unsafe {
                                     pread(
                                         fd,
-                                        buf.as_mut_ptr() as *mut std::ffi::c_void,
+                                        buf.as_mut_ptr().cast::<std::ffi::c_void>(),
                                         n,
                                         (off + sub) as i64,
                                     )
@@ -321,15 +320,14 @@ impl SafetensorsStore {
             });
     }
 
-    /// Two-stage eviction (MADV_DONTNEED unmaps PTEs, then posix_fadvise drops file page cache)
+    /// Two-stage eviction (`MADV_DONTNEED` unmaps PTEs, then `posix_fadvise` drops file page cache)
     /// on non-Engram shards, gated on Grace `MemAvailable < 64 GiB` so warm reloads reuse the
-    /// Linux page cache when RAM is plentiful while never risking Engram NVMe faults under pressure.
+    /// Linux page cache when RAM is plentiful while never risking Engram `NVMe` faults under pressure.
     pub fn drop_non_engram_page_cache(&self) {
-        if let Some(avail) = host_mem_available_bytes() {
-            if avail >= PAGE_CACHE_DROP_THRESHOLD_BYTES {
+        if let Some(avail) = host_mem_available_bytes()
+            && avail >= PAGE_CACHE_DROP_THRESHOLD_BYTES {
                 return;
             }
-        }
         for idx in 0..self.shards.len() {
             if !self.is_engram_shard[idx] {
                 let mmap = &self.shards[idx];
@@ -346,8 +344,7 @@ impl SafetensorsStore {
     pub fn tensor_disk_order(&self, name: &str) -> (usize, usize) {
         self.tensors
             .get(name)
-            .map(|m| (m.shard_idx, m.file_offset))
-            .unwrap_or((usize::MAX, usize::MAX))
+            .map_or((usize::MAX, usize::MAX), |m| (m.shard_idx, m.file_offset))
     }
 
     /// Issue asynchronous `POSIX_FADV_WILLNEED` readahead on all non-Engram byte ranges of `layer_id`.
@@ -427,7 +424,7 @@ impl SafetensorsStore {
     }
 }
 
-/// Deterministic initial placement policy for GB300 (256.7 GiB HBM3e + 488 GiB Grace LPDDR5x).
+/// Deterministic initial placement policy for GB300 (256.7 GiB `HBM3e` + 488 GiB Grace `LPDDR5x`).
 ///
 /// At runtime the adaptive residency manager can hot-swap expert slots between `HbmPinned` and
 /// `GraceUva` based on live coding-agent routing frequencies.
@@ -441,20 +438,18 @@ pub fn classify_tensor_tier(name: &str, hot_experts_per_layer: usize) -> MemoryT
     if name == "embed.weight" {
         return MemoryTier::GraceUva;
     }
-    if let Some(rest) = name.strip_prefix("layers.") {
-        if let Some(exp_pos) = rest.find(".ffn.experts.") {
+    if let Some(rest) = name.strip_prefix("layers.")
+        && let Some(exp_pos) = rest.find(".ffn.experts.") {
             let after = &rest[exp_pos + ".ffn.experts.".len()..];
-            if let Some(dot) = after.find('.') {
-                if let Ok(expert_id) = after[..dot].parse::<usize>() {
+            if let Some(dot) = after.find('.')
+                && let Ok(expert_id) = after[..dot].parse::<usize>() {
                     return if expert_id < hot_experts_per_layer {
                         MemoryTier::HbmPinned
                     } else {
                         MemoryTier::GraceUva
                     };
                 }
-            }
         }
-    }
     MemoryTier::HbmPinned
 }
 

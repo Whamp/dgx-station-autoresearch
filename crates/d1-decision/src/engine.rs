@@ -173,8 +173,8 @@ impl SafetensorsFile {
             check_cuda(
                 unsafe {
                     ffi::d1_cuda_memcpy_h2d(
-                        (buf.as_mut_ptr() as *mut u8).add(byte_off) as *mut std::ffi::c_void,
-                        b.as_ptr() as *const std::ffi::c_void,
+                        buf.as_mut_ptr().cast::<u8>().add(byte_off).cast::<std::ffi::c_void>(),
+                        b.as_ptr().cast::<std::ffi::c_void>(),
                         b.len(),
                         stream.raw(),
                     )

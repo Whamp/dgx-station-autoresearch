@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1-Flash-1017 GPU model loader and SM103 forward executor on DGX Station GB300.
 //!
 //! Uses `ds_cuda::PinnedArena` (`std::alloc::Allocator` over coherent Grace NVLink-C2C UVA RAM)
-//! for zero-churn per-step metadata staging, HBM3e for dense + hot experts, Grace UVA for cold
+//! for zero-churn per-step metadata staging, `HBM3e` for dense + hot experts, Grace UVA for cold
 //! MXFP4 experts, and Grace CPU mmap for the 189 GiB Engram tables.
 
 use std::collections::{HashMap, VecDeque};
@@ -99,9 +99,9 @@ pub const PREFILL_MAX_M: usize = 8192;
 /// Sub-strip token width for attention, Engram, shared expert, and cuBLASLt GEMMs inside
 /// `forward_real_prefill_large` so strip buffers (`q_or_shared`, `act_fp8`, `HC_PARTIALS_CAP`,
 /// `sub_out`, `gate_logits`) run at 1024 tokens (8 strips per M=8192 chunk -> higher cuBLASLt
-/// MFU & 2x fewer launches) while routed MXFP4 MoE executes across the full `M <= 8192` chunk!
+/// MFU & 2x fewer launches) while routed MXFP4 `MoE` executes across the full `M <= 8192` chunk!
 pub const PREFILL_ATTN_STRIP_M: usize = 8192;
-/// Trailing token cap for DSpark KV seeding on large prefill chunks (covers WINDOW_RING_CAP=256).
+/// Trailing token cap for `DSpark` KV seeding on large prefill chunks (covers `WINDOW_RING_CAP=256`).
 const PREFILL_DSPARK_TAIL_M: usize = 512;
 
 /// Compact rolling per-layer prefill sliding-window ring capacity (`8448 >= SLIDING_WINDOW (128)
@@ -121,20 +121,20 @@ const PREFILL_HBM_RESERVE_BYTES: usize = 384 * 1024 * 1024;
 pub const WINDOW_RING_CAP: usize = 256;
 
 /// Even-pair compressor state ring capacity (`32` even pairs = `64` consecutive tokens).
-/// Enables race-free causal multi-token compressor pooling and zero-cost DSpark rollback!
+/// Enables race-free causal multi-token compressor pooling and zero-cost `DSpark` rollback!
 pub const COMP_STATE_RING: usize = 32;
 
 /// Full native DeepSeek-V4.1-Flash-1017 per-request context window (`1,048,576` tokens = 1M).
 /// Backed by demand-paged ATS-coherent Grace-C2C UVA native BF16 compressed MLA KV + Indexer K
 /// (4 KV source layers `[2, 8, 14, 20]`, ratios `[2, 2, 2, 1]` = 3.125 GiB per full 1M stream,
-/// 50.0 GiB virtual across 16 concurrent slots, 0 HBM3e cost, zero extra quantization), full 1M
-/// YaRN + SW RoPE tables, and exact Layer-20 two-level candidate block pre-filtering.
+/// 50.0 GiB virtual across 16 concurrent slots, 0 `HBM3e` cost, zero extra quantization), full 1M
+/// `YaRN` + SW `RoPE` tables, and exact Layer-20 two-level candidate block pre-filtering.
 pub const GB300_ACTUAL_MAX_CONTEXT_TOKENS: usize = 1_048_576;
 
-/// Parallel in-place YaRN RoPE interleaved `(cos, sin)` builder directly into a `UvaAtsBuf<f32>`
-/// with hot positions `[0..32_768)` GPU-first-touched onto 5 TB/s HBM3e (NUMA Node 1) and
+/// Parallel in-place `YaRN` `RoPE` interleaved `(cos, sin)` builder directly into a `UvaAtsBuf<f32>`
+/// with hot positions `[0..32_768)` GPU-first-touched onto 5 TB/s `HBM3e` (NUMA Node 1) and
 /// bit-exact CPU `cos`/`sin` populated via DMA (0-ULP identical to CPU reference!), while tail
-/// positions `[32_768..1M)` live in Grace LPDDR5x (NUMA Node 0).
+/// positions `[32_768..1M)` live in Grace `LPDDR5x` (NUMA Node 0).
 fn precompute_yarn_cos_sin_ats_hbm_hot(
     rope_dim: usize,
     max_pos: usize,
@@ -261,7 +261,7 @@ pub(crate) fn validate_forward_step_inputs(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn validate_forward_real_step_inputs(
     token_ids: &[u32],
     pos_ids: &[i32],
@@ -650,15 +650,15 @@ impl PrefillInputBank {
 }
 
 /// Dedicated reusable large-chunk prefill scratch (`PREFILL_MAX_M = 4096`, `PREFILL_ATTN_STRIP_M = 512`).
-/// Uses ~588 MiB HBM3e for activations (aliasing `moe_a_f16`+`moe_act_f16` inside dead `h_hc` during MoE
+/// Uses ~588 MiB `HBM3e` for activations (aliasing `moe_a_f16`+`moe_act_f16` inside dead `h_hc` during `MoE`
 /// and `dspark_main_hidden` inside dead `cand_blocks` at layers 37..39) plus an adaptive multi-bank
 /// Copy-Engine HBM staging ring (`2..=12` banks x `4` experts, dynamically sized from free HBM while
-/// always leaving >= 384 MiB safety headroom) so cold Grace-C2C copies hide deeply behind HBM MoE!
+/// always leaving >= 384 MiB safety headroom) so cold Grace-C2C copies hide deeply behind HBM `MoE`!
 pub struct PrefillScratch {
     pub max_m: usize,
     pub strip_m: usize,
     /// `[max_m, 4, 5120]` BF16 (160 MiB at M=4096). Also aliases `moe_a_f16` `[0..max_m*5120)` and
-    /// `moe_act_f16` `[max_m*5120..max_m*(5120+6*2304))` during routed MoE when `h_a` is dead!
+    /// `moe_act_f16` `[max_m*5120..max_m*(5120+6*2304))` during routed `MoE` when `h_a` is dead!
     pub h_hc: DeviceBuf<u16>,
     pub h_hc_alt: DeviceBuf<u16>,         // [4096, 4, 5120] (160.0 MiB)
     pub h_norm: DeviceBuf<u16>,           // [4096, 5120]    (40.0 MiB)
@@ -699,7 +699,7 @@ pub struct PrefillScratch {
     pub ev_stage_dma_done: Vec<CudaEvent>,
     pub ev_stage_comp_done: Vec<CudaEvent>,
     /// Monotonic cross-layer & cross-chunk cold-stage ring cursor + per-bank armed flags
-    /// (verified by `specs/Gb300Engine.tla`: prevents L+1 swap_stream overwriting L's bank).
+    /// (verified by `specs/Gb300Engine.tla`: prevents L+1 `swap_stream` overwriting L's bank).
     pub stage_bank_cursor: AtomicUsize,
     pub stage_bank_used: Vec<AtomicBool>,
     // Grace UVA pinned staging (0 HBM! 2-bank ping-pong removes inter-chunk stream.sync stalls!)
@@ -725,7 +725,7 @@ pub struct PrefetchedEngram {
 fn hash_prefill_tokens(tokens: &[u32]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &t in tokens {
-        h ^= t as u64;
+        h ^= u64::from(t);
         h = h.wrapping_mul(0x100000001b3);
     }
     h
@@ -780,7 +780,7 @@ impl PrefillScratch {
         if max_m > 4096 {
             let mut free_pre = 0usize;
             let mut total_pre = 0usize;
-            let _ = unsafe { ffi::ds_cuda_mem_info(&mut free_pre, &mut total_pre) };
+            let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_pre, &raw mut total_pre) };
             let min_stage = 2 * PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
             let need = est_act_bytes + min_stage + PREFILL_HBM_RESERVE_BYTES;
             ensure!(
@@ -838,7 +838,7 @@ impl PrefillScratch {
         // 2..=12 ring banks of 4 experts each so swap_stream stays saturated across the full HBM MoE phase!
         let mut free_b = 0usize;
         let mut total_b = 0usize;
-        let _ = unsafe { ffi::ds_cuda_mem_info(&mut free_b, &mut total_b) };
+        let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
         let avail_stage = free_b.saturating_sub(PREFILL_HBM_RESERVE_BYTES);
         let mut cold_stage_slab = None;
         let mut cold_stage_banks = 0usize;
@@ -859,14 +859,13 @@ impl PrefillScratch {
         if cold_stage_slab.is_none() {
             for &per_bank in &[8usize, 4usize, 2usize, 1usize] {
                 let bytes = 2 * per_bank * EXP_STRIDE;
-                if bytes <= avail_stage {
-                    if let Ok(buf) = DeviceBuf::<u8>::alloc(bytes) {
+                if bytes <= avail_stage
+                    && let Ok(buf) = DeviceBuf::<u8>::alloc(bytes) {
                         cold_stage_slab = Some(buf);
                         cold_stage_banks = 2;
                         cold_stage_per_bank = per_bank;
                         break;
                     }
-                }
             }
         }
 
@@ -931,12 +930,12 @@ impl PrefillScratch {
 
     #[inline]
     pub fn moe_a_f16_ptr(&self) -> *mut u16 {
-        self.h_hc.as_ptr() as *mut u16
+        self.h_hc.as_ptr().cast_mut()
     }
 
     #[inline]
     pub fn moe_act_f16_ptr(&self) -> *mut u16 {
-        unsafe { (self.h_hc.as_ptr() as *mut u16).add(self.max_m * ds41::HIDDEN_SIZE) }
+        unsafe { self.h_hc.as_ptr().cast_mut().add(self.max_m * ds41::HIDDEN_SIZE) }
     }
 
     #[inline]
@@ -947,7 +946,7 @@ impl PrefillScratch {
 
 /// Compute compact `(score_stride, cand_block_stride, batch_tokens)` so large-chunk prefill strips
 /// pack up to full `sub_m` (512) tokens into the existing `idx_score_scratch` (64 MiB) and
-/// `cand_block_scores` (8 MiB) with zero extra HBM3e, while scaling down cleanly to 16 at 1M context.
+/// `cand_block_scores` (8 MiB) with zero extra `HBM3e`, while scaling down cleanly to 16 at 1M context.
 pub(crate) fn prefill_indexer_compact_plan(
     max_pos_in_strip: usize,
     sub_m: usize,
@@ -1033,7 +1032,7 @@ pub(crate) fn prefill_completed_window_blocks(
     blocks
 }
 
-/// Determine whether a large-chunk prefill step `[start_pos .. start_pos + k)` needs DSpark KV seeding.
+/// Determine whether a large-chunk prefill step `[start_pos .. start_pos + k)` needs `DSpark` KV seeding.
 /// Needed when capturing 128-token prefix blocks (`mtp_window_kv`), when approaching `prompt_len`
 /// (within `WINDOW_RING_CAP = 256` tokens), when approaching a shared-prefix `target`, or on final chunk.
 #[cfg(test)]
@@ -1052,15 +1051,14 @@ pub(crate) fn prefill_needs_dspark_seed(
     if end_pos.saturating_add(WINDOW_RING_CAP) >= prompt_len {
         return true;
     }
-    if let Some(t) = target {
-        if end_pos.saturating_add(WINDOW_RING_CAP) >= t {
+    if let Some(t) = target
+        && end_pos.saturating_add(WINDOW_RING_CAP) >= t {
             return true;
         }
-    }
     false
 }
 
-/// One DSpark-5 MTP draft transformer layer (`mtp.{0,1,2}`: dense weights + top-80 hot MXFP4 experts in HBM3e, 48 cold in Grace UVA).
+/// One DSpark-5 MTP draft transformer layer (`mtp.{0,1,2}`: dense weights + top-80 hot MXFP4 experts in `HBM3e`, 48 cold in Grace UVA).
 pub struct DsparkLayerWeights {
     pub attn_norm: DeviceBuf<u16>,
     pub ffn_norm: DeviceBuf<u16>,
@@ -1087,7 +1085,7 @@ pub struct DsparkLayerWeights {
     pub expert_ptr_table: DeviceBuf<ffi::DsMxfp4ExpertPtrs>,
 }
 
-/// Input descriptor for one sequence participating in batched multi-stream DSpark decode (`B = 2..=4`).
+/// Input descriptor for one sequence participating in batched multi-stream `DSpark` decode (`B = 2..=4`).
 pub struct DsparkBatchItem {
     pub seq_slot: i32,
     pub pos: usize,
@@ -1138,8 +1136,8 @@ pub struct DsparkState {
     pub draft_prob_graph_k3: Option<CudaGraphExec>,
     pub draft_prob_graph_k2: Option<CudaGraphExec>,
     pub draft_prob_graph_k1: Option<CudaGraphExec>,
-    /// Dedicated B=6 stochastic verify CUDA Graph: L0..L39 + lm_head + fused `ds_dspark_reject_sample_f32`
-    /// overlapped with `aux_stream` DSpark KV seeding (skips dead `argmax` + eliminates 1 CPU sync + 9 ungraphed launches!).
+    /// Dedicated B=6 stochastic verify CUDA Graph: L0..L39 + `lm_head` + fused `ds_dspark_reject_sample_f32`
+    /// overlapped with `aux_stream` `DSpark` KV seeding (skips dead `argmax` + eliminates 1 CPU sync + 9 ungraphed launches!).
     pub verify_prob_graph_b6: Option<CudaGraphExec>,
     pub seed_graphs: HashMap<usize, CudaGraphExec>,
 }
@@ -1166,7 +1164,7 @@ struct PendingWinBlock {
     mtp_bounce_slot: Option<usize>,
 }
 
-/// One ping-pong bank of pre-allocated pinned Grace UVA bounce buffers for async D2H WindowBlock capture.
+/// One ping-pong bank of pre-allocated pinned Grace UVA bounce buffers for async D2H `WindowBlock` capture.
 struct WinBlockBounceBank {
     window_kv: UvaPinnedBuf<u16>,     // [MAX_WIN_BOUNCE_SLOTS, n_layers, 128, 512] (~168 MiB Grace RAM)
     mtp_window_kv: UvaPinnedBuf<u16>, // [MAX_MTP_BOUNCE_SLOTS, 3, 128, 512] (~1.6 MiB Grace RAM)
@@ -1366,7 +1364,7 @@ fn alloc_u16_uninit_thp(len: usize) -> Vec<u16> {
     v
 }
 
-/// Complete, bit-exact KV + DSpark + Engram snapshot for a shared prompt prefix stored in Grace UVA (0 HBM!).
+/// Complete, bit-exact KV + `DSpark` + Engram snapshot for a shared prompt prefix stored in Grace UVA (0 HBM!).
 /// 72-core parallel Grace memcpy for large ATS KV buffers (`>= 1 MiB` -> ~400 GB/s, zero CUDA calls).
 #[inline]
 fn par_copy_u16(dst: &mut [u16], src: &[u16]) {
@@ -1404,9 +1402,9 @@ struct PrefixSnapshot {
 const MAX_PREFIX_SNAPSHOTS: usize = 64;
 const MAX_PREFIX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB Grace UVA LRU cap
 
-/// Whether a prefill chunk `[cur .. cur + k)` must seed DSpark's 128-token sliding-window KV cache.
+/// Whether a prefill chunk `[cur .. cur + k)` must seed `DSpark`'s 128-token sliding-window KV cache.
 ///
-/// DSpark attends only to the trailing `SLIDING_WINDOW` (128) tokens at decode time, while
+/// `DSpark` attends only to the trailing `SLIDING_WINDOW` (128) tokens at decode time, while
 /// tail-ring partial-prefix snapshots (`WINDOW_RING_CAP = 256`) can restore any strict prefix
 /// within the trailing 256 tokens of `plen - 1`. Seeding chunks that overlap
 /// `[plen - 257 .. plen)` (or `[target - 256 .. target)` for an explicit shared-prefix snapshot)
@@ -1422,15 +1420,14 @@ pub(crate) fn prefill_chunk_needs_dspark_seed(
     if end > plen.saturating_sub(WINDOW_RING_CAP + 1) {
         return true;
     }
-    if let Some(t) = shared_target {
-        if cur < t && end > t.saturating_sub(WINDOW_RING_CAP) {
+    if let Some(t) = shared_target
+        && cur < t && end > t.saturating_sub(WINDOW_RING_CAP) {
             return true;
         }
-    }
     false
 }
 
-/// Whether the entire 128-token `WindowBlock` `[end_pos - 128 .. end_pos)` has valid DSpark KV
+/// Whether the entire 128-token `WindowBlock` `[end_pos - 128 .. end_pos)` has valid `DSpark` KV
 /// seeded in `dsp.window_kv` (so `capture_prefill_window_block` never copies unseeded state and
 /// skips wasted `cudaHostAlloc` + D2H traffic on unseeded blocks).
 pub(crate) fn prefill_block_has_dspark_seed(
@@ -1450,11 +1447,10 @@ pub(crate) fn prefill_block_has_dspark_seed(
     if blk_start >= plen.saturating_sub(WINDOW_RING_CAP + 1) {
         return true;
     }
-    if let Some(t) = shared_target {
-        if end_pos <= t && blk_start >= t.saturating_sub(WINDOW_RING_CAP) {
+    if let Some(t) = shared_target
+        && end_pos <= t && blk_start >= t.saturating_sub(WINDOW_RING_CAP) {
             return true;
         }
-    }
     false
 }
 
@@ -1473,7 +1469,7 @@ pub struct Gb300ModelRunner {
     pub aux_stream: CudaStream,
     /// Low-priority DMA Copy-Engine stream for zero-stall 2-phase async HBM<->UVA hot-swap promotion.
     pub swap_stream: CudaStream,
-    /// Pending Phase-1 async H2D copies: (layer_id, expert_id, dest_hbm_slot, swap_event_idx).
+    /// Pending Phase-1 async H2D copies: (`layer_id`, `expert_id`, `dest_hbm_slot`, `swap_event_idx`).
     pub pending_swaps: VecDeque<(usize, usize, usize, usize)>,
     /// Per-swap completion events on `swap_stream` for zero-blocking immediate pre-verify commits.
     swap_events: Vec<CudaEvent>,
@@ -1500,7 +1496,7 @@ pub struct Gb300ModelRunner {
     pub rope_cos_sin_sw: UvaAtsBuf<f32>, // Full 1M Sliding-window base RoPE (10k theta, layers 0..1 & DSpark)
     pub layers: Vec<LayerWeights>,
     pub scratch: ScratchBuffers,
-    /// Dedicated large-chunk (M<=512) reusable prefill scratch (~180 MiB HBM3e).
+    /// Dedicated large-chunk (M<=512) reusable prefill scratch (~180 MiB `HBM3e`).
     pub prefill_scratch: Option<PrefillScratch>,
     /// Whole-step captured CUDA Graph per batch size (benchmark path).
     pub graphs: HashMap<usize, CudaGraphExec>,
@@ -1524,7 +1520,7 @@ pub struct Gb300ModelRunner {
     prefix_cache_clock: u64,
     /// Per-slot incremental 128-token window blocks captured during prefill for arbitrary-prefix reuse.
     slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
-    /// Pre-allocated 2-bank pinned bounce pool for zero-cudaHostAlloc async WindowBlock capture (0 HBM).
+    /// Pre-allocated 2-bank pinned bounce pool for zero-cudaHostAlloc async `WindowBlock` capture (0 HBM).
     win_bounce: Option<WinBlockBouncePool>,
     /// Pre-allocated ~11.2 MiB pinned bounce buffer for zero-cudaHostAlloc `save/restore_prefix_snapshot`
     /// (`window_kv` 10 MiB + `mtp_window_kv` 0.75 MiB + `6 x comp_state` 0.38 MiB; 0 HBM).
@@ -1762,8 +1758,8 @@ fn load_layer_slabs(
     // (J-M-Recipes v26 Card AR6: eliminates cold-boot penalty on request #1), falling back to
     // first-principles extreme-value top-6 quantile score on clean boot!
     let mut ranked_ids: Vec<usize> = (0..max_experts).collect();
-    if max_experts == ds41::N_ROUTED_EXPERTS {
-        if let (Ok(bias_bytes), Ok(w_bytes)) = (
+    if max_experts == ds41::N_ROUTED_EXPERTS
+        && let (Ok(bias_bytes), Ok(w_bytes)) = (
             store.tensor_bytes(&format!("{p}.ffn.gate.bias")),
             store.tensor_bytes(&format!("{p}.ffn.gate.weight")),
         ) {
@@ -1780,7 +1776,7 @@ fn load_layer_slabs(
                     let row = &w_u16[e * d..(e + 1) * d];
                     let mut s2 = 0.0f32;
                     for &bits in row {
-                        let v = f32::from_bits((bits as u32) << 16);
+                        let v = f32::from_bits(u32::from(bits) << 16);
                         s2 += v * v;
                     }
                     let z = 2.15f32 * s2.sqrt();
@@ -1806,7 +1802,6 @@ fn load_layer_slabs(
                 });
             }
         }
-    }
     let hbm_ids = &ranked_ids[..hbm_exp];
     let uva_ids = &ranked_ids[hbm_exp..max_experts];
 
@@ -1985,7 +1980,7 @@ fn load_layer_slabs(
         && (layer_id == 1 || layer_id == 14)
     {
         Some(EngramLayerWeights {
-            layer_hash_idx: if layer_id == 1 { 0 } else { 1 },
+            layer_hash_idx: usize::from(layer_id != 1),
             wkv: load_fp8_hbm(store, &format!("{p}.engram.wkv"), stream)?,
             q_weight: load_u16_hbm(store, &format!("{p}.engram.q_weight"), stream)?,
             k_weight: load_u16_hbm(store, &format!("{p}.engram.k_weight"), stream)?,
@@ -2123,7 +2118,7 @@ impl DsparkState {
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
         let mut free_b = 0usize;
         let mut total_b = 0usize;
-        let _ = unsafe { ffi::ds_cuda_mem_info(&mut free_b, &mut total_b) };
+        let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
         // Reserve 4.7 GiB HBM safety headroom because DSpark loads BEFORE dual 1M RoPE (~0.1 GiB),
         // 32k/slot HBM3e MLA KV + decode scratch (~3.1 GiB), and M=8192 prefill scratch + headroom (~1.5 GiB).
         // With 328 backbone experts/layer this still fits ALL 128/128 (100%) DSpark MTP experts in HBM3e!
@@ -2160,7 +2155,7 @@ impl DsparkState {
                         let row = &w_u16[e * d..(e + 1) * d];
                         let mut s2 = 0.0f32;
                         for &bits in row {
-                            let v = f32::from_bits((bits as u32) << 16);
+                            let v = f32::from_bits(u32::from(bits) << 16);
                             s2 += v * v;
                         }
                         let z = 2.15f32 * s2.sqrt();
@@ -2351,7 +2346,7 @@ impl DsparkState {
 
 impl Gb300ModelRunner {
     /// Load a single real DeepSeek-V4.1-Flash-1017 layer (Layer 0, full attention + shared expert +
-    /// 16 real MXFP4 experts: 12 in HBM3e + 4 in Grace LPDDR5x C2C UVA = 75%/25%) using <1.5 GiB HBM!
+    /// 16 real MXFP4 experts: 12 in `HBM3e` + 4 in Grace `LPDDR5x` C2C UVA = 75%/25%) using <1.5 GiB HBM!
     /// That 12/4 split is a fixed probe fixture, not a mirror of production residency: production is
     /// `hw::DEFAULT_HOT_EXPERTS_PER_LAYER` = 330/384 (85.9%) and is dynamic at runtime.
     /// Safe to run alongside live `vllm-current.service` (~5.8 GiB free HBM).
@@ -2475,8 +2470,8 @@ impl Gb300ModelRunner {
         })
     }
 
-    /// Load the full 40-layer DeepSeek-V4.1-Flash-1017 checkpoint onto GB300 HBM3e + Grace C2C UVA.
-    /// Requires >= 220 GiB free HBM3e (stop `vllm-current.service` first).
+    /// Load the full 40-layer DeepSeek-V4.1-Flash-1017 checkpoint onto GB300 `HBM3e` + Grace C2C UVA.
+    /// Requires >= 220 GiB free `HBM3e` (stop `vllm-current.service` first).
     pub fn load_full(store: &SafetensorsStore, max_batch: usize) -> Result<Self> {
         Self::load_full_inner(store, None, None, max_batch, &mut |_| {})
     }
@@ -2864,7 +2859,7 @@ impl Gb300ModelRunner {
     }
 
     /// Record the pre-MoE portion of layer `lid` (static pointers -> 100% CUDA Graph capturable!).
-    /// When `real_kv == true`, executes exact DeepSeek-V4.1 Engram (L1/L14), dual RoPE (10k SW / 160k YaRN),
+    /// When `real_kv == true`, executes exact DeepSeek-V4.1 Engram (L1/L14), dual `RoPE` (10k SW / 160k `YaRN`),
     /// per-sequence sliding-window KV scatter, 4-source Compressor, 8-source Lightning Indexer, and dual-KV MLA!
     fn record_layer_pre_moe(&self, lid: usize, b: usize, real_kv: bool, stream: &CudaStream) -> Result<()> {
         let d = ds41::HIDDEN_SIZE as i32;
@@ -2872,10 +2867,10 @@ impl Gb300ModelRunner {
         let s = stream.raw();
         let layer = &self.layers[lid];
 
-        let h_a = self.scratch.h_hc.as_ptr() as *mut u16;
-        let h_b = self.scratch.h_hc_alt.as_ptr() as *mut u16;
-        let pm_a = self.scratch.pre_mix.as_ptr() as *mut f32;
-        let pm_b = self.scratch.next_pre_mix.as_ptr() as *mut f32;
+        let h_a = self.scratch.h_hc.as_ptr().cast_mut();
+        let h_b = self.scratch.h_hc_alt.as_ptr().cast_mut();
+        let pm_a = self.scratch.pre_mix.as_ptr().cast_mut();
+        let pm_b = self.scratch.next_pre_mix.as_ptr().cast_mut();
 
         if lid == 0 {
             check_cuda(
@@ -2908,8 +2903,8 @@ impl Gb300ModelRunner {
         }
 
         // 0. DeepSeek-V4.1 Engram n-gram gating at layers 1 & 14 (0 HBM for 189 GiB Grace mmap tables!)
-        if real_kv {
-            if let Some(ref eng) = layer.engram {
+        if real_kv
+            && let Some(ref eng) = layer.engram {
                 if self.engram_table_ptrs.is_some() {
                     check_cuda(
                         unsafe {
@@ -2929,7 +2924,7 @@ impl Gb300ModelRunner {
                                 self.scratch.engram_emb_uva[eng.layer_hash_idx].as_ptr(),
                                 eng.wkv.weight.as_ptr(),
                                 eng.wkv.scale.as_ptr(),
-                                self.scratch.engram_kv_proj.as_ptr() as *mut _,
+                                self.scratch.engram_kv_proj.as_ptr().cast_mut(),
                                 b as i32,
                                 eng.wkv.n as i32,
                                 eng.wkv.k as i32,
@@ -2940,7 +2935,7 @@ impl Gb300ModelRunner {
                                 self.scratch.engram_emb_uva[eng.layer_hash_idx].as_ptr(),
                                 eng.wkv.weight.as_ptr(),
                                 eng.wkv.scale_swizzled.as_ptr(),
-                                self.scratch.engram_kv_proj.as_ptr() as *mut _,
+                                self.scratch.engram_kv_proj.as_ptr().cast_mut(),
                                 b as i32,
                                 eng.wkv.n as i32,
                                 eng.wkv.k as i32,
@@ -2967,17 +2962,16 @@ impl Gb300ModelRunner {
                     "engram_gate",
                 )?;
             }
-        }
 
         // 0b. Extract DSpark target hidden h.mean(dim=2) right before layers 37, 38, 39!
-        if real_kv {
-            if let Some(ref dsp) = self.dspark {
-                if lid >= 37 && lid <= 39 {
+        if real_kv
+            && let Some(ref dsp) = self.dspark
+                && (37..=39).contains(&lid) {
                     check_cuda(
                         unsafe {
                             ffi::ds_extract_hc_mean_bf16(
                                 h_a,
-                                dsp.main_hidden.as_ptr() as *mut _,
+                                dsp.main_hidden.as_ptr().cast_mut(),
                                 (lid - 37) as i32,
                                 3,
                                 b as i32,
@@ -2989,8 +2983,6 @@ impl Gb300ModelRunner {
                         "dspark_extract_hc_mean",
                     )?;
                 }
-            }
-        }
 
         // 1. Fused hc_pre + attn_norm (skipped when already cross-layer fused into previous layer's hc_post_ffn!).
         let attn_norm_prefused = lid > 0 && !(real_kv && layer.engram.is_some());
@@ -3002,7 +2994,7 @@ impl Gb300ModelRunner {
                             h_a,
                             pm_a,
                             layer.attn_norm.as_ptr(),
-                            self.scratch.h_norm.as_ptr() as *mut _,
+                            self.scratch.h_norm.as_ptr().cast_mut(),
                             b as i32,
                             d,
                             hc,
@@ -3014,7 +3006,7 @@ impl Gb300ModelRunner {
                             h_a,
                             pm_a,
                             layer.attn_norm.as_ptr(),
-                            self.scratch.h_norm.as_ptr() as *mut _,
+                            self.scratch.h_norm.as_ptr().cast_mut(),
                             b as i32,
                             d,
                             hc,
@@ -3043,7 +3035,7 @@ impl Gb300ModelRunner {
                         self.scratch.h_norm.as_ptr(),
                         layer.wq_a_kv.weight.as_ptr(),
                         layer.wq_a_kv.scale.as_ptr(),
-                        self.scratch.qr.as_ptr() as *mut _,
+                        self.scratch.qr.as_ptr().cast_mut(),
                         b as i32,
                         layer.wq_a_kv.n as i32,
                         layer.wq_a_kv.k as i32,
@@ -3053,7 +3045,7 @@ impl Gb300ModelRunner {
                     ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                         layer.wq_a_kv.weight.as_ptr(),
                         layer.wq_a_kv.scale_swizzled.as_ptr(),
-                        self.scratch.qr.as_ptr() as *mut _,
+                        self.scratch.qr.as_ptr().cast_mut(),
                         b as i32,
                         layer.wq_a_kv.n as i32,
                         layer.wq_a_kv.k as i32,
@@ -3075,7 +3067,7 @@ impl Gb300ModelRunner {
                         rope_ptr,
                         self.scratch.d_pos_ids.as_ptr(),
                         self.scratch.d_seq_slots.as_ptr(),
-                        (self.scratch.window_kv.as_ptr() as *mut u16).add(win_layer_off),
+                        self.scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
                         WINDOW_RING_CAP as i32,
                         b as i32,
                         ds41::HEAD_DIM as i32,
@@ -3095,7 +3087,7 @@ impl Gb300ModelRunner {
                             ffi::ds_cublaslt_bf16_gemm_f32(
                                 self.scratch.h_norm.as_ptr(),
                                 comp.wkv.as_ptr(),
-                                self.scratch.comp_kv_f32.as_ptr() as *mut _,
+                                self.scratch.comp_kv_f32.as_ptr().cast_mut(),
                                 b as i32,
                                 ds41::HEAD_DIM as i32,
                                 d,
@@ -3110,7 +3102,7 @@ impl Gb300ModelRunner {
                                 ffi::ds_cublaslt_bf16_gemm_f32(
                                     self.scratch.h_norm.as_ptr(),
                                     wg.as_ptr(),
-                                    self.scratch.comp_sc_f32.as_ptr() as *mut _,
+                                    self.scratch.comp_sc_f32.as_ptr().cast_mut(),
                                     b as i32,
                                     ds41::HEAD_DIM as i32,
                                     d,
@@ -3121,8 +3113,8 @@ impl Gb300ModelRunner {
                         )?;
                         (
                             self.scratch.comp_sc_f32.as_ptr(),
-                            self.scratch.comp_kv_state[comp.kv_src_idx].as_ptr() as *mut _,
-                            self.scratch.comp_sc_state[comp.kv_src_idx].as_ptr() as *mut _,
+                            self.scratch.comp_kv_state[comp.kv_src_idx].as_ptr().cast_mut(),
+                            self.scratch.comp_sc_state[comp.kv_src_idx].as_ptr().cast_mut(),
                         )
                     } else {
                         (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
@@ -3137,7 +3129,7 @@ impl Gb300ModelRunner {
                                 sc_st_ptr,
                                 self.scratch.d_pos_ids.as_ptr(),
                                 self.scratch.d_seq_slots.as_ptr(),
-                                self.scratch.comp_latent.as_ptr() as *mut _,
+                                self.scratch.comp_latent.as_ptr().cast_mut(),
                                 b as i32,
                                 ds41::HEAD_DIM as i32,
                                 comp.ratio as i32,
@@ -3154,7 +3146,7 @@ impl Gb300ModelRunner {
                             ffi::ds_cublaslt_bf16_gemm_f32(
                                 self.scratch.comp_latent.as_ptr(),
                                 wk.as_ptr(),
-                                self.scratch.idx_k_raw_f32.as_ptr() as *mut _,
+                                self.scratch.idx_k_raw_f32.as_ptr().cast_mut(),
                                 b as i32,
                                 ds41::INDEX_HEAD_DIM as i32,
                                 ds41::HEAD_DIM as i32,
@@ -3172,8 +3164,8 @@ impl Gb300ModelRunner {
                                 rope_ptr,
                                 self.scratch.d_pos_ids.as_ptr(),
                                 self.scratch.d_seq_slots.as_ptr(),
-                                self.scratch.index_k[comp.kv_src_idx].as_ptr() as *mut _,
-                                self.scratch.compress_kv[comp.kv_src_idx].as_ptr() as *mut _,
+                                self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
+                                self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
                                 self.scratch.compress_max_lens[comp.kv_src_idx] as i32,
                                 b as i32,
                                 comp.ratio as i32,
@@ -3192,7 +3184,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             self.scratch.h_norm.as_ptr(),
                             idx.weights_proj.as_ptr(),
-                            self.scratch.idx_w_f32.as_ptr() as *mut _,
+                            self.scratch.idx_w_f32.as_ptr().cast_mut(),
                             b as i32,
                             ds41::INDEX_N_HEADS as i32,
                             d,
@@ -3211,8 +3203,8 @@ impl Gb300ModelRunner {
                         layer.kv_norm.as_ptr(),
                         rope_ptr,
                         self.scratch.d_pos_ids.as_ptr(),
-                        self.scratch.kv_cur.as_ptr() as *mut _,
-                        (self.scratch.window_kv.as_ptr() as *mut u16).add(win_layer_off),
+                        self.scratch.kv_cur.as_ptr().cast_mut(),
+                        self.scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
                         b as i32,
                         ds41::HEAD_DIM as i32,
                         ds41::QK_ROPE_HEAD_DIM as i32,
@@ -3234,7 +3226,7 @@ impl Gb300ModelRunner {
                         self.scratch.qr.as_ptr(),
                         qr_kv_stride,
                         layer.q_norm.as_ptr(),
-                        self.scratch.qr_norm.as_ptr() as *mut _,
+                        self.scratch.qr_norm.as_ptr().cast_mut(),
                         b as i32,
                         ds41::Q_LORA_RANK as i32,
                         ds41::RMS_NORM_EPS,
@@ -3250,7 +3242,7 @@ impl Gb300ModelRunner {
                             self.scratch.qr_norm.as_ptr(),
                             layer.wq_b.weight.as_ptr(),
                             layer.wq_b.scale.as_ptr(),
-                            self.scratch.q.as_ptr() as *mut _,
+                            self.scratch.q.as_ptr().cast_mut(),
                             b as i32,
                             layer.wq_b.n as i32,
                             layer.wq_b.k as i32,
@@ -3265,7 +3257,7 @@ impl Gb300ModelRunner {
                             self.scratch.qr_norm.as_ptr(),
                             idx.wq_b.weight.as_ptr(),
                             idx.wq_b.scale.as_ptr(),
-                            self.scratch.idx_q_bf16.as_ptr() as *mut _,
+                            self.scratch.idx_q_bf16.as_ptr().cast_mut(),
                             b as i32,
                             idx.wq_b.n as i32,
                             idx.wq_b.k as i32,
@@ -3281,7 +3273,7 @@ impl Gb300ModelRunner {
                             self.scratch.qr_norm.as_ptr(),
                             layer.wq_b.weight.as_ptr(),
                             layer.wq_b.scale_swizzled.as_ptr(),
-                            self.scratch.q.as_ptr() as *mut _,
+                            self.scratch.q.as_ptr().cast_mut(),
                             b as i32,
                             layer.wq_b.n as i32,
                             layer.wq_b.k as i32,
@@ -3295,7 +3287,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                             idx.wq_b.weight.as_ptr(),
                             idx.wq_b.scale_swizzled.as_ptr(),
-                            self.scratch.idx_q_bf16.as_ptr() as *mut _,
+                            self.scratch.idx_q_bf16.as_ptr().cast_mut(),
                             b as i32,
                             idx.wq_b.n as i32,
                             idx.wq_b.k as i32,
@@ -3308,7 +3300,7 @@ impl Gb300ModelRunner {
             check_cuda(
                 unsafe {
                     ffi::ds_rope_bf16(
-                        self.scratch.idx_q_bf16.as_ptr() as *mut _,
+                        self.scratch.idx_q_bf16.as_ptr().cast_mut(),
                         rope_ptr,
                         self.scratch.d_pos_ids.as_ptr(),
                         b as i32,
@@ -3342,10 +3334,10 @@ impl Gb300ModelRunner {
                         self.scratch.index_k[idx.kv_src_idx].as_ptr(),
                         self.scratch.d_pos_ids.as_ptr(),
                         self.scratch.d_seq_slots.as_ptr(),
-                        self.scratch.idx_score_scratch.as_ptr() as *mut _,
-                        self.scratch.cand_block_scores.as_ptr() as *mut _,
-                        self.scratch.cand_blocks.as_ptr() as *mut _,
-                        self.scratch.d_active_topk_idxs.as_ptr() as *mut _,
+                        self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                        self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                        self.scratch.cand_blocks.as_ptr().cast_mut(),
+                        self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
                         b as i32,
                         ds41::SLIDING_WINDOW as i32,
                         WINDOW_RING_CAP as i32,
@@ -3373,7 +3365,7 @@ impl Gb300ModelRunner {
                             layer.q_norm.as_ptr(),
                             layer.wq_b.weight.as_ptr(),
                             layer.wq_b.scale.as_ptr(),
-                            self.scratch.q.as_ptr() as *mut _,
+                            self.scratch.q.as_ptr().cast_mut(),
                             b as i32,
                             layer.wq_b.n as i32,
                             layer.wq_b.k as i32,
@@ -3387,7 +3379,7 @@ impl Gb300ModelRunner {
                             layer.q_norm.as_ptr(),
                             layer.wq_b.weight.as_ptr(),
                             layer.wq_b.scale_swizzled.as_ptr(),
-                            self.scratch.q.as_ptr() as *mut _,
+                            self.scratch.q.as_ptr().cast_mut(),
                             b as i32,
                             layer.wq_b.n as i32,
                             layer.wq_b.k as i32,
@@ -3403,7 +3395,7 @@ impl Gb300ModelRunner {
                     unsafe {
                         ffi::ds_build_window_topk_idxs_ring(
                             self.scratch.d_pos_ids.as_ptr(),
-                            self.scratch.d_active_topk_idxs.as_ptr() as *mut _,
+                            self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
                             b as i32,
                             ds41::SLIDING_WINDOW as i32,
                             WINDOW_RING_CAP as i32,
@@ -3443,7 +3435,7 @@ impl Gb300ModelRunner {
                             self.scratch.d_active_topk_idxs.as_ptr(),
                             rope_ptr,
                             self.scratch.d_pos_ids.as_ptr(),
-                            self.scratch.attn_out.as_ptr() as *mut _,
+                            self.scratch.attn_out.as_ptr().cast_mut(),
                             b as i32,
                             ds41::NUM_ATTENTION_HEADS as i32,
                             ds41::HEAD_DIM as i32,
@@ -3511,8 +3503,8 @@ impl Gb300ModelRunner {
                         layer.hc_attn_scale.as_ptr(),
                         layer.hc_attn_base.as_ptr(),
                         pm_b,
-                        self.scratch.post_mix.as_ptr() as *mut _,
-                        self.scratch.comb_mix.as_ptr() as *mut _,
+                        self.scratch.post_mix.as_ptr().cast_mut(),
+                        self.scratch.comb_mix.as_ptr().cast_mut(),
                         lid as i32,
                         b as i32,
                         ds41::RMS_NORM_EPS,
@@ -3526,8 +3518,8 @@ impl Gb300ModelRunner {
                         layer.hc_attn_scale.as_ptr(),
                         layer.hc_attn_base.as_ptr(),
                         pm_b,
-                        self.scratch.post_mix.as_ptr() as *mut _,
-                        self.scratch.comb_mix.as_ptr() as *mut _,
+                        self.scratch.post_mix.as_ptr().cast_mut(),
+                        self.scratch.comb_mix.as_ptr().cast_mut(),
                         b as i32,
                         d,
                         hc,
@@ -3549,7 +3541,7 @@ impl Gb300ModelRunner {
                         self.scratch.attn_out.as_ptr(),
                         layer.wo_a.weight.as_ptr(),
                         layer.wo_a.scale.as_ptr(),
-                        self.scratch.o_lora.as_ptr() as *mut _,
+                        self.scratch.o_lora.as_ptr().cast_mut(),
                         b as i32,
                         ds41::O_GROUPS as i32,
                         ds41::O_LORA_RANK as i32,
@@ -3560,7 +3552,7 @@ impl Gb300ModelRunner {
                     ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
                         layer.wo_a.weight.as_ptr(),
                         layer.wo_a.scale_swizzled.as_ptr(),
-                        self.scratch.o_lora.as_ptr() as *mut _,
+                        self.scratch.o_lora.as_ptr().cast_mut(),
                         b as i32,
                         ds41::O_GROUPS as i32,
                         ds41::O_LORA_RANK as i32,
@@ -3578,7 +3570,7 @@ impl Gb300ModelRunner {
                         self.scratch.o_lora.as_ptr(),
                         layer.wo_b.weight.as_ptr(),
                         layer.wo_b.scale.as_ptr(),
-                        self.scratch.sub_out.as_ptr() as *mut _,
+                        self.scratch.sub_out.as_ptr().cast_mut(),
                         b as i32,
                         layer.wo_b.n as i32,
                         layer.wo_b.k as i32,
@@ -3589,7 +3581,7 @@ impl Gb300ModelRunner {
                         self.scratch.o_lora.as_ptr(),
                         layer.wo_b.weight.as_ptr(),
                         layer.wo_b.scale_swizzled.as_ptr(),
-                        self.scratch.sub_out.as_ptr() as *mut _,
+                        self.scratch.sub_out.as_ptr().cast_mut(),
                         b as i32,
                         layer.wo_b.n as i32,
                         layer.wo_b.k as i32,
@@ -3619,7 +3611,7 @@ impl Gb300ModelRunner {
                         h_b,
                         pm_b,
                         layer.ffn_norm.as_ptr(),
-                        self.scratch.h_norm.as_ptr() as *mut _,
+                        self.scratch.h_norm.as_ptr().cast_mut(),
                         b as i32,
                         0,
                         0,
@@ -3651,12 +3643,12 @@ impl Gb300ModelRunner {
             self.ev_fork_ffn.wait_on(&self.aux_stream)?;
             check_cuda(
                 unsafe {
-                    if b >= 2 && b <= 16 {
+                    if (2..=16).contains(&b) {
                         ffi::ds_hc_pre_rmsnorm_bf16_and_moe_f16(
                             h_b,
                             pm_b,
                             layer.ffn_norm.as_ptr(),
-                            self.scratch.h_norm.as_ptr() as *mut _,
+                            self.scratch.h_norm.as_ptr().cast_mut(),
                             b as i32,
                             d,
                             hc,
@@ -3668,7 +3660,7 @@ impl Gb300ModelRunner {
                             h_b,
                             pm_b,
                             layer.ffn_norm.as_ptr(),
-                            self.scratch.h_norm.as_ptr() as *mut _,
+                            self.scratch.h_norm.as_ptr().cast_mut(),
                             b as i32,
                             d,
                             hc,
@@ -3687,8 +3679,8 @@ impl Gb300ModelRunner {
                         layer.hc_ffn_scale.as_ptr(),
                         layer.hc_ffn_base.as_ptr(),
                         pm_a,
-                        self.scratch.post_mix.as_ptr() as *mut _,
-                        self.scratch.comb_mix.as_ptr() as *mut _,
+                        self.scratch.post_mix.as_ptr().cast_mut(),
+                        self.scratch.comb_mix.as_ptr().cast_mut(),
                         b as i32,
                         d,
                         hc,
@@ -3710,8 +3702,8 @@ impl Gb300ModelRunner {
             // while hc_ffn_mixes_sinkhorn (200 CTAs) runs completely hidden on aux_stream behind MoE w13+w2!
             check_cuda(
                 unsafe {
-                    let miss_ptr = (self.scratch.d_layer_uva_miss.as_ptr() as *mut i32).add(lid * 8);
-                    let used_ptr = (self.scratch.d_layer_used_mask.as_ptr() as *mut u64).add(lid * 6);
+                    let miss_ptr = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8);
+                    let used_ptr = self.scratch.d_layer_used_mask.as_ptr().cast_mut().add(lid * 6);
                     ffi::ds_ffn_router_hc_megakernel(
                         self.scratch.h_norm.as_ptr(),
                         layer.gate_weight.as_ptr(),
@@ -3720,10 +3712,10 @@ impl Gb300ModelRunner {
                         layer.expert_hbm_mask.as_ptr(),
                         miss_ptr,
                         used_ptr,
-                        self.scratch.gate_logits.as_ptr() as *mut _,
-                        self.scratch.moe_weights.as_ptr() as *mut _,
-                        self.scratch.moe_indices.as_ptr() as *mut _,
-                        self.scratch.moe_group_ws.as_ptr() as *mut _,
+                        self.scratch.gate_logits.as_ptr().cast_mut(),
+                        self.scratch.moe_weights.as_ptr().cast_mut(),
+                        self.scratch.moe_indices.as_ptr().cast_mut(),
+                        self.scratch.moe_group_ws.as_ptr().cast_mut(),
                         std::ptr::null(),
                         std::ptr::null(),
                         std::ptr::null(),
@@ -3750,7 +3742,7 @@ impl Gb300ModelRunner {
                         self.scratch.h_norm.as_ptr(),
                         layer.shared_w13.weight.as_ptr(),
                         layer.shared_w13.scale.as_ptr(),
-                        self.scratch.ffn_gate.as_ptr() as *mut _,
+                        self.scratch.ffn_gate.as_ptr().cast_mut(),
                         b as i32,
                         layer.shared_w13.n as i32,
                         layer.shared_w13.k as i32,
@@ -3760,7 +3752,7 @@ impl Gb300ModelRunner {
                     ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
                         layer.shared_w13.weight.as_ptr(),
                         layer.shared_w13.scale_swizzled.as_ptr(),
-                        self.scratch.ffn_gate.as_ptr() as *mut _,
+                        self.scratch.ffn_gate.as_ptr().cast_mut(),
                         b as i32,
                         layer.shared_w13.n as i32,
                         layer.shared_w13.k as i32,
@@ -3771,7 +3763,7 @@ impl Gb300ModelRunner {
                         self.scratch.h_norm.as_ptr(),
                         layer.shared_w13.weight.as_ptr(),
                         layer.shared_w13.scale_swizzled.as_ptr(),
-                        self.scratch.ffn_gate.as_ptr() as *mut _,
+                        self.scratch.ffn_gate.as_ptr().cast_mut(),
                         b as i32,
                         layer.shared_w13.n as i32,
                         layer.shared_w13.k as i32,
@@ -3786,7 +3778,7 @@ impl Gb300ModelRunner {
                 if b == 1 {
                     ffi::ds_swiglu_stacked_bf16(
                         self.scratch.ffn_gate.as_ptr(),
-                        self.scratch.ffn_act.as_ptr() as *mut _,
+                        self.scratch.ffn_act.as_ptr().cast_mut(),
                         b as i32,
                         ds41::MOE_INTERMEDIATE_SIZE as i32,
                         ds41::SWIGLU_LIMIT,
@@ -3811,7 +3803,7 @@ impl Gb300ModelRunner {
                         self.scratch.ffn_act.as_ptr(),
                         layer.shared_w2.weight.as_ptr(),
                         layer.shared_w2.scale.as_ptr(),
-                        self.scratch.sub_out.as_ptr() as *mut _,
+                        self.scratch.sub_out.as_ptr().cast_mut(),
                         b as i32,
                         layer.shared_w2.n as i32,
                         layer.shared_w2.k as i32,
@@ -3821,7 +3813,7 @@ impl Gb300ModelRunner {
                     ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
                         layer.shared_w2.weight.as_ptr(),
                         layer.shared_w2.scale_swizzled.as_ptr(),
-                        self.scratch.sub_out.as_ptr() as *mut _,
+                        self.scratch.sub_out.as_ptr().cast_mut(),
                         b as i32,
                         layer.shared_w2.n as i32,
                         layer.shared_w2.k as i32,
@@ -3840,8 +3832,8 @@ impl Gb300ModelRunner {
                         layer.hc_ffn_scale.as_ptr(),
                         layer.hc_ffn_base.as_ptr(),
                         pm_a,
-                        self.scratch.post_mix.as_ptr() as *mut _,
-                        self.scratch.comb_mix.as_ptr() as *mut _,
+                        self.scratch.post_mix.as_ptr().cast_mut(),
+                        self.scratch.comb_mix.as_ptr().cast_mut(),
                         lid as i32,
                         b as i32,
                         ds41::RMS_NORM_EPS,
@@ -3861,7 +3853,7 @@ impl Gb300ModelRunner {
                         ffi::ds_bf16_gate_coop_f32(
                             self.scratch.h_norm.as_ptr(),
                             layer.gate_weight.as_ptr(),
-                            self.scratch.gate_logits.as_ptr() as *mut _,
+                            self.scratch.gate_logits.as_ptr().cast_mut(),
                             b as i32,
                             ds41::N_ROUTED_EXPERTS as i32,
                             d,
@@ -3871,7 +3863,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             self.scratch.h_norm.as_ptr(),
                             layer.gate_weight.as_ptr(),
-                            self.scratch.gate_logits.as_ptr() as *mut _,
+                            self.scratch.gate_logits.as_ptr().cast_mut(),
                             b as i32,
                             ds41::N_ROUTED_EXPERTS as i32,
                             d,
@@ -3881,19 +3873,19 @@ impl Gb300ModelRunner {
                 },
                 "moe_gate_proj",
             )?;
-            if b >= 2 && b <= 16 {
+            if (2..=16).contains(&b) {
                 check_cuda(
                     unsafe {
-                        let miss_ptr = (self.scratch.d_layer_uva_miss.as_ptr() as *mut i32).add(lid * 8);
+                        let miss_ptr = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8);
                         ffi::ds_moe_gate_topk_and_group(
                             self.scratch.gate_logits.as_ptr(),
                             layer.gate_bias.as_ptr(),
                             layer.expert_ptr_table.as_ptr().cast(),
                             layer.expert_hbm_mask.as_ptr(),
                             miss_ptr,
-                            self.scratch.moe_weights.as_ptr() as *mut _,
-                            self.scratch.moe_indices.as_ptr() as *mut _,
-                            self.scratch.moe_group_ws.as_ptr() as *mut _,
+                            self.scratch.moe_weights.as_ptr().cast_mut(),
+                            self.scratch.moe_indices.as_ptr().cast_mut(),
+                            self.scratch.moe_group_ws.as_ptr().cast_mut(),
                             b as i32,
                             ds41::N_ROUTED_EXPERTS as i32,
                             n_loaded,
@@ -3910,8 +3902,8 @@ impl Gb300ModelRunner {
                         ffi::ds_moe_gate_topk(
                             self.scratch.gate_logits.as_ptr(),
                             layer.gate_bias.as_ptr(),
-                            self.scratch.moe_weights.as_ptr() as *mut _,
-                            self.scratch.moe_indices.as_ptr() as *mut _,
+                            self.scratch.moe_weights.as_ptr().cast_mut(),
+                            self.scratch.moe_indices.as_ptr().cast_mut(),
                             b as i32,
                             ds41::N_ROUTED_EXPERTS as i32,
                             ds41::NUM_EXPERTS_PER_TOK as i32,
@@ -3926,14 +3918,14 @@ impl Gb300ModelRunner {
         check_cuda(
             unsafe {
                 ffi::ds_moe_grouped_mxfp4_forward(
-                    if b >= 2 && b <= 16 { std::ptr::null() } else { self.scratch.h_norm.as_ptr() },
+                    if (2..=16).contains(&b) { std::ptr::null() } else { self.scratch.h_norm.as_ptr() },
                     layer.expert_ptr_table.as_ptr(),
-                    if b >= 2 && b <= 16 { std::ptr::null() } else { self.scratch.moe_indices.as_ptr() },
+                    if (2..=16).contains(&b) { std::ptr::null() } else { self.scratch.moe_indices.as_ptr() },
                     self.scratch.moe_weights.as_ptr(),
-                    self.scratch.moe_act.as_ptr() as *mut _,
-                    if b <= 16 { std::ptr::null_mut() } else { self.scratch.sub_out_f32.as_ptr() as *mut _ },
-                    self.scratch.moe_w2_partial_f32.as_ptr() as *mut _,
-                    self.scratch.moe_group_ws.as_ptr() as *mut _,
+                    self.scratch.moe_act.as_ptr().cast_mut(),
+                    if b <= 16 { std::ptr::null_mut() } else { self.scratch.sub_out_f32.as_ptr().cast_mut() },
+                    self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                    self.scratch.moe_group_ws.as_ptr().cast_mut(),
                     std::ptr::null_mut(),
                     b as i32,
                     ds41::NUM_EXPERTS_PER_TOK as i32,
@@ -3950,7 +3942,7 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Record the post-MoE portion of layer `lid` (cross-layer fused hc_post + next_attn_norm / final_norm!).
+    /// Record the post-MoE portion of layer `lid` (cross-layer fused `hc_post` + `next_attn_norm` / `final_norm`!).
     fn record_layer_post_moe(&self, lid: usize, b: usize, real_kv: bool, stream: &CudaStream) -> Result<()> {
         self.record_layer_post_moe_opts(lid, b, real_kv, false, stream)
     }
@@ -3966,20 +3958,20 @@ impl Gb300ModelRunner {
         let d = ds41::HIDDEN_SIZE as i32;
         let hc = ds41::HC_MULT as i32;
         let s = stream.raw();
-        let h_a = self.scratch.h_hc.as_ptr() as *mut u16;
-        let h_b = self.scratch.h_hc_alt.as_ptr() as *mut u16;
-        let pm_a = self.scratch.pre_mix.as_ptr() as *mut f32;
+        let h_a = self.scratch.h_hc.as_ptr().cast_mut();
+        let h_b = self.scratch.h_hc_alt.as_ptr().cast_mut();
+        let pm_a = self.scratch.pre_mix.as_ptr().cast_mut();
 
         let is_last = lid + 1 == self.layers.len();
         let fuse_next_attn = !is_last && !(real_kv && self.layers[lid + 1].engram.is_some());
         let (f32_ptr, add_mode, topk_p) = if b <= 16 {
             (
-                self.scratch.moe_w2_partial_f32.as_ptr() as *mut f32,
+                self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                 2,
                 ds41::NUM_EXPERTS_PER_TOK as i32,
             )
         } else {
-            (self.scratch.sub_out_f32.as_ptr() as *mut f32, 1, 0)
+            (self.scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
         };
 
         if is_last || fuse_next_attn {
@@ -4000,7 +3992,7 @@ impl Gb300ModelRunner {
                         h_a,
                         pm_a,
                         norm_w,
-                        self.scratch.h_norm.as_ptr() as *mut _,
+                        self.scratch.h_norm.as_ptr().cast_mut(),
                         b as i32,
                         add_mode,
                         topk_p,
@@ -4031,7 +4023,7 @@ impl Gb300ModelRunner {
                     } else {
                         ffi::ds_hc_post_add_f32_bf16(
                             self.scratch.sub_out.as_ptr(),
-                            self.scratch.sub_out_f32.as_ptr() as *mut f32,
+                            self.scratch.sub_out_f32.as_ptr().cast_mut(),
                             h_b,
                             self.scratch.post_mix.as_ptr(),
                             self.scratch.comb_mix.as_ptr(),
@@ -4064,7 +4056,7 @@ impl Gb300ModelRunner {
                             dsp.main_hidden.as_ptr(),
                             dsp.main_proj.weight.as_ptr(),
                             dsp.main_proj.scale_swizzled.as_ptr(),
-                            dsp.main_x_raw.as_ptr() as *mut _,
+                            dsp.main_x_raw.as_ptr().cast_mut(),
                             b as i32,
                             dsp.main_proj.n as i32,
                             dsp.main_proj.k as i32,
@@ -4078,7 +4070,7 @@ impl Gb300ModelRunner {
                         ffi::ds_rmsnorm_bf16(
                             dsp.main_x_raw.as_ptr(),
                             dsp.main_norm.as_ptr(),
-                            dsp.main_x.as_ptr() as *mut _,
+                            dsp.main_x.as_ptr().cast_mut(),
                             b as i32,
                             d,
                             ds41::RMS_NORM_EPS,
@@ -4096,7 +4088,7 @@ impl Gb300ModelRunner {
                                     dsp.main_x.as_ptr(),
                                     dlayer.wkv.weight.as_ptr(),
                                     dlayer.wkv.scale_swizzled.as_ptr(),
-                                    dsp.main_kv_raw.as_ptr() as *mut _,
+                                    dsp.main_kv_raw.as_ptr().cast_mut(),
                                     b as i32,
                                     dlayer.wkv.n as i32,
                                     dlayer.wkv.k as i32,
@@ -4106,7 +4098,7 @@ impl Gb300ModelRunner {
                                 ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
                                     dlayer.wkv.weight.as_ptr(),
                                     dlayer.wkv.scale_swizzled.as_ptr(),
-                                    dsp.main_kv_raw.as_ptr() as *mut _,
+                                    dsp.main_kv_raw.as_ptr().cast_mut(),
                                     b as i32,
                                     dlayer.wkv.n as i32,
                                     dlayer.wkv.k as i32,
@@ -4125,7 +4117,7 @@ impl Gb300ModelRunner {
                                 self.rope_cos_sin_sw.as_ptr(),
                                 self.scratch.d_pos_ids.as_ptr(),
                                 self.scratch.d_seq_slots.as_ptr(),
-                                (dsp.window_kv.as_ptr() as *mut u16).add(win_off),
+                                dsp.window_kv.as_ptr().cast_mut().add(win_off),
                                 WINDOW_RING_CAP as i32,
                                 b as i32,
                                 ds41::HEAD_DIM as i32,
@@ -4145,7 +4137,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             self.scratch.h_norm.as_ptr(),
                             head.as_ptr(),
-                            self.scratch.logits.as_ptr() as *mut _,
+                            self.scratch.logits.as_ptr().cast_mut(),
                             b as i32,
                             ds41::VOCAB_SIZE as i32,
                             d,
@@ -4163,8 +4155,8 @@ impl Gb300ModelRunner {
                                     dsp.draft_logits.as_ptr(),
                                     dsp.d_out_ids.as_ptr().add(1),
                                     dsp.d_reject_params.as_ptr(),
-                                    dsp.d_reject_tokens.as_ptr() as *mut u32,
-                                    dsp.d_reject_count.as_ptr() as *mut u32,
+                                    dsp.d_reject_tokens.as_ptr().cast_mut(),
+                                    dsp.d_reject_count.as_ptr().cast_mut(),
                                     ds41::VOCAB_SIZE as i32,
                                     s,
                                 )
@@ -4177,7 +4169,7 @@ impl Gb300ModelRunner {
                         unsafe {
                             ffi::ds_argmax_f32(
                                 self.scratch.logits.as_ptr(),
-                                self.scratch.out_ids.as_ptr() as *mut _,
+                                self.scratch.out_ids.as_ptr().cast_mut(),
                                 b as i32,
                                 ds41::VOCAB_SIZE as i32,
                                 s,
@@ -4195,8 +4187,8 @@ impl Gb300ModelRunner {
     }
 
     /// Record the last layer (Layer 39) for intermediate prefill chunks (`!is_final`):
-    /// writes ONLY the persistent state needed by later tokens / DSpark (`dsp.main_hidden[2]`
-    /// and `window_kv[lid]`), skipping dead Layer-39 attention, shared expert, MoE (including
+    /// writes ONLY the persistent state needed by later tokens / `DSpark` (`dsp.main_hidden[2]`
+    /// and `window_kv[lid]`), skipping dead Layer-39 attention, shared expert, `MoE` (including
     /// Grace-C2C cold experts), `hc_post_ffn`, `final_norm`, `lm_head`, and `argmax`.
     /// 100% bit-identical for all subsequent tokens and final logits!
     fn record_last_layer_kv_only(
@@ -4209,8 +4201,8 @@ impl Gb300ModelRunner {
         let hc = ds41::HC_MULT as i32;
         let s = stream.raw();
         let layer = &self.layers[lid];
-        let h_a = self.scratch.h_hc.as_ptr() as *mut u16;
-        let pm_a = self.scratch.pre_mix.as_ptr() as *mut f32;
+        let h_a = self.scratch.h_hc.as_ptr().cast_mut();
+        let pm_a = self.scratch.pre_mix.as_ptr().cast_mut();
 
         if lid == 0 {
             check_cuda(
@@ -4262,7 +4254,7 @@ impl Gb300ModelRunner {
                             self.scratch.engram_emb_uva[eng.layer_hash_idx].as_ptr(),
                             eng.wkv.weight.as_ptr(),
                             eng.wkv.scale.as_ptr(),
-                            self.scratch.engram_kv_proj.as_ptr() as *mut _,
+                            self.scratch.engram_kv_proj.as_ptr().cast_mut(),
                             b as i32,
                             eng.wkv.n as i32,
                             eng.wkv.k as i32,
@@ -4273,7 +4265,7 @@ impl Gb300ModelRunner {
                             self.scratch.engram_emb_uva[eng.layer_hash_idx].as_ptr(),
                             eng.wkv.weight.as_ptr(),
                             eng.wkv.scale_swizzled.as_ptr(),
-                            self.scratch.engram_kv_proj.as_ptr() as *mut _,
+                            self.scratch.engram_kv_proj.as_ptr().cast_mut(),
                             b as i32,
                             eng.wkv.n as i32,
                             eng.wkv.k as i32,
@@ -4301,13 +4293,13 @@ impl Gb300ModelRunner {
             )?;
         }
 
-        if let Some(ref dsp) = self.dspark {
-            if lid >= 37 && lid <= 39 {
+        if let Some(ref dsp) = self.dspark
+            && (37..=39).contains(&lid) {
                 check_cuda(
                     unsafe {
                         ffi::ds_extract_hc_mean_bf16(
                             h_a,
-                            dsp.main_hidden.as_ptr() as *mut _,
+                            dsp.main_hidden.as_ptr().cast_mut(),
                             (lid - 37) as i32,
                             3,
                             b as i32,
@@ -4319,7 +4311,6 @@ impl Gb300ModelRunner {
                     "dspark_extract_hc_mean",
                 )?;
             }
-        }
 
         let attn_norm_prefused = lid > 0 && layer.engram.is_none();
         if !attn_norm_prefused {
@@ -4330,7 +4321,7 @@ impl Gb300ModelRunner {
                             h_a,
                             pm_a,
                             layer.attn_norm.as_ptr(),
-                            self.scratch.h_norm.as_ptr() as *mut _,
+                            self.scratch.h_norm.as_ptr().cast_mut(),
                             b as i32,
                             d,
                             hc,
@@ -4342,7 +4333,7 @@ impl Gb300ModelRunner {
                             h_a,
                             pm_a,
                             layer.attn_norm.as_ptr(),
-                            self.scratch.h_norm.as_ptr() as *mut _,
+                            self.scratch.h_norm.as_ptr().cast_mut(),
                             b as i32,
                             d,
                             hc,
@@ -4369,7 +4360,7 @@ impl Gb300ModelRunner {
                         self.scratch.h_norm.as_ptr(),
                         layer.wq_a_kv.weight.as_ptr(),
                         layer.wq_a_kv.scale.as_ptr(),
-                        self.scratch.qr.as_ptr() as *mut _,
+                        self.scratch.qr.as_ptr().cast_mut(),
                         b as i32,
                         layer.wq_a_kv.n as i32,
                         layer.wq_a_kv.k as i32,
@@ -4379,7 +4370,7 @@ impl Gb300ModelRunner {
                     ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                         layer.wq_a_kv.weight.as_ptr(),
                         layer.wq_a_kv.scale_swizzled.as_ptr(),
-                        self.scratch.qr.as_ptr() as *mut _,
+                        self.scratch.qr.as_ptr().cast_mut(),
                         b as i32,
                         layer.wq_a_kv.n as i32,
                         layer.wq_a_kv.k as i32,
@@ -4398,7 +4389,7 @@ impl Gb300ModelRunner {
                     rope_ptr,
                     self.scratch.d_pos_ids.as_ptr(),
                     self.scratch.d_seq_slots.as_ptr(),
-                    (self.scratch.window_kv.as_ptr() as *mut u16).add(win_layer_off),
+                    self.scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
                     WINDOW_RING_CAP as i32,
                     b as i32,
                     ds41::HEAD_DIM as i32,
@@ -4413,7 +4404,7 @@ impl Gb300ModelRunner {
     }
 
     /// Record a complete intermediate-prefill step (layers 0..N-2 full, layer N-1 KV-only;
-    /// skips final_norm + LM head + argmax).
+    /// skips `final_norm` + LM head + argmax).
     fn record_real_prefill_step(&self, b: usize, stream: &CudaStream) -> Result<()> {
         let n_layers = self.layers.len();
         for lid in 0..n_layers {
@@ -4487,7 +4478,7 @@ impl Gb300ModelRunner {
                     let layer = &self.layers[lid];
                     unsafe {
                         mask_stage_ptr.add(n_mask).write(ffi::DsMaskPatch {
-                            dst: layer.expert_hbm_mask.as_ptr() as *mut u64,
+                            dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
                             bits: layer.hbm_mask_host,
                         });
                     }
@@ -4570,7 +4561,7 @@ impl Gb300ModelRunner {
             }
         }
 
-        if now_step % 2048 == 0 && !self.cumulative_expert_hits.is_empty() {
+        if now_step.is_multiple_of(2048) && !self.cumulative_expert_hits.is_empty() {
             save_hot_expert_cache(&self.cumulative_expert_hits);
         }
         let max_sw = max_swaps.min(32usize.saturating_sub(self.pending_swaps.len()));
@@ -4721,7 +4712,7 @@ impl Gb300ModelRunner {
                     let layer = &self.layers[lid];
                     unsafe {
                         mask_stage_ptr.add(n_mask).write(ffi::DsMaskPatch {
-                            dst: layer.expert_hbm_mask.as_ptr() as *mut u64,
+                            dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
                             bits: layer.hbm_mask_host,
                         });
                     }
@@ -4816,10 +4807,10 @@ impl Gb300ModelRunner {
 
     /// Execute ONE 100%-exact DeepSeek-V4.1-Flash-1017 inference step with:
     /// - Grace-CPU Engram n-gram lookup at layers 1 & 14 (189.1 GiB mmap, 0 HBM!)
-    /// - Exact dual RoPE (10k SW for L0..1, 160k YaRN for L2..39)
+    /// - Exact dual `RoPE` (10k SW for L0..1, 160k `YaRN` for L2..39)
     /// - Per-sequence sliding-window KV (`128`), 4-source Compressor, 8-source Lightning Indexer & dual-KV MLA
     /// - Whole-step CUDA Graph capture & replay per batch size!
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn forward_real_step(
         &mut self,
         token_ids: &[u32],
@@ -4847,7 +4838,7 @@ impl Gb300ModelRunner {
 
     /// Per-sequence-RNG variant of [`Self::forward_real_step`] so concurrent requests with
     /// explicit `seed` values draw independent, deterministic RNG streams regardless of batching.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn forward_real_step_per_seq_rng(
         &mut self,
         token_ids: &[u32],
@@ -4922,31 +4913,7 @@ impl Gb300ModelRunner {
 
         // 2. Lazily capture whole-step real-KV CUDA Graph per batch size, OR launch warm graph FIRST
         //    and overlap Grace-CPU Engram gathers (L1 ~90us, L14 ~90us) completely behind GPU L0..L13!
-        if !self.real_graphs.contains_key(&b) {
-            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
-                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-            }
-            unsafe {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                uva_store_release(rp, epoch);
-                uva_store_release(rp.add(1), epoch);
-            }
-            let n_layers = self.layers.len();
-            for lid in 0..n_layers {
-                self.record_layer_pre_moe(lid, b, true, &self.stream)?;
-                self.record_layer_post_moe(lid, b, true, &self.stream)?;
-            }
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| {
-                for lid in 0..n_layers {
-                    self.record_layer_pre_moe(lid, b, true, st)?;
-                    self.record_layer_post_moe(lid, b, true, st)?;
-                }
-                Ok(())
-            })?;
-            self.real_graphs.insert(b, graph);
-        } else {
+        if self.real_graphs.contains_key(&b) {
             // Commit any hot-swaps that already completed (e.g., all 14 swaps copied during 770us draft_graph!)
             // BEFORE launching the verify graph -> 1-step commit latency & 0 dead HBM slots!
             if !self.pending_swaps.is_empty() {
@@ -4977,6 +4944,30 @@ impl Gb300ModelRunner {
             }
             _flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
+        } else {
+            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
+                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+            }
+            unsafe {
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                uva_store_release(rp, epoch);
+                uva_store_release(rp.add(1), epoch);
+            }
+            let n_layers = self.layers.len();
+            for lid in 0..n_layers {
+                self.record_layer_pre_moe(lid, b, true, &self.stream)?;
+                self.record_layer_post_moe(lid, b, true, &self.stream)?;
+            }
+            self.stream.sync()?;
+            let graph = CudaGraphExec::capture(&self.stream, |st| {
+                for lid in 0..n_layers {
+                    self.record_layer_pre_moe(lid, b, true, st)?;
+                    self.record_layer_post_moe(lid, b, true, st)?;
+                }
+                Ok(())
+            })?;
+            self.real_graphs.insert(b, graph);
         }
         if !self.pending_swaps.is_empty() || b <= 16 {
             _flight.set_subop(FlightSubop::HotSwap);
@@ -5014,7 +5005,7 @@ impl Gb300ModelRunner {
     /// - Skips dead `argmax` on Layer 39
     /// - Overlaps `ds_dspark_reject_sample_f32` on `stream` with `dspark_seed_wkv_aux` on `aux_stream`
     /// - Eliminates 1 full CPU-GPU `stream.sync()` + 9 ungraphed kernel launches per decode step!
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn forward_real_verify_prob_b6(
         &mut self,
         token_ids: &[u32; 6],
@@ -5097,31 +5088,7 @@ impl Gb300ModelRunner {
             .dspark
             .as_ref()
             .is_some_and(|d| d.verify_prob_graph_b6.is_some());
-        if !has_graph {
-            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
-                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-            }
-            unsafe {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                uva_store_release(rp, epoch);
-                uva_store_release(rp.add(1), epoch);
-            }
-            let n_layers = self.layers.len();
-            for lid in 0..n_layers {
-                self.record_layer_pre_moe(lid, b, true, &self.stream)?;
-                self.record_layer_post_moe_opts(lid, b, true, true, &self.stream)?;
-            }
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| {
-                for lid in 0..n_layers {
-                    self.record_layer_pre_moe(lid, b, true, st)?;
-                    self.record_layer_post_moe_opts(lid, b, true, true, st)?;
-                }
-                Ok(())
-            })?;
-            self.dspark.as_mut().unwrap().verify_prob_graph_b6 = Some(graph);
-        } else {
+        if has_graph {
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
             }
@@ -5155,6 +5122,30 @@ impl Gb300ModelRunner {
             }
             _flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
+        } else {
+            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
+                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+            }
+            unsafe {
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                uva_store_release(rp, epoch);
+                uva_store_release(rp.add(1), epoch);
+            }
+            let n_layers = self.layers.len();
+            for lid in 0..n_layers {
+                self.record_layer_pre_moe(lid, b, true, &self.stream)?;
+                self.record_layer_post_moe_opts(lid, b, true, true, &self.stream)?;
+            }
+            self.stream.sync()?;
+            let graph = CudaGraphExec::capture(&self.stream, |st| {
+                for lid in 0..n_layers {
+                    self.record_layer_pre_moe(lid, b, true, st)?;
+                    self.record_layer_post_moe_opts(lid, b, true, true, st)?;
+                }
+                Ok(())
+            })?;
+            self.dspark.as_mut().unwrap().verify_prob_graph_b6 = Some(graph);
         }
 
         // Kick async hot-swaps AFTER sync so DMA overlaps behind next step's draft_prob_graph!
@@ -5244,24 +5235,7 @@ impl Gb300ModelRunner {
             )
         };
 
-        if !self.real_prefill_graphs.contains_key(&b) {
-            if let (Some(ptrs), Some(hasher)) =
-                (self.engram_table_ptrs, self.engram_hasher.as_deref())
-            {
-                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-            }
-            unsafe {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                uva_store_release(rp, epoch);
-                uva_store_release(rp.add(1), epoch);
-            }
-            self.record_real_prefill_step(b, &self.stream)?;
-            self.stream.sync()?;
-            let graph =
-                CudaGraphExec::capture(&self.stream, |st| self.record_real_prefill_step(b, st))?;
-            self.real_prefill_graphs.insert(b, graph);
-        } else {
+        if self.real_prefill_graphs.contains_key(&b) {
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
             }
@@ -5289,6 +5263,23 @@ impl Gb300ModelRunner {
                 guard.done1 = true;
             }
             self.stream.sync()?;
+        } else {
+            if let (Some(ptrs), Some(hasher)) =
+                (self.engram_table_ptrs, self.engram_hasher.as_deref())
+            {
+                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+            }
+            unsafe {
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                uva_store_release(rp, epoch);
+                uva_store_release(rp.add(1), epoch);
+            }
+            self.record_real_prefill_step(b, &self.stream)?;
+            self.stream.sync()?;
+            let graph =
+                CudaGraphExec::capture(&self.stream, |st| self.record_real_prefill_step(b, st))?;
+            self.real_prefill_graphs.insert(b, graph);
         }
 
         if !self.is_probe_mode && !self.in_warmup {
@@ -5296,7 +5287,7 @@ impl Gb300ModelRunner {
                 self.commit_completed_hot_swaps()?;
             }
             self.prefill_swap_tick = self.prefill_swap_tick.wrapping_add(1);
-            if b <= 16 && self.prefill_swap_tick % 4 == 0 {
+            if b <= 16 && self.prefill_swap_tick.is_multiple_of(4) {
                 self.step_async_hot_swap(12, 2)?;
             }
         }
@@ -5305,7 +5296,7 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Record DSpark KV seeding (`main_proj + main_norm + 3x (wkv + kv_norm_rope_scatter)`).
+    /// Record `DSpark` KV seeding (`main_proj + main_norm + 3x (wkv + kv_norm_rope_scatter)`).
     fn record_dspark_seed(&self, n_tokens: usize, stream: &CudaStream) -> Result<()> {
         let Some(ref dsp) = self.dspark else {
             return Ok(());
@@ -5318,7 +5309,7 @@ impl Gb300ModelRunner {
                     dsp.main_hidden.as_ptr(),
                     dsp.main_proj.weight.as_ptr(),
                     dsp.main_proj.scale_swizzled.as_ptr(),
-                    dsp.main_x_raw.as_ptr() as *mut _,
+                    dsp.main_x_raw.as_ptr().cast_mut(),
                     n_tokens as i32,
                     dsp.main_proj.n as i32,
                     dsp.main_proj.k as i32,
@@ -5332,7 +5323,7 @@ impl Gb300ModelRunner {
                 ffi::ds_rmsnorm_bf16(
                     dsp.main_x_raw.as_ptr(),
                     dsp.main_norm.as_ptr(),
-                    dsp.main_x.as_ptr() as *mut _,
+                    dsp.main_x.as_ptr().cast_mut(),
                     n_tokens as i32,
                     d,
                     ds41::RMS_NORM_EPS,
@@ -5350,7 +5341,7 @@ impl Gb300ModelRunner {
                             dsp.main_x.as_ptr(),
                             layer.wkv.weight.as_ptr(),
                             layer.wkv.scale_swizzled.as_ptr(),
-                            dsp.main_kv_raw.as_ptr() as *mut _,
+                            dsp.main_kv_raw.as_ptr().cast_mut(),
                             n_tokens as i32,
                             layer.wkv.n as i32,
                             layer.wkv.k as i32,
@@ -5360,7 +5351,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                             layer.wkv.weight.as_ptr(),
                             layer.wkv.scale_swizzled.as_ptr(),
-                            dsp.main_kv_raw.as_ptr() as *mut _,
+                            dsp.main_kv_raw.as_ptr().cast_mut(),
                             n_tokens as i32,
                             layer.wkv.n as i32,
                             layer.wkv.k as i32,
@@ -5379,7 +5370,7 @@ impl Gb300ModelRunner {
                         self.rope_cos_sin_sw.as_ptr(),
                         dsp.d_seed_pos.as_ptr(),
                         dsp.d_seed_slots.as_ptr(),
-                        (dsp.window_kv.as_ptr() as *mut u16).add(win_off),
+                        dsp.window_kv.as_ptr().cast_mut().add(win_off),
                         WINDOW_RING_CAP as i32,
                         n_tokens as i32,
                         ds41::HEAD_DIM as i32,
@@ -5394,7 +5385,7 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Seed DSpark MTP sliding-window KV caches for `n_tokens` accepted backbone positions.
+    /// Seed `DSpark` MTP sliding-window KV caches for `n_tokens` accepted backbone positions.
     pub fn dspark_seed_kv(&mut self, seq_slot: i32, start_pos: i32, n_tokens: usize) -> Result<()> {
         if self.dspark.is_none() || n_tokens == 0 {
             return Ok(());
@@ -5409,15 +5400,15 @@ impl Gb300ModelRunner {
             }
         }
         let has_graph = self.dspark.as_ref().unwrap().seed_graphs.contains_key(&n_tokens);
-        if !has_graph {
+        if has_graph {
+            self.dspark.as_ref().unwrap().seed_graphs[&n_tokens].launch(&self.stream)?;
+        } else {
             self.record_dspark_seed(n_tokens, &self.stream)?;
             self.stream.sync()?;
             let graph = CudaGraphExec::capture(&self.stream, |st| {
                 self.record_dspark_seed(n_tokens, st)
             })?;
             self.dspark.as_mut().unwrap().seed_graphs.insert(n_tokens, graph);
-        } else {
-            self.dspark.as_ref().unwrap().seed_graphs[&n_tokens].launch(&self.stream)?;
         }
         Ok(())
     }
@@ -5431,10 +5422,10 @@ impl Gb300ModelRunner {
         let d = ds41::HIDDEN_SIZE as i32;
         let hc = ds41::HC_MULT as i32;
         let s = stream.raw();
-        let h_a = self.scratch.h_hc.as_ptr() as *mut u16;
-        let h_b = self.scratch.h_hc_alt.as_ptr() as *mut u16;
-        let pm_a = self.scratch.pre_mix.as_ptr() as *mut f32;
-        let pm_b = self.scratch.next_pre_mix.as_ptr() as *mut f32;
+        let h_a = self.scratch.h_hc.as_ptr().cast_mut();
+        let h_b = self.scratch.h_hc_alt.as_ptr().cast_mut();
+        let pm_a = self.scratch.pre_mix.as_ptr().cast_mut();
+        let pm_b = self.scratch.next_pre_mix.as_ptr().cast_mut();
         let qr_kv_stride = (ds41::Q_LORA_RANK + ds41::HEAD_DIM) as i32;
         let rope_ptr = self.rope_cos_sin_sw.as_ptr();
 
@@ -5469,7 +5460,7 @@ impl Gb300ModelRunner {
             unsafe {
                 ffi::ds_build_dspark_topk_idxs(
                     dsp.d_start_pos.as_ptr(),
-                    dsp.d_topk_idxs.as_ptr() as *mut _,
+                    dsp.d_topk_idxs.as_ptr().cast_mut(),
                     ds41::SLIDING_WINDOW as i32,
                     WINDOW_RING_CAP as i32,
                     b as i32,
@@ -5486,7 +5477,7 @@ impl Gb300ModelRunner {
                     h_a,
                     pm_a,
                     dsp.layers[0].attn_norm.as_ptr(),
-                    self.scratch.h_norm.as_ptr() as *mut _,
+                    self.scratch.h_norm.as_ptr().cast_mut(),
                     b as i32,
                     d,
                     hc,
@@ -5506,7 +5497,7 @@ impl Gb300ModelRunner {
                     ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                         layer.wq_a_kv.weight.as_ptr(),
                         layer.wq_a_kv.scale_swizzled.as_ptr(),
-                        self.scratch.qr.as_ptr() as *mut _,
+                        self.scratch.qr.as_ptr().cast_mut(),
                         b as i32,
                         layer.wq_a_kv.n as i32,
                         layer.wq_a_kv.k as i32,
@@ -5525,7 +5516,7 @@ impl Gb300ModelRunner {
                         layer.kv_norm.as_ptr(),
                         rope_ptr,
                         dsp.d_draft_pos.as_ptr(),
-                        dsp.self_kv.as_ptr() as *mut _,
+                        dsp.self_kv.as_ptr().cast_mut(),
                         std::ptr::null_mut(),
                         b as i32,
                         ds41::HEAD_DIM as i32,
@@ -5546,7 +5537,7 @@ impl Gb300ModelRunner {
                         layer.q_norm.as_ptr(),
                         layer.wq_b.weight.as_ptr(),
                         layer.wq_b.scale_swizzled.as_ptr(),
-                        self.scratch.q.as_ptr() as *mut _,
+                        self.scratch.q.as_ptr().cast_mut(),
                         b as i32,
                         layer.wq_b.n as i32,
                         layer.wq_b.k as i32,
@@ -5593,8 +5584,8 @@ impl Gb300ModelRunner {
                         layer.hc_attn_scale.as_ptr(),
                         layer.hc_attn_base.as_ptr(),
                         pm_b,
-                        self.scratch.post_mix.as_ptr() as *mut _,
-                        self.scratch.comb_mix.as_ptr() as *mut _,
+                        self.scratch.post_mix.as_ptr().cast_mut(),
+                        self.scratch.comb_mix.as_ptr().cast_mut(),
                         mega_lid,
                         b as i32,
                         ds41::RMS_NORM_EPS,
@@ -5611,7 +5602,7 @@ impl Gb300ModelRunner {
                     ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
                         layer.wo_a.weight.as_ptr(),
                         layer.wo_a.scale_swizzled.as_ptr(),
-                        self.scratch.o_lora.as_ptr() as *mut _,
+                        self.scratch.o_lora.as_ptr().cast_mut(),
                         b as i32,
                         ds41::O_GROUPS as i32,
                         ds41::O_LORA_RANK as i32,
@@ -5627,7 +5618,7 @@ impl Gb300ModelRunner {
                         self.scratch.o_lora.as_ptr(),
                         layer.wo_b.weight.as_ptr(),
                         layer.wo_b.scale_swizzled.as_ptr(),
-                        self.scratch.sub_out.as_ptr() as *mut _,
+                        self.scratch.sub_out.as_ptr().cast_mut(),
                         b as i32,
                         layer.wo_b.n as i32,
                         layer.wo_b.k as i32,
@@ -5650,7 +5641,7 @@ impl Gb300ModelRunner {
                         h_b,
                         pm_b,
                         layer.ffn_norm.as_ptr(),
-                        self.scratch.h_norm.as_ptr() as *mut _,
+                        self.scratch.h_norm.as_ptr().cast_mut(),
                         b as i32,
                         0,
                         0,
@@ -5670,7 +5661,7 @@ impl Gb300ModelRunner {
                     ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
                         layer.shared_w13.weight.as_ptr(),
                         layer.shared_w13.scale_swizzled.as_ptr(),
-                        self.scratch.ffn_gate.as_ptr() as *mut _,
+                        self.scratch.ffn_gate.as_ptr().cast_mut(),
                         b as i32,
                         layer.shared_w13.n as i32,
                         layer.shared_w13.k as i32,
@@ -5696,7 +5687,7 @@ impl Gb300ModelRunner {
                     ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
                         layer.shared_w2.weight.as_ptr(),
                         layer.shared_w2.scale_swizzled.as_ptr(),
-                        self.scratch.sub_out.as_ptr() as *mut _,
+                        self.scratch.sub_out.as_ptr().cast_mut(),
                         b as i32,
                         layer.shared_w2.n as i32,
                         layer.shared_w2.k as i32,
@@ -5713,8 +5704,8 @@ impl Gb300ModelRunner {
                         layer.hc_ffn_scale.as_ptr(),
                         layer.hc_ffn_base.as_ptr(),
                         pm_a,
-                        self.scratch.post_mix.as_ptr() as *mut _,
-                        self.scratch.comb_mix.as_ptr() as *mut _,
+                        self.scratch.post_mix.as_ptr().cast_mut(),
+                        self.scratch.comb_mix.as_ptr().cast_mut(),
                         mega_lid,
                         b as i32,
                         ds41::RMS_NORM_EPS,
@@ -5733,10 +5724,10 @@ impl Gb300ModelRunner {
                         layer.gate_weight.as_ptr(),
                         layer.gate_bias.as_ptr(),
                         layer.expert_ptr_table.as_ptr(),
-                        self.scratch.gate_logits.as_ptr() as *mut _,
-                        self.scratch.moe_weights.as_ptr() as *mut _,
-                        self.scratch.moe_indices.as_ptr() as *mut _,
-                        self.scratch.moe_group_ws.as_ptr() as *mut _,
+                        self.scratch.gate_logits.as_ptr().cast_mut(),
+                        self.scratch.moe_weights.as_ptr().cast_mut(),
+                        self.scratch.moe_indices.as_ptr().cast_mut(),
+                        self.scratch.moe_group_ws.as_ptr().cast_mut(),
                         mega_lid,
                         b as i32,
                         ds41::ROUTED_SCALING_FACTOR,
@@ -5752,10 +5743,10 @@ impl Gb300ModelRunner {
                         layer.expert_ptr_table.as_ptr(),
                         std::ptr::null(), // group_ws already built by dspark_router_megakernel!
                         self.scratch.moe_weights.as_ptr(),
-                        self.scratch.moe_act.as_ptr() as *mut _,
+                        self.scratch.moe_act.as_ptr().cast_mut(),
                         std::ptr::null_mut(), // zero-atomic deterministic direct partials!
-                        self.scratch.moe_w2_partial_f32.as_ptr() as *mut _,
-                        self.scratch.moe_group_ws.as_ptr() as *mut _,
+                        self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                        self.scratch.moe_group_ws.as_ptr().cast_mut(),
                         std::ptr::null_mut(),
                         b as i32,
                         ds41::DSPARK_NUM_EXPERTS_PER_TOK as i32,
@@ -5781,14 +5772,14 @@ impl Gb300ModelRunner {
                 unsafe {
                     ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                         self.scratch.sub_out.as_ptr(),
-                        self.scratch.moe_w2_partial_f32.as_ptr() as *mut f32,
+                        self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                         h_b,
                         self.scratch.post_mix.as_ptr(),
                         self.scratch.comb_mix.as_ptr(),
                         h_a,
                         pm_a,
                         norm_w,
-                        self.scratch.h_norm.as_ptr() as *mut _,
+                        self.scratch.h_norm.as_ptr().cast_mut(),
                         b as i32,
                         2,
                         ds41::DSPARK_NUM_EXPERTS_PER_TOK as i32,
@@ -5803,9 +5794,9 @@ impl Gb300ModelRunner {
 
         if let Some(ref head) = self.head_weight {
             let logits_dst = if probabilistic {
-                dsp.draft_logits.as_ptr() as *mut f32
+                dsp.draft_logits.as_ptr().cast_mut()
             } else {
-                self.scratch.logits.as_ptr() as *mut f32
+                self.scratch.logits.as_ptr().cast_mut()
             };
             check_cuda(
                 unsafe {
@@ -5833,7 +5824,7 @@ impl Gb300ModelRunner {
                                 dsp.d_prob_temp.as_ptr(),
                                 dsp.d_prob_top_p.as_ptr(),
                                 dsp.d_prob_rng_u.as_ptr().add(i),
-                                (dsp.d_out_ids.as_ptr() as *mut u32).add(i + 1),
+                                dsp.d_out_ids.as_ptr().cast_mut().add(i + 1),
                                 ds41::VOCAB_SIZE as i32,
                                 ds41::DSPARK_MARKOV_RANK as i32,
                                 (6 + i) as i32,
@@ -5850,7 +5841,7 @@ impl Gb300ModelRunner {
                                 dsp.markov_embed.as_ptr(),
                                 dsp.markov_head.as_ptr(),
                                 dsp.d_out_ids.as_ptr().add(i),
-                                (dsp.d_out_ids.as_ptr() as *mut u32).add(i + 1),
+                                dsp.d_out_ids.as_ptr().cast_mut().add(i + 1),
                                 ds41::VOCAB_SIZE as i32,
                                 ds41::DSPARK_MARKOV_RANK as i32,
                                 s,
@@ -5967,12 +5958,7 @@ impl Gb300ModelRunner {
             dsp.d_out_ids.as_mut_slice()[0] = first_tok;
         }
         let has_graph = self.dspark.as_ref().unwrap().draft_graph.is_some();
-        if !has_graph {
-            self.record_dspark_draft(false, 5, &self.stream)?;
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(false, 5, st))?;
-            self.dspark.as_mut().unwrap().draft_graph = Some(graph);
-        } else {
+        if has_graph {
             self.dspark
                 .as_ref()
                 .unwrap()
@@ -5981,6 +5967,11 @@ impl Gb300ModelRunner {
                 .unwrap()
                 .launch(&self.stream)?;
             self.stream.sync()?;
+        } else {
+            self.record_dspark_draft(false, 5, &self.stream)?;
+            self.stream.sync()?;
+            let graph = CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(false, 5, st))?;
+            self.dspark.as_mut().unwrap().draft_graph = Some(graph);
         }
         let draft = {
             let out = self.dspark.as_ref().unwrap().d_out_ids.as_slice();
@@ -6059,7 +6050,44 @@ impl Gb300ModelRunner {
                 _ => dsp.draft_prob_graph.is_some(),
             }
         };
-        if !has_graph {
+        if has_graph {
+            let dsp = self.dspark.as_ref().unwrap();
+            let g = match ks {
+                1 => dsp.draft_prob_graph_k1.as_ref().unwrap(),
+                2 => dsp.draft_prob_graph_k2.as_ref().unwrap(),
+                3 => dsp.draft_prob_graph_k3.as_ref().unwrap(),
+                _ => dsp.draft_prob_graph.as_ref().unwrap(),
+            };
+            g.launch(&self.stream)?;
+            if let Some(s_idx) = stash_batch_idx {
+                let vocab = ds41::VOCAB_SIZE;
+                let dst = unsafe {
+                    dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
+                };
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2d(
+                            dst.cast(),
+                            dsp.draft_logits.as_ptr().cast(),
+                            k_steps * vocab * std::mem::size_of::<f32>(),
+                            self.stream.raw(),
+                        )
+                    },
+                    "dspark_batch_save_draft_logits",
+                )?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_dspark_stash_draft_meta(
+                            (12 + s_idx * k_steps) as i32,
+                            k_steps as i32,
+                            self.stream.raw(),
+                        )
+                    },
+                    "dspark_stash_draft_meta",
+                )?;
+            }
+            self.stream.sync()?;
+        } else {
             self.record_dspark_draft(true, ks, &self.stream)?;
             self.stream.sync()?;
             let graph =
@@ -6075,7 +6103,7 @@ impl Gb300ModelRunner {
                 let dsp = self.dspark.as_ref().unwrap();
                 let vocab = ds41::VOCAB_SIZE;
                 let dst = unsafe {
-                    (dsp.draft_logits_batch.as_ptr() as *mut f32).add(s_idx * k_steps * vocab)
+                    dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
                 };
                 check_cuda(
                     unsafe {
@@ -6100,43 +6128,6 @@ impl Gb300ModelRunner {
                 )?;
                 self.stream.sync()?;
             }
-        } else {
-            let dsp = self.dspark.as_ref().unwrap();
-            let g = match ks {
-                1 => dsp.draft_prob_graph_k1.as_ref().unwrap(),
-                2 => dsp.draft_prob_graph_k2.as_ref().unwrap(),
-                3 => dsp.draft_prob_graph_k3.as_ref().unwrap(),
-                _ => dsp.draft_prob_graph.as_ref().unwrap(),
-            };
-            g.launch(&self.stream)?;
-            if let Some(s_idx) = stash_batch_idx {
-                let vocab = ds41::VOCAB_SIZE;
-                let dst = unsafe {
-                    (dsp.draft_logits_batch.as_ptr() as *mut f32).add(s_idx * k_steps * vocab)
-                };
-                check_cuda(
-                    unsafe {
-                        ffi::ds_cuda_memcpy_d2d(
-                            dst.cast(),
-                            dsp.draft_logits.as_ptr().cast(),
-                            k_steps * vocab * std::mem::size_of::<f32>(),
-                            self.stream.raw(),
-                        )
-                    },
-                    "dspark_batch_save_draft_logits",
-                )?;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_dspark_stash_draft_meta(
-                            (12 + s_idx * k_steps) as i32,
-                            k_steps as i32,
-                            self.stream.raw(),
-                        )
-                    },
-                    "dspark_stash_draft_meta",
-                )?;
-            }
-            self.stream.sync()?;
         }
         let draft = {
             let out = self.dspark.as_ref().unwrap().d_out_ids.as_slice();
@@ -6156,9 +6147,9 @@ impl Gb300ModelRunner {
 
     /// Causal multi-token prompt prefill chunk (`tokens.len() <= max_prefill_chunk()`) for one `seq_slot`.
     /// Dispatches `k <= 16` to the warm CUDA-Graph path (taking the intermediate-prefill fast path
-    /// when `!is_final`) and `17..=512` to the dedicated large-chunk Tensor Core MXFP4 MoE + FlashMLA
+    /// when `!is_final`) and `17..=512` to the dedicated large-chunk Tensor Core MXFP4 `MoE` + `FlashMLA`
     /// path (capturing crossed 128-token `WindowBlock`s internally, skipping intermediate LM head,
-    /// and seeding DSpark KV when needed).
+    /// and seeding `DSpark` KV when needed).
     /// Returns `(last_predicted_token_if_final, final_engram_hist)`.
     #[inline]
     pub fn has_vision(&self) -> bool {
@@ -6183,7 +6174,7 @@ impl Gb300ModelRunner {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn forward_real_prefill_chunk(
         &mut self,
         seq_slot: i32,
@@ -6231,8 +6222,7 @@ impl Gb300ModelRunner {
         let pad_cid = self
             .engram_hasher
             .as_ref()
-            .map(|h| h.pad_compressed_id())
-            .unwrap_or(2);
+            .map_or(2, |h| h.pad_compressed_id());
         let mut cur_h = init_hist;
         for i in 0..k {
             pos_ids[i] = (start_pos + i) as i32;
@@ -6241,8 +6231,7 @@ impl Gb300ModelRunner {
             let cid = self
                 .engram_hasher
                 .as_deref()
-                .map(|h| h.compress_id(tokens[i]))
-                .unwrap_or(pad_cid);
+                .map_or(pad_cid, |h| h.compress_id(tokens[i]));
             cur_h = [cur_h[1], cur_h[2], cid];
         }
 
@@ -6279,10 +6268,10 @@ impl Gb300ModelRunner {
 
     /// Dedicated large-chunk (`64 <= k <= PREFILL_MAX_M = 2048`) causal prefill path using
     /// `PrefillScratch` (512-token attention/Engram/shared strips + full-chunk 2048-token split
-    /// HBM + 2-bank Copy-Engine-staged cold MXFP4 MoE with fused W13+SwiGLU), 2560-slot per-layer
+    /// HBM + 2-bank Copy-Engine-staged cold MXFP4 `MoE` with fused W13+SwiGLU), 2560-slot per-layer
     /// window ring staging, inline 128-token `WindowBlock` capture, L39 post-KV skip on `!is_final`,
     /// and last-token-only LM head on final chunks.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn forward_real_prefill_large(
         &mut self,
         seq_slot: i32,
@@ -6322,8 +6311,7 @@ impl Gb300ModelRunner {
         let pad_cid = self
             .engram_hasher
             .as_ref()
-            .map(|h| h.pad_compressed_id())
-            .unwrap_or(2);
+            .map_or(2, |h| h.pad_compressed_id());
         let mut hists = Vec::with_capacity(k);
         let mut cur_h = init_hist;
         for &tid in tokens {
@@ -6331,8 +6319,7 @@ impl Gb300ModelRunner {
             let cid = self
                 .engram_hasher
                 .as_deref()
-                .map(|h| h.compress_id(tid))
-                .unwrap_or(pad_cid);
+                .map_or(pad_cid, |h| h.compress_id(tid));
             cur_h = [cur_h[1], cur_h[2], cid];
         }
 
@@ -6382,15 +6369,13 @@ impl Gb300ModelRunner {
 
         // Claim the next reusable pinned bounce bank and drain ONLY its older DMA (already finished
         // from 2 chunks ago -> plain Grace Vec<u16> copy, ZERO per-block cudaHostAlloc / stream.sync!).
-        let wb_bank_idx = if !block_ids.is_empty() {
-            if let Some(ref mut pool) = self.win_bounce {
-                let b_idx = pool.next_bank;
-                pool.drain_bank(b_idx, &mut self.slot_win_blocks)?;
-                pool.next_bank = b_idx ^ 1;
-                Some(b_idx)
-            } else {
-                None
-            }
+        let wb_bank_idx = if block_ids.is_empty() {
+            None
+        } else if let Some(ref mut pool) = self.win_bounce {
+            let b_idx = pool.next_bank;
+            pool.drain_bank(b_idx, &mut self.slot_win_blocks)?;
+            pool.next_bank = b_idx ^ 1;
+            Some(b_idx)
         } else {
             None
         };
@@ -6501,10 +6486,10 @@ impl Gb300ModelRunner {
             .expect("prefill_scratch checked Some");
         let in_bank = &prefill.input_banks[in_bank_idx];
         let win_bounce_win_ptr: *mut u16 = wb_bank_idx
-            .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].window_kv.as_ptr() as *mut u16))
+            .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].window_kv.as_ptr().cast_mut()))
             .unwrap_or(std::ptr::null_mut());
         let win_bounce_mtp_ptr: *mut u16 = wb_bank_idx
-            .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].mtp_window_kv.as_ptr() as *mut u16))
+            .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].mtp_window_kv.as_ptr().cast_mut()))
             .unwrap_or(std::ptr::null_mut());
         let s = self.stream.raw();
         let aux = self.aux_stream.raw();
@@ -6515,10 +6500,10 @@ impl Gb300ModelRunner {
         let hc = hc_u as i32;
         let m = k as i32;
         let qr_kv_stride = (ds41::Q_LORA_RANK + ds41::HEAD_DIM) as i32;
-        let h_a = prefill.h_hc.as_ptr() as *mut u16;
-        let h_b = prefill.h_hc_alt.as_ptr() as *mut u16;
-        let pm_a = prefill.pre_mix.as_ptr() as *mut f32;
-        let pm_b = prefill.next_pre_mix.as_ptr() as *mut f32;
+        let h_a = prefill.h_hc.as_ptr().cast_mut();
+        let h_b = prefill.h_hc_alt.as_ptr().cast_mut();
+        let pm_a = prefill.pre_mix.as_ptr().cast_mut();
+        let pm_b = prefill.next_pre_mix.as_ptr().cast_mut();
         let max_b = self.scratch.max_batch;
         let win_ring_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
         let topk_row = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
@@ -6527,8 +6512,8 @@ impl Gb300ModelRunner {
 
         let hists_sl = &hists[..k];
         std::thread::scope(|scope| -> Result<()> {
-            if let (Some(ptrs), Some(hasher)) = (engram_table_ptrs, engram_hasher) {
-                if !cur_engram_done || next_prefetch_plan.is_some() {
+            if let (Some(ptrs), Some(hasher)) = (engram_table_ptrs, engram_hasher)
+                && (!cur_engram_done || next_prefetch_plan.is_some()) {
                     let ready_ref = &engram_ready;
                     let err_ref = &engram_err;
                     let next_ok_ref = &next_prefetched_ok;
@@ -6566,11 +6551,10 @@ impl Gb300ModelRunner {
                             }
                         }
                         if let Some((n_ptrs, nt, init_nh)) = next_job {
-                            if let Some((true, ev)) = next_done_ev {
-                                if ev.sync().is_err() {
+                            if let Some((true, ev)) = next_done_ev
+                                && ev.sync().is_err() {
                                     return;
                                 }
-                            }
                             let nk = nt.len();
                             let mut nhists = Vec::with_capacity(nk);
                             let mut ch = init_nh;
@@ -6617,7 +6601,6 @@ impl Gb300ModelRunner {
                         }
                     });
                 }
-            }
 
             for lid in 0..n_layers {
             _flight.set_layer(Some(lid as u8));
@@ -6677,7 +6660,7 @@ impl Gb300ModelRunner {
                                     .add(so * eng_row),
                                 eng.wkv.weight.as_ptr(),
                                 eng.wkv.scale_swizzled.as_ptr(),
-                                prefill.q_or_shared.as_ptr() as *mut _,
+                                prefill.q_or_shared.as_ptr().cast_mut(),
                                 sub_m as i32,
                                 eng.wkv.n as i32,
                                 eng.wkv.k as i32,
@@ -6730,12 +6713,12 @@ impl Gb300ModelRunner {
             // Stage prior 128-token sliding window into 2560-slot per-layer prefill ring ONCE per layer.
             let win_slot_off = (lid * max_b + seq_slot_u) * win_ring_elems;
             let win_slot_ptr =
-                unsafe { (self.scratch.window_kv.as_ptr() as *mut u16).add(win_slot_off) };
+                unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(win_slot_off) };
             check_cuda(
                 unsafe {
                     ffi::ds_prefill_window_kv_prepare_bf16(
                         win_slot_ptr,
-                        prefill.prefill_win_kv.as_ptr() as *mut _,
+                        prefill.prefill_win_kv.as_ptr().cast_mut(),
                         start_pos as i32,
                         ds41::SLIDING_WINDOW as i32,
                         WINDOW_RING_CAP as i32,
@@ -6759,7 +6742,7 @@ impl Gb300ModelRunner {
                                 h_a.add(so * hc_u * d_u),
                                 pm_a.add(so * hc_u),
                                 layer.attn_norm.as_ptr(),
-                                (prefill.h_norm.as_ptr() as *mut u16).add(so * d_u),
+                                prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
                                 sub_m as i32,
                                 d,
                                 hc,
@@ -6774,7 +6757,7 @@ impl Gb300ModelRunner {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                                 layer.wq_a_kv.weight.as_ptr(),
                                 layer.wq_a_kv.scale_swizzled.as_ptr(),
-                                prefill.qr.as_ptr() as *mut _,
+                                prefill.qr.as_ptr().cast_mut(),
                                 sub_m as i32,
                                 layer.wq_a_kv.n as i32,
                                 layer.wq_a_kv.k as i32,
@@ -6792,7 +6775,7 @@ impl Gb300ModelRunner {
                                 rope_ptr,
                                 in_bank.d_pos_ids.as_ptr().add(so),
                                 prefill.d_zero_slots.as_ptr(),
-                                prefill.prefill_win_kv.as_ptr() as *mut u16,
+                                prefill.prefill_win_kv.as_ptr().cast_mut(),
                                 PREFILL_WIN_RING as i32,
                                 sub_m as i32,
                                 ds41::HEAD_DIM as i32,
@@ -6869,23 +6852,23 @@ impl Gb300ModelRunner {
                 let sm = sub_m as i32;
                 let h_a_s = unsafe { h_a.add(so * hc_u * d_u) };
                 let h_b_s = unsafe { h_b.add(so * hc_u * d_u) };
-                let h_norm_s = unsafe { (prefill.h_norm.as_ptr() as *mut u16).add(so * d_u) };
-                let sub_out_s = prefill.sub_out.as_ptr() as *mut u16;
+                let h_norm_s = unsafe { prefill.h_norm.as_ptr().cast_mut().add(so * d_u) };
+                let sub_out_s = prefill.sub_out.as_ptr().cast_mut();
                 if aux_d2h_pending {
                     self.ev_join_kv.wait_on(&self.stream)?;
                     aux_d2h_pending = false;
                 }
                 let pm_a_s = unsafe { pm_a.add(so * hc_u) };
                 let pm_b_s = unsafe { pm_b.add(so * hc_u) };
-                let post_s = unsafe { (prefill.post_mix.as_ptr() as *mut f32).add(so * hc_u) };
+                let post_s = unsafe { prefill.post_mix.as_ptr().cast_mut().add(so * hc_u) };
                 let comb_s =
-                    unsafe { (prefill.comb_mix.as_ptr() as *mut f32).add(so * hc_u * hc_u) };
+                    unsafe { prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u) };
                 let pos_s = unsafe { in_bank.d_pos_ids.as_ptr().add(so) };
                 let slot_s = unsafe { in_bank.d_seq_slots.as_ptr().add(so) };
                 let topk_s =
-                    unsafe { (prefill.d_active_topk_idxs.as_ptr() as *mut i32).add(so * topk_row) };
+                    unsafe { prefill.d_active_topk_idxs.as_ptr().cast_mut().add(so * topk_row) };
                 let cand_s = unsafe {
-                    (prefill.cand_blocks.as_ptr() as *mut i32)
+                    prefill.cand_blocks.as_ptr().cast_mut()
                         .add(so * ds41::CANDIDATE_TOPK_BLOCKS)
                 };
 
@@ -6914,7 +6897,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                             layer.wq_a_kv.weight.as_ptr(),
                             layer.wq_a_kv.scale_swizzled.as_ptr(),
-                            prefill.qr.as_ptr() as *mut _,
+                            prefill.qr.as_ptr().cast_mut(),
                             sm,
                             layer.wq_a_kv.n as i32,
                             layer.wq_a_kv.k as i32,
@@ -6932,7 +6915,7 @@ impl Gb300ModelRunner {
                             rope_ptr,
                             pos_s,
                             prefill.d_zero_slots.as_ptr(),
-                            prefill.prefill_win_kv.as_ptr() as *mut u16,
+                            prefill.prefill_win_kv.as_ptr().cast_mut(),
                             PREFILL_WIN_RING as i32,
                             sm,
                             ds41::HEAD_DIM as i32,
@@ -6950,7 +6933,7 @@ impl Gb300ModelRunner {
                                 ffi::ds_cublaslt_bf16_gemm_f32(
                                     h_norm_s,
                                     comp.wkv.as_ptr(),
-                                    prefill.comp_kv_f32.as_ptr() as *mut _,
+                                    prefill.comp_kv_f32.as_ptr().cast_mut(),
                                     sm,
                                     ds41::HEAD_DIM as i32,
                                     d,
@@ -6965,7 +6948,7 @@ impl Gb300ModelRunner {
                                     ffi::ds_cublaslt_bf16_gemm_f32(
                                         h_norm_s,
                                         wg.as_ptr(),
-                                        prefill.comp_sc_f32.as_ptr() as *mut _,
+                                        prefill.comp_sc_f32.as_ptr().cast_mut(),
                                         sm,
                                         ds41::HEAD_DIM as i32,
                                         d,
@@ -6976,8 +6959,8 @@ impl Gb300ModelRunner {
                             )?;
                             (
                                 prefill.comp_sc_f32.as_ptr(),
-                                self.scratch.comp_kv_state[comp.kv_src_idx].as_ptr() as *mut _,
-                                self.scratch.comp_sc_state[comp.kv_src_idx].as_ptr() as *mut _,
+                                self.scratch.comp_kv_state[comp.kv_src_idx].as_ptr().cast_mut(),
+                                self.scratch.comp_sc_state[comp.kv_src_idx].as_ptr().cast_mut(),
                             )
                         } else {
                             (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
@@ -6992,7 +6975,7 @@ impl Gb300ModelRunner {
                                     sc_st_ptr,
                                     pos_s,
                                     slot_s,
-                                    prefill.comp_latent.as_ptr() as *mut _,
+                                    prefill.comp_latent.as_ptr().cast_mut(),
                                     sm,
                                     ds41::HEAD_DIM as i32,
                                     comp.ratio as i32,
@@ -7009,7 +6992,7 @@ impl Gb300ModelRunner {
                                 ffi::ds_cublaslt_bf16_gemm_f32(
                                     prefill.comp_latent.as_ptr(),
                                     wk.as_ptr(),
-                                    prefill.idx_k_raw_f32.as_ptr() as *mut _,
+                                    prefill.idx_k_raw_f32.as_ptr().cast_mut(),
                                     sm,
                                     ds41::INDEX_HEAD_DIM as i32,
                                     ds41::HEAD_DIM as i32,
@@ -7027,8 +7010,8 @@ impl Gb300ModelRunner {
                                     rope_ptr,
                                     pos_s,
                                     slot_s,
-                                    self.scratch.index_k[comp.kv_src_idx].as_ptr() as *mut _,
-                                    self.scratch.compress_kv[comp.kv_src_idx].as_ptr() as *mut _,
+                                    self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
+                                    self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
                                     self.scratch.compress_max_lens[comp.kv_src_idx] as i32,
                                     sm,
                                     comp.ratio as i32,
@@ -7047,7 +7030,7 @@ impl Gb300ModelRunner {
                             ffi::ds_cublaslt_bf16_gemm_f32(
                                 h_norm_s,
                                 idx.weights_proj.as_ptr(),
-                                prefill.idx_w_f32.as_ptr() as *mut _,
+                                prefill.idx_w_f32.as_ptr().cast_mut(),
                                 sm,
                                 ds41::INDEX_N_HEADS as i32,
                                 d,
@@ -7068,7 +7051,7 @@ impl Gb300ModelRunner {
                                 layer.q_norm.as_ptr(),
                                 layer.wq_b.weight.as_ptr(),
                                 layer.wq_b.scale_swizzled.as_ptr(),
-                                prefill.q_or_shared.as_ptr() as *mut _,
+                                prefill.q_or_shared.as_ptr().cast_mut(),
                                 sm,
                                 layer.wq_b.n as i32,
                                 layer.wq_b.k as i32,
@@ -7083,7 +7066,7 @@ impl Gb300ModelRunner {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
                                 idx.wq_b.weight.as_ptr(),
                                 idx.wq_b.scale_swizzled.as_ptr(),
-                                prefill.idx_q_bf16.as_ptr() as *mut _,
+                                prefill.idx_q_bf16.as_ptr().cast_mut(),
                                 sm,
                                 idx.wq_b.n as i32,
                                 idx.wq_b.k as i32,
@@ -7095,7 +7078,7 @@ impl Gb300ModelRunner {
                     check_cuda(
                         unsafe {
                             ffi::ds_rope_bf16(
-                                prefill.idx_q_bf16.as_ptr() as *mut _,
+                                prefill.idx_q_bf16.as_ptr().cast_mut(),
                                 rope_ptr,
                                 pos_s,
                                 sm,
@@ -7141,8 +7124,8 @@ impl Gb300ModelRunner {
                                     self.scratch.index_k[idx.kv_src_idx].as_ptr(),
                                     pos_s.add(off),
                                     slot_s.add(off),
-                                    self.scratch.idx_score_scratch.as_ptr() as *mut _,
-                                    self.scratch.cand_block_scores.as_ptr() as *mut _,
+                                    self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                                    self.scratch.cand_block_scores.as_ptr().cast_mut(),
                                     cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
                                     topk_s.add(off * topk_row),
                                     sub as i32,
@@ -7175,7 +7158,7 @@ impl Gb300ModelRunner {
                                 layer.q_norm.as_ptr(),
                                 layer.wq_b.weight.as_ptr(),
                                 layer.wq_b.scale_swizzled.as_ptr(),
-                                prefill.q_or_shared.as_ptr() as *mut _,
+                                prefill.q_or_shared.as_ptr().cast_mut(),
                                 sm,
                                 layer.wq_b.n as i32,
                                 layer.wq_b.k as i32,
@@ -7234,7 +7217,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
                             layer.wo_a.weight.as_ptr(),
                             layer.wo_a.scale_swizzled.as_ptr(),
-                            prefill.o_lora.as_ptr() as *mut _,
+                            prefill.o_lora.as_ptr().cast_mut(),
                             sm,
                             ds41::O_GROUPS as i32,
                             ds41::O_LORA_RANK as i32,
@@ -7311,7 +7294,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
                             layer.shared_w13.weight.as_ptr(),
                             layer.shared_w13.scale_swizzled.as_ptr(),
-                            prefill.ffn_gate.as_ptr() as *mut _,
+                            prefill.ffn_gate.as_ptr().cast_mut(),
                             sm,
                             layer.shared_w13.n as i32,
                             layer.shared_w13.k as i32,
@@ -7352,7 +7335,7 @@ impl Gb300ModelRunner {
                     unsafe {
                         ffi::ds_bf16_to_f32(
                             sub_out_s,
-                            (prefill.sub_out_f32.as_ptr() as *mut f32).add(so * d_u),
+                            prefill.sub_out_f32.as_ptr().cast_mut().add(so * d_u),
                             sm * d,
                             s,
                         )
@@ -7449,7 +7432,7 @@ impl Gb300ModelRunner {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             prefill.h_norm.as_ptr().add(g_so * d_u),
                             layer.gate_weight.as_ptr(),
-                            prefill.gate_logits.as_ptr() as *mut f32,
+                            prefill.gate_logits.as_ptr().cast_mut(),
                             sub_m as i32,
                             ds41::N_ROUTED_EXPERTS as i32,
                             d,
@@ -7463,9 +7446,9 @@ impl Gb300ModelRunner {
                         ffi::ds_moe_gate_topk(
                             prefill.gate_logits.as_ptr(),
                             layer.gate_bias.as_ptr(),
-                            (prefill.moe_weights.as_ptr() as *mut f32)
+                            prefill.moe_weights.as_ptr().cast_mut()
                                 .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
-                            (prefill.moe_indices.as_ptr() as *mut i32)
+                            prefill.moe_indices.as_ptr().cast_mut()
                                 .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
                             sub_m as i32,
                             ds41::N_ROUTED_EXPERTS as i32,
@@ -7491,9 +7474,9 @@ impl Gb300ModelRunner {
                         prefill.moe_weights.as_ptr(),
                         prefill.moe_a_f16_ptr(),
                         prefill.moe_act_f16_ptr(),
-                        prefill.sub_out_f32.as_ptr() as *mut _,
-                        prefill.moe_group_ws.as_ptr() as *mut _,
-                        prefill.d_cold_meta_uva.as_ptr() as *mut _,
+                        prefill.sub_out_f32.as_ptr().cast_mut(),
+                        prefill.moe_group_ws.as_ptr().cast_mut(),
+                        prefill.d_cold_meta_uva.as_ptr().cast_mut(),
                         prefill.ev_routes_ready.raw(),
                         0, // sub_out_f32 already holds shared_w2 output in FP32!
                         m,
@@ -7555,7 +7538,7 @@ impl Gb300ModelRunner {
                                 stage_slab.as_ptr().add(bank * per_bank * EXP_STRIDE)
                             };
                             for j in 0..b_len {
-                                let dst_p = unsafe { (bank_base as *mut u8).add(j * EXP_STRIDE) };
+                                let dst_p = unsafe { bank_base.cast_mut().add(j * EXP_STRIDE) };
                                 let src_p = unsafe {
                                     uva_slab
                                         .as_ptr()
@@ -7585,7 +7568,7 @@ impl Gb300ModelRunner {
                                         b_len as i32,
                                         prefill.moe_weights.as_ptr(),
                                         prefill.moe_act_f16_ptr(),
-                                        prefill.sub_out_f32.as_ptr() as *mut _,
+                                        prefill.sub_out_f32.as_ptr().cast_mut(),
                                         prefill.moe_group_ws.as_ptr(),
                                         t_start,
                                         t_end,
@@ -7612,7 +7595,7 @@ impl Gb300ModelRunner {
                                         0,
                                         prefill.moe_weights.as_ptr(),
                                         prefill.moe_act_f16_ptr(),
-                                        prefill.sub_out_f32.as_ptr() as *mut _,
+                                        prefill.sub_out_f32.as_ptr().cast_mut(),
                                         prefill.moe_group_ws.as_ptr(),
                                         t_start,
                                         t_end,
@@ -7642,7 +7625,7 @@ impl Gb300ModelRunner {
                                 0,
                                 prefill.moe_weights.as_ptr(),
                                 prefill.moe_act_f16_ptr(),
-                                prefill.sub_out_f32.as_ptr() as *mut _,
+                                prefill.sub_out_f32.as_ptr().cast_mut(),
                                 prefill.moe_group_ws.as_ptr(),
                                 t_start,
                                 t_end,
@@ -7671,14 +7654,14 @@ impl Gb300ModelRunner {
                         unsafe {
                             ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                                 std::ptr::null(),
-                                (prefill.sub_out_f32.as_ptr() as *mut f32).add(last * d_u),
+                                prefill.sub_out_f32.as_ptr().cast_mut().add(last * d_u),
                                 h_b.add(last * hc_u * d_u),
                                 prefill.post_mix.as_ptr().add(last * hc_u),
                                 prefill.comb_mix.as_ptr().add(last * hc_u * hc_u),
                                 h_a.add(last * hc_u * d_u),
                                 pm_a.add(last * hc_u),
                                 self.final_norm.as_ptr(),
-                                prefill.h_norm.as_ptr() as *mut _,
+                                prefill.h_norm.as_ptr().cast_mut(),
                                 1,
                                 1,
                                 0,
@@ -7695,7 +7678,7 @@ impl Gb300ModelRunner {
                     unsafe {
                         ffi::ds_hc_post_add_f32_bf16(
                             std::ptr::null(),
-                            prefill.sub_out_f32.as_ptr() as *mut f32,
+                            prefill.sub_out_f32.as_ptr().cast_mut(),
                             h_b,
                             prefill.post_mix.as_ptr(),
                             prefill.comb_mix.as_ptr(),
@@ -7714,14 +7697,14 @@ impl Gb300ModelRunner {
         })?;
 
         // 3. Final-token-only LM head (skipped completely on intermediate chunks!)
-        if is_final {
-            if let Some(ref head) = self.head_weight {
+        if is_final
+            && let Some(ref head) = self.head_weight {
                 check_cuda(
                     unsafe {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             prefill.h_norm.as_ptr(),
                             head.as_ptr(),
-                            self.scratch.logits.as_ptr() as *mut _,
+                            self.scratch.logits.as_ptr().cast_mut(),
                             1,
                             ds41::VOCAB_SIZE as i32,
                             d,
@@ -7734,7 +7717,7 @@ impl Gb300ModelRunner {
                     unsafe {
                         ffi::ds_argmax_f32(
                             self.scratch.logits.as_ptr(),
-                            self.scratch.out_ids.as_ptr() as *mut _,
+                            self.scratch.out_ids.as_ptr().cast_mut(),
                             1,
                             ds41::VOCAB_SIZE as i32,
                             s,
@@ -7743,12 +7726,11 @@ impl Gb300ModelRunner {
                     "prefill_argmax_last_tok",
                 )?;
             }
-        }
 
         // 4. Tail-only DSpark KV seeding (<=512 trailing tokens from dspark_main_hidden,
         //    running in power-of-2 strips <= strip_m so cuBLASLt uses pre-warmed algos!).
-        if need_dspark_seed {
-            if let Some(ref dsp) = self.dspark {
+        if need_dspark_seed
+            && let Some(ref dsp) = self.dspark {
                 let mut so = 0usize;
                 while so < dspark_tail_m {
                     let sub_m = (dspark_tail_m - so).min(strip_m);
@@ -7758,7 +7740,7 @@ impl Gb300ModelRunner {
                                 prefill.dspark_main_hidden_ptr().add(so * 3 * d_u),
                                 dsp.main_proj.weight.as_ptr(),
                                 dsp.main_proj.scale_swizzled.as_ptr(),
-                                (prefill.sub_out.as_ptr() as *mut u16).add(so * d_u),
+                                prefill.sub_out.as_ptr().cast_mut().add(so * d_u),
                                 sub_m as i32,
                                 dsp.main_proj.n as i32,
                                 dsp.main_proj.k as i32,
@@ -7772,7 +7754,7 @@ impl Gb300ModelRunner {
                             ffi::ds_rmsnorm_bf16(
                                 prefill.sub_out.as_ptr().add(so * d_u),
                                 dsp.main_norm.as_ptr(),
-                                (prefill.h_norm.as_ptr() as *mut u16).add(so * d_u),
+                                prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
                                 sub_m as i32,
                                 d,
                                 ds41::RMS_NORM_EPS,
@@ -7786,12 +7768,12 @@ impl Gb300ModelRunner {
                 for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
                     let mtp_slot_off = (m_lid * max_b + seq_slot_u) * win_ring_elems;
                     let mtp_slot_ptr =
-                        unsafe { (dsp.window_kv.as_ptr() as *mut u16).add(mtp_slot_off) };
+                        unsafe { dsp.window_kv.as_ptr().cast_mut().add(mtp_slot_off) };
                     check_cuda(
                         unsafe {
                             ffi::ds_prefill_window_kv_prepare_bf16(
                                 mtp_slot_ptr,
-                                prefill.prefill_win_kv.as_ptr() as *mut _,
+                                prefill.prefill_win_kv.as_ptr().cast_mut(),
                                 (start_pos + dspark_tail_off) as i32,
                                 ds41::SLIDING_WINDOW as i32,
                                 WINDOW_RING_CAP as i32,
@@ -7811,7 +7793,7 @@ impl Gb300ModelRunner {
                                     prefill.h_norm.as_ptr().add(so * d_u),
                                     dlayer.wkv.weight.as_ptr(),
                                     dlayer.wkv.scale_swizzled.as_ptr(),
-                                    prefill.comp_latent.as_ptr() as *mut _,
+                                    prefill.comp_latent.as_ptr().cast_mut(),
                                     sub_m as i32,
                                     dlayer.wkv.n as i32,
                                     dlayer.wkv.k as i32,
@@ -7829,7 +7811,7 @@ impl Gb300ModelRunner {
                                     self.rope_cos_sin_sw.as_ptr(),
                                     in_bank.d_pos_ids.as_ptr().add(dspark_tail_off + so),
                                     prefill.d_zero_slots.as_ptr(),
-                                    prefill.prefill_win_kv.as_ptr() as *mut u16,
+                                    prefill.prefill_win_kv.as_ptr().cast_mut(),
                                     PREFILL_WIN_RING as i32,
                                     sub_m as i32,
                                     ds41::HEAD_DIM as i32,
@@ -7879,7 +7861,6 @@ impl Gb300ModelRunner {
                     }
                 }
             }
-        }
 
         // Record completion events on main_stream (all aux_stream WindowBlock D2H copies already
         // joined via ev_join_kv, and DSpark MTP D2H copies ran on main_stream).
@@ -7899,8 +7880,8 @@ impl Gb300ModelRunner {
         }
         if let Some(ref mut ps) = self.prefill_scratch {
             ps.input_banks[in_bank_idx].in_flight = true;
-            if let Some((nb_idx, _, _, nt, n_hash)) = next_prefetch_plan {
-                if next_prefetched_ok.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some((nb_idx, _, _, nt, n_hash)) = next_prefetch_plan
+                && next_prefetched_ok.load(std::sync::atomic::Ordering::Acquire) {
                     ps.input_banks[nb_idx].in_flight = false;
                     ps.prefetched_engram = Some(PrefetchedEngram {
                         bank_idx: nb_idx,
@@ -7911,7 +7892,6 @@ impl Gb300ModelRunner {
                         tokens_hash: n_hash,
                     });
                 }
-            }
         }
 
         let mut pred_tok = 0u32;
@@ -7958,7 +7938,7 @@ impl Gb300ModelRunner {
     /// - `temperature > 1e-4`: probabilistic drafting (`J-M-Recipes` Card BR4) + on-GPU exact
     ///   FP64-guarded speculative rejection sampling (`vLLM #60945`/`#61161` guards).
     /// Returns `(emitted_tokens (1..=6), updated_engram_hist, n_accepted_drafts, [draft_us, verify_us, 0])`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn forward_real_dspark_decode_b1(
         &mut self,
         seq_slot: i32,
@@ -7998,8 +7978,7 @@ impl Gb300ModelRunner {
         let pad_cid = self
             .engram_hasher
             .as_ref()
-            .map(|h| h.pad_compressed_id())
-            .unwrap_or(2);
+            .map_or(2, |h| h.pad_compressed_id());
         let mut hists = [[0i64; 3]; 6];
         let mut after_hists = [[0i64; 3]; 6];
         let mut cur_h = init_hist;
@@ -8008,8 +7987,7 @@ impl Gb300ModelRunner {
             let cid = self
                 .engram_hasher
                 .as_deref()
-                .map(|h| h.compress_id(verify_tids[i]))
-                .unwrap_or(pad_cid);
+                .map_or(pad_cid, |h| h.compress_id(verify_tids[i]));
             cur_h = [cur_h[1], cur_h[2], cid];
             after_hists[i] = cur_h;
         }
@@ -8068,7 +8046,7 @@ impl Gb300ModelRunner {
         Ok((emitted, after_hists[consumed - 1], n_accepted, [draft_us, verify_us, 0]))
     }
 
-    /// Batched multi-stream exact DSpark speculative decode for `B in 2..=6`:
+    /// Batched multi-stream exact `DSpark` speculative decode for `B in 2..=6`:
     ///   - `B = 2`: `k = 5` drafts/seq (`12` verify tokens in `real_graphs[&12]`)
     ///   - `B = 3`: `k = 4` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
     ///   - `B = 4`: `k = 3` drafts/seq (`16` verify tokens in `real_graphs[&16]`)
@@ -8128,8 +8106,7 @@ impl Gb300ModelRunner {
         let pad_cid = self
             .engram_hasher
             .as_ref()
-            .map(|h| h.pad_compressed_id())
-            .unwrap_or(2);
+            .map_or(2, |h| h.pad_compressed_id());
         let mut verify_tids = Vec::with_capacity(total_toks);
         let mut verify_pos = Vec::with_capacity(total_toks);
         let mut verify_slots = Vec::with_capacity(total_toks);
@@ -8151,8 +8128,7 @@ impl Gb300ModelRunner {
                 let cid = self
                     .engram_hasher
                     .as_deref()
-                    .map(|h| h.compress_id(tid))
-                    .unwrap_or(pad_cid);
+                    .map_or(pad_cid, |h| h.compress_id(tid));
                 cur_h = [cur_h[1], cur_h[2], cid];
                 seq_after.push(cur_h);
             }
@@ -8267,7 +8243,7 @@ impl Gb300ModelRunner {
         self.dspark.is_some()
     }
 
-    /// Save a complete, bit-exact KV + DSpark + Engram snapshot for `prefix_tokens` into Grace UVA LRU cache.
+    /// Save a complete, bit-exact KV + `DSpark` + Engram snapshot for `prefix_tokens` into Grace UVA LRU cache.
     #[inline]
     pub fn prefix_cache_len(&self) -> usize {
         self.prefix_cache.len()
@@ -8276,7 +8252,7 @@ impl Gb300ModelRunner {
     /// Total 128-token `WindowBlock`s already captured or queued in bounce DMA for `seq_slot`.
     #[inline]
     fn slot_total_win_blocks(&self, seq_slot: usize) -> usize {
-        let committed = self.slot_win_blocks.get(seq_slot).map_or(0, |v| v.len());
+        let committed = self.slot_win_blocks.get(seq_slot).map_or(0, std::vec::Vec::len);
         let pending = self
             .win_bounce
             .as_ref()
@@ -8314,7 +8290,7 @@ impl Gb300ModelRunner {
         end_pos: usize,
         capture_mtp: bool,
     ) -> Result<()> {
-        if self.is_probe_mode || end_pos == 0 || end_pos % PREFIX_WIN_BLOCK != 0 {
+        if self.is_probe_mode || end_pos == 0 || !end_pos.is_multiple_of(PREFIX_WIN_BLOCK) {
             return Ok(());
         }
         if seq_slot >= self.slot_win_blocks.len() {
@@ -8346,7 +8322,7 @@ impl Gb300ModelRunner {
             .expect("win_bounce checked Some")
             .banks[bank_idx]
             .window_kv
-            .as_ptr() as *mut u16;
+            .as_ptr().cast_mut();
         for lid in 0..n_layers {
             let src_off = (lid * max_b + seq_slot) * ring_elems + ring_half_off;
             let dst_off = lid * blk_elems;
@@ -8371,7 +8347,7 @@ impl Gb300ModelRunner {
                 .expect("win_bounce checked Some")
                 .banks[bank_idx]
                 .mtp_window_kv
-                .as_ptr() as *mut u16;
+                .as_ptr().cast_mut();
             for m_lid in 0..ds41::NUM_MTP_LAYERS {
                 let src_off = (m_lid * max_b + seq_slot) * ring_elems + ring_half_off;
                 let dst_off = m_lid * blk_elems;
@@ -8561,14 +8537,13 @@ impl Gb300ModelRunner {
         let window_blocks: Vec<Arc<WindowBlock>> = self
             .slot_win_blocks
             .get(seq_slot)
-            .map(|v| {
+            .map_or_default(|v| {
                 if v.len() >= want_blocks {
-                    v[..want_blocks].iter().cloned().collect()
+                    v[..want_blocks].to_vec()
                 } else {
-                    v.iter().cloned().collect()
+                    v.clone()
                 }
-            })
-            .unwrap_or_default();
+            });
         for blk in &window_blocks {
             approx_bytes = approx_bytes.saturating_add(blk.approx_bytes);
         }
@@ -8696,8 +8671,7 @@ impl Gb300ModelRunner {
         let pad_cid = self
             .engram_hasher
             .as_ref()
-            .map(|h| h.pad_compressed_id())
-            .unwrap_or(2);
+            .map_or(2, |h| h.pad_compressed_id());
         let engram_hasher = self.engram_hasher.clone();
 
         let snap = &mut self.prefix_cache[idx];
@@ -8712,8 +8686,7 @@ impl Gb300ModelRunner {
             for &tid in &snap.prefix_tokens[h_start..best_len] {
                 let cid = engram_hasher
                     .as_deref()
-                    .map(|eh| eh.compress_id(tid))
-                    .unwrap_or(pad_cid);
+                    .map_or(pad_cid, |eh| eh.compress_id(tid));
                 h = [h[1], h[2], cid];
             }
             h
@@ -8779,8 +8752,8 @@ impl Gb300ModelRunner {
                     "prefix_restore_win_kv",
                 )?;
             }
-            if dspark_restored {
-                if let Some(ref mut dsp) = self.dspark {
+            if dspark_restored
+                && let Some(ref mut dsp) = self.dspark {
                     for m_lid in 0..ds41::NUM_MTP_LAYERS {
                         let dst_off = (m_lid * max_b + seq_slot) * win_elems;
                         let src_off = win_total + m_lid * win_elems;
@@ -8797,7 +8770,6 @@ impl Gb300ModelRunner {
                         )?;
                     }
                 }
-            }
         } else {
             // Reconstruct the exact 128-token sliding window `[win_start .. best_len)` across
             // at most two contiguous 128-token `WindowBlock`s into exact `pos % 256` ring slots.
@@ -8904,7 +8876,7 @@ impl Gb300ModelRunner {
         // prefill on this slot seamlessly extends the 128-token block chain.
         let keep_blocks = (best_len / PREFIX_WIN_BLOCK).min(snap.window_blocks.len());
         let inherited: Vec<Arc<WindowBlock>> =
-            snap.window_blocks[..keep_blocks].iter().cloned().collect();
+            snap.window_blocks[..keep_blocks].to_vec();
         if let Some(slot_v) = self.slot_win_blocks.get_mut(seq_slot) {
             *slot_v = inherited;
         }
@@ -8913,15 +8885,14 @@ impl Gb300ModelRunner {
         Ok(Some((best_len, hist, dspark_restored)))
     }
 
-    /// Fast boot warmup: capture ONLY the critical-path `B=1` + DSpark `draft`/`B=6` graphs
+    /// Fast boot warmup: capture ONLY the critical-path `B=1` + `DSpark` `draft`/`B=6` graphs
     /// (~0.3s with disk-cached cuBLASLt!), and enqueue all remaining batch/prefill graphs to warm
     /// incrementally on idle scheduler ticks *after* the HTTP server is already serving traffic!
     pub fn warmup_real_b1(&mut self) -> Result<()> {
         let pad = self
             .engram_hasher
             .as_ref()
-            .map(|h| h.pad_compressed_id())
-            .unwrap_or(2);
+            .map_or(2, |h| h.pad_compressed_id());
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let max_b = self.scratch.max_batch.min(16);
         self.in_warmup = true;
@@ -9028,8 +8999,7 @@ impl Gb300ModelRunner {
         let pad = self
             .engram_hasher
             .as_ref()
-            .map(|h| h.pad_compressed_id())
-            .unwrap_or(2);
+            .map_or(2, |h| h.pad_compressed_id());
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         self.in_warmup = true;
         let res: Result<()> = match task {
@@ -9347,7 +9317,7 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
         if v.is_finite() {
             let p = ((v - max_l) * inv_t).exp();
             if p > 0.0 {
-                sum += p as f64;
+                sum += f64::from(p);
                 probs.push((p, idx as u32));
             }
         }
@@ -9360,11 +9330,11 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
         (probs.len(), sum)
     } else {
         probs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let p_lim = (top_p as f64) * sum;
+        let p_lim = f64::from(top_p) * sum;
         let mut cum = 0.0f64;
         let mut keep = 0usize;
         for &(p, _) in &probs {
-            cum += p as f64;
+            cum += f64::from(p);
             keep += 1;
             if cum >= p_lim {
                 break;
@@ -9379,10 +9349,10 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    let u = ((z >> 40) as f64 / ((1u32 << 24) as f64)) * norm_sum;
+    let u = ((z >> 40) as f64 / f64::from(1u32 << 24)) * norm_sum;
     let mut acc = 0.0f64;
     for &(p, idx) in &probs[..keep] {
-        acc += p as f64;
+        acc += f64::from(p);
         if acc >= u {
             return Ok(idx);
         }
@@ -9390,16 +9360,13 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u6
     Ok(probs[keep - 1].1)
 }
 
-/// Initialize an independent per-sequence SplitMix64 RNG state from an optional explicit `seed`
+/// Initialize an independent per-sequence `SplitMix64` RNG state from an optional explicit `seed`
 /// (deterministic across runs and batch orders) or advance `fallback_rng` when unseeded.
 #[inline]
 pub fn init_rng_state(seed: Option<u64>, fallback_rng: &mut u64) -> u64 {
-    let raw = match seed {
-        Some(s) => s.wrapping_add(0x9E37_79B9_7F4A_7C15),
-        None => {
-            *fallback_rng = fallback_rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            *fallback_rng
-        }
+    let raw = if let Some(s) = seed { s.wrapping_add(0x9E37_79B9_7F4A_7C15) } else {
+        *fallback_rng = fallback_rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        *fallback_rng
     };
     let mut z = raw;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -9427,16 +9394,13 @@ fn argmax_logits(logits: &[f32]) -> Result<u32> {
             best_idx = Some(i as u32);
         }
     }
-    match best_idx {
-        Some(idx) => Ok(idx),
-        None => {
-            let nan = logits.iter().filter(|v| v.is_nan()).count();
-            let inf = logits.iter().filter(|v| v.is_infinite()).count();
-            bail!(
-                "no finite logits for argmax (vocab={}, nan={nan}, inf={inf})",
-                logits.len()
-            )
-        }
+    if let Some(idx) = best_idx { Ok(idx) } else {
+        let nan = logits.iter().filter(|v| v.is_nan()).count();
+        let inf = logits.iter().filter(|v| v.is_infinite()).count();
+        bail!(
+            "no finite logits for argmax (vocab={}, nan={nan}, inf={inf})",
+            logits.len()
+        )
     }
 }
 
@@ -9552,7 +9516,7 @@ mod tests {
         const MAX_COMP: usize = 4096;
 
         // Generation tags written by sequence 1 (tag=1) then reused by sequence 2 (tag=2).
-        let mut win_tag = vec![0u8; WIN];
+        let mut win_tag = [0u8; WIN];
         let mut comp_state_tag = [0u8; 2];
         let mut comp_kv_r2_tag = vec![0u8; MAX_COMP];
         let mut comp_kv_r1_tag = vec![0u8; MAX_COMP];
@@ -9586,7 +9550,7 @@ mod tests {
                         comp_kv_r2_tag[comp_slot] = seq_tag;
                     }
                 }
-                let comp_len_r2 = ((pos + 1) / 2).min(MAX_COMP);
+                let comp_len_r2 = pos.div_ceil(2).min(MAX_COMP);
                 for c in 0..comp_len_r2 {
                     assert_eq!(
                         comp_kv_r2_tag[c], seq_tag,

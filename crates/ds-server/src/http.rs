@@ -248,7 +248,7 @@ Access-Control-Allow-Headers: *\r\n\
                         Ok(_) => {}
                     }
                 }
-                _ = ka_fut => {
+                () = ka_fut => {
                     self.peer_buf = vec![0u8; 16];
                     if !self.send_keepalive().await {
                         return SseNext::ClientDisconnected;

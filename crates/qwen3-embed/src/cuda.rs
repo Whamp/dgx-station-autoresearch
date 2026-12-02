@@ -1,4 +1,4 @@
-//! Safe RTX PRO 2000 Blackwell (SM120a) CUDA + cuBLAS wrappers for `ds-embed`.
+//! Safe RTX PRO 2000 Blackwell (`SM120a`) CUDA + cuBLAS wrappers for `ds-embed`.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -7,9 +7,9 @@ use anyhow::{Result, bail};
 
 pub const RTX2000_UUID: &str = "GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00";
 
-#[allow(non_camel_case_types)]
+#[expect(non_camel_case_types)]
 pub type embed_stream_t = *mut c_void;
-#[allow(non_camel_case_types)]
+#[expect(non_camel_case_types)]
 pub type embed_cublas_t = *mut c_void;
 
 unsafe extern "C" {
@@ -125,7 +125,7 @@ unsafe impl Send for CudaStream {}
 impl CudaStream {
     pub fn new() -> Result<Self> {
         let mut s = std::ptr::null_mut();
-        check(unsafe { embed_stream_create(&mut s) }, "stream_create")?;
+        check(unsafe { embed_stream_create(&raw mut s) }, "stream_create")?;
         Ok(Self(s))
     }
     pub fn raw(&self) -> embed_stream_t {
@@ -152,7 +152,7 @@ unsafe impl Send for CublasHandle {}
 impl CublasHandle {
     pub fn new(st: &CudaStream) -> Result<Self> {
         let mut h = std::ptr::null_mut();
-        check(unsafe { embed_cublas_create(&mut h, st.raw()) }, "cublas_create")?;
+        check(unsafe { embed_cublas_create(&raw mut h, st.raw()) }, "cublas_create")?;
         Ok(Self(h))
     }
     pub fn raw(&self) -> embed_cublas_t {
@@ -181,7 +181,7 @@ impl<T> DeviceBuf<T> {
     pub fn alloc(len: usize) -> Result<Self> {
         let bytes = len.max(1) * std::mem::size_of::<T>();
         let mut raw = std::ptr::null_mut();
-        check(unsafe { embed_cuda_malloc(&mut raw, bytes) }, "cudaMalloc")?;
+        check(unsafe { embed_cuda_malloc(&raw mut raw, bytes) }, "cudaMalloc")?;
         Ok(Self {
             ptr: raw.cast(),
             len,
