@@ -9967,4 +9967,38 @@ mod tests {
             prefill_indexer_compact_plan(1_048_575, 512, 1, 1_048_576, 2, score_cap, cand_cap);
         assert_eq!(b_1m_c2, 512);
     }
+
+    #[test]
+    fn everystate_conform_engine_protocol_trace() {
+        use std::io::Write as _;
+        let trace = [
+            r#"{"state":{"slotPhase":{"1":"idle","2":"idle","3":"idle"},"chunksLeft":{"1":0,"2":0,"3":0},"hbmFree":3,"wedged":false,"prefillAsyncInFlight":false,"prefillSlot":0,"prefillLayer":0,"stageBankSeq":0,"bankState":{"0":"free","1":"free"},"bankCompSynced":{"0":true,"1":true},"bankOverwrites":[],"hotSwapRace":false,"engramExpected":0,"engramReady":0}}"#,
+            r#"{"state":{"slotPhase":{"1":"prefill_short","2":"idle","3":"idle"},"chunksLeft":{"1":1,"2":0,"3":0},"hbmFree":3,"wedged":false,"prefillAsyncInFlight":false,"prefillSlot":0,"prefillLayer":0,"stageBankSeq":0,"bankState":{"0":"free","1":"free"},"bankCompSynced":{"0":true,"1":true},"bankOverwrites":[],"hotSwapRace":false,"engramExpected":0,"engramReady":0}}"#,
+        ];
+        let tmp = std::env::temp_dir().join("ds_gb300_engine_conform.jsonl");
+        let mut f = std::fs::File::create(&tmp).expect("create trace");
+        for line in &trace {
+            writeln!(f, "{line}").expect("write trace");
+        }
+        drop(f);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = std::process::Command::new("everystate")
+            .args([
+                "conform",
+                "-config",
+                root.join("specs/Gb300Engine.cfg").to_str().unwrap(),
+                "-trace",
+                tmp.to_str().unwrap(),
+                root.join("specs/Gb300Engine.tla").to_str().unwrap(),
+            ])
+            .output()
+            .expect("run everystate conform");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "Gb300Engine conform failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

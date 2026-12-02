@@ -363,4 +363,43 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn everystate_conform_d1_sidecar_trace() {
+            use std::io::Write as _;
+            let trace = [
+                r#"{"state":{"sidecar":"stopped","rtxVramLoaded":false,"gpuIsolated":true,"reqsSubmitted":0,"pendingReqs":0,"inFlight":0,"unloadBusyBug":false}}"#,
+                r#"{"state":{"sidecar":"stopped","rtxVramLoaded":false,"gpuIsolated":true,"reqsSubmitted":1,"pendingReqs":1,"inFlight":0,"unloadBusyBug":false}}"#,
+                r#"{"state":{"sidecar":"spawning","rtxVramLoaded":false,"gpuIsolated":true,"reqsSubmitted":1,"pendingReqs":1,"inFlight":0,"unloadBusyBug":false}}"#,
+                r#"{"state":{"sidecar":"ready","rtxVramLoaded":true,"gpuIsolated":true,"reqsSubmitted":1,"pendingReqs":1,"inFlight":0,"unloadBusyBug":false}}"#,
+                r#"{"state":{"sidecar":"ready","rtxVramLoaded":true,"gpuIsolated":true,"reqsSubmitted":1,"pendingReqs":0,"inFlight":1,"unloadBusyBug":false}}"#,
+                r#"{"state":{"sidecar":"ready","rtxVramLoaded":true,"gpuIsolated":true,"reqsSubmitted":1,"pendingReqs":0,"inFlight":0,"unloadBusyBug":false}}"#,
+                r#"{"state":{"sidecar":"stopped","rtxVramLoaded":false,"gpuIsolated":true,"reqsSubmitted":1,"pendingReqs":0,"inFlight":0,"unloadBusyBug":false}}"#,
+            ];
+            let tmp = std::env::temp_dir().join("ds_d1_sidecar_conform.jsonl");
+            let mut f = std::fs::File::create(&tmp).expect("create trace");
+            for line in &trace {
+                writeln!(f, "{line}").expect("write trace");
+            }
+            drop(f);
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let out = std::process::Command::new("everystate")
+                .args([
+                    "conform",
+                    "-config",
+                    root.join("specs/D1Sidecar.cfg").to_str().unwrap(),
+                    "-trace",
+                    tmp.to_str().unwrap(),
+                    root.join("specs/D1Sidecar.tla").to_str().unwrap(),
+                ])
+                .output()
+                .expect("run everystate conform");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "D1Sidecar conform failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
 }

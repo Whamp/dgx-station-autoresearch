@@ -178,3 +178,40 @@ fn rtx2000_numerical_parity_and_bench() {
     }
     println!("[rtx2000] ALL 6 REFERENCE CASES PASSED | global_max_abs_prob_diff={:.5}", max_abs_diff);
 }
+
+#[test]
+fn everystate_conform_decision_endpoint_trace() {
+    use std::io::Write as _;
+    let trace = [
+        r#"{"state":{"ready":true,"inFlight":0,"http2xx":0,"http4xx":0,"http5xx":0,"httpTotal":0,"admissionRejects":0,"decisionsTotal":0,"lastRoute":"none","lastStatus":0,"validationViolation":false,"capacityViolation":false}}"#,
+        r#"{"state":{"ready":true,"inFlight":0,"http2xx":1,"http4xx":0,"http5xx":0,"httpTotal":1,"admissionRejects":0,"decisionsTotal":0,"lastRoute":"/health","lastStatus":200,"validationViolation":false,"capacityViolation":false}}"#,
+        r#"{"state":{"ready":true,"inFlight":0,"http2xx":1,"http4xx":1,"http5xx":0,"httpTotal":2,"admissionRejects":1,"decisionsTotal":0,"lastRoute":"/v1/decisions","lastStatus":400,"validationViolation":false,"capacityViolation":false}}"#,
+        r#"{"state":{"ready":true,"inFlight":1,"http2xx":1,"http4xx":1,"http5xx":0,"httpTotal":2,"admissionRejects":1,"decisionsTotal":0,"lastRoute":"/v1/decisions","lastStatus":400,"validationViolation":false,"capacityViolation":false}}"#,
+        r#"{"state":{"ready":true,"inFlight":0,"http2xx":2,"http4xx":1,"http5xx":0,"httpTotal":3,"admissionRejects":1,"decisionsTotal":1,"lastRoute":"/v1/decisions","lastStatus":200,"validationViolation":false,"capacityViolation":false}}"#,
+    ];
+    let tmp = std::env::temp_dir().join("ds_decision_endpoint_conform.jsonl");
+    let mut f = std::fs::File::create(&tmp).expect("create trace");
+    for line in &trace {
+        writeln!(f, "{line}").expect("write trace");
+    }
+    drop(f);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = std::process::Command::new("everystate")
+        .args([
+            "conform",
+            "-config",
+            root.join("specs/DecisionEndpoint.cfg").to_str().unwrap(),
+            "-trace",
+            tmp.to_str().unwrap(),
+            root.join("specs/DecisionEndpoint.tla").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run everystate conform");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        out.status.success(),
+        "DecisionEndpoint conform failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
