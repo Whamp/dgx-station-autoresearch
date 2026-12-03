@@ -84,8 +84,39 @@ the serial-versus-pipeline logit gate. The default uses native BF16
 and 1,024-row stages. `DS_EXACT_FP32_PREFILL=1` selects the exact
 path when testing FP16 options. `DS_GGUF_PREFILL_STAGE_ROWS=adaptive`
 enables 1,024–4,096 rows for benchmarks. See the
-[Cycle 11 receipt](results/latest.md) for parity, concurrency, and
+[Cycle 11 receipt](results/cycle11-evidence/cycle11.md) for parity, concurrency, and
 the kernel results.
+
+
+### Cycle 12 Mix-128G prefill experiments
+
+The four-GPU pipeline now finishes transferring a stage’s previous output
+before it receives new input into the same buffers. The prefill trials use
+packed native GGUF slabs in one or two device banks per GPU. CUDA events
+order each DMA copy and keep the bank live until the routed experts finish.
+
+| Run and measure | 4,096 tokens | 16,384 tokens | 32,768 tokens |
+| --- | ---: | ---: | ---: |
+| Cycle 11 native engine prefill | 491.04 tok/s | 475.33 tok/s | 420.56 tok/s |
+| Cycle 12 mapped control, input tokens divided by SSE TTFT | 478.57 tok/s | 467.13 tok/s | 417.96 tok/s |
+| Cycle 12 one bank and four-chunk waves, input tokens divided by SSE TTFT | 441.23 tok/s | 496.99 tok/s | 451.72 tok/s |
+| Cycle 12 one-bank wave, engine diagnostic | 463.24 tok/s | 501.46 tok/s | 451.47 tok/s |
+| Cycle 12 16-chunk mapped pipeline, input tokens divided by SSE TTFT | 443.17 tok/s | 625.20 tok/s | 588.42 tok/s |
+
+The wave returned 47 cold and restored at all four lengths through 32K
+and matched mapped serial logits at 16K. It improved the tested long
+prefills by 6–8% and reduced Fibonacci 96 decode from 36.57 to 31.96 tok/s.
+Project Maya's **1,821 tok/s** engine reference uses a 131K prompt. The Cycle 12
+runs are shorter and use separate API and engine timings. The default uses
+native BF16 with mapped cold experts. Opt into slab trials with
+`DS_GGUF_PREFILL_COLD_BANKS=1` or `2`. Use
+`DS_GGUF_PREFILL_WAVE_CHUNKS=4` for the long-prompt layer-major schedule.
+For the fastest native long-prompt trial, use `DS_GGUF_PREFILL_CHUNKS=16`
+with fixed 1,024-row stages and chunk-major execution. The wider batch
+uses more sliding-window memory and reduced Fibonacci 96 decode to
+33.78 tok/s.
+See the [Cycle 12 receipt](results/latest.md) for parity, serving, and
+the decode cost of reserving the banks.
 
 ## Hardware
 
@@ -242,8 +273,8 @@ the stopping reason when the request reaches its allowance.
 
 ## Verification and benchmarks
 
-The [formal suite](specs/README.md) checks 13 protocol modules, 4 additional
-liveness configurations, and 20 broken mutations. `just test-conform` checks
+The [formal suite](specs/README.md) checks 19 configurations across 14
+protocol modules, including 4 liveness checks, and 22 broken mutations. `just test-conform` checks
 Rust traces against the specs. Run all test and benchmark cycles through
 `./scripts/run_test_cycle.sh`, capped at 300 seconds. Use `just bench [url]`
 or `just bench-pi [url]` to exercise an already running `ds serve`. Other

@@ -68,6 +68,8 @@ check_expected_fail() {
 check_pass "RigEngine (3-slot)"     specs/RigEngine.cfg         specs/RigEngine.tla   auto
 check_pass "RigEngine (liveness)"   specs/RigEngineLiveness.cfg specs/RigEngine.tla   1
 check_pass "GgufPrefillHandoff"     specs/GgufPrefillHandoff.cfg specs/GgufPrefillHandoff.tla auto
+check_pass "GgufColdSlabs (1 bank)" specs/GgufColdSlabs1.cfg specs/GgufColdSlabs.tla auto
+check_pass "GgufColdSlabs (2 banks)" specs/GgufColdSlabs2.cfg specs/GgufColdSlabs.tla auto
 check_pass "SchedulerLane (3-slot)"   specs/SchedulerLane.cfg       specs/SchedulerLane.tla auto
 check_pass "ResponsesSse"             specs/ResponsesSse.cfg        specs/ResponsesSse.tla  auto
 check_pass "StreamPrinter"            specs/StreamPrinter.cfg          specs/StreamPrinter.tla       auto
@@ -87,6 +89,8 @@ check_pass "VisionCache"              specs/VisionCache.cfg            specs/Vis
 check_expected_fail "RigEngineDeadlock"            specs/RigEngineDeadlock.cfg            specs/RigEngine.tla         11 deadlock
 check_expected_fail "RigEngineCurrent"             specs/RigEngineCurrent.cfg             specs/RigEngine.tla         12 invariant
 check_expected_fail "GgufPrefillHandoffBrokenOverwrite" specs/GgufPrefillHandoffBrokenOverwrite.cfg specs/GgufPrefillHandoff.tla 12 invariant
+check_expected_fail "GgufPrefillHandoffBrokenIngress" specs/GgufPrefillHandoffBrokenIngress.cfg specs/GgufPrefillHandoff.tla 12 invariant
+check_expected_fail "GgufColdSlabsBrokenOverwrite" specs/GgufColdSlabsBrokenOverwrite.cfg specs/GgufColdSlabs.tla 12 invariant
 check_expected_fail "SchedulerLaneBroken"            specs/SchedulerLaneBroken.cfg            specs/SchedulerLane.tla       12 invariant
 check_expected_fail "ResponsesSseBroken"             specs/ResponsesSseBroken.cfg             specs/ResponsesSse.tla        12 invariant
 check_expected_fail "StreamPrinterBroken"            specs/StreamPrinterBroken.cfg            specs/StreamPrinter.tla       12 invariant
@@ -105,4 +109,4 @@ check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirty
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
 
-echo "=== All 17 specs (13 modules + 4 liveness) + 20 mutation checks verified ==="
+echo "=== All 19 spec configurations (including 4 liveness checks) + 22 mutation checks verified ==="

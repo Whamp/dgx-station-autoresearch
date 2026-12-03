@@ -519,6 +519,8 @@ const GGUF_INDEXER_ROWS: usize = 64;
 const GGUF_DEQUANT_ELEMS: usize = 4096 * 8192;
 const GGUF_DECODE_ROWS: usize = 8;
 const GGUF_UPLOAD_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+// Whole-slab DMA is only worthwhile for a full prefill chunk.
+const GGUF_COLD_SLAB_MIN_ROWS: usize = 1024;
 // Leave room for graph instances and runtime allocations after packing experts.
 const GGUF_EXPERT_RESERVE_BYTES: usize = 480 * 1024 * 1024;
 const GGUF_GRAPH_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
@@ -529,6 +531,7 @@ const EXPERT_ALLOC_PADDING_BYTES: usize = 64 * 1024 * 1024;
 struct GgufPrefillLayout {
     stage_rows: usize,
     chunks: usize,
+    wave_chunks: usize,
     adaptive: bool,
 }
 
@@ -552,25 +555,39 @@ impl GgufPrefillLayout {
                 Ok("1") => 1,
                 Ok("2") => 2,
                 Ok("4") | Err(std::env::VarError::NotPresent) => 4,
-                _ => bail!("DS_GGUF_PREFILL_CHUNKS must be 1, 2, or 4"),
+                Ok("16") => 16,
+                _ => bail!("DS_GGUF_PREFILL_CHUNKS must be 1, 2, 4, or 16"),
             }
         } else {
             1
         };
+        let wave_chunks = match std::env::var("DS_GGUF_PREFILL_WAVE_CHUNKS").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("1") => 1,
+            Ok("4") if pipeline => 4,
+            _ => bail!("DS_GGUF_PREFILL_WAVE_CHUNKS must be 1, or 4 with pipelined prefill"),
+        };
+        ensure!(
+            chunks != 16 || (stage_rows == 1024 && !adaptive && wave_chunks == 1),
+            "16 prefill chunks require fixed 1,024-row stages and chunk-major execution"
+        );
         Ok(Self {
             stage_rows,
             chunks,
+            wave_chunks,
             adaptive,
         })
     }
 
     const fn batch_rows(self) -> usize {
-        self.stage_rows * self.chunks
+        self.stage_rows * self.chunks * self.wave_chunks
     }
 
     fn segment_rows(self, rows: usize) -> usize {
         if self.adaptive {
-            (rows.div_ceil(self.chunks).next_power_of_two()).clamp(1024, self.stage_rows)
+            (rows
+                .div_ceil(self.chunks * self.wave_chunks)
+                .next_power_of_two())
+            .clamp(1024, self.stage_rows)
         } else {
             self.stage_rows
         }
@@ -706,12 +723,203 @@ impl GgufPrefillDma {
     }
 }
 
+struct GgufColdExpertBank {
+    bytes: DeviceBuf<u8>,
+    ready: CudaEvent,
+    consumed: CudaEvent,
+}
+
+struct GgufColdExpertSlabs {
+    banks: Vec<GgufColdExpertBank>,
+    transfer: CudaStream,
+}
+
+impl GgufColdExpertSlabs {
+    fn from_env() -> Result<usize> {
+        match std::env::var("DS_GGUF_PREFILL_COLD_BANKS").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => Ok(0),
+            Ok("1") => Ok(1),
+            Ok("2") => Ok(2),
+            _ => bail!("DS_GGUF_PREFILL_COLD_BANKS must be 0, 1, or 2"),
+        }
+    }
+
+    fn allocate(device: &RigCluster, count: usize, bytes: usize) -> Result<Self> {
+        let transfer = device.create_stream_with_priority(false)?;
+        let banks = (0..count)
+            .map(|_| {
+                Ok(GgufColdExpertBank {
+                    bytes: DeviceBuf::alloc(bytes)?,
+                    ready: CudaEvent::new()?,
+                    consumed: CudaEvent::new()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { banks, transfer })
+    }
+
+    fn bank(&self, lid: usize) -> &GgufColdExpertBank {
+        &self.banks[lid % self.banks.len()]
+    }
+
+    fn enqueue_layer(&self, lid: usize, experts: &GgufExperts) -> Result<()> {
+        let bank = self.bank(lid);
+        // The transfer stream owns every write to the bank. Each wait binds
+        // the latest consumption when issued, including across chunks.
+        bank.consumed.wait_on(&self.transfer)?;
+        if !experts.cold_host.is_empty() {
+            // SAFETY: Placement reserved the full immutable slab. Both buffers
+            // outlive DMA and the ready event orders the next reader.
+            check_cuda(
+                unsafe {
+                    ffi::ds_cuda_memcpy_h2d(
+                        bank.bytes.as_ptr().cast_mut().cast(),
+                        experts.cold_host.as_ptr().cast(),
+                        experts.cold_host.len(),
+                        self.transfer.raw(),
+                    )
+                },
+                "stage packed GGUF cold experts",
+            )?;
+        }
+        bank.ready.record(&self.transfer)
+    }
+
+    fn enqueue_next(
+        &self,
+        lid: usize,
+        first: usize,
+        end: usize,
+        layers: &[LayerWeights],
+    ) -> Result<&GgufColdExpertBank> {
+        let enqueue = |lid: usize| {
+            let experts = layers[lid]
+                .gguf_experts
+                .as_ref()
+                .context("cold expert staging requires native GGUF experts")?;
+            self.enqueue_layer(lid, experts)
+        };
+        for copy_layer in cold_slab_copy_layers(lid, first, end, self.banks.len()) {
+            enqueue(copy_layer)?;
+        }
+        Ok(self.bank(lid))
+    }
+}
+
+fn cold_slab_copy_layers(
+    lid: usize,
+    first: usize,
+    end: usize,
+    banks: usize,
+) -> std::ops::Range<usize> {
+    let start = lid + usize::from(banks == 2 && lid != first);
+    start..(lid + banks).min(end)
+}
+
+// Retain one chunk's cross-layer activations while the shared stage scratch
+// processes other chunks in the same wave. KV and compressor state stay put.
+struct GgufPrefillResidual {
+    hidden: DeviceBuf<u16>,
+    norm: DeviceBuf<u16>,
+    pre_mix: DeviceBuf<f32>,
+    topk: DeviceBuf<i32>,
+    candidates: DeviceBuf<i32>,
+}
+
+impl GgufPrefillResidual {
+    fn allocate(gpu: usize, rows: usize) -> Result<Self> {
+        let (_, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
+        Ok(Self {
+            hidden: DeviceBuf::alloc(rows * ds41::HC_MULT * ds41::HIDDEN_SIZE)?,
+            norm: DeviceBuf::alloc(rows * ds41::HIDDEN_SIZE)?,
+            pre_mix: DeviceBuf::alloc(rows * ds41::HC_MULT)?,
+            topk: DeviceBuf::alloc(rows * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?,
+            candidates: DeviceBuf::alloc(
+                rows * usize::from(end > ds41::CANDIDATE_SOURCE_LAYER_ID)
+                    * ds41::CANDIDATE_TOPK_BLOCKS,
+            )?,
+        })
+    }
+
+    fn buffers(&self) -> GgufPrefillResidualBuffers<'_> {
+        GgufPrefillResidualBuffers {
+            hidden: &self.hidden,
+            norm: &self.norm,
+            pre_mix: &self.pre_mix,
+            topk: &self.topk,
+            candidates: &self.candidates,
+        }
+    }
+}
+
+struct GgufPrefillResidualBuffers<'a> {
+    hidden: &'a DeviceBuf<u16>,
+    norm: &'a DeviceBuf<u16>,
+    pre_mix: &'a DeviceBuf<f32>,
+    topk: &'a DeviceBuf<i32>,
+    candidates: &'a DeviceBuf<i32>,
+}
+
+impl<'a> GgufPrefillResidualBuffers<'a> {
+    fn stage(scratch: &'a ScratchBuffers) -> Self {
+        Self {
+            hidden: &scratch.h_hc,
+            norm: &scratch.h_norm,
+            pre_mix: &scratch.pre_mix,
+            topk: &scratch.d_active_topk_idxs,
+            candidates: &scratch.cand_blocks,
+        }
+    }
+
+    fn copy_from(
+        &self,
+        src: &Self,
+        rows: usize,
+        leading_layer: usize,
+        within_stage: bool,
+        copy: impl Fn(*mut std::ffi::c_void, *const std::ffi::c_void, usize) -> Result<()>,
+    ) -> Result<()> {
+        copy(
+            self.hidden.as_ptr().cast_mut().cast(),
+            src.hidden.as_ptr().cast(),
+            rows * ds41::HC_MULT * ds41::HIDDEN_SIZE * size_of::<u16>(),
+        )?;
+        if within_stage {
+            copy(
+                self.norm.as_ptr().cast_mut().cast(),
+                src.norm.as_ptr().cast(),
+                rows * ds41::HIDDEN_SIZE * size_of::<u16>(),
+            )?;
+        }
+        copy(
+            self.pre_mix.as_ptr().cast_mut().cast(),
+            src.pre_mix.as_ptr().cast(),
+            rows * ds41::HC_MULT * size_of::<f32>(),
+        )?;
+        copy(
+            self.topk.as_ptr().cast_mut().cast(),
+            src.topk.as_ptr().cast(),
+            rows * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) * size_of::<i32>(),
+        )?;
+        if leading_layer > ds41::CANDIDATE_SOURCE_LAYER_ID {
+            copy(
+                self.candidates.as_ptr().cast_mut().cast(),
+                src.candidates.as_ptr().cast(),
+                rows * ds41::CANDIDATE_TOPK_BLOCKS * size_of::<i32>(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 struct GpuExecCtx {
     scratch: ScratchBuffers,
     microbatch: GgufStageBuffers,
     dequant_bf16_scratch: DeviceBuf<u16>,
     moe_route_plan: DeviceBuf<i32>,
     prefill_dma: Option<GgufPrefillDma>,
+    cold_expert_slabs: Option<GgufColdExpertSlabs>,
+    prefill_residuals: Vec<GgufPrefillResidual>,
     stream: CudaStream,
     aux_stream: CudaStream,
     ev_handoff: CudaEvent,
@@ -782,6 +990,11 @@ impl GpuExecCtx {
                 == Some(std::ffi::OsStr::new("1")))
             .then(GgufPrefillDma::new)
             .transpose()?,
+            cold_expert_slabs: None,
+            prefill_residuals: (0..prefill.wave_chunks)
+                .filter(|_| prefill.wave_chunks > 1)
+                .map(|_| GgufPrefillResidual::allocate(gpu, prefill.stage_rows))
+                .collect::<Result<_>>()?,
             stream,
             aux_stream: device.create_stream_with_priority(false)?,
             ev_handoff: CudaEvent::new()?,
@@ -2826,12 +3039,14 @@ struct GgufExpertPrefill<'a> {
     staging: &'a DeviceBuf<u16>,
     transfer: Option<ffi::DsGgufPrefillTransfer>,
     profile: bool,
+    staged: bool,
 }
 
 struct GgufExperts {
     _vram: DeviceBuf<u8>,
-    _host: PinnedHostBuf<u8>,
+    cold_host: PinnedHostBuf<u8>,
     table: DeviceBuf<ffi::DsGgufExpertPtrs>,
+    staged_table: Option<(DeviceBuf<ffi::DsGgufExpertPtrs>, Vec<ffi::DsGgufExpertPtrs>)>,
     host_table: Vec<ffi::DsGgufExpertPtrs>,
     uniform_formats: Option<(DsGgufType, DsGgufType)>,
     resident: Vec<bool>,
@@ -2869,7 +3084,15 @@ impl GgufExperts {
         staging: &mut PinnedHostBuf<u8>,
         stream: &CudaStream,
     ) -> Result<(Self, usize, usize)> {
-        let count = expert_order.len();
+        let entries = Self::checkpoint_entries(store, layer_prefix, expert_order.len())?;
+        Self::load_entries(&entries, expert_order, hot_budget, staging, stream)
+    }
+
+    fn checkpoint_entries<'a>(
+        store: &'a GgufWeightStore,
+        layer_prefix: &str,
+        count: usize,
+    ) -> Result<Vec<[GgufExpertMatrix<'a>; 3]>> {
         let mut entries = Vec::with_capacity(count);
         for expert in 0..count {
             let prefix = format!("{layer_prefix}.ffn.experts.{expert}");
@@ -2899,7 +3122,52 @@ impl GgufExperts {
             ]);
         }
 
-        Self::load_entries(&entries, expert_order, hot_budget, staging, stream)
+        Ok(entries)
+    }
+
+    fn select_resident_experts(
+        entries: &[[GgufExpertMatrix<'_>; 3]],
+        expert_order: &[usize],
+        hot_budget: usize,
+    ) -> (Vec<bool>, usize, usize) {
+        let mut hot = vec![false; entries.len()];
+        let mut vram_bytes = 0;
+        let mut host_bytes = 0;
+        for &expert in expert_order {
+            let bytes = entries[expert]
+                .iter()
+                .map(|m| m.bytes.len().next_multiple_of(16))
+                .sum::<usize>();
+            if vram_bytes + bytes <= hot_budget {
+                hot[expert] = true;
+                vram_bytes += bytes;
+            } else {
+                host_bytes += bytes;
+            }
+        }
+        (hot, vram_bytes, host_bytes)
+    }
+
+    fn build_staged_table(&mut self, bank: &GgufColdExpertBank, stream: &CudaStream) -> Result<()> {
+        ensure!(
+            self.cold_host.len() <= bank.bytes.len(),
+            "GGUF cold slab exceeds staging bank"
+        );
+        let mut descriptors = self.host_table.clone();
+        for expert in &mut descriptors {
+            if expert.is_vram == 0 {
+                let bank_ptr = |src: *const u8| {
+                    let offset = (src as usize) - self.cold_host.as_ptr() as usize;
+                    bank.bytes.as_ptr().wrapping_add(offset)
+                };
+                expert.w1 = bank_ptr(expert.w1);
+                expert.w2 = bank_ptr(expert.w2);
+                expert.w3 = bank_ptr(expert.w3);
+                expert.is_vram = 1;
+            }
+        }
+        self.staged_table = Some((upload(&descriptors, stream)?, descriptors));
+        Ok(())
     }
 
     fn load_entries(
@@ -2918,21 +3186,8 @@ impl GgufExperts {
                 .all(|[gate, down, up]| gate.format == w13 && up.format == w13 && down.format == w2)
                 .then_some((w13, w2))
         });
-        let mut hot = vec![false; count];
-        let mut vram_bytes = 0;
-        let mut host_bytes = 0;
-        for expert in expert_order {
-            let bytes = entries[expert]
-                .iter()
-                .map(|m| m.bytes.len().next_multiple_of(16))
-                .sum::<usize>();
-            if vram_bytes + bytes <= hot_budget {
-                hot[expert] = true;
-                vram_bytes += bytes;
-            } else {
-                host_bytes += bytes;
-            }
-        }
+        let (hot, vram_bytes, host_bytes) =
+            Self::select_resident_experts(entries, &expert_order, hot_budget);
 
         let vram = DeviceBuf::<u8>::alloc(vram_bytes)?;
         let mut vram_offset = 0;
@@ -3004,8 +3259,9 @@ impl GgufExperts {
         Ok((
             Self {
                 _vram: vram,
-                _host: host,
+                cold_host: host,
                 table,
+                staged_table: None,
                 host_table: descriptors,
                 uniform_formats,
                 resident: hot,
@@ -3063,6 +3319,15 @@ impl GgufExperts {
         } else {
             &scratch.moe_act
         };
+        let (table, host_table) = if prefill.as_ref().is_some_and(|prefill| prefill.staged) {
+            let (table, host_table) = self
+                .staged_table
+                .as_ref()
+                .context("missing staged GGUF expert table")?;
+            (table, host_table)
+        } else {
+            (&self.table, &self.host_table)
+        };
         for first in (0..batch).step_by(rows_per_launch) {
             let rows = (batch - first).min(rows_per_launch);
             // SAFETY: Each launch handles a disjoint slice of the validated routing
@@ -3078,7 +3343,7 @@ impl GgufExperts {
                     topk as i32,
                     d as i32,
                     inter as i32,
-                    self.table.len() as i32,
+                    table.len() as i32,
                 );
                 if let Some((w13, w2)) = self.uniform_formats {
                     // The grouped public wrapper synchronizes mapped inputs. The
@@ -3097,8 +3362,8 @@ impl GgufExperts {
                             input,
                             ids,
                             weights,
-                            self.table.as_ptr(),
-                            self.host_table.as_ptr(),
+                            table.as_ptr(),
+                            host_table.as_ptr(),
                             act,
                             out,
                             m,
@@ -3124,7 +3389,7 @@ impl GgufExperts {
                             input,
                             ids,
                             weights,
-                            self.table.as_ptr(),
+                            table.as_ptr(),
                             act,
                             out,
                             m,
@@ -3147,7 +3412,7 @@ impl GgufExperts {
                         input,
                         ids,
                         weights,
-                        self.table.as_ptr(),
+                        table.as_ptr(),
                         act,
                         out,
                         m,
@@ -4063,7 +4328,8 @@ impl RigModelRunner {
         store: &GgufWeightStore,
         device: RigCluster,
         gpu: usize,
-        stage: &GpuExecCtx,
+        stage: &mut GpuExecCtx,
+        cold_banks: usize,
     ) -> Result<(Vec<LayerWeights>, usize, usize)> {
         device.set_device(gpu)?;
         let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
@@ -4087,26 +4353,75 @@ impl RigModelRunner {
         }
 
         let (free_before, total) = device.mem_info_dev(gpu)?;
+        // The stage already owns activations, KV, draft weights and dequantization scratch.
+        let reserve =
+            GGUF_EXPERT_RESERVE_BYTES + GGUF_GRAPH_HEADROOM_BYTES + EXPERT_ALLOC_PADDING_BYTES;
+        let matrices = (first..end)
+            .map(|lid| {
+                GgufExperts::checkpoint_entries(
+                    store,
+                    &format!("layers.{lid}"),
+                    ds41::N_ROUTED_EXPERTS,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let orders: Vec<_> = (first..end)
+            .map(|lid| expert_priority_order(store, lid, ds41::N_ROUTED_EXPERTS))
+            .collect();
+        let staged_budget = if cold_banks == 0 {
+            None
+        } else {
+            let available = free_before.saturating_sub(reserve);
+            let mut bank_bytes = 0;
+            let budget = loop {
+                let staging_bytes = cold_banks * bank_bytes;
+                ensure!(
+                    staging_bytes <= available,
+                    "GPU {gpu} cannot reserve {cold_banks} GGUF cold expert banks"
+                );
+                let budget = (available - staging_bytes) / layers.len();
+                let needed = matrices
+                    .iter()
+                    .zip(&orders)
+                    .map(|(entries, order)| {
+                        GgufExperts::select_resident_experts(entries, order, budget).2
+                    })
+                    .max()
+                    .unwrap_or_default();
+                if needed <= bank_bytes {
+                    break budget;
+                }
+                bank_bytes = needed.next_multiple_of(2 * 1024 * 1024);
+            };
+            stage.cold_expert_slabs = Some(GgufColdExpertSlabs::allocate(
+                &device, cold_banks, bank_bytes,
+            )?);
+            info!(
+                gpu,
+                cold_banks, bank_bytes, "Reserved packed GGUF cold expert banks"
+            );
+            Some(budget)
+        };
         let mut hbm_experts = 0;
         let mut uva_bytes = 0;
-        for (lid, layer) in (first..end).zip(&mut layers) {
+        for (((lid, layer), entries), order) in
+            (first..end).zip(&mut layers).zip(matrices).zip(orders)
+        {
             if lid + 1 < end {
                 store.prefetch_layer(lid + 1);
             }
-            let (free, _) = device.mem_info_dev(gpu)?;
-            // The stage already owns its activations, KV ring, and dequantization scratch.
-            let reserve =
-                GGUF_EXPERT_RESERVE_BYTES + GGUF_GRAPH_HEADROOM_BYTES + EXPERT_ALLOC_PADDING_BYTES;
-            let budget = free.saturating_sub(reserve) / (end - lid);
-            let (experts, hot, host_bytes) = GgufExperts::load(
-                store,
-                &format!("layers.{lid}"),
-                expert_priority_order(store, lid, ds41::N_ROUTED_EXPERTS),
-                budget,
-                &mut staging,
-                &stage.stream,
-            )
-            .with_context(|| format!("load routed experts for layer {lid} on GPU {gpu}"))?;
+            let budget = if let Some(budget) = staged_budget {
+                budget
+            } else {
+                let (free, _) = device.mem_info_dev(gpu)?;
+                free.saturating_sub(reserve) / (end - lid)
+            };
+            let (mut experts, hot, host_bytes) =
+                GgufExperts::load_entries(&entries, order, budget, &mut staging, &stage.stream)
+                    .with_context(|| format!("load routed experts for layer {lid} on GPU {gpu}"))?;
+            if let Some(slabs) = &stage.cold_expert_slabs {
+                experts.build_staged_table(slabs.bank(lid), &stage.stream)?;
+            }
             layer.gguf_experts = Some(experts);
             hbm_experts += hot;
             uva_bytes += host_bytes;
@@ -4172,7 +4487,7 @@ impl RigModelRunner {
         for gpu in 0..ds_config::hw::NUM_GPUS {
             gpu_contexts.push(GpuExecCtx::new(&device, gpu, max_batch, prefill)?);
         }
-        let gpus: [GpuExecCtx; ds_config::hw::NUM_GPUS] = gpu_contexts
+        let mut gpus: [GpuExecCtx; ds_config::hw::NUM_GPUS] = gpu_contexts
             .try_into()
             .map_err(|_| anyhow::anyhow!("expected four GPU execution contexts"))?;
         let last_gpu = gpus.len() - 1;
@@ -4214,13 +4529,16 @@ impl RigModelRunner {
         } else {
             (None, None)
         };
+        let cold_banks = GgufColdExpertSlabs::from_env()?;
         store.advise_engram_random();
         let (layers, hbm_total, uva_total) = std::thread::scope(|scope| -> Result<_> {
             let workers: Vec<_> = gpus
-                .iter()
+                .iter_mut()
                 .enumerate()
                 .map(|(gpu, stage)| {
-                    scope.spawn(move || Self::load_gguf_gpu_layers(store, device, gpu, stage))
+                    scope.spawn(move || {
+                        Self::load_gguf_gpu_layers(store, device, gpu, stage, cold_banks)
+                    })
                 })
                 .collect();
             let mut layers = Vec::with_capacity(ds41::NUM_HIDDEN_LAYERS);
@@ -4454,6 +4772,7 @@ impl RigModelRunner {
             microbatch,
             None,
             self.vision.as_ref(),
+            None,
         )
     }
 
@@ -4512,6 +4831,79 @@ impl RigModelRunner {
 }
 
 impl LayerExecution<'_> {
+    fn record_gguf_prefill_wave(
+        &self,
+        gpu: usize,
+        stage: &GpuExecCtx,
+        chunks: &[std::ops::Range<usize>],
+        width: usize,
+        images: Option<GgufVisionInput<'_>>,
+        vision: Option<&crate::vision::VisionState>,
+    ) -> Result<()> {
+        let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
+        let last_gpu = gpu + 1 == ds_config::hw::NUM_GPUS;
+        let slabs = stage.cold_expert_slabs.as_ref().filter(|_| {
+            chunks
+                .iter()
+                .any(|rows| rows.len() >= GGUF_COLD_SLAB_MIN_ROWS)
+        });
+        let scratch = GgufPrefillResidualBuffers::stage(&stage.scratch);
+        let copy = |dst, src, bytes| {
+            // SAFETY: All accesses to per-chunk residuals, including peer
+            // transfer waits, are ordered alongside compute on this stream.
+            check_cuda(
+                unsafe { ffi::ds_cuda_memcpy_d2d(dst, src, bytes, stage.stream.raw()) },
+                "copy GGUF prefill wave residual",
+            )
+        };
+        for lid in first..end {
+            let bank = slabs
+                .map(|slabs| slabs.enqueue_next(lid, first, end, self.layers))
+                .transpose()?;
+            for (chunk, range) in chunks.iter().enumerate() {
+                let offset = range.start;
+                let count = range.len();
+                let residual = (width > 1).then(|| stage.prefill_residuals[chunk].buffers());
+                if let Some(residual) = &residual
+                    && (gpu != 0 || lid != first)
+                {
+                    scratch.copy_from(residual, count, lid, lid != first, copy)?;
+                }
+                let images = images.map(|input| GgufVisionInput {
+                    images: input.images,
+                    start_pos: input.start_pos + offset,
+                });
+                self.record_layer_pre_moe_with_images(
+                    lid,
+                    count,
+                    true,
+                    &stage.stream,
+                    images,
+                    None,
+                    None,
+                    Some(offset),
+                    vision,
+                    bank,
+                )?;
+                self.record_layer_post_moe_opts(lid, count, true, false, &stage.stream)?;
+                if lid + 1 == end && last_gpu {
+                    if let Some(capture) = self.dfly2_capture {
+                        capture.record_hidden(
+                            stage.scratch.h_norm.as_ptr(),
+                            stage.scratch.d_pos_ids.as_ptr().wrapping_add(offset),
+                            stage.scratch.d_seq_slots.as_ptr().wrapping_add(offset),
+                            count,
+                            &stage.stream,
+                        )?;
+                    }
+                } else if let Some(residual) = residual {
+                    residual.copy_from(&scratch, count, lid + 1, lid + 1 < end, copy)?;
+                }
+            }
+        }
+        stage.ev_handoff.record(&stage.stream)
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn record_layer_pre_moe_with_images(
         &self,
@@ -4524,6 +4916,7 @@ impl LayerExecution<'_> {
         microbatch: Option<&GgufStageBuffers>,
         pipelined_row_offset: Option<usize>,
         vision: Option<&crate::vision::VisionState>,
+        cold_bank: Option<&GgufColdExpertBank>,
     ) -> Result<()> {
         let d = ds41::HIDDEN_SIZE as i32;
         let hc = ds41::HC_MULT as i32;
@@ -5512,14 +5905,19 @@ impl LayerExecution<'_> {
         if let Some(experts) = &layer.gguf_experts {
             GgufStepProfile::finish(profile, moe_start, GgufProfilePhase::RoutedMoe, stream)?;
             ev_join_ffn.wait_on(stream)?;
+            if let Some(bank) = cold_bank {
+                bank.ready.wait_on(stream)?;
+            }
             let moe_start = GgufStepProfile::start(profile, stream)?;
             let prefill = stage.map(|gpu| GgufExpertPrefill {
                 staging: &gpu.dequant_bf16_scratch,
                 transfer: gpu
                     .prefill_dma
                     .as_ref()
+                    .filter(|_| cold_bank.is_none())
                     .map(|dma| dma.transfer(&gpu.aux_stream)),
                 profile: profile.is_some_and(|profile| profile.rows >= 16),
+                staged: cold_bank.is_some(),
             });
             experts.run(
                 scratch,
@@ -5529,6 +5927,9 @@ impl LayerExecution<'_> {
                 prefill,
                 stream,
             )?;
+            if let Some(bank) = cold_bank {
+                bank.consumed.record(stream)?;
+            }
             GgufStepProfile::finish(profile, moe_start, GgufProfilePhase::RoutedMoe, stream)?;
             if let Some(profile) = profile {
                 profile.copy_routes(lid, scratch, stream)?;
@@ -5925,20 +6326,53 @@ impl RigModelRunner {
         images: Option<GgufVisionInput<'_>>,
     ) -> Result<()> {
         let work = self.layer_execution();
-        let chunks = segments.len();
+        // Keep all four GPUs active on short prompts. A long prompt can run
+        // several layer-major waves, with one cold slab copy per layer and wave.
+        let width = if segments.len() <= pipeline.prefill.chunks {
+            1
+        } else {
+            pipeline.prefill.wave_chunks
+        };
+        let groups = segments.len().div_ceil(width);
         let vision = self.vision.as_ref();
-        for wave in 0..pipeline.gpus.len() + chunks - 1 {
-            let active = |gpu: usize| prefill_chunk_for_stage(wave, gpu, chunks);
-            // On each receiving stream, the copy follows the previous stage
-            // pass. The producer waits for that copy before reusing its output.
-            for gpu in 1..pipeline.gpus.len() {
-                if let Some(chunk) = active(gpu) {
+        for wave in 0..pipeline.gpus.len() + groups - 1 {
+            let active = |gpu: usize| {
+                let group = prefill_chunk_for_stage(wave, gpu, groups)?;
+                let first = group * width;
+                Some(&segments[first..(first + width).min(segments.len())])
+            };
+            // Queue the outgoing copy before the incoming copy can overwrite
+            // the same stage buffers. Work backwards so each receive wait is
+            // already on the producer's stream when it queues the next input.
+            for gpu in (1..pipeline.gpus.len()).rev() {
+                if let Some(chunks) = active(gpu) {
                     let stage = &pipeline.gpus[gpu];
                     let previous = &pipeline.gpus[gpu - 1];
-                    let count = segments[chunk].len();
                     self.device.set_device(gpu)?;
                     previous.ev_handoff.wait_on(&stage.stream)?;
-                    self.copy_gguf_handoff(pipeline, gpu, count)?;
+                    if width == 1 {
+                        self.copy_gguf_handoff(pipeline, gpu, chunks[0].len())?;
+                    } else {
+                        let (first, _) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
+                        for (chunk, range) in chunks.iter().enumerate() {
+                            let dst = stage.prefill_residuals[chunk].buffers();
+                            let src = previous.prefill_residuals[chunk].buffers();
+                            dst.copy_from(&src, range.len(), first, false, |dst, src, bytes| {
+                                // SAFETY: The handoff events order the transfer
+                                // against both stages' residual buffer reuse.
+                                unsafe {
+                                    self.device.memcpy_peer_async(
+                                        dst,
+                                        gpu,
+                                        src,
+                                        gpu - 1,
+                                        bytes,
+                                        &stage.stream,
+                                    )
+                                }
+                            })?;
+                        }
+                    }
                     stage.ev_prefill_received.record(&stage.stream)?;
                     self.device.set_device(gpu - 1)?;
                     stage.ev_prefill_received.wait_on(&previous.stream)?;
@@ -5949,49 +6383,11 @@ impl RigModelRunner {
             thread::scope(|scope| -> Result<()> {
                 let mut workers = Vec::new();
                 for (gpu, stage) in pipeline.gpus.iter().enumerate() {
-                    let Some(chunk) = active(gpu) else { continue };
-                    let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
-                    let offset = segments[chunk].start;
-                    let count = segments[chunk].len();
-                    let images = images.map(|input| GgufVisionInput {
-                        images: input.images,
-                        start_pos: input.start_pos + offset,
-                    });
+                    let Some(chunks) = active(gpu) else { continue };
                     let work = &work;
                     workers.push(scope.spawn(move || -> Result<()> {
                         device.set_device(gpu)?;
-                        for lid in first..end {
-                            work.record_layer_pre_moe_with_images(
-                                lid,
-                                count,
-                                true,
-                                &stage.stream,
-                                images,
-                                None,
-                                None,
-                                Some(offset),
-                                vision,
-                            )?;
-                            work.record_layer_post_moe_opts(
-                                lid,
-                                count,
-                                true,
-                                false,
-                                &stage.stream,
-                            )?;
-                        }
-                        if let Some(capture) = work.dfly2_capture
-                            && gpu + 1 == ds_config::hw::NUM_GPUS
-                        {
-                            capture.record_hidden(
-                                stage.scratch.h_norm.as_ptr(),
-                                stage.scratch.d_pos_ids.as_ptr().wrapping_add(offset),
-                                stage.scratch.d_seq_slots.as_ptr().wrapping_add(offset),
-                                count,
-                                &stage.stream,
-                            )?;
-                        }
-                        stage.ev_handoff.record(&stage.stream)
+                        work.record_gguf_prefill_wave(gpu, stage, chunks, width, images, vision)
                     }));
                 }
                 for worker in workers {
@@ -6038,7 +6434,7 @@ impl RigModelRunner {
                 } else {
                     None
                 };
-            self.launch_gguf_stage(gpu, rows, images, profile, None, graph)?;
+            self.launch_gguf_stage(gpu, rows, images, profile, None, graph, !decode)?;
             GgufStepProfile::finish(profile, total_start, GgufProfilePhase::Total, &stage.stream)?;
             stage.ev_handoff.record(&stage.stream)?;
         }
@@ -6054,6 +6450,7 @@ impl RigModelRunner {
         profile: Option<&GgufStepProfile>,
         microbatch: Option<&GgufStageBuffers>,
         graph: Option<RefMut<'_, GgufDecodeGraph>>,
+        prefill: bool,
     ) -> Result<()> {
         let pipeline = self
             .gguf_pipeline
@@ -6061,10 +6458,30 @@ impl RigModelRunner {
             .context("native GGUF pipeline missing")?;
         let stage = &pipeline.gpus[gpu];
         let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
-        let record_layers = |stream: &CudaStream, rows: usize, input: Option<&GgufStageBuffers>| -> Result<()> {
+        let work = self.layer_execution();
+        let record_layers = |stream: &CudaStream,
+                             rows: usize,
+                             input: Option<&GgufStageBuffers>|
+         -> Result<()> {
+            let slabs = stage
+                .cold_expert_slabs
+                .as_ref()
+                .filter(|_| prefill && rows >= GGUF_COLD_SLAB_MIN_ROWS);
             for lid in first..end {
-                self.record_layer_pre_moe_with_images(
-                    lid, rows, true, stream, images, profile, input,
+                let bank = slabs
+                    .map(|slabs| slabs.enqueue_next(lid, first, end, work.layers))
+                    .transpose()?;
+                work.record_layer_pre_moe_with_images(
+                    lid,
+                    rows,
+                    true,
+                    stream,
+                    images,
+                    profile,
+                    input,
+                    None,
+                    self.vision.as_ref(),
+                    bank,
                 )
                 .with_context(|| {
                     format!("record attention and experts for layer {lid} on GPU {gpu}")
@@ -6281,6 +6698,7 @@ impl RigModelRunner {
                             None,
                             Some(&stage.microbatch),
                             Some(graph),
+                            false,
                         )?;
                     }
                     Ok(())
@@ -6367,6 +6785,9 @@ impl RigModelRunner {
                 if self.device.set_device(gpu).is_ok() {
                     let _ = stage.aux_stream.sync();
                     let _ = stage.stream.sync();
+                    if let Some(slabs) = &stage.cold_expert_slabs {
+                        let _ = slabs.transfer.sync();
+                    }
                 }
             }
         }
@@ -6510,6 +6931,9 @@ impl RigModelRunner {
                 if self.device.set_device(gpu).is_ok() {
                     let _ = stage.aux_stream.sync();
                     let _ = stage.stream.sync();
+                    if let Some(slabs) = &stage.cold_expert_slabs {
+                        let _ = slabs.transfer.sync();
+                    }
                 }
             }
         }
@@ -12704,7 +13128,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the 4096-token retrieval fixture and an idle four-GPU rig"]
+    #[ignore = "requires a 4K or 16K retrieval fixture and an idle four-GPU rig"]
     fn rig_four_chunk_prefill_matches_serial_logits() -> Result<()> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let dir = root.join(ds_config::DEFAULT_MODEL_DIR);
@@ -12717,7 +13141,7 @@ mod tests {
         use ds_frontend::template::{ASSISTANT_TOKEN, BOS_TOKEN, THINK_END, USER_TOKEN};
         let prompt = format!("{BOS_TOKEN}{USER_TOKEN}{fixture}{ASSISTANT_TOKEN}{THINK_END}");
         let tokens = tokenizer.encode(&prompt)?;
-        assert_eq!(tokens.len(), 4096);
+        assert!(matches!(tokens.len(), 4096 | 16384));
         let mut runner = RigModelRunner::load_full_with_engram(store, None, 8, |_| {})?;
         let layout = runner
             .gguf_pipeline
@@ -12725,7 +13149,8 @@ mod tests {
             .context("missing GGUF pipeline")?
             .prefill;
         let stage_rows = layout.segment_rows(tokens.len());
-        assert_eq!((stage_rows, layout.chunks), (1024, 4));
+        assert_eq!(stage_rows, 1024);
+        assert!(matches!(layout.chunks, 4 | 16));
         let hasher = runner
             .engram_hasher
             .as_ref()
@@ -12739,7 +13164,15 @@ mod tests {
                 input
             })
             .collect();
-        let positions: Vec<i32> = (0..4096).collect();
+        assert!(tokens.len() <= layout.batch_rows());
+        let positions: Vec<i32> = (0..tokens.len() as i32).collect();
+        // The reference uses the mapped table with the same static expert
+        // placement and kernels. Move the bank owners aside until it finishes.
+        let mut slabs = std::array::from_fn::<_, { ds_config::hw::NUM_GPUS }, _>(|gpu| {
+            runner.gguf_pipeline.as_mut().unwrap().gpus[gpu]
+                .cold_expert_slabs
+                .take()
+        });
         let read_logits = |runner: &RigModelRunner| -> Result<Vec<f32>> {
             let gpu = ds_config::hw::NUM_GPUS - 1;
             let last = &runner
@@ -12775,6 +13208,19 @@ mod tests {
             )?;
         }
         let serial = read_logits(&runner)?;
+        let pipeline = runner
+            .gguf_pipeline
+            .as_mut()
+            .context("missing GGUF pipeline")?;
+        for (stage, slabs) in pipeline.gpus.iter_mut().zip(&mut slabs) {
+            stage.cold_expert_slabs = slabs.take();
+        }
+        if pipeline.prefill.wave_chunks > 1 && tokens.len() == 4096 {
+            // Use two waves so a stage receives a new wave while sending its
+            // previous results. One wave misses that handoff interleaving.
+            pipeline.prefill.wave_chunks = 2;
+            pipeline.prefill.chunks = 1;
+        }
         runner.forward_gguf_rows(
             &tokens,
             &positions,
@@ -12802,9 +13248,27 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         eprintln!(
-            "4,096-token serial vs four-stage prefill max absolute logit error = {max_abs:.9}"
+            "{}-token serial vs four-stage prefill max absolute logit error = {max_abs:.9}",
+            tokens.len(),
         );
-        assert!(max_abs < 1e-3);
+        let rms = |values: &[f32]| {
+            (values
+                .iter()
+                .map(|&value| f64::from(value).powi(2))
+                .sum::<f64>()
+                / values.len() as f64)
+                .sqrt()
+        };
+        let errors: Vec<_> = serial.iter().zip(&pipelined).map(|(a, b)| a - b).collect();
+        eprintln!("relative logit RMS = {:.9}", rms(&errors) / rms(&serial));
+        if let Some(path) = std::env::var_os("DS_GGUF_PREFILL_PARITY_LOGITS") {
+            let values: Vec<_> = serial
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            std::fs::write(path, values)?;
+        }
+        assert!(max_abs < 1e-4);
         assert_eq!(argmax_logits(&serial)?, argmax_logits(&pipelined)?);
         Ok(())
     }
@@ -12815,6 +13279,7 @@ mod tests {
             let layout = GgufPrefillLayout {
                 stage_rows,
                 chunks: 4,
+                wave_chunks: 1,
                 adaptive: false,
             };
             for rows in [stage_rows + 1, 4 * stage_rows - 1, 4 * stage_rows] {
@@ -12837,6 +13302,7 @@ mod tests {
         let adaptive = GgufPrefillLayout {
             stage_rows: 4096,
             chunks: 4,
+            wave_chunks: 1,
             adaptive: true,
         };
         for (rows, segment_rows) in [(4096, 1024), (8192, 2048), (16384, 4096)] {
@@ -13030,7 +13496,7 @@ mod tests {
         };
         write_state(produced, received)?;
         for wave in 0..GPUS + CHUNKS - 1 {
-            for gpu in 1..GPUS {
+            for gpu in (1..GPUS).rev() {
                 if let Some(chunk) = prefill_chunk_for_stage(wave, gpu, CHUNKS) {
                     received[gpu] = chunk + 1;
                     write_state(produced, received)?;
@@ -13060,6 +13526,58 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn everystate_conform_gguf_cold_slabs() -> Result<()> {
+        use std::io::Write as _;
+
+        const LAYERS: usize = 4;
+        const WAVES: usize = 2;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs");
+        for banks in 1..=2 {
+            let path = std::env::temp_dir().join(format!(
+                "ds-gguf-cold-slabs-{}-{banks}.jsonl",
+                std::process::id(),
+            ));
+            let mut trace = std::fs::File::create(&path)?;
+            let (mut uploaded, mut consumed) = (0, 0);
+            let mut write_state = |uploaded, consumed, reading| {
+                writeln!(
+                    trace,
+                    r#"{{"state":{{"uploaded":{uploaded},"consumed":{consumed},"reading":{reading}}}}}"#
+                )
+            };
+            write_state(uploaded, consumed, false)?;
+            for _ in 0..WAVES {
+                for lid in 0..LAYERS {
+                    for _ in cold_slab_copy_layers(lid, 0, LAYERS, banks) {
+                        uploaded += 1;
+                        write_state(uploaded, consumed, false)?;
+                    }
+                    write_state(uploaded, consumed, true)?;
+                    consumed += 1;
+                    write_state(uploaded, consumed, false)?;
+                }
+            }
+            let output = std::process::Command::new("everystate")
+                .arg("conform")
+                .arg("-config")
+                .arg(root.join(format!("GgufColdSlabs{banks}.cfg")))
+                .arg("-trace")
+                .arg(&path)
+                .arg(root.join("GgufColdSlabs.tla"))
+                .output();
+            std::fs::remove_file(path)?;
+            let output = output?;
+            ensure!(
+                output.status.success(),
+                "GgufColdSlabs trace diverged: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
         Ok(())
     }
 

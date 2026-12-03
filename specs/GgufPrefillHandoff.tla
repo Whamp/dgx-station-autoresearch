@@ -1,7 +1,7 @@
 ---- MODULE GgufPrefillHandoff ----
 EXTENDS Naturals, Sequences
 
-CONSTANTS Stages, Chunks, WaitForReceive
+CONSTANTS Stages, Chunks, WaitForReceive, WaitBeforeCopy
 ASSUME Stages >= 2 /\ Chunks >= 2
 
 VARIABLES produced, received
@@ -19,6 +19,8 @@ Copy(g) ==
     /\ g \in Receivers
     /\ received[g] = produced[g]
     /\ received[g] < produced[g - 1]
+    /\ IF g = Stages THEN TRUE ELSE
+            ~WaitBeforeCopy \/ received[g + 1] = produced[g]
     /\ received' = [received EXCEPT ![g] = @ + 1]
     /\ UNCHANGED produced
 
@@ -50,5 +52,10 @@ CausalInputs ==
 
 NoUnreadOverwrite ==
     \A g \in 1..(Stages - 1): produced[g] <= received[g + 1] + 1
+
+
+NoIngressOverwrite ==
+    \A g \in 2..(Stages - 1):
+        received[g] > produced[g] => received[g + 1] = produced[g]
 
 ====
