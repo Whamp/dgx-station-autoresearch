@@ -1881,6 +1881,42 @@ __global__ void gguf_moe_w2_kernel(
     }
 }
 
+constexpr int kMoeDecodeRoutes = 6;
+constexpr int kMoeDecodeChannels = 2;
+constexpr int kMoeDecodeThreads = kMoeDecodeRoutes * kMoeDecodeChannels * kWarpSize;
+
+template <DsGgufType Format>
+__global__ void __launch_bounds__(kMoeDecodeThreads) gguf_moe_w2_decode_kernel(
+    const int32_t* topk_ids, const float* topk_weights, const DsGgufExpertPtrs* experts,
+    const uint16_t* scratch, float* output, int hidden, int inter, int n_experts,
+    float routing_scale, bool zero_out) {
+    __shared__ float dots[kMoeDecodeChannels][kMoeDecodeRoutes];
+    const int warp = threadIdx.x / kWarpSize;
+    const int lane = threadIdx.x % kWarpSize;
+    const int channel = warp / kMoeDecodeRoutes;
+    const int slot = warp % kMoeDecodeRoutes;
+    const int row = blockIdx.x * kMoeDecodeChannels + channel;
+    const int expert_id = topk_ids[slot];
+    if (row < hidden && expert_id >= 0 && expert_id < n_experts) {
+        const auto* input = scratch + static_cast<size_t>(slot) * inter;
+        const float dot = typed_expert_dot<Format>(input, experts[expert_id].w2, row, inter, lane);
+        if (lane == 0) dots[channel][slot] = dot;
+    }
+    __syncthreads();
+    if (row >= hidden || slot != 0 || lane != 0) return;
+
+    // Keep the baseline's FP32 FMA order while the routed dots run in parallel.
+    float sum = zero_out ? 0.0f : output[row];
+#pragma unroll
+    for (int i = 0; i < kMoeDecodeRoutes; ++i) {
+        const int id = topk_ids[i];
+        if (id >= 0 && id < n_experts) {
+            sum = __fmaf_rn(topk_weights[i] * routing_scale, dots[channel][i], sum);
+        }
+    }
+    output[row] = sum;
+}
+
 struct ExpertGroup {
     int expert;
     int start;
@@ -2330,7 +2366,42 @@ __device__ __forceinline__ void gguf_group_dot(
     }
 }
 
-template <DsGgufType Format, bool Down, bool Dfly2 = false>
+constexpr int kMoeVerifyRows = 6;
+
+template <DsGgufType Format>
+__device__ __forceinline__ void gguf_iq_verify_gate_up_dot(
+    const uint16_t* input, const uint8_t* gate_block, const uint8_t* up_block,
+    const int (&routes)[kBatch], int count, int top_k, int k, int lane,
+    float (&gate)[kBatch], float (&up)[kBatch]) {
+    const uint16_t* activation[kMoeVerifyRows];
+#pragma unroll
+    for (int i = 0; i < kMoeVerifyRows; ++i) {
+        activation[i] = input + static_cast<size_t>(routes[i] / top_k) * k;
+    }
+    for (int first = 0; first < k; first += block_values<Format>,
+             gate_block += block_bytes<Format>, up_block += block_bytes<Format>) {
+        const auto gate_grid = decode_iq_grid<Format, true>(gate_block, lane);
+        const auto up_grid = decode_iq_grid<Format, true>(up_block, lane);
+#pragma unroll
+        for (int i = 0; i < kMoeVerifyRows; ++i) {
+            if (i < count) {
+                const auto values = __ldg(reinterpret_cast<const uint4*>(activation[i] + first) + lane);
+                const auto read = [&](int j) { return unpack_iq_activation(values, j); };
+                gate[i] = accumulate_iq_grid<Format>(gate_grid, read, gate[i]);
+                up[i] = accumulate_iq_grid<Format>(up_grid, read, up[i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < kMoeVerifyRows; ++i) {
+        if (i < count) {
+            gate[i] = reduce_gguf_dot<Format>(gate[i]);
+            up[i] = reduce_gguf_dot<Format>(up[i]);
+        }
+    }
+}
+
+template <DsGgufType Format, bool Down, bool Dfly2 = false, bool VerifyGateUp = false>
 __global__ void gguf_grouped_expert_kernel(
     const uint16_t* input, const DsGgufExpertPtrs* experts, int32_t* plan, void* output,
     int routes, int top_k, int n, int k, float limit, bool tensor) {
@@ -2359,10 +2430,24 @@ __global__ void gguf_grouped_expert_kernel(
             }
         } else {
             float up[kBatch] = {};
+            bool fused = false;
             if constexpr (iq_format<Format>) {
                 const auto* token = input + static_cast<size_t>(route[0] / top_k) * k;
                 const auto weight_addresses = reinterpret_cast<uintptr_t>(expert.w1) |
                                               reinterpret_cast<uintptr_t>(expert.w3);
+                if constexpr (VerifyGateUp) {
+                    if (group.count > 1 && group.count <= kMoeVerifyRows &&
+                        expert.is_vram && weight_addresses % 2 == 0 &&
+                        reinterpret_cast<uintptr_t>(token) % alignof(uint4) == 0) {
+                        // Both projections use the same input fragments and keep
+                        // their independent accumulation and reduction order.
+                        gguf_iq_verify_gate_up_dot<Format>(
+                            input, weight_row<Format>(expert.w1, row, k),
+                            weight_row<Format>(expert.w3, row, k), route,
+                            group.count, top_k, k, lane, dots, up);
+                        fused = true;
+                    }
+                }
                 if (group.count == 1 && expert.is_vram && weight_addresses % 2 == 0 &&
                     reinterpret_cast<uintptr_t>(token) % alignof(uint4) == 0) {
                     iq_gate_up_dot<Format>(token, expert.w1, expert.w3, row, k, lane, dots[0], up[0]);
@@ -2373,8 +2458,10 @@ __global__ void gguf_grouped_expert_kernel(
                     continue;
                 }
             }
-            gguf_group_dot<Format, Down>(input, expert.w1, route, group.count, top_k, row, k, lane, dots);
-            gguf_group_dot<Format, Down>(input, expert.w3, route, group.count, top_k, row, k, lane, up);
+            if (!fused) {
+                gguf_group_dot<Format, Down>(input, expert.w1, route, group.count, top_k, row, k, lane, dots);
+                gguf_group_dot<Format, Down>(input, expert.w3, route, group.count, top_k, row, k, lane, up);
+            }
             if (lane == 0) {
 #pragma unroll
                 for (int i = 0; i < kBatch; ++i) {
@@ -3559,6 +3646,15 @@ int ds_gguf_moe_routed_forward_typed(
     const unsigned groups = min(routes, static_cast<size_t>(m > 8 ? 128 : 16));
     const int gate_status = dispatch_gguf(dtype_w13, [&]<DsGgufType Format>() {
         if (grouped) {
+            if constexpr (mma_iq1_format<Format>) {
+                if (m == kMoeVerifyRows - 1 || m == kMoeVerifyRows) {
+                    gguf_grouped_expert_kernel<Format, false, false, true>
+                        <<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
+                            input, experts, route_plan, scratch, routes, top_k, inter, hidden,
+                            swiglu_limit, false);
+                    return cudaGetLastError();
+                }
+            }
             gguf_grouped_expert_kernel<Format, false><<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
                 input, experts, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit, tensor);
             if (tensor) {
@@ -3614,6 +3710,16 @@ int ds_gguf_moe_routed_forward_typed(
                     scratch, experts, route_plan, partials, routes, top_k, hidden, inter, 0.0f, try_half);
             }
         } else {
+            if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS) {
+                if (m == 1 && top_k == kMoeDecodeRoutes) {
+                    const unsigned grid = (static_cast<unsigned>(hidden) + kMoeDecodeChannels - 1) /
+                        kMoeDecodeChannels;
+                    gguf_moe_w2_decode_kernel<Format><<<grid, kMoeDecodeThreads, 0, st>>>(
+                        topk_ids, topk_weights, experts, scratch, output, hidden, inter,
+                        n_experts, routed_scaling_factor, zero_out != 0);
+                    return cudaGetLastError();
+                }
+            }
             const dim3 grid(down_tiles, min(m, kMaxGridY));
             gguf_moe_w2_kernel<Format><<<grid, kThreads, 0, st>>>(
                 topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter,
