@@ -529,8 +529,8 @@ const GGUF_COLD_SLAB_MIN_ROWS: usize = 1024;
 // Leave room for graph instances and runtime allocations after packing experts.
 const GGUF_EXPERT_RESERVE_BYTES: usize = 480 * 1024 * 1024;
 const GGUF_GRAPH_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
-// One reusable device buffer per stage, sized for the compressed rows in a
-// 128K-token prefix. Longer prefixes use the authoritative mapped pool.
+// The reusable device KV and index-key views cover a 128K-token prefix.
+// Longer prefixes use the authoritative mapped pool.
 const GGUF_PREFILL_DEVICE_KV_CONTEXT: usize = 128 * 1024;
 // CUDA rounds the expert slab and descriptor allocations up from their payload sizes.
 const EXPERT_ALLOC_PADDING_BYTES: usize = 64 * 1024 * 1024;
@@ -593,6 +593,19 @@ impl GgufPrefillLayout {
 
     const fn batch_rows(self) -> usize {
         self.stage_rows * self.chunks * self.wave_chunks
+    }
+
+    fn device_kv_rows(self, gpu: usize) -> usize {
+        if self.batch_rows() <= self.stage_rows {
+            return 0;
+        }
+        let (_, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
+        let min_ratio = if end <= ds41::KV_SOURCE_LAYER_IDS[3] {
+            2
+        } else {
+            1
+        };
+        GGUF_PREFILL_DEVICE_KV_CONTEXT / min_ratio
     }
 
     fn segment_rows(self, rows: usize) -> usize {
@@ -925,12 +938,30 @@ impl<'a> GgufPrefillResidualBuffers<'a> {
     }
 }
 
+struct PrefillIndexKeyMirror {
+    keys: DeviceBuf<u16>,
+    zero_slots: DeviceBuf<i32>,
+}
+
+#[derive(Default)]
+struct PrefillKvViews {
+    compressed_kv: Option<(usize, usize)>,
+    index_keys: Option<(usize, usize)>,
+}
+
+struct PrefillChunk<'a> {
+    offset: usize,
+    kv_views: &'a mut PrefillKvViews,
+}
+
 struct GpuExecCtx {
     scratch: ScratchBuffers,
     prefill_compressed_kv: DeviceBuf<u16>,
+    prefill_index_keys: Option<PrefillIndexKeyMirror>,
     microbatch: GgufStageBuffers,
     dequant_bf16_scratch: DeviceBuf<u16>,
     moe_route_plan: DeviceBuf<i32>,
+    moe_busy_groups: PinnedHostBuf<u32>,
     prefill_dma: Option<GgufPrefillDma>,
     cold_expert_slabs: Option<GgufColdExpertSlabs>,
     prefill_residuals: Vec<GgufPrefillResidual>,
@@ -988,17 +1019,16 @@ impl GpuExecCtx {
             state.zero_async(&stream)?;
         }
         stream.sync()?;
-        let prefill_kv_rows = if prefill.batch_rows() > prefill.stage_rows
-            && std::env::var_os("DS_GGUF_PREFILL_KV_DEVICE").as_deref() != Some("0".as_ref())
-        {
-            let min_ratio = if end <= ds41::KV_SOURCE_LAYER_IDS[3] { 2 } else { 1 };
-            GGUF_PREFILL_DEVICE_KV_CONTEXT / min_ratio
-        } else {
-            0
-        };
+        let prefill_kv_rows =
+            if std::env::var_os("DS_GGUF_PREFILL_KV_DEVICE").as_deref() != Some("0".as_ref()) {
+                prefill.device_kv_rows(gpu)
+            } else {
+                0
+            };
         Ok(Self {
             scratch,
             prefill_compressed_kv: DeviceBuf::alloc(prefill_kv_rows * ds41::HEAD_DIM)?,
+            prefill_index_keys: None,
             microbatch: GgufStageBuffers::alloc(gpu)?,
             dequant_bf16_scratch: DeviceBuf::alloc(GGUF_DEQUANT_ELEMS)?,
             moe_route_plan: DeviceBuf::alloc(unsafe {
@@ -1008,6 +1038,7 @@ impl GpuExecCtx {
                     ds41::N_ROUTED_EXPERTS as i32,
                 )
             })?,
+            moe_busy_groups: PinnedHostBuf::alloc(ds41::N_ROUTED_EXPERTS)?,
             // Mapped expert weights pass the serial/pipeline logit gate.
             prefill_dma: (std::env::var_os("DS_GGUF_PREFILL_DMA").as_deref()
                 == Some(std::ffi::OsStr::new("1")))
@@ -1751,6 +1782,13 @@ impl ScratchBuffers {
             ScratchPlacement::PipelineDevice { prefill_rows, .. } => prefill_rows,
             _ => rows,
         };
+        // The native GGUF pipeline has one Engram worker with its own pinned
+        // embeddings. Only the single-device path gathers into these buffers.
+        let legacy_engram_elems = match placement {
+            ScratchPlacement::SingleDevice if full => host_rows * ENGRAM_ROW_ELEMS,
+            ScratchPlacement::SingleDevice => 1,
+            _ => 0,
+        };
         // A stage keeps the current chunk plus the preceding attention window.
         // Completed prefix blocks leave the ring before the next scatter.
         let window_ring_cap = match placement {
@@ -1881,16 +1919,8 @@ impl ScratchBuffers {
                 device_rows * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
             )?,
             engram_emb_uva: [
-                PinnedHostBuf::alloc(if full {
-                    host_rows * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM
-                } else {
-                    1
-                })?,
-                PinnedHostBuf::alloc(if full {
-                    host_rows * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM
-                } else {
-                    1
-                })?,
+                PinnedHostBuf::alloc(legacy_engram_elems)?,
+                PinnedHostBuf::alloc(legacy_engram_elems)?,
             ],
             d_engram_ready: {
                 let mut f = PinnedHostBuf::alloc(2)?;
@@ -3449,6 +3479,7 @@ struct GgufExpertMatrix<'a> {
 
 struct GgufExpertPrefill<'a> {
     staging: &'a DeviceBuf<u16>,
+    busy_groups: &'a PinnedHostBuf<u32>,
     matmul: GgufMatmul,
     bf16_expert_prefill: GgufBf16ExpertPrefill,
     transfer: Option<ffi::DsGgufPrefillTransfer>,
@@ -3745,6 +3776,7 @@ impl GgufExperts {
             let rows = (batch - first).min(rows_per_launch);
             // SAFETY: Each launch handles a disjoint slice of the validated routing
             // and activation buffers. One stream owns the group plan and partials.
+            // The stage owns the pinned route buffer until the synchronous host read.
             let status = unsafe {
                 let input = scratch.h_norm.as_ptr().add(first * d);
                 let ids = scratch.moe_indices.as_ptr().add(first * topk);
@@ -3826,6 +3858,7 @@ impl GgufExperts {
                             prefill.staging.as_ptr().cast_mut(),
                             prefill.staging.len(),
                             prefill.bf16_expert_prefill.minimum_routes(rows),
+                            prefill.busy_groups.as_ptr().cast_mut(),
                             stream.raw(),
                             prefill.transfer
                                 .as_ref()
@@ -4801,8 +4834,9 @@ impl RigModelRunner {
         }
 
         let (free_before, total) = device.mem_info_dev(gpu)?;
-        // Count the allocated compressed KV view against the runtime reserve
-        // so it does not change the expert placement budget.
+        // Account for the compressed KV view already allocated when the
+        // runtime reserve is applied. The index-key view is allocated from
+        // the remaining reserve after weight placement.
         let reserve =
             GGUF_EXPERT_RESERVE_BYTES + GGUF_GRAPH_HEADROOM_BYTES + EXPERT_ALLOC_PADDING_BYTES
                 - stage.prefill_compressed_kv.len() * size_of::<u16>();
@@ -4933,6 +4967,7 @@ impl RigModelRunner {
 
         on_phase("Reserving native KV and per-GPU scratch");
         let prefill = GgufPrefillLayout::from_env()?;
+        let mirror_index_keys = gguf_bool_env("DS_GGUF_PREFILL_INDEX_KEYS_DEVICE")?.unwrap_or(true);
         let activation_mode = GgufActivationMode::from_env()?;
         let q8_projections = GgufQ8Projections::from_env()?;
         let exact_reference = gguf_bool_env("DS_GGUF_EXACT_REF")? == Some(true);
@@ -5021,6 +5056,19 @@ impl RigModelRunner {
             }
             Ok((layers, hbm_total, uva_total))
         })?;
+        if mirror_index_keys {
+            for (gpu, stage) in gpus.iter_mut().enumerate() {
+                let rows = prefill.device_kv_rows(gpu);
+                if rows > 0 {
+                    device.set_device(gpu)?;
+                    let keys = DeviceBuf::alloc(rows * ds41::INDEX_HEAD_DIM)?;
+                    let mut zero_slots = DeviceBuf::alloc(GGUF_INDEXER_ROWS)?;
+                    zero_slots.zero_async(&stage.stream)?;
+                    stage.stream.sync()?;
+                    stage.prefill_index_keys = Some(PrefillIndexKeyMirror { keys, zero_slots });
+                }
+            }
+        }
         store.drop_non_engram_page_cache();
         device.set_device(0)?;
         on_phase("Building dual YaRN RoPE tables in memory");
@@ -5326,37 +5374,46 @@ impl RigModelRunner {
 }
 
 impl LayerExecution<'_> {
-    /// Queue a bulk copy of the causal compressed KV for a single prefill
-    /// slot. The same stream reads the copy before reusing the buffer.
-    fn prefill_compressed_kv_view(
-        &self,
+    /// Queue a copy of the causal prefix for a single slot. Later layers of
+    /// this chunk can read the same view until the stream queues another copy.
+    #[expect(clippy::too_many_arguments)]
+    fn copy_prefill_kv_view(
         stage: &GpuExecCtx,
-        layer: &LayerWeights,
-        source: usize,
+        device: &DeviceBuf<u16>,
+        mapped: &PinnedHostBuf<u16>,
+        slot_elems: usize,
+        row_elems: usize,
+        ratio: usize,
+        min_compressed_rows: usize,
         rows: std::ops::Range<usize>,
+        source: usize,
+        staged_view: &mut Option<(usize, usize)>,
         stream: &CudaStream,
-    ) -> Result<(*const u16, i32)> {
-        let mapped = &self.scratch.compress_kv[source];
-        let stride = self.scratch.compress_max_lens[source];
-        let fallback = (mapped.as_ptr(), stride as i32);
-        let device = &stage.prefill_compressed_kv;
+    ) -> Result<Option<*const u16>> {
         if device.is_empty() {
-            return Ok(fallback);
+            return Ok(None);
+        }
+        let view = (source, rows.start);
+        if *staged_view == Some(view) {
+            return Ok(Some(device.as_ptr()));
         }
         let slots = &stage.scratch.d_seq_slots.as_slice()[rows.clone()];
         let slot = slots[0];
         if slots.iter().any(|&row_slot| row_slot != slot) {
-            return Ok(fallback);
+            return Ok(None);
         }
         let last_position = stage.scratch.d_pos_ids.as_slice()[rows]
             .iter()
             .copied()
             .max()
             .context("empty native GGUF prefill KV copy")? as usize;
-        let compressed_rows = (last_position + 1) / layer.compress_ratio;
-        let elems = compressed_rows * ds41::HEAD_DIM;
-        if elems == 0 || elems > device.len() {
-            return Ok(fallback);
+        let compressed_rows = (last_position + 1) / ratio;
+        let elems = compressed_rows * row_elems;
+        if last_position >= GGUF_PREFILL_DEVICE_KV_CONTEXT
+            || compressed_rows < min_compressed_rows
+            || elems > device.len()
+        {
+            return Ok(None);
         }
         // SAFETY: Slot and positions were validated before submitting the
         // prefill. The producer's event (local KV join or upstream handoff)
@@ -5365,19 +5422,15 @@ impl LayerExecution<'_> {
             unsafe {
                 ffi::ds_cuda_memcpy_h2d(
                     device.as_ptr().cast_mut().cast(),
-                    mapped
-                        .as_ptr()
-                        .add(slot as usize * stride * ds41::HEAD_DIM)
-                        .cast(),
+                    mapped.as_ptr().add(slot as usize * slot_elems).cast(),
                     elems * size_of::<u16>(),
                     stream.raw(),
                 )
             },
-            "copy compressed prefill KV to device",
+            "copy causal prefill KV view to device",
         )?;
-        // The attention kernels use the compressed stride only for the
-        // slot base. Zero shares this one-slot view across its query rows.
-        Ok((device.as_ptr(), 0))
+        *staged_view = Some(view);
+        Ok(Some(device.as_ptr()))
     }
 
     fn record_gguf_prefill_wave(
@@ -5409,6 +5462,9 @@ impl LayerExecution<'_> {
                 "copy GGUF prefill wave residual",
             )
         };
+        // A wave owns the stream and immutable chunk metadata. Each source
+        // publishes its rows once per chunk, before any layer reads that prefix.
+        let mut kv_views = PrefillKvViews::default();
         for lid in first..end {
             let bank = slabs
                 .map(|slabs| slabs.enqueue_next(lid, first, end, self.layers))
@@ -5434,7 +5490,10 @@ impl LayerExecution<'_> {
                     images,
                     profile,
                     None,
-                    Some(offset),
+                    Some(PrefillChunk {
+                        offset,
+                        kv_views: &mut kv_views,
+                    }),
                     vision,
                     bank,
                 )?;
@@ -5478,7 +5537,7 @@ impl LayerExecution<'_> {
         images: Option<GgufVisionInput<'_>>,
         profile: Option<&GgufStepProfile>,
         microbatch: Option<&GgufStageBuffers>,
-        pipelined_row_offset: Option<usize>,
+        prefill_chunk: Option<PrefillChunk<'_>>,
         vision: Option<&crate::vision::VisionState>,
         cold_bank: Option<&GgufColdExpertBank>,
     ) -> Result<()> {
@@ -5499,6 +5558,10 @@ impl LayerExecution<'_> {
         let ev_fork_shared = stage.map_or(self.ev_fork_shared, |gpu| &gpu.ev_fork_shared);
         let ev_join_ffn = stage.map_or(self.ev_join_ffn, |gpu| &gpu.ev_join_ffn);
 
+        let (pipelined_row_offset, mut kv_views) = match prefill_chunk {
+            Some(chunk) => (Some(chunk.offset), Some(chunk.kv_views)),
+            None => (None, None),
+        };
         let row_offset = pipelined_row_offset.unwrap_or_default();
         let input_scratch = if pipelined_row_offset.is_some() {
             scratch
@@ -6019,6 +6082,31 @@ impl LayerExecution<'_> {
             let active_stride = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
             let cand_stride = ds41::CANDIDATE_TOPK_BLOCKS;
             let indexer_start = GgufStepProfile::start(profile, stream)?;
+            let mapped_keys = &self.scratch.index_k[idx.kv_src_idx];
+            let max_comp_len = self.scratch.compress_max_lens[idx.kv_src_idx];
+            let (index_keys, index_slots) = if let Some((stage, first)) =
+                stage.zip(pipelined_row_offset)
+                && let Some(views) = kv_views.as_deref_mut()
+                && let Some(mirror) = &stage.prefill_index_keys
+                && let Some(keys) = Self::copy_prefill_kv_view(
+                    stage,
+                    &mirror.keys,
+                    mapped_keys,
+                    max_comp_len * ds41::INDEX_HEAD_DIM,
+                    ds41::INDEX_HEAD_DIM,
+                    idx.ratio,
+                    ds41::INDEX_TOPK + 1,
+                    first..first + b,
+                    idx.kv_src_idx,
+                    &mut views.index_keys,
+                    stream,
+                )? {
+                // The single-slot mirror starts at slot zero. Pass the same
+                // logical context length so scoring and row strides stay exact.
+                (keys, Some(mirror.zero_slots.as_ptr()))
+            } else {
+                (mapped_keys.as_ptr(), None)
+            };
             for first in (0..b).step_by(GGUF_INDEXER_ROWS) {
                 let rows = (b - first).min(GGUF_INDEXER_ROWS);
                 check_cuda(
@@ -6026,9 +6114,9 @@ impl LayerExecution<'_> {
                         ffi::ds_indexer_score_topk_candidates_ring_bf16(
                             scratch.idx_q_bf16.as_ptr().add(first * index_q_width),
                             scratch.idx_w_f32.as_ptr().add(first * ds41::INDEX_N_HEADS),
-                            self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                            index_keys,
                             positions.add(first),
-                            slots.add(first),
+                            index_slots.unwrap_or_else(|| slots.add(first)),
                             scratch.idx_score_scratch.as_ptr().cast_mut(),
                             scratch.cand_block_scores.as_ptr().cast_mut(),
                             scratch
@@ -6046,7 +6134,7 @@ impl LayerExecution<'_> {
                             window_ring_cap as i32,
                             ds41::INDEX_TOPK as i32,
                             idx.ratio as i32,
-                            self.scratch.compress_max_lens[idx.kv_src_idx] as i32,
+                            max_comp_len as i32,
                             max_cand_blocks as i32,
                             ds41::CANDIDATE_TOPK_BLOCKS as i32,
                             ds41::CANDIDATE_BLOCK_SIZE as i32,
@@ -6108,15 +6196,27 @@ impl LayerExecution<'_> {
         let attention_start = GgufStepProfile::start(profile, stream)?;
         if real_kv {
             let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
-                let (ptr, stride) = if let (Some(stage), Some(first)) =
-                    (stage, pipelined_row_offset)
-                {
-                    self.prefill_compressed_kv_view(stage, layer, src, first..first + b, stream)?
+                let mapped = &self.scratch.compress_kv[src];
+                let max_comp_len = self.scratch.compress_max_lens[src];
+                let (ptr, stride) = if let Some((stage, first)) = stage.zip(pipelined_row_offset)
+                    && let Some(views) = kv_views
+                    && let Some(ptr) = Self::copy_prefill_kv_view(
+                        stage,
+                        &stage.prefill_compressed_kv,
+                        mapped,
+                        max_comp_len * ds41::HEAD_DIM,
+                        ds41::HEAD_DIM,
+                        layer.compress_ratio,
+                        1,
+                        first..first + b,
+                        src,
+                        &mut views.compressed_kv,
+                        stream,
+                    )? {
+                    // The attention kernels use this stride only for the slot base.
+                    (ptr, 0)
                 } else {
-                    (
-                        self.scratch.compress_kv[src].as_ptr(),
-                        self.scratch.compress_max_lens[src] as i32,
-                    )
+                    (mapped.as_ptr(), max_comp_len as i32)
                 };
                 (
                     ptr,
@@ -6540,6 +6640,7 @@ impl LayerExecution<'_> {
             let moe_start = GgufStepProfile::start(profile, stream)?;
             let prefill = stage.map(|gpu| GgufExpertPrefill {
                 staging: &gpu.dequant_bf16_scratch,
+                busy_groups: &gpu.moe_busy_groups,
                 matmul: self.routed_matmul,
                 bf16_expert_prefill: self.bf16_expert_prefill,
                 transfer: gpu

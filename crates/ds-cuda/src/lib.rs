@@ -473,7 +473,7 @@ pub mod ffi {
             partials: *mut f32,
             stream: DsStream,
         ) -> i32;
-        /// Queue eager grouped MoE prefill with host descriptors and reusable staging.
+        /// Queue eager grouped MoE prefill with a pinned route-descriptor buffer per stream.
         pub fn ds_gguf_moe_routed_prefill(
             input: *const u16,
             topk_ids: *const i32,
@@ -495,6 +495,7 @@ pub mod ffi {
             staging: *mut u16,
             staging_elems: usize,
             bf16_expert_min_routes: i32,
+            host_busy_groups: *mut u32,
             stream: DsStream,
             transfer: *const DsGgufPrefillTransfer,
             profile: i32,
@@ -4170,6 +4171,7 @@ mod tests {
                     staging.as_mut_ptr(),
                     staging.len(),
                     0,
+                    std::ptr::null_mut(),
                     stream.raw(),
                     &raw const transfer,
                     0,

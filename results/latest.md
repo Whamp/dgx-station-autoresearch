@@ -1,135 +1,117 @@
-# Autoresearch Cycle 18 on server60
+# Autoresearch Cycle 19 — device index keys and vectorized BF16 dequantization
 
-The default GGUF engine stages BF16 weights for prefill batches of at least 256 rows and selects routed experts with at least 64 routes. Short batches follow the packed reference. The final default reached **1,905.20 tok/s at 16K** over three matched cold prompts, up 45.5% from 1,309.34 tok/s in Cycle 17. The reordered C=1 trial reached **40.66 tok/s**, up from 38.79 tok/s.
+On server60 with Mix-128G, the final 128-chunk build reached **2,394 tok/s at 131,072 tokens**. Cycle 18 measured 1,060 tok/s on the same retrieval fixture. The recorded Project Maya reference is 1,821 tok/s. DSpark K=5 reached 45.94 tok/s against Maya’s 48.1 tok/s target. Cold and restored requests returned 47. A 132,688-token extension reused 131,068 tokens and returned 47 from the mapped fallback.
 
-The rig's long-form Ruby check found a generation regression with the 64-row prefill policy and with the reordered single-row Q5_K path. Each reproduced independently under DSpark. The single-row reorder stays opt-in. The combined DSpark verify trial shortened verification and lowered token acceptance. The reordered multi-row verify kernels remain opt-in. The final default reached 43.58 tok/s at K=4 and 45.82 at K=5, below Maya's 48.1 tok/s. Cold 131K reached 1,060.44 tok/s, below Maya's historical 1,821 tok/s.
+## What changed
 
-Runs used control revision `c45906d` and the installed DeepSeek-V4.1-Flash-1017-abliterated Mix-128G GGUFs, CUDA 12.4, and the fixed server60 GPU order. Project Maya was stopped during the approved window. [Checkpoint inventory](cycle18-evidence/checkpoint-inventory.json) · [Evidence index](cycle18-evidence/run-index.md) · [Hypotheses](cycle18-evidence/hypotheses.md) · [Cycle 17 receipt](cycle18-evidence/cycle17.md)
+- Each prefill stage mirrors one causal BF16 index-key prefix in VRAM. The mirror takes 16 MiB on GPU 0 and 1 and 32 MiB on GPU 2 and 3. Allocation comes from the existing runtime reserve after expert placement. The mapped host copy remains authoritative. The same stream reads the mirrored keys after the producer has published them. A stage wave reuses the same compressed KV or key view across layers when the source and chunk match. The mapped path serves mixed slots, the serial path, and chunks that extend past 131,072 tokens.
+- IQ and aligned Q4_K/Q5_K dequantization emit 16 bytes of BF16 per lane. The IQ1_S, IQ1_M, and IQ2_XXS variants coalesce packed loads and use pairwise BF16 conversion. The original scalar path handles unaligned buffers.
+- Each stage owns a pinned destination for hot-expert route descriptors. The CPU still waits for valid descriptors before submitting the expert GEMMs.
+- Native GGUF uses the Engram worker's pinned buffers. The 128-chunk run reclaimed about 16 GiB of available host memory after dropping unused legacy embedding allocations. The rolling configuration kept the same device allocation sizes and retained the 1,024-row mixed-traffic limit.
 
-## Cold and restored prefill
+## 32K Nsight Systems comparison
 
-| Input tokens | Cycle 17 tok/s | Cycle 18 default tok/s | Cold TTFT ms | Restored TTFT ms | Cached tokens | Cold / restored |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| 1,317 | 476.79 | 625.44 | 2,105.71 | 36.29 | 1,316 | 47 / 47 |
-| 4,096 | 800.18 | 1,243.38 | 3,294.24 | 40.76 | 4,095 | 47 / 47 |
-| 16,384 | 1,308.95 | 1,897.25 | 8,635.67 | 59.60 | 16,383 | 47 / 47 |
-| 32,768 | 1,088.57 | 1,401.51 | 23,380.58 | 84.89 | 32,767 | 47 / 47 |
-| 65,536 | 1,051.03 | 1,285.73 | 50,971.88 | 126.56 | 65,535 | 47 / 47 |
-| 131,072 | 870.64 | 1,060.44 | 123,601.36 | 261.45 | 131,071 | 47 / 47 |
+| Metric | Cycle 18 baseline | Cycle 19 |
+| --- | ---: | ---: |
+| Cold prefill, tok/s | 1,378.41 | 2,243.45 |
+| Full cold request, s | 23.801 | 14.634 |
+| Indexer scoring, summed GPU s | 14.707 | 0.505 |
+| BF16 dequantization, summed GPU s | 11.331 | 5.100 |
+| Packed routed MMA, summed GPU s | 12.932 | 13.055 |
+| Host-to-device transfers, GiB | 2.438 | 1.019 |
+| GPU 0 active | 49.2% | 65.1% |
+| GPU 1 active | 50.8% | 72.6% |
+| GPU 2 active | 82.9% | 79.0% |
+| GPU 3 active | 76.3% | 68.3% |
+| Route-descriptor D2H calls | 1,280 | 1,280 |
+| Summed CPU time inside the route-descriptor memcpy calls | 58.221 s | 0.010 s |
 
-Cold throughput divides input tokens by client TTFT. The mapped-tail fallback returned 47 at 132,688 input tokens and reused 131,068 tokens. Its first token arrived in 4,426.73 ms. The 64K cycle used 64 prefill chunks as in Cycle 17. [Serving sweep](cycle18-evidence/bulk-default-sweep.log) · [64K](cycle18-evidence/bulk-default-64k.log) · [131K and mapped tail](cycle18-evidence/bulk-default-131k.log)
+Both traces used eight native KV slots, C=1, cold 32,768-token inputs, five maximum generated tokens, greedy sampling, and a 64-route cutoff. The Cycle 19 capture served a cold 16K request before the cold 32K request. The CUDA stream synchronization still accounts for the host wait after the pinned copy. [Trace attribution](cycle19-evidence/trace-attribution.json)
 
-| Cold 16K screening configuration | tok/s | Cold TTFT ms | Device experts |
-| --- | ---: | ---: | ---: |
-| Exact control | 1,295.20 | 12,649.79 | 12,567 |
-| Dense BF16 | 1,417.97 | 11,554.53 | 12,567 |
-| Dense BF16 + routed cutoff 16 | 1,660.26 | 9,868.33 | 12,567 |
-| Dense BF16 + routed cutoff 24 | 1,729.98 | 9,470.63 | 12,566 |
-| Dense BF16 + routed cutoff 32 | 1,808.18 | 9,061.04 | 12,567 |
-| Dense BF16 + routed cutoff 48 | 1,874.82 | 8,738.98 | 12,566 |
-| Dense BF16 + routed cutoff 64 | 1,889.97 | 8,668.94 | 12,568 |
+## Routed cutoff and side-stream trials
 
-The two leading cutoffs were less than 1% apart in the screen. Their three-request medians were 1,913.64 tok/s at 48 routes and 1,930.55 at 64. Every cold and restored screening request returned 47. The subsequent 64-route trial repeated at 1,908.20 tok/s. The final default's rates were 1,550.09, 1,905.20, and 1,907.97 tok/s. The final repeat shared the CPU with the workspace test build. [Screen measurements](cycle18-evidence/screen-metrics.json) · [Cutoff 48 repeat](cycle18-evidence/repeat-routed-48/prefill-median.json) · [Cutoff 64 repeat](cycle18-evidence/repeat-routed-64/prefill-median.json) · [Trial repeat](cycle18-evidence/candidate-repeat-16k/prefill-median.json) · [Final default repeat](cycle18-evidence/bulk-default-repeat-16k/prefill-median.json)
+All cutoff runs use the matched 16,384-token cold and restored retrieval fixture. The 48-route result was within 0.4% of 64. Keep the qualified 64-route default.
 
-The 32-chunk layout experiment measured 1,427.14 tok/s for cold 32K retrieval, compared with 1,317.13 tok/s for the 64-row trial in the default layout. Both cold and restored requests returned 47. [32-chunk run](cycle18-evidence/tuned-32k.log)
+| Minimum routes | Cold tok/s | Cold / restored |
+| ---: | ---: | --- |
+| 16 | 2,028.40 | 47 / 47 |
+| 24 | 2,077.19 | 47 / 47 |
+| 32 | 2,094.87 | 47 / 47 |
+| 48 | 2,127.54 | 47 / 47 |
+| 64 | 2,120.85 | 47 / 47 |
 
-## Decode and concurrency
+An isolated resident expert probe placed the next expert's gate/up dequantization on a second stream. Across 32, 48, 64 and 128 routes, a 48-expert batch took 1.0–4.1% longer despite identical output bits. Keep same-stream staging. [Overlap probe](cycle19-evidence/overlap.log)
 
-| Mode, five matched 96-token requests | Cycle 17 tok/s | Cycle 18 default tok/s | Median SSE ITL ms | First TTFT ms | Cycle 18 reordered trial tok/s |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| C=1 AR=1 | 38.79 | 38.95 | 25.514 | 5182.22 | 40.66 |
-| C=1 DSpark K=4 | 43.49 | 43.58 | 0.029 | 569.55 | 43.09 |
-| C=1 DSpark K=5 | 45.75 | 45.82 | 0.030 | 609.18 | 44.90 |
+## 16K trace and Ampere kernel counters
 
-The K=4 verify median moved from 94.68 to 89.98 ms while emissions per step fell from 4.372 to 4.263. At K=5, verify moved from 106.39 to 101.57 ms while emissions fell from 5.052 to 4.871. The isolated grouped projection trial returned Fibonacci correctly and reached 42.32 tok/s at K=5. Median draft time stayed near 10 ms. SSE delivers accepted tokens in bursts. [K=4 trial](cycle18-evidence/candidate-k4/steps.jsonl) · [K=5 trial](cycle18-evidence/candidate-k5/steps.jsonl) · [Default K=4](cycle18-evidence/bulk-default-k4/c1-median.json) · [Default K=5](cycle18-evidence/bulk-default-k5/c1-median.json) · [Isolated grouped projection](cycle18-evidence/grouped-only-k5/c1-median.json)
+The 16K traces put indexer scoring at 0.603 versus 0.142 summed GPU-seconds and BF16 dequantization at 5.810 versus 2.579. The baseline repeat had 9.73 s with all four GPUs idle, so the unprofiled 1,905 tok/s Cycle 18 result and the 2,121 tok/s 64-route sweep are the wall-clock comparison. [Trace attribution](cycle19-evidence/trace-attribution.json)
 
-The first default AR request waited about 4.70 seconds for admission, then spent 468 ms in prefill. The median client TTFT across the four subsequent requests was 332.20 ms. [Request trace](cycle18-evidence/bulk-default-sweep/requests.jsonl) · [Engine trace](cycle18-evidence/bulk-default-sweep/steps.jsonl)
+An RTX 3090 profile of the Layer 10 IQ1_S expert measured 35.23 µs median and 79.75% peak sustained DRAM throughput across three launches. The previous cycle measured 98.72 µs and 28.76% on the same expert shape. In the direct same-buffer check, the vector path took 35.41 µs and the scalar path took 85.39 µs. Q4_K, Q5_K, IQ1_S, IQ1_M and IQ2_XXS matched scalar BF16 output bit for bit. The aligned IQ1_S SASS contains a 128-bit store and paired BF16 conversions. The final compiler report has zero spills across 1,185 GGUF, seven DFly2 and 26 attention kernel entries. [Real IQ1_S Nsight Compute CSV](cycle19-evidence/candidate-iq1-real.ncu.csv) · [SASS](cycle19-evidence/iq1-s-dequant.sass) · [Compiler resources](cycle19-evidence/ptxas-final.log)
 
-| Concurrent AR streams | Aggregate decode tok/s | Aggregate E2E tok/s | Steady GPU decode tok/s | Per-stream decode tok/s | TTFT range ms |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 4 | 83.50 | 77.21 | 124.18 | 21.82–30.89 | 296.31–1274.15 |
-| 8 | 82.01 | 79.43 | 135.78 | 11.04–17.05 | 297.81–2747.52 |
+## Decode trials
 
-Cycle 17 steady throughput was 123.91 at C=4 and 135.96 at C=8. Steady decode counts steps with all streams ready and an empty prefill queue. Aggregate decode covers the interval from the earliest first delta to the latest final delta. [Default per-stream measures](cycle18-evidence/bulk-default-concurrency.json) · [Trial per-stream measures](cycle18-evidence/serving-metrics.json)
+Five matched 96-token SSE requests measured 45.67 tok/s for the Cycle 19 control and 45.98 tok/s with the fused MXFP4 draft gate/up trial. Median draft time moved from 9.96 to 9.51 ms. Both emitted 5.052 tokens per speculative step. The final build measured 45.94 tok/s at K=5, below Maya's 48.1 target. The fused kernel shares BF16 activation loads and preserves the per-projection FP32 FMA and shuffle order. The exact reference toggle selects the original draft path.
 
-## Quality and capacity
+The three-route IQ verify trial reached 44.38 tok/s in serving. The six-route split gate/up trial reached 41.20 tok/s despite using 62–64 registers and zero spills. Its resident fixture raised gate occupancy from 40.8% to 65.1%, with 13.95% DRAM versus 14.26% on the control. The experiment with up to four mapped experts staged per layer reached 45.86 tok/s. The final source retains the original target verify dispatch. [Serving controls](cycle19-evidence/control-k5.log) · [Draft-only trial](cycle19-evidence/fused-draft-k5.log) · [Split verify](cycle19-evidence/split-six-k5.log) · [Staged verify](cycle19-evidence/cold-verify-k5.log)
 
-The checkpoint's router selects six experts out of 384 per token. The audit records and replays all six IDs and weights for every layer and position. The 640 positions in each row use the same teacher tokens for both modes. The final default prefill scored **0.999554 fixed-router** and **0.993338 free-router**. The trial scores cover the 64-row prefill policy and the experimental decode and verify kernels. [Final prefill audit](cycle18-evidence/bulk-default-prefill-both.log)
+The synthetic five-row MXFP4 profile cut the draft gate/up median from about 690 to 614 µs and raised DRAM throughput from 14.4% to 16.2%. The six-row target fixture and both draft fixtures had identical FP32 output digests before and after the trials. [Draft counters and digests](cycle19-evidence/ncu-verify-and-draft.log) · [Split verify counters](cycle19-evidence/split-six-trial1.ncu.csv)
 
-| Scope | Default fixed EAR@10 mean | Default free EAR@10 mean | Free median | Free p5 | Free minimum | Free full-vocab EAR | Free KL | Free Top-1 | Free Top-5 overlap |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Prefill | 0.999554 | 0.993338 | 1.000000 | 0.998291 | 0.492965 | 0.991726 | 0.007182 | 99.53% | 96.31% |
-| Decode | 0.999344 | 0.992181 | 1.000000 | 0.941340 | 0.824904 | 0.991210 | 0.002358 | 99.06% | 98.87% |
-| Verify | 0.999353 | 0.992672 | 1.000000 | 0.950157 | 0.844040 | 0.991735 | 0.002177 | 99.06% | 99.06% |
-| Verify-six | 0.999376 | 0.992233 | 1.000000 | 0.942195 | 0.819374 | 0.991241 | 0.002249 | 99.06% | 98.72% |
+## Serving and capacity
 
-| Trial scope | Fixed EAR@10 mean | Free EAR@10 mean | Free median | Free p5 | Free minimum | Free full-vocab EAR | Free KL | Free Top-1 | Free Top-5 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Prefill | 0.997551 | 0.976809 | 0.991518 | 0.914048 | 0.492965 | 0.973566 | 0.010781 | 97.03% | 92.41% |
-| Decode | 0.997571 | 0.979108 | 0.987949 | 0.926952 | 0.761407 | 0.977080 | 0.004749 | 97.03% | 95.78% |
-| Verify, five rows | 0.997472 | 0.976309 | 0.985294 | 0.924205 | 0.805091 | 0.973796 | 0.005509 | 96.56% | 94.69% |
-| Verify, six rows | 0.997540 | 0.975700 | 0.986525 | 0.913205 | 0.805091 | 0.973222 | 0.005851 | 96.72% | 95.25% |
+| Input tokens | Layout | Cold tok/s | Cold TTFT | Restored TTFT | Cold / restored |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1,317 | default | 692.18 | 1,902.69 ms | 36.14 ms | 47 / 47 |
+| 4,096 | default | 1,392.99 | 2,940.43 ms | 39.51 ms | 47 / 47 |
+| 16,384 | default | 2,166.74 | 7,561.59 ms | 59.40 ms | 47 / 47 |
+| 32,768 | default | 2,253.34 | 14,541.97 ms | 76.36 ms | 47 / 47 |
+| 65,536 | 64 chunks | 2,471.45 | 26,517.20 ms | 126.52 ms | 47 / 47 |
+| 131,072 | default | 2,182.46 | 60,056.88 ms | 236.14 ms | 47 / 47 |
+| 131,072 | 128 chunks | 2,393.54 | 54,760.65 ms | 238.44 ms | 47 / 47 |
 
-The [aggregate metrics](cycle18-evidence/metrics.json) include the same diagnostic columns for fixed routing. The exact prefill, AR decode, and five-row verify files match the saved native references byte for byte. [Reference checksums](cycle18-evidence/reference-bit-parity.sha256)
+The clean 128-chunk prefill reached 2,393.54 tok/s, 31.4% above the recorded Maya rate. The default layout reached 2,182.46 tok/s. The rolling runs measured 2,351.14 during the earlier optimized build and 2,083.22 during a repeat with compiler jobs active. The final run restored 131,071 input tokens. The mapped-tail extension restored 131,068 tokens and returned 47 after 4,179 ms to first token. [Clean rolling run](cycle19-evidence/final-131k-clean.log) · [Default layout run](cycle19-evidence/final-131k-default.log)
 
-The final default build matched all 31 captured prefix blocks at 4K. Serial and rolling prefill had a maximum logit difference of **0.000000000**. With every Cycle 18 fast-path flag set, `DS_GGUF_EXACT_REF=1` reproduced the saved prefill logits with zero maximum absolute difference in both routing modes. [Default parity](cycle18-evidence/parity-bulk-default.log) · [Exact flag audit](cycle18-evidence/exact-mask-prefill-both.log)
+The clean 131K process reserved 25.00 GiB of mapped native BF16 KV for eight slots of 1,048,576 tokens each and placed 12,568 backbone experts in VRAM. It had 432 / 432 / 354 / 354 MiB free across the four GPUs after the workload. The key mirrors consume 96 MiB aggregate from the existing runtime reserve. Retrieval quality was exercised through 132,688 tokens. [Cold and restored workload log](cycle19-evidence/final-131k-clean.log) · [Weight and KV allocation log](cycle19-evidence/final-131k-clean-api/serve.log)
 
-The 64-row prefill policy and single-row Q5_K reorder independently exhausted the rig's 2,048-token Ruby Game of Life budget without returning a code block. With the exact reference toggle, the same check returned 44 lines of Ruby and passed the execution oracle. The prompt is below the revised 256-row default cutoff. The final default also returned the valid 44-line script in 2,014 tokens and passed the full rig cycle in 260 seconds. [Initial rig failure](cycle18-evidence/rig.log) · [Prefill isolation](cycle18-evidence/ruby-prefill-only.log) · [Decode isolation](cycle18-evidence/ruby-decode-only.log) · [Exact control](cycle18-evidence/ruby-exact.log) · [Final rig receipt](cycle18-evidence/receipts/cycle-20261203-141759.json)
-
-Fibonacci returned 55. The 16K generation fixture returned 47 and continued through its 112-token limit. Stochastic sampling, cancellation with a surviving and replacement request, and both turns of the tool-call fixture passed. [Generation](cycle18-evidence/bulk-default-64k/generation-cold.json) · [Cancellation](cycle18-evidence/bulk-default-sweep/live-cancellation.json) · [Tool result](cycle18-evidence/bulk-default-sweep/tool-second-turn.json)
-
-The engine reserved 25.00 GiB of native BF16 compressed KV and index payload for eight 1,048,576-token slots, including generation allowance. This gives 8,388,608 token positions in 524,288 logical 16-token pages. The device prefill mirrors reserve 64, 64, 128, and 128 MiB. The pinned prefix snapshot cap is 16 GiB. The final 131K boot placed 12,566 experts in VRAM and 2,794 in mapped host memory. The C=8 serving sweep ended with 454, 452, 394, and 388 MiB free on the GPUs and 63.49 GiB host memory available. The longest tested retrieval prompt was 132,688 tokens. Retrieval quality at 512K and 1M remains unmeasured. [KV reservation and placement](cycle18-evidence/bulk-default-131k/serve.log) · [Warm memory](cycle18-evidence/bulk-default-sweep/warm-memory.json)
-
-At 1,024 rows, six routes per token across 384 experts give a mean of 16 routes per expert. The 64-route cutoff selects the busiest experts. Two adjacent 22.5 MiB views in the existing allocation hold gate and up weights for one FP32-accumulating GEMM. The down projection reuses a view on the same stream. Compact inputs and activations feed the Tensor Cores, and the existing ordered route reduction consumes FP32 partials. Experts below the cutoff continue in the batched packed kernels. Same-stream staging avoided a new scratch handoff protocol. One small route-descriptor transfer per layer carries up to 1.5 KiB of data.
-
-## Reproducing the audit
-
-Use `DS_GGUF_EXACT_REF=1` with `ds-bench --mode rig --ear10 <scope> --ear10-write-native-logits <logits> --ear10-fixed-router <routes>` to capture the reference. Use the same scope and paths with `--ear10-read-native-logits <logits> --ear10-fixed-router <routes> --ear10-free-router` to report both scores for the candidate. The measured scopes were `prefill`, `decode`, `verify`, and `verify-six`. The [audit runner](cycle18-evidence/ear.sh) wraps these commands in the bounded cycle script.
-
-Set `DS_GGUF_BF16_DENSE=1` and `DS_GGUF_BF16_EXPERT_MIN_ROUTES=64` to reproduce the 64-row prefill trial. `DS_GGUF_REORDERED_DECODE=1` selects the single-row trial. The verify trial used `DS_GGUF_REORDERED_VERIFY=1`, `DS_GGUF_REORDERED_MOE_VERIFY=1`, and `DS_GGUF_REORDERED_GROUPED_VERIFY=1`. The exact-reference toggle takes precedence.
-
-## Nsight Systems
-
-| Matched 16K cold request | Exact control | Dense BF16 | Dense BF16 + routed cutoff 64 |
-| --- | ---: | ---: | ---: |
-| Request wall time, s | 13.118 | 11.088 | 8.979 |
-| GPU 0 / 1 / 2 / 3 active, % | 75.83 / 71.78 / 75.06 / 68.39 | 72.03 / 69.98 / 73.23 / 65.94 | 63.28 / 68.76 / 75.81 / 68.94 |
-| Any GPU active, % | 96.45 | 94.49 | 93.50 |
-| Routed packed MMA, GPU s | 22.300 | 22.116 | 6.891 |
-| Routed sparse packed kernels, GPU s | 2.891 | 2.815 | 2.467 |
-| Dense packed MMA, GPU s | 9.777 | 0.686 | 0.684 |
-| BF16 dequantization, GPU s | 0 | 0.481 | 5.787 |
-| cuBLASLt GEMMs, GPU s | 0.052 | 2.225 | 5.362 |
-| Routed gather, SwiGLU, and scatter, GPU s | 0 | 0 | 0.767 |
-| Sparse MLA, GPU s | 1.070 | 1.051 | 1.072 |
-| Explicit pinned H2D, GB | 0.772 | 0.772 | 0.772 |
-| Explicit D2H, GB | 0.179 | 0.179 | 0.180 |
-
-The kernel times sum over four GPUs. Dense-only profiling attributes approximately 3.34 GPU seconds to the new dense work and remaining packed dense kernels after subtracting the 0.052-second control cuBLASLt subtotal. The control spent 9.78 GPU seconds in packed dense MMA. The joined prefill path spent approximately 18.57 GPU seconds on routed work, including BF16 staging, GEMMs, and compaction. The control spent 25.19 GPU seconds across its packed routed kernels. The routed descriptor transfers added 983,040 D2H bytes across the request. Mapped weight reads occur inside the GPU kernels. [Exact trace](cycle18-evidence/control-nsys.timeline.json) · [Dense trace](cycle18-evidence/dense-nsys.timeline.json) · [Combined trace](cycle18-evidence/candidate-nsys.timeline.json) · [Kernel grouping](cycle18-evidence/profile-breakdown.json)
-
-## Nsight Compute and DSpark draft
-
-The 128-route prefill sample uses a real Layer 10 IQ1_S expert. The six-row verify sample uses the resident IQ1_S fixture. Counters below are medians of the kernels captured in Nsight. [Raw NCU metrics](cycle18-evidence/ncu-summary.json)
-
-| Kernel sample | Duration µs | DRAM % | Warp occupancy % | Long scoreboard % |
+| Decode mode | Median tok/s | Median SSE ITL | First TTFT | Median TTFT after first request |
 | --- | ---: | ---: | ---: | ---: |
-| Exact packed prefill gate and up | 746.56 | 2.50 | 47.62 | 60.12 |
-| Exact packed prefill down | 301.09 | 3.58 | 62.81 | 43.94 |
-| Single-pass expert dequantization | 98.72 | 28.76 | 85.07 | 24.80 |
-| BF16 expert cuBLASLt GEMM | 56.94 | 75.53 | 8.33 | 18.18 |
-| Exact six-row verify gate and up | 570.43 | 14.45 | 40.79 | 65.84 |
-| Reordered six-row verify gate and up | 567.10 | 14.54 | 40.80 | 65.49 |
-| Exact six-row verify down | 299.04 | 14.58 | 64.13 | 51.24 |
-| Reordered six-row verify down | 337.90 | 12.92 | 64.35 | 54.78 |
+| AR=1 | 38.96 | 25.52 ms | 551.59 ms | 330.68 ms |
+| DSpark K=4 | 43.56 | 0.030 ms | 1,774.83 ms | 386.44 ms |
+| DSpark K=5 | 45.94 | 0.027 ms | 5,479.66 ms | 385.43 ms |
 
-The matched draft windows in the K=5 Nsight traces had median durations of 10.04 ms on Cycle 17 and 10.24 ms with the verify trial. The trial's per-step GPU time included 5.36 ms in draft routed experts, 2.30 ms in the vocabulary projection, and 1.88 ms in other tiled GEMVs. These are six warm steps, aligned using the final Markov kernel and the scheduler's measured draft duration. [Draft timings and attribution](cycle18-evidence/draft-profile.json) · [K=5 timeline](cycle18-evidence/candidate-k5-nsys.timeline.json)
+Each decode rate is the median of five 96-token requests. DSpark emits bursts and its median SSE ITL includes gaps within a burst. The K=5 verify and draft medians were 106.41 and 9.54 ms, respectively. [Native AR=1 serving](cycle19-evidence/final-serving.log) · [K=4](cycle19-evidence/final-k4.log) · [K=5](cycle19-evidence/final-k5.log)
 
-The compiler reported zero register spills in 1,173 GGUF, seven DFly2, and 26 attention kernel entries for the default build. [Compiler report](cycle18-evidence/bulk-default-spills.txt)
+The C=4 and C=8 mixed prefill/decode bursts yielded 83.59 and 81.97 aggregate SSE decode tok/s. During fully active decode, the engine reached 124.33 and 135.83 aggregate tok/s. Individual stream rates ranged 21.86–30.87 and 11.03–17.06 tok/s, respectively. [Per-stream throughput, TTFT and ITL](cycle19-evidence/final-concurrency.json)
 
-## Regression checks
+## Numerical and serving checks
 
-- Workspace tests with one thread and default logging passed. There were 163 passes and seven ignored tests. Both real-weight CUDA tests passed when selected explicitly. [Workspace](cycle18-evidence/workspace-bulk-default.log) · [Real CUDA](cycle18-evidence/cuda-real-bulk-default.log)
-- The formal suite passed all 21 configurations, including four liveness configurations, and caught all 28 broken mutations. The CPU and formal recipes ran directly because the rig lacks `just`. [Formal log](cycle18-evidence/formal.log)
-- `git diff --check` passed. Workspace rustfmt reports pre-existing formatting differences. The final Aislop report had zero errors and 50 warnings. None were located on modified lines. The dependency audit tool `cargo-audit` was unavailable. [Formatting](cycle18-evidence/rustfmt.log) · [Aislop report](cycle18-evidence/aislop-bulk-default.json)
-- A malformed environment assignment prevented the first exact-control trace from starting. The corrected Nsight run completed. Editing the benchmark helper to enable 131K placement logs triggered a shell parse error after the bounded 64K run had written its successful receipt. The 131K run used the validated helper. [Exact-control retry](cycle18-evidence/control-nsys.log) · [64K cycle status](cycle18-evidence/bulk-default-64k-exit.txt)
-- The final mock cycle passed. Project Maya stayed stopped, and all four GPUs reported 0% utilization with an empty CUDA compute process list at handback. [Mock log](cycle18-evidence/mock-bulk-default.log) · [Handback GPU state](cycle18-evidence/handback-gpu-state.txt)
+| EAR scope | Positions per router mode | Fixed-router mean EAR@10 | Free-router mean EAR@10 |
+| --- | ---: | ---: | ---: |
+| [prefill](cycle19-evidence/final-ear-prefill-api/ear10-20261203-160702.json) | 640 | 0.999554 | 0.993338 |
+| [decode](cycle19-evidence/final-ear-decode-api/ear10-20261203-160908.json) | 640 | 0.999344 | 0.992181 |
+| [verify](cycle19-evidence/final-ear-verify-api/ear10-20261203-161136.json) | 640 | 0.999353 | 0.992672 |
+| [verify-six](cycle19-evidence/final-ear-verify-six-api/ear10-20261203-161355.json) | 640 | 0.999376 | 0.992233 |
+
+All four per-position EAR receipts are byte-for-byte identical to the Cycle 18 receipts. The comparisons use the saved `DS_GGUF_EXACT_REF=1` logits and fixed router trace with the same teacher inputs and checkpoint.
+
+Fibonacci returned 55. The 112-token generation on the 16K fixture, stochastic sampling, SSE disconnect/replacement and two-turn tool round trip passed. The second tool turn reused 7,990 input tokens and returned 47. [Serving qualification](cycle19-evidence/final-serving.log) · [64K and 112-token generation](cycle19-evidence/final-64k.log)
+
+The direct prefill audit against the Cycle 18 default build scored EAR@10 **1.000000**, zero maximum absolute logit error, and identical top-1 and top-5 rankings on all 640 positions. The 4,096-token serial and rolling runs had zero maximum logit error and matched all 31 captured prefix blocks, including the rolling sequence in a separate slot. [Direct Cycle 18 comparison](cycle19-evidence/final-ear-vs-cycle18.log) · [Serial and rolling parity](cycle19-evidence/final-parity.log)
+
+| Check | Outcome |
+| --- | --- |
+| Workspace tests with default logging and one test thread | 163 passed, seven ignored by default |
+| Real-weight CUDA tests | Two passed |
+| Formal models | 21 configurations and 28 expected mutation failures |
+| Bounded mock cycle | Passed |
+| Bounded rig cycle | Passed, including Ruby Game of Life |
+
+
+The rig run executed the generated Ruby script and verified both generations of the 100×100 Game of Life fixture. The response contained 2,014 tokens and the three grids contained 5,012, 2,758 and 2,487 live cells. Measured peer bandwidth across the GPU pairs was approximately 26.2 GB/s. All four GPUs reported 0% utilization with no compute processes at handback. [Workspace test log](cycle19-evidence/final-workspace.log) · [Real-weight CUDA log](cycle19-evidence/final-cuda.log) · [Formal checks](cycle19-evidence/formal-final.log) · [Mock cycle](cycle19-evidence/final-mock.log) · [Rig receipt](cycle19-evidence/rig-run-receipt.md) · [GPU handback state](cycle19-evidence/handback-gpu-state.txt)
+
+The final diff passed the whitespace check. The Rust formatter also flagged existing formatting in the base revision. The final static scan reported no errors or diagnostics on modified lines. [Static scan](cycle19-evidence/aislop-final.json)
+
+## Reproduction
+
+All rig runs use the checkpoint linked at `models/deepseek-4.1-flash-1017`, public Responses API fixtures, and the fixed server60 GPU UUID order. The base revision is `4d18929`. The command receipts record the candidate binary, exact environment, status and passive GPU measurements. The 131K maximum-throughput run used `DS_GGUF_PREFILL_CHUNKS=128`. Set `DS_GGUF_PREFILL_INDEX_KEYS_DEVICE=0` to restore mapped-key scoring for comparisons. Every test and benchmark cycle used the 300-second cap.
+
+[Throughput comparison](cycle19-evidence/performance.html) · [Candidate binary checksums](cycle19-evidence/final-binaries.sha256)

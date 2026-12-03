@@ -1635,6 +1635,55 @@ __global__ void gguf_dequant_kernel(const uint8_t* weights, uint16_t* output, si
     }
 }
 
+template <DsGgufType Format, bool Aligned>
+__global__ void gguf_dequant_iq_bf16_kernel(
+    const uint8_t* weights, uint4* output, size_t blocks) {
+    const int lane = threadIdx.x & 31;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * kWarpsPerBlock + (threadIdx.x >> 5);
+         i < blocks; i += static_cast<size_t>(gridDim.x) * kWarpsPerBlock) {
+        unsigned pairs[4];
+        float lo = 0.0f;
+        decode_lane<Format, Aligned>(weights + i * block_bytes<Format>, lane, [&](int offset, float value) {
+            const int j = offset & 7;
+            if ((j & 1) == 0) lo = value;
+            else pairs[j >> 1] = pack_bf16_pair(lo, value);
+        });
+        output[i * kWarpSize + lane] = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
+    }
+}
+
+template <DsGgufType Format>
+__global__ void gguf_dequant_k_bf16_kernel(
+    const uint8_t* weights, uint4* output, size_t blocks) {
+    const int lane = threadIdx.x & 31;
+    const int subblock = lane / 4;
+    const int first_value = 8 * (lane % 4);
+    constexpr int nibble_offset = Format == DS_GGUF_Q5_K ? 48 : 16;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * kWarpsPerBlock + (threadIdx.x >> 5);
+         i < blocks; i += static_cast<size_t>(gridDim.x) * kWarpsPerBlock) {
+        const auto* block = weights + i * block_bytes<Format>;
+        const auto scales = aligned_k_quant_scales(__ldg(reinterpret_cast<const uint4*>(block)), subblock);
+        const uint2 low = __ldg(reinterpret_cast<const uint2*>(
+            block + nibble_offset + 32 * (subblock / 2) + first_value));
+        uint2 high{};
+        if constexpr (Format == DS_GGUF_Q5_K) {
+            high = __ldg(reinterpret_cast<const uint2*>(block + 16 + first_value));
+        }
+        const unsigned low_words[] = {low.x, low.y};
+        const unsigned high_words[] = {high.x, high.y};
+        const int nibble = 4 * (subblock % 2);
+        const auto value = [&](int j) {
+            const int byte = 8 * (j % 4);
+            const int quant = ((low_words[j / 4] >> (byte + nibble)) & 15) |
+                              (((high_words[j / 4] >> (byte + subblock)) & 1) << 4);
+            return __fsub_rn(__fmul_rn(scales.delta, quant), scales.minimum);
+        };
+        output[i * kWarpSize + lane] = make_uint4(
+            pack_bf16_pair(value(0), value(1)), pack_bf16_pair(value(2), value(3)),
+            pack_bf16_pair(value(4), value(5)), pack_bf16_pair(value(6), value(7)));
+    }
+}
+
 template <DsGgufType Format>
 __global__ void gguf_expert_decode_half(
     const uint8_t* packed, __half* weights, size_t blocks, unsigned* out_of_range) {
@@ -2574,6 +2623,7 @@ __device__ __forceinline__ void gguf_group_dot(
 }
 
 constexpr int kMoeVerifyRows = 6;
+constexpr int kDsparkDraftRows = 5;
 
 template <DsGgufType Format, bool Reordered, int GroupRows>
 __device__ __forceinline__ void gguf_iq_verify_gate_up_dot(
@@ -2604,6 +2654,41 @@ __device__ __forceinline__ void gguf_iq_verify_gate_up_dot(
         if (i < count) {
             gate[i] = reduce_gguf_dot<Format>(gate[i]);
             up[i] = reduce_gguf_dot<Format>(up[i]);
+        }
+    }
+}
+
+template <int GroupRows>
+__device__ __forceinline__ void gguf_mxfp4_gate_up_dot(
+    const uint16_t* input, const uint8_t* gate_block, const uint8_t* up_block,
+    const int (&routes)[GroupRows], int count, int top_k, int k, int lane,
+    float (&gate)[GroupRows], float (&up)[GroupRows]) {
+    constexpr auto format = DS_GGUF_MXFP4;
+    const uint16_t* activation[GroupRows];
+#pragma unroll
+    for (int i = 0; i < GroupRows; ++i) {
+        activation[i] = input + static_cast<size_t>(routes[i] / top_k) * k;
+    }
+    // Share the activation load. Each projection keeps its own FP32 FMA and
+    // warp reduction order, including the subnormal MXFP4 scales.
+    for (int first = lane; first < k; first += block_values<format>,
+         gate_block += block_bytes<format>, up_block += block_bytes<format>) {
+        const float gate_weight = decode_mxfp4(gate_block, lane);
+        const float up_weight = decode_mxfp4(up_block, lane);
+#pragma unroll
+        for (int i = 0; i < GroupRows; ++i) {
+            if (i < count) {
+                const float value = bf16_to_f32(activation[i][first]);
+                gate[i] = gguf_fma<format>(value, gate_weight, gate[i]);
+                up[i] = gguf_fma<format>(value, up_weight, up[i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < GroupRows; ++i) {
+        if (i < count) {
+            gate[i] = reduce_gguf_dot<format>(gate[i]);
+            up[i] = reduce_gguf_dot<format>(up[i]);
         }
     }
 }
@@ -2639,7 +2724,13 @@ __global__ void gguf_grouped_expert_kernel(
         } else {
             float up[GroupRows] = {};
             bool fused = false;
-            if constexpr (iq_format<Format>) {
+            if constexpr (Format == DS_GGUF_MXFP4 && VerifyGateUp) {
+                gguf_mxfp4_gate_up_dot(
+                    input, weight_row<Format>(expert.w1, row, k),
+                    weight_row<Format>(expert.w3, row, k), route,
+                    group.count, top_k, k, lane, dots, up);
+                fused = true;
+            } else if constexpr (iq_format<Format>) {
                 const auto* token = input + static_cast<size_t>(route[0] / top_k) * k;
                 const auto weight_addresses = reinterpret_cast<uintptr_t>(expert.w1) |
                                               reinterpret_cast<uintptr_t>(expert.w3);
@@ -2978,6 +3069,7 @@ int launch_moe_mma_prefill(
     uint16_t* intermediate, float* output, int m, int top_k, int hidden, int inter,
     float limit, int n_experts, int dtype_w13, int dtype_w2,
     int32_t* plan, float* partials, uint16_t* staging, size_t staging_elems, int busy_min,
+    uint32_t* host_busy_groups,
     cudaStream_t stream, const DsGgufPrefillTransfer* transfer, bool profile) {
     const int routes = m * top_k;
     const size_t gate_bytes = gguf_expert_matrix_bytes(dtype_w13, inter, hidden);
@@ -3033,9 +3125,8 @@ int launch_moe_mma_prefill(
     }
     if ((status = cudaGetLastError()) != cudaSuccess) return status;
 
-    std::array<uint32_t, kMaxGroupedExperts> busy_groups;
     if (busy.rows) {
-        status = cudaMemcpyAsync(busy_groups.data(), busy.busy_groups, n_experts * sizeof(uint32_t),
+        status = cudaMemcpyAsync(host_busy_groups, busy.busy_groups, n_experts * sizeof(uint32_t),
                                  cudaMemcpyDeviceToHost, stream);
         if (status != cudaSuccess) return status;
         if ((status = cudaStreamSynchronize(stream)) != cudaSuccess) return status;
@@ -3156,7 +3247,7 @@ int launch_moe_mma_prefill(
 
     if (busy.rows) {
         for (int expert = 0; expert < n_experts; ++expert) {
-            const uint32_t group = busy_groups[expert];
+            const uint32_t group = host_busy_groups[expert];
             if (!group) continue;
             const auto* ordered_routes = plan + 1 + (group >> 16);
             status = launch_bf16_busy_expert(host_experts[expert], busy, ordered_routes,
@@ -3855,8 +3946,27 @@ int ds_gguf_dequant_to_bf16(
         if (k % block_values<Format>) return cudaErrorInvalidValue;
         const size_t blocks = static_cast<size_t>(n) * (k / block_values<Format>);
         const size_t grid = min((blocks + kWarpsPerBlock - 1) / kWarpsPerBlock, size_t{65535});
-        gguf_dequant_kernel<Format><<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-            weights, output, blocks);
+        const auto st = static_cast<cudaStream_t>(stream);
+        if (reinterpret_cast<uintptr_t>(output) % alignof(uint4) == 0) {
+            auto* output4 = reinterpret_cast<uint4*>(output);
+            if constexpr (Format >= DS_GGUF_IQ1_S && Format <= DS_GGUF_IQ3_S) {
+                constexpr bool coalesced = Format <= DS_GGUF_IQ2_XXS;
+                if (coalesced && reinterpret_cast<uintptr_t>(weights) % alignof(uint16_t) == 0) {
+                    gguf_dequant_iq_bf16_kernel<Format, coalesced><<<grid, kThreads, 0, st>>>(
+                        weights, output4, blocks);
+                } else {
+                    gguf_dequant_iq_bf16_kernel<Format, false><<<grid, kThreads, 0, st>>>(
+                        weights, output4, blocks);
+                }
+                return cudaGetLastError();
+            } else if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
+                if (reinterpret_cast<uintptr_t>(weights) % alignof(uint4) == 0) {
+                    gguf_dequant_k_bf16_kernel<Format><<<grid, kThreads, 0, st>>>(weights, output4, blocks);
+                    return cudaGetLastError();
+                }
+            }
+        }
+        gguf_dequant_kernel<Format><<<grid, kThreads, 0, st>>>(weights, output, blocks);
         return cudaGetLastError();
     });
 }
@@ -4042,6 +4152,12 @@ int ds_gguf_moe_routed_forward_typed(
         (dtype_w13 == DS_GGUF_IQ1_S || dtype_w13 == DS_GGUF_IQ1_M) &&
         (dtype_w2 == DS_GGUF_IQ1_S || dtype_w2 == DS_GGUF_IQ1_M || dtype_w2 == DS_GGUF_IQ2_XXS);
     const bool reordered_verify = six_row_verify && (m == 5 || m == 6) && gguf_reordered_moe_verify_enabled();
+    static const bool dspark_fused_gate_up_enabled = [] {
+        const char* value = std::getenv("DS_GGUF_DSPARK_FUSED_GATE_UP");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    const bool dspark_fused_gate_up = dtype_w13 == DS_GGUF_MXFP4 && dtype_w2 == DS_GGUF_MXFP4 &&
+        m == kDsparkDraftRows && top_k == 3 && dspark_fused_gate_up_enabled && !gguf_exact_reference();
     if (grouped) {
         const int group_rows = six_row_verify ? kMoeVerifyRows : tensor ? kTensorRows : kBatch;
         gguf_bucket_expert_routes<><<<1, 512, 0, st>>>(
@@ -4069,6 +4185,15 @@ int ds_gguf_moe_routed_forward_typed(
                 }
                 if (verify) {
                     gguf_grouped_expert_kernel<Format, false, false, true>
+                        <<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
+                            input, experts, route_plan, scratch, routes, top_k, inter, hidden,
+                            swiglu_limit, false);
+                    return cudaGetLastError();
+                }
+            }
+            if constexpr (Format == DS_GGUF_MXFP4) {
+                if (dspark_fused_gate_up) {
+                    gguf_grouped_expert_kernel<Format, false, false, true, kDsparkDraftRows>
                         <<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
                             input, experts, route_plan, scratch, routes, top_k, inter, hidden,
                             swiglu_limit, false);
@@ -4179,10 +4304,12 @@ int ds_gguf_moe_routed_prefill(
     uint16_t* scratch, float* output, int m, int top_k, int hidden, int inter,
     float swiglu_limit, int n_experts, int dtype_w13, int dtype_w2,
     int32_t* route_plan, float* partials, uint16_t* staging, size_t staging_elems, int bf16_expert_min_routes,
+    uint32_t* host_busy_groups,
     ds_stream_t stream, const DsGgufPrefillTransfer* transfer, int profile) {
     if (!valid_moe(input, topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter, n_experts) ||
         !host_experts || !route_plan || !partials || !staging ||
-        (bf16_expert_min_routes != 0 && (bf16_expert_min_routes < kTensorMinRoutes || bf16_expert_min_routes > 512))) {
+        (bf16_expert_min_routes != 0 && (!host_busy_groups ||
+         bf16_expert_min_routes < kTensorMinRoutes || bf16_expert_min_routes > 512))) {
         return cudaErrorInvalidValue;
     }
     const auto native = [&] {
@@ -4199,7 +4326,7 @@ int ds_gguf_moe_routed_prefill(
         return launch_moe_mma_prefill(
             input, topk_ids, topk_weights, experts, host_experts, scratch, output, m, top_k, hidden, inter,
             swiglu_limit, n_experts, dtype_w13, dtype_w2, route_plan, partials, staging, staging_elems,
-            gguf_exact_reference() ? 0 : bf16_expert_min_routes,
+            gguf_exact_reference() ? 0 : bf16_expert_min_routes, host_busy_groups,
             static_cast<cudaStream_t>(stream), transfer, profile != 0);
     }
     if (!expert_lt_prefill_enabled() || m < 16 ||

@@ -193,12 +193,14 @@ typedef struct DsGgufPrefillTransfer {
 // Eager prefill for a uniform expert table. Host descriptors mirror the device
 // table and point to pinned host or local GPU matrices. Staging, plan and partials
 // must be exclusive to this stream. Unsupported shapes use the native path.
+// BF16 expert prefill requires n_experts pinned host route descriptors.
 int ds_gguf_moe_routed_prefill(
     const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
     const DsGgufExpertPtrs* experts, const DsGgufExpertPtrs* host_experts,
     uint16_t* scratch, float* output, int m, int top_k, int hidden, int inter,
     float swiglu_limit, int n_experts, int dtype_w13, int dtype_w2,
     int32_t* route_plan, float* partials, uint16_t* staging, size_t staging_elems, int bf16_expert_min_routes,
+    uint32_t* host_busy_groups,
     ds_stream_t stream, const DsGgufPrefillTransfer* transfer, int profile);
 
 int ds_zero_u16_strided(
