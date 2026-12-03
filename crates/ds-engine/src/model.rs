@@ -526,8 +526,8 @@ const GGUF_DECODE_ROWS: usize = 8;
 const GGUF_UPLOAD_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 // Whole-slab DMA is only worthwhile for a full prefill chunk.
 const GGUF_COLD_SLAB_MIN_ROWS: usize = 1024;
-// Leave room for graph instances and runtime allocations after packing experts.
-const GGUF_EXPERT_RESERVE_BYTES: usize = 480 * 1024 * 1024;
+// Leave room for graph instances, index-key mirror, and runtime allocations after packing experts.
+const GGUF_EXPERT_RESERVE_BYTES: usize = 320 * 1024 * 1024;
 const GGUF_GRAPH_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
 // The reusable device KV and index-key views cover a 128K-token prefix.
 // Longer prefixes use the authoritative mapped pool.
@@ -2424,7 +2424,7 @@ pub struct DsparkLayerWeights {
     pub gate_bias: DeviceBuf<f32>,
     pub shared_w13: ProjectionWeight,
     pub shared_w2: ProjectionWeight,
-    experts: GgufExperts,
+    experts: Option<GgufExperts>,
     seed_hidden: DeviceBuf<u16>,
     seed_kv: DeviceBuf<u16>,
     window_kv: DeviceBuf<u16>,
@@ -2448,13 +2448,11 @@ pub struct DsparkBatchItem {
 
 /// Complete DeepSeek-V4.1 DSpark-5 (3-layer MTP) native draft engine on server60.
 pub struct DsparkState {
-    embed: ProjectionWeight,
-    head: ProjectionWeight,
     pub main_proj: ProjectionWeight,       // [5120, 15360] Q8_0
     pub main_norm: DeviceBuf<u16>,         // [5120] BF16
-    pub final_norm: DeviceBuf<u16>,        // [5120] BF16
-    pub markov_embed: DeviceBuf<u16>,      // [129280, 256] BF16
-    pub markov_head: DeviceBuf<u16>,       // [129280, 256] BF16
+    pub final_norm: DeviceBuf<u16>,        // [5120] BF16 (on DSPARK_GPU)
+    pub markov_embed: DeviceBuf<u16>,      // [129280, 256] BF16 (on GGUF_HEAD_GPU)
+    pub markov_head: DeviceBuf<u16>,       // [129280, 256] BF16 (on GGUF_HEAD_GPU)
     pub layers: Vec<DsparkLayerWeights>,   // 3 MTP layers
     pub main_hidden: DeviceBuf<u16>,       // [max_batch, 3 * 5120] BF16
     pub main_x_raw: DeviceBuf<u16>,        // [max_batch, 5120] BF16
@@ -2466,9 +2464,9 @@ pub struct DsparkState {
     pub d_draft_slots: PinnedHostBuf<i32>, // [5]
     pub d_start_pos: PinnedHostBuf<i32>,   // [1]
     pub d_out_ids: PinnedHostBuf<u32>,     // [6]: [0]=first_tok, [1..6]=draft[0..5]
-    /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM) for B=1 rejection sampling.
+    /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM on GGUF_HEAD_GPU) for B=1 rejection sampling.
     pub draft_logits: DeviceBuf<f32>,
-    /// Multi-stream batched draft logits `[12, vocab]` (5.93 MiB HBM) for B=2..=4 (2x5=10, 3x4=12, 4x3=12).
+    /// Multi-stream batched draft logits `[12, vocab]` (5.93 MiB HBM on GGUF_HEAD_GPU) for B=2..=4 (2x5=10, 3x4=12, 4x3=12).
     pub draft_logits_batch: DeviceBuf<f32>,
     pub d_batch_draft_ids: PinnedHostBuf<u32>, // [12]
     pub d_prob_temp: PinnedHostBuf<f32>,       // [1]
@@ -2477,7 +2475,7 @@ pub struct DsparkState {
     pub d_reject_params: PinnedHostBuf<f32>,   // [8]: temp, top_p, u_acc[0..5], u_tail
     pub d_reject_tokens: PinnedHostBuf<u32>,   // [6]
     pub d_reject_count: PinnedHostBuf<u32>,    // [1]
-    draft_stage_graphs: [Option<CudaGraphExec>; ds41::NUM_MTP_LAYERS - 1],
+    draft_stage_graphs: [Option<CudaGraphExec>; ds41::NUM_MTP_LAYERS],
     pub draft_graph: Option<CudaGraphExec>,
     greedy_proposals: usize,
     pub draft_prob_graph: Option<CudaGraphExec>,
@@ -3502,20 +3500,23 @@ struct GgufExperts {
 unsafe impl Send for GgufExperts {}
 unsafe impl Sync for GgufExperts {}
 
+fn expert_profile_counts(
+    store: &GgufWeightStore,
+    profile_layer: usize,
+    count: usize,
+) -> Option<Vec<u32>> {
+    let root = store.model_dir().join("maya-ds4");
+    let profile = std::fs::read(root.join("expert-profile.bin")).ok()?;
+    let stride = ds41::N_ROUTED_EXPERTS * size_of::<u32>();
+    let row = profile.get(profile_layer * stride..profile_layer * stride + count * size_of::<u32>())?;
+    let counts = row.as_chunks::<4>().0;
+    Some(counts.iter().map(|&bytes| u32::from_le_bytes(bytes)).collect())
+}
+
 fn expert_priority_order(store: &GgufWeightStore, layer: usize, count: usize) -> Vec<usize> {
     let mut order: Vec<_> = (0..count).collect();
-    let root = store.model_dir().join("maya-ds4");
-    if let Ok(profile) = std::fs::read(root.join("expert-profile.bin")) {
-        let stride = ds41::N_ROUTED_EXPERTS * size_of::<u32>();
-        if let Some(row) = profile.get(layer * stride..(layer + 1) * stride) {
-            let counts = row.as_chunks::<4>().0;
-            order.sort_by_key(|&expert| {
-                (
-                    std::cmp::Reverse(u32::from_le_bytes(counts[expert])),
-                    expert,
-                )
-            });
-        }
+    if let Some(counts) = expert_profile_counts(store, layer, count) {
+        order.sort_by_key(|&expert| (std::cmp::Reverse(counts[expert]), expert));
     }
     order
 }
@@ -3622,7 +3623,18 @@ impl GgufExperts {
         staging: &mut PinnedHostBuf<u8>,
         stream: &CudaStream,
     ) -> Result<(Self, usize, usize)> {
+        let (hot, _, _) = Self::select_resident_experts(entries, &expert_order, hot_budget);
+        Self::load_entries_with_mask(entries, hot, staging, stream)
+    }
+
+    fn load_entries_with_mask(
+        entries: &[[GgufExpertMatrix<'_>; 3]],
+        hot: Vec<bool>,
+        staging: &mut PinnedHostBuf<u8>,
+        stream: &CudaStream,
+    ) -> Result<(Self, usize, usize)> {
         let count = entries.len();
+        ensure!(hot.len() == count, "expert residency mask length mismatch");
         let uniform_formats = entries.first().and_then(|first| {
             let w13 = first[0].format;
             let w2 = first[1].format;
@@ -3631,8 +3643,19 @@ impl GgufExperts {
                 .all(|[gate, down, up]| gate.format == w13 && up.format == w13 && down.format == w2)
                 .then_some((w13, w2))
         });
-        let (hot, vram_bytes, host_bytes) =
-            Self::select_resident_experts(entries, &expert_order, hot_budget);
+        let mut vram_bytes = 0usize;
+        let mut host_bytes = 0usize;
+        for (matrices, &is_hot) in entries.iter().zip(&hot) {
+            let bytes = matrices
+                .iter()
+                .map(|m| m.bytes.len().next_multiple_of(16))
+                .sum::<usize>();
+            if is_hot {
+                vram_bytes += bytes;
+            } else {
+                host_bytes += bytes;
+            }
+        }
 
         let vram = DeviceBuf::<u8>::alloc(vram_bytes)?;
         let mut vram_offset = 0;
@@ -4342,57 +4365,27 @@ impl DsparkState {
         stages: &[GpuExecCtx; ds_config::hw::NUM_GPUS],
         stage_rows: usize,
     ) -> Result<Self> {
-        let first_gpu = dspark_layer_gpu(0);
-        device.set_device(first_gpu)?;
-        let embed = load_projection(store, "embed", &stages[first_gpu].stream)?;
+        // Reuse the mapped host embedding table on GPU 0 and the backbone LM head
+        // on GPU 3 (GGUF_HEAD_GPU) instead of duplicating 873 MiB of weights in VRAM.
         device.set_device(GGUF_HEAD_GPU)?;
-        let stream = &stages[GGUF_HEAD_GPU].stream;
-        let main_proj = load_projection(store, "mtp.0.main_proj", stream)?;
-        let main_norm = load_u16_vram(store, "mtp.0.main_norm.weight", stream)?;
+        let head_stream = &stages[GGUF_HEAD_GPU].stream;
+        let main_proj = load_projection(store, "mtp.0.main_proj", head_stream)?;
+        let main_norm = load_u16_vram(store, "mtp.0.main_norm.weight", head_stream)?;
         let main_hidden = DeviceBuf::alloc(stage_rows * 3 * ds41::HIDDEN_SIZE)?;
         let main_x_raw = DeviceBuf::alloc(WINDOW_RING_CAP * ds41::HIDDEN_SIZE)?;
         let main_x = DeviceBuf::alloc(WINDOW_RING_CAP * ds41::HIDDEN_SIZE)?;
+        let markov_embed = load_u16_vram(store, "mtp.2.markov_head.embed.weight", head_stream)?;
+        let markov_head = load_u16_vram(store, "mtp.2.markov_head.head.weight", head_stream)?;
+        let draft_logits = DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?;
+        let draft_logits_batch = DeviceBuf::alloc(12 * ds41::VOCAB_SIZE)?;
         device.set_device(DSPARK_GPU)?;
-        let stream = &stages[DSPARK_GPU].stream;
-        // Keep the draft projection local to its final stage.
-        let head = load_projection(store, "head", stream)?;
-        let final_norm = load_u16_vram(store, "mtp.2.norm.weight", stream)?;
-        let markov_embed = load_u16_vram(store, "mtp.2.markov_head.embed.weight", stream)?;
-        let markov_head = load_u16_vram(store, "mtp.2.markov_head.head.weight", stream)?;
-        let mut staging = PinnedHostBuf::alloc(GGUF_UPLOAD_CHUNK_BYTES)?;
+        let final_norm = load_u16_vram(store, "mtp.2.norm.weight", &stages[DSPARK_GPU].stream)?;
         let mut layers = Vec::with_capacity(ds41::NUM_MTP_LAYERS);
         for m_lid in 0..ds41::NUM_MTP_LAYERS {
             let gpu = dspark_layer_gpu(m_lid);
             device.set_device(gpu)?;
             let stream = &stages[gpu].stream;
             let p = format!("mtp.{m_lid}");
-            let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS;
-            let d = ds41::HIDDEN_SIZE;
-            let inter = ds41::MOE_INTERMEDIATE_SIZE;
-            let bytes_per_expert = 3 * DType::MXFP4
-                .tensor_byte_len(d * inter)?
-                .next_multiple_of(16);
-            let (experts, hot, host_bytes) = GgufExperts::load(
-                store,
-                &p,
-                (0..n_exp).collect(),
-                n_exp * bytes_per_expert,
-                &mut staging,
-                stream,
-            )?;
-            ensure!(
-                experts.uniform_formats == Some((DsGgufType::MXFP4, DsGgufType::MXFP4))
-                    && hot == n_exp
-                    && host_bytes == 0,
-                "{p}: expected all {n_exp} native MXFP4 draft experts in VRAM"
-            );
-            info!(
-                layer = m_lid,
-                gpu,
-                hot_experts = hot,
-                host_bytes,
-                "Loaded GGUF DSpark experts"
-            );
             let mut window_kv = DeviceBuf::alloc(max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM)?;
             window_kv.zero_async(stream)?;
 
@@ -4427,7 +4420,7 @@ impl DsparkState {
                     stream,
                 )?,
                 shared_w2: load_projection(store, &format!("{p}.ffn.shared_experts.w2"), stream)?,
-                experts,
+                experts: None,
                 seed_hidden: DeviceBuf::alloc(WINDOW_RING_CAP * ds41::HIDDEN_SIZE)?,
                 seed_kv: DeviceBuf::alloc(WINDOW_RING_CAP * ds41::HEAD_DIM)?,
                 window_kv,
@@ -4447,11 +4440,9 @@ impl DsparkState {
             });
             stream.sync()?;
         }
-        device.set_device(DSPARK_GPU)?;
+        device.set_device(GGUF_HEAD_GPU)?;
 
         Ok(Self {
-            embed,
-            head,
             main_proj,
             main_norm,
             final_norm,
@@ -4468,8 +4459,8 @@ impl DsparkState {
             d_draft_slots: PinnedHostBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
             d_start_pos: PinnedHostBuf::alloc(1)?,
             d_out_ids: PinnedHostBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
-            draft_logits: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
-            draft_logits_batch: DeviceBuf::alloc(12 * ds41::VOCAB_SIZE)?,
+            draft_logits,
+            draft_logits_batch,
             d_batch_draft_ids: PinnedHostBuf::alloc(12)?,
             d_prob_temp: PinnedHostBuf::alloc(1)?,
             d_prob_top_p: PinnedHostBuf::alloc(1)?,
@@ -4811,6 +4802,8 @@ impl RigModelRunner {
         gpu: usize,
         stage: &mut GpuExecCtx,
         cold_banks: usize,
+        use_dspark: bool,
+        mut dspark_layer: Option<(usize, &mut DsparkLayerWeights)>,
     ) -> Result<(Vec<LayerWeights>, usize, usize)> {
         device.set_device(gpu)?;
         let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
@@ -4849,72 +4842,251 @@ impl RigModelRunner {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let orders: Vec<_> = (first..end)
-            .map(|lid| expert_priority_order(store, lid, ds41::N_ROUTED_EXPERTS))
-            .collect();
-        let staged_budget = if cold_banks == 0 {
-            None
+        let mtp_matrices = if let Some((m_lid, _)) = dspark_layer.as_ref() {
+            Some((
+                *m_lid,
+                GgufExperts::checkpoint_entries(
+                    store,
+                    &format!("mtp.{m_lid}"),
+                    ds41::DSPARK_N_ROUTED_EXPERTS,
+                )?,
+            ))
         } else {
-            let available = free_before.saturating_sub(reserve);
-            let mut bank_bytes = 0;
-            let budget = loop {
-                let staging_bytes = cold_banks * bank_bytes;
-                ensure!(
-                    staging_bytes <= available,
-                    "GPU {gpu} cannot reserve {cold_banks} GGUF cold expert banks"
-                );
-                let budget = (available - staging_bytes) / layers.len();
-                let needed = matrices
-                    .iter()
-                    .zip(&orders)
-                    .map(|(entries, order)| {
-                        GgufExperts::select_resident_experts(entries, order, budget).2
-                    })
-                    .max()
-                    .unwrap_or_default();
-                if needed <= bank_bytes {
-                    break budget;
-                }
-                bank_bytes = needed.next_multiple_of(2 * 1024 * 1024);
-            };
-            stage.cold_expert_slabs = Some(GgufColdExpertSlabs::allocate(
-                &device, cold_banks, bank_bytes,
-            )?);
-            info!(
-                gpu,
-                cold_banks, bank_bytes, "Reserved packed GGUF cold expert banks"
-            );
-            Some(budget)
+            None
         };
+        let global_knapsack_enabled = cold_banks == 0
+            && std::env::var_os("DS_GGUF_GLOBAL_KNAPSACK").as_deref()
+                != Some(std::ffi::OsStr::new("0"));
+        let bb_profiles: Option<Vec<Vec<u32>>> = if global_knapsack_enabled {
+            (first..end)
+                .map(|lid| expert_profile_counts(store, lid, ds41::N_ROUTED_EXPERTS))
+                .collect()
+        } else {
+            None
+        };
+        let mtp_profile = if global_knapsack_enabled {
+            mtp_matrices.as_ref().and_then(|(m_lid, _)| {
+                expert_profile_counts(
+                    store,
+                    ds41::NUM_HIDDEN_LAYERS + *m_lid,
+                    ds41::DSPARK_N_ROUTED_EXPERTS,
+                )
+            })
+        } else {
+            None
+        };
+
         let mut hbm_experts = 0;
         let mut uva_bytes = 0;
-        for (((lid, layer), entries), order) in
-            (first..end).zip(&mut layers).zip(matrices).zip(orders)
+        if let Some(bb_counts) = bb_profiles
+            && (mtp_matrices.is_none() || mtp_profile.is_some())
         {
-            if lid + 1 < end {
-                store.prefetch_layer(lid + 1);
+            // Global per-GPU knapsack: every MiB of VRAM goes to the expert with
+            // the highest probability of being touched per step, which directly
+            // maximizes PCIe time saved per byte of VRAM across backbone + DSpark.
+            let available = free_before.saturating_sub(reserve);
+            let bb_rows: i32 = if use_dspark { 6 } else { 1 };
+            // Each mapped MXFP4 draft expert is 18.8 MiB (~3x a backbone expert), so
+            // evicting active draft experts costs more in draft latency than it saves
+            // in verify. Default weight=1000 keeps all active DSpark experts in VRAM
+            // while still reclaiming ~1.7 GiB of zero-count dead DSpark experts.
+            let dspark_weight: f64 = std::env::var("DS_DSPARK_EXPERT_WEIGHT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000.0);
+            let mut items: Vec<(f64, usize, bool, usize, usize)> =
+                Vec::with_capacity(layers.len() * ds41::N_ROUTED_EXPERTS + ds41::DSPARK_N_ROUTED_EXPERTS);
+            for (local_idx, (entries, counts)) in matrices.iter().zip(&bb_counts).enumerate() {
+                let sum: f64 = counts.iter().map(|&c| f64::from(c)).sum::<f64>().max(1.0);
+                for (expert, mats) in entries.iter().enumerate() {
+                    let p = f64::from(counts[expert]) / sum;
+                    let q = (ds41::NUM_EXPERTS_PER_TOK as f64 * p).min(1.0);
+                    let score = 1.0 - (1.0 - q).powi(bb_rows);
+                    let bytes = mats
+                        .iter()
+                        .map(|m| m.bytes.len().next_multiple_of(16))
+                        .sum::<usize>();
+                    items.push((score, bytes, false, local_idx, expert));
+                }
             }
-            let budget = if let Some(budget) = staged_budget {
-                budget
+            if let (Some((m_lid, entries)), Some(counts)) = (&mtp_matrices, &mtp_profile) {
+                let sum: f64 = counts.iter().map(|&c| f64::from(c)).sum::<f64>().max(1.0);
+                for (expert, mats) in entries.iter().enumerate() {
+                    let p = f64::from(counts[expert]) / sum;
+                    let q = (ds41::DSPARK_NUM_EXPERTS_PER_TOK as f64 * p).min(1.0);
+                    let score = dspark_weight * (1.0 - (1.0 - q).powi(ds41::DSPARK_BLOCK_SIZE as i32));
+                    let bytes = mats
+                        .iter()
+                        .map(|m| m.bytes.len().next_multiple_of(16))
+                        .sum::<usize>();
+                    items.push((score, bytes, true, *m_lid, expert));
+                }
+            }
+            items.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| (a.2, a.3, a.4).cmp(&(b.2, b.3, b.4)))
+            });
+            let mut bb_masks = vec![vec![false; ds41::N_ROUTED_EXPERTS]; layers.len()];
+            let mut mtp_mask = vec![false; ds41::DSPARK_N_ROUTED_EXPERTS];
+            let mut used = 0usize;
+            for &(_, bytes, is_mtp, idx, expert) in &items {
+                if used + bytes <= available {
+                    used += bytes;
+                    if is_mtp {
+                        mtp_mask[expert] = true;
+                    } else {
+                        bb_masks[idx][expert] = true;
+                    }
+                }
+            }
+            if let (Some((m_lid, dspark_l)), Some((_, entries))) =
+                (dspark_layer.as_mut(), mtp_matrices.as_ref())
+            {
+                let (experts, hot, host_bytes) = GgufExperts::load_entries_with_mask(
+                    entries,
+                    mtp_mask,
+                    &mut staging,
+                    &stage.stream,
+                )
+                .with_context(|| format!("load DSpark routed experts for mtp.{m_lid} on GPU {gpu}"))?;
+                ensure!(
+                    experts.uniform_formats == Some((DsGgufType::MXFP4, DsGgufType::MXFP4)),
+                    "mtp.{m_lid}: expected native MXFP4 draft experts"
+                );
+                info!(
+                    layer = *m_lid,
+                    gpu,
+                    hot_experts = hot,
+                    host_bytes,
+                    "Loaded GGUF DSpark experts (knapsack)"
+                );
+                dspark_l.experts = Some(experts);
+            }
+            for (((lid, layer), entries), mask) in
+                (first..end).zip(&mut layers).zip(matrices).zip(bb_masks)
+            {
+                if lid + 1 < end {
+                    store.prefetch_layer(lid + 1);
+                }
+                let (experts, hot, host_bytes) = GgufExperts::load_entries_with_mask(
+                    &entries,
+                    mask,
+                    &mut staging,
+                    &stage.stream,
+                )
+                .with_context(|| format!("load routed experts for layer {lid} on GPU {gpu}"))?;
+                layer.gguf_experts = Some(experts);
+                hbm_experts += hot;
+                uva_bytes += host_bytes;
+                info!(
+                    gpu,
+                    layer = lid,
+                    hbm_experts = hot,
+                    "Loaded native GGUF layer"
+                );
+            }
+        } else {
+            if let (Some((m_lid, dspark_l)), Some((_, entries))) =
+                (dspark_layer.as_mut(), mtp_matrices.as_ref())
+            {
+                let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS;
+                let total_bytes: usize = entries
+                    .iter()
+                    .flat_map(|mats| mats.iter())
+                    .map(|m| m.bytes.len().next_multiple_of(16))
+                    .sum();
+                let (experts, hot, host_bytes) = GgufExperts::load_entries(
+                    entries,
+                    (0..n_exp).collect(),
+                    total_bytes,
+                    &mut staging,
+                    &stage.stream,
+                )
+                .with_context(|| format!("load DSpark routed experts for mtp.{m_lid} on GPU {gpu}"))?;
+                ensure!(
+                    experts.uniform_formats == Some((DsGgufType::MXFP4, DsGgufType::MXFP4)),
+                    "mtp.{m_lid}: expected native MXFP4 draft experts"
+                );
+                info!(
+                    layer = *m_lid,
+                    gpu,
+                    hot_experts = hot,
+                    host_bytes,
+                    "Loaded GGUF DSpark experts"
+                );
+                dspark_l.experts = Some(experts);
+            }
+            let (free_for_backbone, _) = device.mem_info_dev(gpu)?;
+            let orders: Vec<_> = (first..end)
+                .map(|lid| expert_priority_order(store, lid, ds41::N_ROUTED_EXPERTS))
+                .collect();
+            let staged_budget = if cold_banks == 0 {
+                None
             } else {
-                let (free, _) = device.mem_info_dev(gpu)?;
-                free.saturating_sub(reserve) / (end - lid)
+                let available = free_for_backbone.saturating_sub(reserve);
+                let mut bank_bytes = 0;
+                let budget = loop {
+                    let staging_bytes = cold_banks * bank_bytes;
+                    ensure!(
+                        staging_bytes <= available,
+                        "GPU {gpu} cannot reserve {cold_banks} GGUF cold expert banks"
+                    );
+                    let budget = (available - staging_bytes) / layers.len();
+                    let needed = matrices
+                        .iter()
+                        .zip(&orders)
+                        .map(|(entries, order)| {
+                            GgufExperts::select_resident_experts(entries, order, budget).2
+                        })
+                        .max()
+                        .unwrap_or_default();
+                    if needed <= bank_bytes {
+                        break budget;
+                    }
+                    bank_bytes = needed.next_multiple_of(2 * 1024 * 1024);
+                };
+                stage.cold_expert_slabs = Some(GgufColdExpertSlabs::allocate(
+                    &device, cold_banks, bank_bytes,
+                )?);
+                info!(
+                    gpu,
+                    cold_banks, bank_bytes, "Reserved packed GGUF cold expert banks"
+                );
+                Some(budget)
             };
-            let (mut experts, hot, host_bytes) =
-                GgufExperts::load_entries(&entries, order, budget, &mut staging, &stage.stream)
-                    .with_context(|| format!("load routed experts for layer {lid} on GPU {gpu}"))?;
-            if let Some(slabs) = &stage.cold_expert_slabs {
-                experts.build_staged_table(slabs.bank(lid), &stage.stream)?;
+            for (((lid, layer), entries), order) in
+                (first..end).zip(&mut layers).zip(matrices).zip(orders)
+            {
+                if lid + 1 < end {
+                    store.prefetch_layer(lid + 1);
+                }
+                let budget = if let Some(budget) = staged_budget {
+                    budget
+                } else {
+                    let (free, _) = device.mem_info_dev(gpu)?;
+                    free.saturating_sub(reserve) / (end - lid)
+                };
+                let (mut experts, hot, host_bytes) = GgufExperts::load_entries(
+                    &entries,
+                    order,
+                    budget,
+                    &mut staging,
+                    &stage.stream,
+                )
+                .with_context(|| format!("load routed experts for layer {lid} on GPU {gpu}"))?;
+                if let Some(slabs) = &stage.cold_expert_slabs {
+                    experts.build_staged_table(slabs.bank(lid), &stage.stream)?;
+                }
+                layer.gguf_experts = Some(experts);
+                hbm_experts += hot;
+                uva_bytes += host_bytes;
+                info!(
+                    gpu,
+                    layer = lid,
+                    hbm_experts = hot,
+                    "Loaded native GGUF layer"
+                );
             }
-            layer.gguf_experts = Some(experts);
-            hbm_experts += hot;
-            uva_bytes += host_bytes;
-            info!(
-                gpu,
-                layer = lid,
-                hbm_experts = hot,
-                "Loaded native GGUF layer"
-            );
         }
         let uva_experts = (end - first) * ds41::N_ROUTED_EXPERTS - hbm_experts;
         let (free_after, _) = device.mem_info_dev(gpu)?;
@@ -5012,8 +5184,9 @@ impl RigModelRunner {
         let final_norm = load_u16_vram(store, "norm.weight", &gpus[last_gpu].stream)?;
         let head = load_projection(store, "head", &gpus[last_gpu].stream)?;
 
-        // Reserve draft weights after scratch and KV, before the backbone expert budget.
-        let dspark = if use_dspark {
+        // Reserve draft dense weights after scratch and KV, before the joint
+        // per-GPU backbone + DSpark expert knapsack budget.
+        let mut dspark = if use_dspark {
             on_phase("Loading native GGUF DSpark layers on GPUs 0, 1, and 2");
             Some(
                 DsparkState::load(store, max_batch, &device, &gpus, prefill.stage_rows)
@@ -5034,12 +5207,29 @@ impl RigModelRunner {
         let cold_banks = GgufColdExpertSlabs::from_env()?;
         store.advise_engram_random();
         let (layers, hbm_total, uva_total) = std::thread::scope(|scope| -> Result<_> {
+            let mut dspark_by_gpu: [Option<(usize, &mut DsparkLayerWeights)>; ds_config::hw::NUM_GPUS] =
+                std::array::from_fn(|_| None);
+            if let Some(dsp) = dspark.as_mut() {
+                for (m_lid, layer) in dsp.layers.iter_mut().enumerate() {
+                    let gpu = dspark_layer_gpu(m_lid);
+                    dspark_by_gpu[gpu] = Some((m_lid, layer));
+                }
+            }
             let workers: Vec<_> = gpus
                 .iter_mut()
+                .zip(dspark_by_gpu)
                 .enumerate()
-                .map(|(gpu, stage)| {
+                .map(|(gpu, (stage, dspark_layer))| {
                     scope.spawn(move || {
-                        Self::load_gguf_gpu_layers(store, device, gpu, stage, cold_banks)
+                        Self::load_gguf_gpu_layers(
+                            store,
+                            device,
+                            gpu,
+                            stage,
+                            cold_banks,
+                            use_dspark,
+                            dspark_layer,
+                        )
                     })
                 })
                 .collect();
@@ -8781,7 +8971,7 @@ impl RigModelRunner {
     fn dspark_stream(&self) -> &CudaStream {
         self.gguf_pipeline
             .as_ref()
-            .map_or(&self.stream, |pipeline| &pipeline.gpus[DSPARK_GPU].stream)
+            .map_or(&self.stream, |pipeline| &pipeline.gpus[GGUF_HEAD_GPU].stream)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -9385,9 +9575,6 @@ impl RigModelRunner {
                     )?;
                 }
             }
-            if gpu == DSPARK_GPU {
-                break;
-            }
             let draft = self
                 .dspark
                 .as_ref()
@@ -9395,25 +9582,40 @@ impl RigModelRunner {
             if let Some(graph) = &draft.draft_stage_graphs[m_lid] {
                 graph.launch(&stage.stream)?;
             } else {
-                self.record_dspark_draft_stage(m_lid, false, 0, &stage.stream)?;
+                self.record_dspark_draft_stage(m_lid, &stage.stream)?;
                 stage.stream.sync()?;
                 let graph = CudaGraphExec::capture(&stage.stream, |stream| {
-                    self.record_dspark_draft_stage(m_lid, false, 0, stream)
+                    self.record_dspark_draft_stage(m_lid, stream)
                 })?;
                 self.dspark.as_mut().unwrap().draft_stage_graphs[m_lid] = Some(graph);
             }
             stage.ev_handoff.record(&stage.stream)?;
         }
+        // Hand off the 50 KiB normalized hidden states from GPU 2 to GPU 3 so
+        // DSpark reuses the backbone LM head and keeps draft logits local to GPU 3.
+        self.device.set_device(GGUF_HEAD_GPU)?;
+        let pipeline = self
+            .gguf_pipeline
+            .as_ref()
+            .context("DSpark draft pipeline missing")?;
+        let head_stage = &pipeline.gpus[GGUF_HEAD_GPU];
+        let prev_stage = &pipeline.gpus[DSPARK_GPU];
+        prev_stage.ev_handoff.wait_on(&head_stage.stream)?;
+        // SAFETY: `prev_stage.scratch.h_norm` remains live until the head stage finishes.
+        unsafe {
+            self.device.memcpy_peer_async(
+                head_stage.scratch.h_norm.as_ptr().cast_mut().cast(),
+                GGUF_HEAD_GPU,
+                prev_stage.scratch.h_norm.as_ptr().cast(),
+                DSPARK_GPU,
+                ds41::DSPARK_BLOCK_SIZE * ds41::HIDDEN_SIZE * size_of::<u16>(),
+                &head_stage.stream,
+            )?;
+        }
         Ok(())
     }
 
-    fn record_dspark_draft_stage(
-        &self,
-        m_lid: usize,
-        probabilistic: bool,
-        k_steps: usize,
-        stream: &CudaStream,
-    ) -> Result<()> {
+    fn record_dspark_draft_stage(&self, m_lid: usize, stream: &CudaStream) -> Result<()> {
         let Some(ref dsp) = self.dspark else {
             return Ok(());
         };
@@ -9447,14 +9649,12 @@ impl RigModelRunner {
                 },
                 "dspark_init_pre_mix",
             )?;
-            let embed_format =
-                gguf_format(dsp.embed.dtype).context("invalid GGUF DSpark embedding")?;
             check_cuda(
                 unsafe {
                     ffi::ds_gguf_embed_expand_hc_bf16_checked(
-                        embed_format as i32,
+                        pipeline.embed.format as i32,
                         dsp.d_draft_tids.as_ptr(),
-                        dsp.embed.weight.as_ptr(),
+                        pipeline.embed.packed.as_ptr(),
                         h_a,
                         b as i32,
                         d,
@@ -9738,14 +9938,18 @@ impl RigModelRunner {
             },
             "dspark_router_topk",
         )?;
-        layer.experts.run(
-            scratch,
-            b,
-            ds41::DSPARK_NUM_EXPERTS_PER_TOK,
-            Some(&stage.moe_route_plan),
-            None,
-            stream,
-        )?;
+        layer
+            .experts
+            .as_ref()
+            .context("DSpark routed experts not loaded")?
+            .run(
+                scratch,
+                b,
+                ds41::DSPARK_NUM_EXPERTS_PER_TOK,
+                Some(&stage.moe_route_plan),
+                None,
+                stream,
+            )?;
         stage.ev_join_ffn.wait_on(stream)?;
 
         let is_last = dspark_layer_gpu(m_lid) == DSPARK_GPU;
@@ -9776,52 +9980,74 @@ impl RigModelRunner {
             },
             "dspark_hc_post_ffn_pre_next",
         )?;
-        if is_last {
-            let logits_dst = dsp.draft_logits.as_ptr().cast_mut();
-            check_cuda(
-                unsafe {
-                    dsp.head.project_f32(scratch.h_norm.as_ptr(), logits_dst, b as i32, s)
-                },
-                "dspark_lm_head",
-            )?;
-            for i in 0..k_steps.min(b) {
-                if probabilistic {
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_dspark_markov_add_sample_save_meta_f32(
-                                logits_dst.add(i * ds41::VOCAB_SIZE),
-                                dsp.markov_embed.as_ptr(),
-                                dsp.markov_head.as_ptr(),
-                                dsp.d_out_ids.as_ptr().add(i),
-                                dsp.d_prob_temp.as_ptr(),
-                                dsp.d_prob_top_p.as_ptr(),
-                                dsp.d_prob_rng_u.as_ptr().add(i),
-                                dsp.d_out_ids.as_ptr().cast_mut().add(i + 1),
-                                ds41::VOCAB_SIZE as i32,
-                                ds41::DSPARK_MARKOV_RANK as i32,
-                                (6 + i) as i32,
-                                s,
-                            )
-                        },
-                        "dspark_markov_prob_step",
-                    )?;
-                } else {
-                    check_cuda(
-                        unsafe {
-                            ffi::ds_dspark_markov_add_argmax_f32(
-                                logits_dst.add(i * ds41::VOCAB_SIZE),
-                                dsp.markov_embed.as_ptr(),
-                                dsp.markov_head.as_ptr(),
-                                dsp.d_out_ids.as_ptr().add(i),
-                                dsp.d_out_ids.as_ptr().cast_mut().add(i + 1),
-                                ds41::VOCAB_SIZE as i32,
-                                ds41::DSPARK_MARKOV_RANK as i32,
-                                s,
-                            )
-                        },
-                        "dspark_markov_step",
-                    )?;
-                }
+        Ok(())
+    }
+
+    fn record_dspark_head_stage(
+        &self,
+        probabilistic: bool,
+        k_steps: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let Some(ref dsp) = self.dspark else {
+            return Ok(());
+        };
+        let pipeline = self
+            .gguf_pipeline
+            .as_ref()
+            .context("DSpark requires the GGUF pipeline")?;
+        let head_stage = &pipeline.gpus[GGUF_HEAD_GPU];
+        let b = ds41::DSPARK_BLOCK_SIZE;
+        let s = stream.raw();
+        let logits_dst = dsp.draft_logits.as_ptr().cast_mut();
+        check_cuda(
+            unsafe {
+                pipeline.head.project_f32(
+                    head_stage.scratch.h_norm.as_ptr(),
+                    logits_dst,
+                    b as i32,
+                    s,
+                )
+            },
+            "dspark_lm_head",
+        )?;
+        for i in 0..k_steps.min(b) {
+            if probabilistic {
+                check_cuda(
+                    unsafe {
+                        ffi::ds_dspark_markov_add_sample_save_meta_f32(
+                            logits_dst.add(i * ds41::VOCAB_SIZE),
+                            dsp.markov_embed.as_ptr(),
+                            dsp.markov_head.as_ptr(),
+                            dsp.d_out_ids.as_ptr().add(i),
+                            dsp.d_prob_temp.as_ptr(),
+                            dsp.d_prob_top_p.as_ptr(),
+                            dsp.d_prob_rng_u.as_ptr().add(i),
+                            dsp.d_out_ids.as_ptr().cast_mut().add(i + 1),
+                            ds41::VOCAB_SIZE as i32,
+                            ds41::DSPARK_MARKOV_RANK as i32,
+                            (6 + i) as i32,
+                            s,
+                        )
+                    },
+                    "dspark_markov_prob_step",
+                )?;
+            } else {
+                check_cuda(
+                    unsafe {
+                        ffi::ds_dspark_markov_add_argmax_f32(
+                            logits_dst.add(i * ds41::VOCAB_SIZE),
+                            dsp.markov_embed.as_ptr(),
+                            dsp.markov_head.as_ptr(),
+                            dsp.d_out_ids.as_ptr().add(i),
+                            dsp.d_out_ids.as_ptr().cast_mut().add(i + 1),
+                            ds41::VOCAB_SIZE as i32,
+                            ds41::DSPARK_MARKOV_RANK as i32,
+                            s,
+                        )
+                    },
+                    "dspark_markov_step",
+                )?;
             }
         }
         Ok(())
@@ -9945,10 +10171,10 @@ impl RigModelRunner {
                 .launch(stream)?;
             stream.sync()?;
         } else {
-            self.record_dspark_draft_stage(ds41::NUM_MTP_LAYERS - 1, false, proposals, stream)?;
+            self.record_dspark_head_stage(false, proposals, stream)?;
             stream.sync()?;
             let graph = CudaGraphExec::capture(stream, |st| {
-                self.record_dspark_draft_stage(ds41::NUM_MTP_LAYERS - 1, false, proposals, st)
+                self.record_dspark_head_stage(false, proposals, st)
             })?;
             self.dspark.as_mut().unwrap().draft_graph = Some(graph);
         }
@@ -10072,10 +10298,10 @@ impl RigModelRunner {
             }
             stream.sync()?;
         } else {
-            self.record_dspark_draft_stage(ds41::NUM_MTP_LAYERS - 1, true, ks, stream)?;
+            self.record_dspark_head_stage(true, ks, stream)?;
             stream.sync()?;
             let graph = CudaGraphExec::capture(stream, |st| {
-                self.record_dspark_draft_stage(ds41::NUM_MTP_LAYERS - 1, true, ks, st)
+                self.record_dspark_head_stage(true, ks, st)
             })?;
             let dsp = self.dspark.as_mut().unwrap();
             match ks {

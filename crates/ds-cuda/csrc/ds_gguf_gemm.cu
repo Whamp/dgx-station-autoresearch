@@ -542,6 +542,8 @@ struct BatchedPackedActivation {
     }
 };
 
+struct ExactWarpSubblockSum {};
+
 template <DsGgufType Format, int Batch, bool Aligned, bool Exact, typename Read, typename SubblockSum>
 __device__ __forceinline__ void accumulate_gguf_block(
     const uint8_t* block, int lane, int batch, Read read, SubblockSum staged_sum, float (&sums)[Batch]) {
@@ -577,27 +579,48 @@ __device__ __forceinline__ void accumulate_gguf_block(
 #pragma unroll
             for (int token = 0; token < Batch; ++token) {
                 if (Exact || token < batch) {
-                    float activation_sum = 0.0f;
                     const int col = 32 * subblock + 4 * word;
-                    const auto x = [&](int j) {
+                    if constexpr (std::is_same_v<Read, GgufPackedActivation> ||
+                                  std::is_same_v<Read, BatchedPackedActivation<Batch>>) {
+                        float4 packed;
                         if constexpr (std::is_same_v<Read, GgufPackedActivation>) {
-                            const auto packed = read.load4(col);
-                            const float values[] = {packed.x, packed.y, packed.z, packed.w};
-                            return values[j];
-                        } else if constexpr (std::is_same_v<Read, BatchedPackedActivation<Batch>>) {
-                            const auto packed = read.load4(token, col);
-                            const float values[] = {packed.x, packed.y, packed.z, packed.w};
-                            return values[j];
+                            packed = read.load4(col);
                         } else {
-                            return read(token, col + j);
+                            packed = read.load4(token, col);
                         }
-                    };
-                    const float dot = quant_dot4(q, x);
+                        float dot = __fmaf_rn(packed.x, q.x, 0.0f);
+                        dot = __fmaf_rn(packed.y, q.y, dot);
+                        dot = __fmaf_rn(packed.z, q.z, dot);
+                        dot = __fmaf_rn(packed.w, q.w, dot);
+                        float x_sum;
+                        if constexpr (std::is_same_v<SubblockSum, ExactWarpSubblockSum>) {
+                            // Bit-identical IEEE-754 order to stage_compact_activation:
+                            // sequential 8-element sum per pair of lanes, then xor-2 and xor-4.
+                            float s = __fadd_rn(__fadd_rn(__fadd_rn(packed.x, packed.y), packed.z), packed.w);
+                            const float p0 = __shfl_down_sync(0xffffffffu, packed.x, 1);
+                            const float p1 = __shfl_down_sync(0xffffffffu, packed.y, 1);
+                            const float p2 = __shfl_down_sync(0xffffffffu, packed.z, 1);
+                            const float p3 = __shfl_down_sync(0xffffffffu, packed.w, 1);
+                            s = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(s, p0), p1), p2), p3);
+                            s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 2));
+                            s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 4));
+                            x_sum = (word == 0) ? s : 0.0f;
+                        } else {
+                            const float activation_sum = ((packed.x + packed.y) + packed.z) + packed.w;
+                            x_sum = staged_sum(token, subblock, word, activation_sum);
+                        }
+                        sums[token] = __fmaf_rn(scales.delta, dot,
+                                               __fmaf_rn(-scales.minimum, x_sum, sums[token]));
+                    } else {
+                        float activation_sum = 0.0f;
+                        const auto x = [&](int j) { return read(token, col + j); };
+                        const float dot = quant_dot4(q, x);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) activation_sum += x(j);
-                    const float x_sum = staged_sum(token, subblock, word, activation_sum);
-                    sums[token] = __fmaf_rn(scales.delta, dot,
-                                           __fmaf_rn(-scales.minimum, x_sum, sums[token]));
+                        for (int j = 0; j < 4; ++j) activation_sum += x(j);
+                        const float x_sum = staged_sum(token, subblock, word, activation_sum);
+                        sums[token] = __fmaf_rn(scales.delta, dot,
+                                               __fmaf_rn(-scales.minimum, x_sum, sums[token]));
+                    }
                 }
             }
         }
@@ -607,22 +630,35 @@ __device__ __forceinline__ void accumulate_gguf_block(
         const int word = lane & 7;
         const unsigned low = load_packed_halfwords<Aligned>(block + 64 * half + 32 * parity + 4 * word);
         const unsigned high = load_packed_halfwords<Aligned>(block + 128 + 32 * half + 4 * word);
-        const unsigned d = lane == 0 ? (Aligned ? __ldg(reinterpret_cast<const uint16_t*>(block + 208)) :
-                                                   load_le16(block + 208)) : 0;
-        const float delta = half_bits_to_float(__shfl_sync(0xffffffffu, d, 0));
+        const unsigned tail_hw = lane < 9 ? (Aligned ? __ldg(reinterpret_cast<const uint16_t*>(block + 192) + lane) :
+                                                       load_le16(block + 192 + 2 * lane)) : 0;
+        const float delta = half_bits_to_float(__shfl_sync(0xffffffffu, tail_hw, 8));
 #pragma unroll
         for (int nibble = 0; nibble < 2; ++nibble) {
             const int subblock = 4 * half + parity + 2 * nibble;
-            const float scale = delta * static_cast<int8_t>(block[192 + 2 * subblock + (word >> 2)]);
+            const int scale_index = 2 * subblock + (word >> 2);
+            const unsigned scale_pair = __shfl_sync(0xffffffffu, tail_hw, scale_index >> 1);
+            const int8_t raw_scale = static_cast<int8_t>((scale_pair >> ((scale_index & 1) * 8)) & 0xffu);
+            const float scale = delta * raw_scale;
             const unsigned quants = ((low >> (4 * nibble)) & 0x0f0f0f0fu) |
                                     (((high >> (2 * parity + 4 * nibble)) & 0x03030303u) << 4);
             const float4 q = expand_quant_bytes<32>(quants);
+            const int offset = 32 * subblock + 4 * word;
 #pragma unroll
             for (int token = 0; token < Batch; ++token) {
                 if (Exact || token < batch) {
-                    const float dot = quant_dot4(q, [&](int j) {
-                        return read(token, 32 * subblock + 4 * word + j);
-                    });
+                    float dot;
+                    if constexpr (std::is_same_v<Read, BatchedPackedActivation<Batch>>) {
+                        const float4 values = read.load4(token, offset);
+                        dot = __fmaf_rn(values.x, q.x, 0.0f);
+                        dot = __fmaf_rn(values.y, q.y, dot);
+                        dot = __fmaf_rn(values.z, q.z, dot);
+                        dot = __fmaf_rn(values.w, q.w, dot);
+                    } else {
+                        dot = quant_dot4(q, [&](int j) {
+                            return read(token, offset + j);
+                        });
+                    }
                     sums[token] = __fmaf_rn(scale, dot, sums[token]);
                 }
             }
@@ -709,7 +745,15 @@ __device__ __forceinline__ void dot_row(
     }
 }
 
-template <DsGgufType Format, int Batch, typename Output, typename Slices>
+bool gguf_exact_warp_k_gemv_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("DS_GGUF_EXACT_WARP_K_GEMV");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return !gguf_exact_reference() && enabled;
+}
+
+template <DsGgufType Format, int Batch, typename Output, typename Slices, bool ExactSum = false>
 __global__ void gguf_reordered_k_gemv(
     const uint16_t* input, const __grid_constant__ Slices slices, Output* output, int n, int k, int groups) {
     const int row = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
@@ -724,8 +768,13 @@ __global__ void gguf_reordered_k_gemv(
     for (int first = 0; first < k; first += block_values<Format>, block += block_bytes<Format>) {
         const BatchedPackedActivation<Batch> read{
             input + static_cast<size_t>(group) * k + first, static_cast<size_t>(groups) * k};
-        accumulate_gguf_block<Format, Batch, true, true>(
-            block, lane, Batch, read, LaneActivationSum{}, sums);
+        if constexpr (ExactSum) {
+            accumulate_gguf_block<Format, Batch, true, true>(
+                block, lane, Batch, read, ExactWarpSubblockSum{}, sums);
+        } else {
+            accumulate_gguf_block<Format, Batch, true, true>(
+                block, lane, Batch, read, LaneActivationSum{}, sums);
+        }
     }
 #pragma unroll
     for (int token = 0; token < Batch; ++token) {
@@ -1515,13 +1564,52 @@ int launch_gemv(
     const auto st = static_cast<cudaStream_t>(stream);
     constexpr size_t align = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K ? 16 : 2;
     if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
-        if ((m == 5 || m == 6) && gguf_reordered_verify_enabled() &&
+        if ((m == 4 || m == 5 || m == 6) &&
             reinterpret_cast<uintptr_t>(weights) % align == 0 &&
             reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0) {
-            if (m == 5) {
-                gguf_reordered_k_gemv<Format, 5><<<rows, kThreads, 0, st>>>(input, weights, output, n, k, 1);
+            if ((m == 5 || m == 6) && gguf_reordered_verify_enabled()) {
+                if (m == 5) {
+                    gguf_reordered_k_gemv<Format, 5, Output, const uint8_t*, false><<<rows, kThreads, 0, st>>>(
+                        input, weights, output, n, k, 1);
+                } else {
+                    gguf_reordered_k_gemv<Format, 6, Output, const uint8_t*, false><<<rows, kThreads, 0, st>>>(
+                        input, weights, output, n, k, 1);
+                }
+                return cudaGetLastError();
+            }
+            if constexpr (Format == DS_GGUF_Q5_K) {
+                if (gguf_exact_warp_k_gemv_enabled()) {
+                    if (m == 4) {
+                        gguf_reordered_k_gemv<Format, 4, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                            input, weights, output, n, k, 1);
+                    } else if (m == 5) {
+                        gguf_reordered_k_gemv<Format, 5, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                            input, weights, output, n, k, 1);
+                    } else {
+                        gguf_reordered_k_gemv<Format, 6, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                            input, weights, output, n, k, 1);
+                    }
+                    return cudaGetLastError();
+                }
+            }
+        }
+    }
+    if constexpr (Format == DS_GGUF_Q6_K) {
+        if ((m == 1 || m == 4 || m == 5 || m == 6) && gguf_exact_warp_k_gemv_enabled() &&
+            reinterpret_cast<uintptr_t>(weights) % align == 0 &&
+            reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0) {
+            if (m == 1) {
+                gguf_reordered_k_gemv<Format, 1, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                    input, weights, output, n, k, 1);
+            } else if (m == 4) {
+                gguf_reordered_k_gemv<Format, 4, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                    input, weights, output, n, k, 1);
+            } else if (m == 5) {
+                gguf_reordered_k_gemv<Format, 5, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                    input, weights, output, n, k, 1);
             } else {
-                gguf_reordered_k_gemv<Format, 6><<<rows, kThreads, 0, st>>>(input, weights, output, n, k, 1);
+                gguf_reordered_k_gemv<Format, 6, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                    input, weights, output, n, k, 1);
             }
             return cudaGetLastError();
         }
@@ -3756,8 +3844,10 @@ int launch_grouped(
         constexpr int warps = 8;
         const bool reordered_decode = m == 1 && gguf_reordered_decode_enabled();
         const bool reordered_verify = (m == 5 || m == 6) && gguf_reordered_grouped_verify_enabled();
+        const bool exact_warp_grouped = (m == 1 || m == 4 || m == 5 || m == 6) && gguf_exact_warp_k_gemv_enabled();
         if (type == DS_GGUF_Q5_K && k == width && groups <= 8 &&
-            (reordered_decode || reordered_verify) && reinterpret_cast<uintptr_t>(input) % 16 == 0) {
+            (reordered_decode || reordered_verify || exact_warp_grouped) &&
+            reinterpret_cast<uintptr_t>(input) % 16 == 0) {
             bool aligned = true;
             for (int group = 0; group < groups; ++group) {
                 aligned &= reinterpret_cast<uintptr_t>(slices.slices[group]) % 16 == 0;
@@ -3765,15 +3855,31 @@ int launch_grouped(
             if (aligned) {
                 const dim3 grid((static_cast<unsigned>(rank) + kWarpsPerBlock - 1) / kWarpsPerBlock, groups);
                 const auto st = static_cast<cudaStream_t>(stream);
-                if (m == 1) {
-                    gguf_reordered_k_gemv<DS_GGUF_Q5_K, 1><<<grid, kThreads, 0, st>>>(
-                        input, slices, output, rank, k, groups);
-                } else if (m == 5) {
-                    gguf_reordered_k_gemv<DS_GGUF_Q5_K, 5><<<grid, kThreads, 0, st>>>(
-                        input, slices, output, rank, k, groups);
+                if (reordered_decode || reordered_verify) {
+                    if (m == 1) {
+                        gguf_reordered_k_gemv<DS_GGUF_Q5_K, 1, uint16_t, Slices, false><<<grid, kThreads, 0, st>>>(
+                            input, slices, output, rank, k, groups);
+                    } else if (m == 5) {
+                        gguf_reordered_k_gemv<DS_GGUF_Q5_K, 5, uint16_t, Slices, false><<<grid, kThreads, 0, st>>>(
+                            input, slices, output, rank, k, groups);
+                    } else {
+                        gguf_reordered_k_gemv<DS_GGUF_Q5_K, 6, uint16_t, Slices, false><<<grid, kThreads, 0, st>>>(
+                            input, slices, output, rank, k, groups);
+                    }
                 } else {
-                    gguf_reordered_k_gemv<DS_GGUF_Q5_K, 6><<<grid, kThreads, 0, st>>>(
-                        input, slices, output, rank, k, groups);
+                    if (m == 1) {
+                        gguf_reordered_k_gemv<DS_GGUF_Q5_K, 1, uint16_t, Slices, true><<<grid, kThreads, 0, st>>>(
+                            input, slices, output, rank, k, groups);
+                    } else if (m == 4) {
+                        gguf_reordered_k_gemv<DS_GGUF_Q5_K, 4, uint16_t, Slices, true><<<grid, kThreads, 0, st>>>(
+                            input, slices, output, rank, k, groups);
+                    } else if (m == 5) {
+                        gguf_reordered_k_gemv<DS_GGUF_Q5_K, 5, uint16_t, Slices, true><<<grid, kThreads, 0, st>>>(
+                            input, slices, output, rank, k, groups);
+                    } else {
+                        gguf_reordered_k_gemv<DS_GGUF_Q5_K, 6, uint16_t, Slices, true><<<grid, kThreads, 0, st>>>(
+                            input, slices, output, rank, k, groups);
+                    }
                 }
                 return cudaGetLastError();
             }
