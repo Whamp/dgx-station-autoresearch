@@ -1,0 +1,30 @@
+The queue owns a ring of optional values. An occupied slot contains exactly one value, and popping moves the value out of that slot.
+```rust
+struct Ring<T> {
+    slots: Vec<Option<T>>,
+    head: usize,
+    len: usize,
+}
+impl<T> Ring<T> {
+    fn push(&mut self, value: T) -> Result<(), T> {
+        let cap = self.slots.len();
+        if self.len == cap {
+            return Err(value);
+        }
+        let tail = (self.head + self.len) % cap;
+        self.slots[tail] = Some(value);
+        self.len += 1;
+        Ok(())
+    }
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let value = self.slots[self.head].take();
+        self.head = (self.head + 1) % self.slots.len();
+        self.len -= 1;
+        value
+    }
+}
+```
+Fill the ring, pop two items, and push two replacements. The remaining pops must return the original third item followed by the replacements.

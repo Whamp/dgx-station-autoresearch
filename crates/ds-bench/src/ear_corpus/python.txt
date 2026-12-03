@@ -1,0 +1,22 @@
+Use half-open bins so a sample that lands on a boundary belongs to exactly one bin. This generator assumes the stream is sorted by timestamp.
+```python
+def summarize(rows, interval):
+    if interval <= 0:
+        raise ValueError("interval must be positive")
+    bin_id = None
+    totals = {}
+    for stamp, channel, value in rows:
+        current = stamp // interval
+        if bin_id is not None and current < bin_id:
+            raise ValueError("timestamps are out of order")
+        if bin_id != current:
+            if bin_id is not None:
+                yield bin_id, totals
+            bin_id = current
+            totals = {}
+        total, count = totals.get(channel, (0.0, 0))
+        totals[channel] = (total + value, count + 1)
+    if bin_id is not None:
+        yield bin_id, totals
+```
+Each yielded dictionary belongs to its caller because the generator creates a fresh dictionary at the next boundary. A gap between bin identifiers represents an interval without any measurements.

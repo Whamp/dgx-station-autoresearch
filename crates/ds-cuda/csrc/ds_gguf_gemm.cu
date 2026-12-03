@@ -2766,6 +2766,412 @@ bool valid_moe(
         hidden % 32 == 0 && inter % 32 == 0;
 }
 
+// Dynamic activation blocks have a signed byte vector, its scale, and the
+// scaled sum used by GGUF formats with an additive weight offset.
+struct Q8Activation {
+    uint32_t qs[8];
+    float d;
+    float s;
+};
+
+__global__ void gguf_quantize_q8_1(const uint16_t* input, Q8Activation* output, int blocks) {
+    const int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (index >= blocks) return;
+    const float value = __uint_as_float(static_cast<unsigned>(input[32 * index + lane]) << 16);
+    float peak = fabsf(value);
+    for (int offset = 16; offset != 0; offset >>= 1) {
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, offset));
+    }
+    const float d = peak * (1.0f / 127.0f);
+    const int q = peak > 0.0f ? __float2int_rn(value * (127.0f / peak)) : 0;
+    const unsigned byte = static_cast<unsigned>(q) & 255;
+    const unsigned b1 = __shfl_xor_sync(0xffffffffu, byte, 1);
+    const unsigned b2 = __shfl_xor_sync(0xffffffffu, byte, 2);
+    const unsigned b3 = __shfl_xor_sync(0xffffffffu, byte, 3);
+    if (lane % 4 == 0) output[index].qs[lane / 4] = byte | b1 << 8 | b2 << 16 | b3 << 24;
+    const int sum = __reduce_add_sync(0xffffffffu, q);
+    if (lane == 0) {
+        output[index].d = d;
+        output[index].s = d * sum;
+    }
+}
+
+cudaError_t quantize_q8_1(const uint16_t* input, Q8Activation* output, int blocks, cudaStream_t stream) {
+    gguf_quantize_q8_1<<<(blocks + kWarpsPerBlock - 1) / kWarpsPerBlock, kThreads, 0, stream>>>(
+        input, output, blocks);
+    return cudaGetLastError();
+}
+
+template <DsGgufType Format>
+constexpr bool q8_weight_has_offset = Format == DS_GGUF_IQ1_S || mma_has_minimum<Format>;
+
+struct Q8WeightScale {
+    float d;
+    float offset;
+};
+
+template <DsGgufType Format>
+__device__ __forceinline__ Q8WeightScale q8_weight_scale(const uint8_t* block, int col) {
+    if constexpr (Format == DS_GGUF_Q8_0) {
+        return {load_f16(block), 0.0f};
+    } else if constexpr (Format == DS_GGUF_Q6_K) {
+        return {load_f16(block + 208) * static_cast<int8_t>(block[192 + col / 16]), 0.0f};
+    } else if constexpr (mma_has_minimum<Format>) {
+        const auto scales = k_quant_scales(block, col / 32);
+        return {scales.delta, -scales.minimum};
+    } else {
+        const auto grid = decode_iq_grid<Format, false>(block, col / 8);
+        if constexpr (Format == DS_GGUF_IQ1_S) {
+            return {grid.scale, (grid.signs ? -0.125f : 0.125f) * grid.scale};
+        } else if constexpr (Format == DS_GGUF_IQ1_M) {
+            // The offset can differ between the two grids sharing a scale.
+            // Keep it exactly in the integer operand as 8 * grid + sign.
+            return {grid.scale * 0.125f, 0.0f};
+        } else {
+            return {grid.scale, 0.0f};
+        }
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ uint32_t q8_iq_word(const IqGrid& grid, int half) {
+    if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M) {
+        const unsigned codes = __ldg(iq1_ternary_lut.codes + grid.codes) >> (8 * half);
+        const unsigned q = (codes & 3) | ((codes & 12) << 6)
+            | ((codes & 48) << 12) | ((codes & 192) << 18);
+        if constexpr (Format == DS_GGUF_IQ1_M) {
+            return __vsub4(q << 3, grid.signs ? 0x09090909u : 0x07070707u);
+        }
+        return __vsub4(q, 0x01010101u);
+    } else {
+        const unsigned q = half ? grid.codes >> 32 : grid.codes;
+        const unsigned signs = grid.signs >> (4 * half);
+        const unsigned expanded = (signs & 1) * 0xffu | ((signs >> 1) & 1) * 0xff00u
+            | ((signs >> 2) & 1) * 0xff0000u | ((signs >> 3) & 1) * 0xff000000u;
+        return __vsub4(q ^ expanded, expanded);
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ uint32_t q8_weight_word(const uint8_t* block, int col) {
+    if constexpr (Format == DS_GGUF_Q8_0) {
+        return load_le32(block + 2 + col);
+    } else if constexpr (Format == DS_GGUF_Q6_K) {
+        const int stripe = (col / 32) % 4;
+        const int half = col / 128;
+        const int lane = col % 32;
+        const unsigned low = load_le32(block + 64 * half + 32 * (stripe & 1) + lane);
+        const unsigned high = load_le32(block + 128 + 32 * half + lane);
+        const unsigned q = ((low >> (4 * (stripe >> 1))) & 0x0f0f0f0f)
+            | (((high >> (2 * stripe)) & 0x03030303) << 4);
+        return __vsub4(q, 0x20202020);
+    } else if constexpr (mma_has_minimum<Format>) {
+        const int stripe = col / 32;
+        constexpr int offset = Format == DS_GGUF_Q5_K ? 48 : 16;
+        const unsigned low = load_le32(block + offset + 32 * (stripe / 2) + col % 32);
+        unsigned q = (low >> (4 * (stripe & 1))) & 0x0f0f0f0f;
+        if constexpr (Format == DS_GGUF_Q5_K) {
+            const unsigned high = load_le32(block + 16 + col % 32);
+            q |= ((high >> stripe) & 0x01010101) << 4;
+        }
+        return q;
+    } else {
+        const auto grid = decode_iq_grid<Format, false>(block, col / 8);
+        return q8_iq_word<Format>(grid, (col & 4) / 4);
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ float gguf_q8_dp4a(
+    const uint8_t* weights, const Q8Activation* input, int k, int lane) {
+    constexpr int words_per_block = block_values<Format> / 4;
+    constexpr int warp_words = 32;
+    float result = 0.0f;
+    if constexpr (iq_format<Format>) {
+        // One lane owns an entire eight-value grid. Its two packed dots
+        // share the checkpoint header, scale, and q8_1 activation block.
+        const bool aligned = reinterpret_cast<uintptr_t>(weights) % alignof(uint16_t) == 0;
+        for (int base = 0; base < k; base += block_values<Format>) {
+            const auto* block = weights + base / block_values<Format> * block_bytes<Format>;
+            const auto grid = aligned ? decode_iq_grid<Format, true>(block, lane)
+                                      : decode_iq_grid<Format, false>(block, lane);
+            const auto& x = input[base / 32 + lane / 4];
+            const int word = 2 * (lane % 4);
+            const int first = __dp4a(static_cast<int>(q8_iq_word<Format>(grid, 0)),
+                                     static_cast<int>(x.qs[word]), 0);
+            const int dot = __dp4a(static_cast<int>(q8_iq_word<Format>(grid, 1)),
+                                   static_cast<int>(x.qs[word + 1]), first);
+            constexpr float scale = Format == DS_GGUF_IQ1_M ? 0.125f : 1.0f;
+            result = __fmaf_rn(scale * grid.scale * x.d, static_cast<float>(dot), result);
+            if constexpr (Format == DS_GGUF_IQ1_S) {
+                if (lane % 4 == 0) {
+                    const auto offset = (grid.signs ? -0.125f : 0.125f) * grid.scale;
+                    result = __fmaf_rn(offset, x.s, result);
+                }
+            }
+        }
+    } else {
+        for (int word = lane; word < k / 4; word += warp_words) {
+            const int col = (word % words_per_block) * 4;
+            const auto* block = weights + (word / words_per_block) * block_bytes<Format>;
+            const auto& x = input[word / 8];
+            const auto scale = q8_weight_scale<Format>(block, col);
+            const int dot = __dp4a(static_cast<int>(q8_weight_word<Format>(block, col)),
+                                   static_cast<int>(x.qs[word & 7]), 0);
+            result = __fmaf_rn(scale.d * x.d, static_cast<float>(dot), result);
+            if constexpr (q8_weight_has_offset<Format>) {
+                if (word % 8 == 0) result = __fmaf_rn(scale.offset, x.s, result);
+            }
+        }
+    }
+    for (int offset = 16; offset != 0; offset >>= 1) {
+        result += __shfl_down_sync(0xffffffffu, result, offset);
+    }
+    return result;
+}
+
+__device__ __forceinline__ int4 gguf_q8_mma(MmaWeightFragment a, unsigned b0, unsigned b1) {
+    int4 dot;
+    const int zero = 0;
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+        : "=r"(dot.x), "=r"(dot.y), "=r"(dot.z), "=r"(dot.w)
+        : "r"(a.a0), "r"(a.a1), "r"(a.a2), "r"(a.a3), "r"(b0), "r"(b1), "r"(zero));
+    return dot;
+}
+
+constexpr int kQ8Tiles = 4;
+constexpr int kQ8Rows = 8 * kQ8Tiles;
+
+template <DsGgufType Format, typename Read, typename Finish>
+__device__ __forceinline__ void gguf_q8_mma_dot(
+    GgufMmaWeights<Format, true>& packed, const uint8_t* weights,
+    int first_row, int n, int k, int count, Read read, Finish finish) {
+    constexpr int span = mma_scale_span<Format>;
+    const int lane = threadIdx.x & 31;
+    const int row = lane / 4;
+    const int col = 4 * (lane & 3);
+    const int token = 2 * (lane & 3);
+    float4 result[kQ8Tiles] = {};
+    for (int base = 0; base < k; base += block_values<Format>) {
+        stage_mma_weights(packed, weights, first_row, n, k, base, lane);
+        const auto* p0 = packed.row(row);
+        const auto* p1 = packed.row(row + 8);
+#pragma unroll 1
+        for (int part = 0; part < block_values<Format>; part += 32) {
+            const auto a0 = q8_weight_word<Format>(p0, part + col);
+            const auto a1 = q8_weight_word<Format>(p1, part + col);
+            const auto a2 = q8_weight_word<Format>(p0, part + col + 16);
+            const auto a3 = q8_weight_word<Format>(p1, part + col + 16);
+            const auto s0 = q8_weight_scale<Format>(p0, part);
+            const auto s1 = q8_weight_scale<Format>(p1, part);
+#pragma unroll
+            for (int tile = 0; tile < kQ8Tiles; ++tile) {
+                if (8 * tile >= count) break;
+                const int x_block = (base + part) / 32;
+                const auto& x = read(min(8 * tile + row, count - 1))[x_block];
+                const auto& x0 = read(min(8 * tile + token, count - 1))[x_block];
+                const auto& x1 = read(min(8 * tile + token + 1, count - 1))[x_block];
+                const auto b0 = x.qs[lane & 3];
+                const auto b1 = x.qs[(lane & 3) + 4];
+                int4 dot;
+                if constexpr (span == 16) {
+                    dot = gguf_q8_mma({a0, a1, 0, 0}, b0, b1);
+                } else {
+                    dot = gguf_q8_mma({a0, a1, a2, a3}, b0, b1);
+                }
+                auto& r = result[tile];
+                const auto add = [&](int4 v, float d0, float d1) {
+                    r.x = __fmaf_rn(d0 * x0.d, static_cast<float>(v.x), r.x);
+                    r.y = __fmaf_rn(d0 * x1.d, static_cast<float>(v.y), r.y);
+                    r.z = __fmaf_rn(d1 * x0.d, static_cast<float>(v.z), r.z);
+                    r.w = __fmaf_rn(d1 * x1.d, static_cast<float>(v.w), r.w);
+                };
+                add(dot, s0.d, s1.d);
+                if constexpr (span == 16) {
+                    const auto hi = gguf_q8_mma({0, 0, a2, a3}, b0, b1);
+                    add(hi, q8_weight_scale<Format>(p0, part + 16).d,
+                            q8_weight_scale<Format>(p1, part + 16).d);
+                }
+                if constexpr (q8_weight_has_offset<Format>) {
+                    r.x = __fmaf_rn(s0.offset, x0.s, r.x);
+                    r.y = __fmaf_rn(s0.offset, x1.s, r.y);
+                    r.z = __fmaf_rn(s1.offset, x0.s, r.z);
+                    r.w = __fmaf_rn(s1.offset, x1.s, r.w);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int tile = 0; tile < kQ8Tiles; ++tile) {
+        finish(8 * tile + token, first_row + row, result[tile].x);
+        finish(8 * tile + token + 1, first_row + row, result[tile].y);
+        finish(8 * tile + token, first_row + row + 8, result[tile].z);
+        finish(8 * tile + token + 1, first_row + row + 8, result[tile].w);
+    }
+}
+
+template <typename Output>
+__device__ __forceinline__ void q8_write(Output* output, size_t index, float value) {
+    if constexpr (std::is_same_v<Output, float>) output[index] = value;
+    else output[index] = f32_to_bf16(value);
+}
+
+template <DsGgufType Format, typename Output, bool Tensor>
+__global__ void gguf_q8_matmul_kernel(
+    const Q8Activation* input, const __grid_constant__ DsGgufSlicePtrs slices,
+    Output* output, int m, int n, int k, int groups) {
+    const int group = blockIdx.z;
+    const int warp = threadIdx.x / 32;
+    const int row = (blockIdx.x * kWarpsPerBlock + warp) * (Tensor ? 16 : 1);
+    const int first = blockIdx.y * (Tensor ? kQ8Rows : 1);
+    const int count = min(m - first, Tensor ? kQ8Rows : 1);
+    const auto* weights = slices.slices[group];
+    const auto read = [&](int token) {
+        return input + (static_cast<size_t>(first + token) * groups + group) * (k / 32);
+    };
+    const auto finish = [&](int token, int channel, float value) {
+        if (token < count && channel < n) {
+            q8_write(output, (static_cast<size_t>(first + token) * groups + group) * n + channel, value);
+        }
+    };
+    if (row >= n) return;
+    if constexpr (Tensor) {
+        __shared__ GgufMmaWeights<Format, true> packed[kWarpsPerBlock];
+        gguf_q8_mma_dot(packed[warp], weights, row, n, k, count, read, finish);
+    } else {
+        const int lane = threadIdx.x & 31;
+        const float dot = gguf_q8_dp4a<Format>(weight_row<Format>(weights, row, k), read(0), k, lane);
+        if (lane == 0) finish(0, row, dot);
+    }
+}
+
+template <typename Output>
+int launch_q8_matmul(
+    int type, const uint16_t* input, DsGgufSlicePtrs slices, Output* output,
+    uint16_t* scratch, size_t scratch_elems, int m, int n, int k, int groups,
+    bool tensor, cudaStream_t stream) {
+    if (!input || !output || !scratch || m <= 0 || n <= 0 || k <= 0 || k % 32 ||
+        groups <= 0 || groups > 8) return cudaErrorInvalidValue;
+    const size_t blocks = static_cast<size_t>(m) * groups * (k / 32);
+    if (blocks > INT_MAX || blocks > scratch_elems * sizeof(uint16_t) / sizeof(Q8Activation)) {
+        return cudaErrorInvalidValue;
+    }
+    return dispatch_gguf(type, [&]<DsGgufType Format>() -> int {
+        if constexpr (Format == DS_GGUF_MXFP4) {
+            return cudaErrorNotSupported;
+        } else {
+            if (k % block_values<Format>) return cudaErrorInvalidValue;
+            auto* q8 = reinterpret_cast<Q8Activation*>(scratch);
+            const auto status = quantize_q8_1(input, q8, blocks, stream);
+            if (status != cudaSuccess) return status;
+            if (tensor) {
+                constexpr int channels = kWarpsPerBlock * 16;
+                const dim3 grid((n + channels - 1) / channels, (m + kQ8Rows - 1) / kQ8Rows, groups);
+                gguf_q8_matmul_kernel<Format, Output, true><<<grid, kThreads, 0, stream>>>(
+                    q8, slices, output, m, n, k, groups);
+            } else {
+                const dim3 grid((n + kWarpsPerBlock - 1) / kWarpsPerBlock, m, groups);
+                gguf_q8_matmul_kernel<Format, Output, false><<<grid, kThreads, 0, stream>>>(
+                    q8, slices, output, m, n, k, groups);
+            }
+            return cudaGetLastError();
+        }
+    });
+}
+
+template <DsGgufType Format, bool Down, bool Tensor>
+__global__ void gguf_q8_expert_kernel(
+    const Q8Activation* input, const DsGgufExpertPtrs* experts, int32_t* plan, void* output,
+    int routes, int top_k, int n, int k, float limit, bool split) {
+    constexpr int channels = Tensor ? 16 * (Down ? kWarpsPerBlock : kWarpsPerBlock / 2)
+                                    : kWarpsPerBlock;
+    const int first_channel = blockIdx.x * channels;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x / 32;
+    const auto* descriptors = expert_groups(plan, routes);
+    for (int job = blockIdx.y; job < plan[0]; job += gridDim.y) {
+        const auto group = descriptors[job];
+        if (split && ((group.count >= kTensorMinRoutes) != Tensor)) continue;
+        const auto& expert = experts[group.expert];
+        const auto route = [&](int token) { return plan[1 + group.start + token]; };
+        const auto read = [&](int token) {
+            const int row = Down ? route(token) : route(token) / top_k;
+            return input + static_cast<size_t>(row) * (k / 32);
+        };
+        if constexpr (Tensor) {
+            __shared__ GgufMmaWeights<Format, true> packed[kWarpsPerBlock];
+            __shared__ float gate_up[Down ? 1 : 2][Down ? 1 : kQ8Rows * channels];
+            const int projection = warp / (kWarpsPerBlock / 2);
+            const int row = first_channel + 16 * (Down ? warp : warp % (kWarpsPerBlock / 2));
+            if (row < n) {
+                const auto* weights = Down ? expert.w2 : projection == 0 ? expert.w1 : expert.w3;
+                gguf_q8_mma_dot(packed[warp], weights, row, n, k, group.count, read,
+                    [&](int token, int channel, float value) {
+                        if (token >= group.count || channel >= n) return;
+                        if constexpr (Down) {
+                            static_cast<float*>(output)[static_cast<size_t>(route(token)) * n + channel] = value;
+                        } else {
+                            gate_up[projection][token * channels + channel - first_channel] = value;
+                        }
+                    });
+            }
+            if constexpr (!Down) {
+                __syncthreads();
+                for (int i = threadIdx.x; i < group.count * channels; i += kThreads) {
+                    const int channel = first_channel + i % channels;
+                    if (channel >= n) continue;
+                    const size_t dest = static_cast<size_t>(route(i / channels)) * n + channel;
+                    static_cast<uint16_t*>(output)[dest] =
+                        f32_to_bf16(gguf_swiglu(gate_up[0][i], gate_up[1][i], limit));
+                }
+                __syncthreads();
+            }
+        } else {
+            const int row = first_channel + warp;
+            if (row >= n) return;
+            const auto* w = weight_row<Format>(Down ? expert.w2 : expert.w1, row, k);
+            for (int token = 0; token < group.count; ++token) {
+                const auto* x = read(token);
+                const float dot = gguf_q8_dp4a<Format>(w, x, k, lane);
+                const size_t dest = static_cast<size_t>(route(token)) * n + row;
+                if constexpr (Down) {
+                    if (lane == 0) static_cast<float*>(output)[dest] = dot;
+                } else {
+                    const auto* up = weight_row<Format>(expert.w3, row, k);
+                    const float up_dot = gguf_q8_dp4a<Format>(up, x, k, lane);
+                    if (lane == 0) static_cast<uint16_t*>(output)[dest] =
+                        f32_to_bf16(gguf_swiglu(dot, up_dot, limit));
+                }
+            }
+        }
+    }
+}
+
+template <bool Down>
+int launch_q8_experts(
+    int type, const Q8Activation* input, const DsGgufExpertPtrs* experts, int32_t* plan,
+    void* output, int routes, int top_k, int n, int k, float limit, bool tensor, int jobs,
+    cudaStream_t stream) {
+    return dispatch_gguf(type, [&]<DsGgufType Format>() -> int {
+        if constexpr (Format == DS_GGUF_MXFP4) {
+            return cudaErrorNotSupported;
+        } else {
+            const dim3 sparse((n + kWarpsPerBlock - 1) / kWarpsPerBlock, jobs);
+            gguf_q8_expert_kernel<Format, Down, false><<<sparse, kThreads, 0, stream>>>(
+                input, experts, plan, output, routes, top_k, n, k, limit, tensor);
+            const auto status = cudaGetLastError();
+            if (status != cudaSuccess || !tensor) return status;
+            constexpr int channels = 16 * (Down ? kWarpsPerBlock : kWarpsPerBlock / 2);
+            const dim3 grid((n + channels - 1) / channels, jobs);
+            gguf_q8_expert_kernel<Format, Down, true><<<grid, kThreads, 0, stream>>>(
+                input, experts, plan, output, routes, top_k, n, k, limit, true);
+            return cudaGetLastError();
+        }
+    });
+}
+
 template <typename Slices>
 int launch_grouped(
     int type, const uint16_t* input, Slices slices, uint16_t* output,
@@ -2806,6 +3212,66 @@ int launch_grouped(
 } // namespace
 
 extern "C" {
+
+int ds_gguf_q8_matmul(
+    int type, const uint16_t* input, DsGgufSlicePtrs slices, uint16_t* output,
+    uint16_t* scratch, size_t scratch_elems, int m, int n, int k, int groups,
+    int tensor, ds_stream_t stream) {
+    return launch_q8_matmul(type, input, slices, output, scratch, scratch_elems, m, n, k, groups,
+                           tensor != 0, static_cast<cudaStream_t>(stream));
+}
+
+int ds_gguf_q8_matmul_f32(
+    int type, const uint16_t* input, DsGgufSlicePtrs slices, float* output,
+    uint16_t* scratch, size_t scratch_elems, int m, int n, int k, int groups,
+    int tensor, ds_stream_t stream) {
+    return launch_q8_matmul(type, input, slices, output, scratch, scratch_elems, m, n, k, groups,
+                           tensor != 0, static_cast<cudaStream_t>(stream));
+}
+
+int ds_gguf_q8_moe(
+    const uint16_t* input, const int32_t* ids, const float* weights,
+    const DsGgufExpertPtrs* experts, uint16_t* intermediate, float* output,
+    int m, int top_k, int hidden, int inter, float limit, int n_experts,
+    int gate_type, int down_type, int32_t* plan, float* partials,
+    uint16_t* scratch, size_t scratch_elems, int tensor, ds_stream_t stream) {
+    if (!valid_moe(input, ids, weights, experts, intermediate, output, m, top_k, hidden, inter, n_experts) ||
+        !plan || !partials || !scratch || !ds_gguf_moe_route_plan_elems(m, top_k, n_experts)) {
+        return cudaErrorInvalidValue;
+    }
+    const auto valid_format = [](int type, int k) {
+        return type < DS_GGUF_MXFP4 && dispatch_gguf(type, [&]<DsGgufType Format>() {
+            return k % block_values<Format>;
+        }) == 0;
+    };
+    if (!valid_format(gate_type, hidden) || !valid_format(down_type, inter)) return cudaErrorInvalidValue;
+    const int routes = m * top_k;
+    const int gate_blocks = m * (hidden / 32);
+    const int down_blocks = routes * (inter / 32);
+    if (static_cast<size_t>(max(gate_blocks, down_blocks)) > scratch_elems * sizeof(uint16_t) / sizeof(Q8Activation)) {
+        return cudaErrorInvalidValue;
+    }
+    const int groups = min(routes, m > 8 ? 128 : 16);
+    const auto st = static_cast<cudaStream_t>(stream);
+    auto* q8 = reinterpret_cast<Q8Activation*>(scratch);
+    gguf_bucket_expert_routes<<<1, 512, 0, st>>>(ids, plan, routes, n_experts, tensor ? kQ8Rows : kBatch);
+    int status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    status = quantize_q8_1(input, q8, gate_blocks, st);
+    if (status != cudaSuccess) return status;
+    status = launch_q8_experts<false>(gate_type, q8, experts, plan, intermediate,
+        routes, top_k, inter, hidden, limit, tensor, groups, st);
+    if (status != cudaSuccess) return status;
+    status = quantize_q8_1(intermediate, q8, down_blocks, st);
+    if (status != cudaSuccess) return status;
+    status = launch_q8_experts<true>(down_type, q8, experts, plan, partials,
+        routes, top_k, hidden, inter, 0.0f, tensor, groups, st);
+    if (status != cudaSuccess) return status;
+    const dim3 grid((max(hidden, inter) + kThreads - 1) / kThreads, m);
+    gguf_reduce_expert_routes<<<grid, kThreads, 0, st>>>(ids, weights, partials, intermediate,
+        output, top_k, hidden, inter, n_experts, 1.0f, true);
+    return cudaGetLastError();
+}
 
 #define DS_DEFINE_GEMV(NAME, FORMAT) \
     int ds_gguf_##NAME##_gemv_bf16( \
@@ -2964,7 +3430,7 @@ int ds_gguf_moe_routed_forward_checked(
 
 size_t ds_gguf_moe_route_plan_elems(int m, int top_k, int n_experts) {
     const size_t routes = static_cast<size_t>(m) * top_k;
-    if (m < 2 || m > kMaxGroupedRows || top_k <= 0 || routes > kMaxGroupedRoutes ||
+    if (m < 1 || m > kMaxGroupedRows || top_k <= 0 || routes > kMaxGroupedRoutes ||
         n_experts <= 0 || n_experts > kMaxGroupedExperts) return 0;
     static_assert(sizeof(ExpertGroup) == 3 * sizeof(int32_t));
     return 1 + 4 * routes;

@@ -499,7 +499,7 @@ pub struct ScratchBuffers {
 #[derive(Clone, Copy)]
 enum ScratchPlacement {
     SingleDevice,
-    PipelineShared,
+    PipelineShared { window_rows: usize },
     PipelineDevice { gpu: usize, prefill_rows: usize },
 }
 
@@ -550,25 +550,30 @@ impl GgufPrefillLayout {
                 bail!("DS_GGUF_PREFILL_STAGE_ROWS must be 256, 512, 1024, 2048, 4096, or adaptive")
             }
         };
-        let chunks = if pipeline {
-            match std::env::var("DS_GGUF_PREFILL_CHUNKS").as_deref() {
-                Ok("1") => 1,
-                Ok("2") => 2,
-                Ok("4") | Err(std::env::VarError::NotPresent) => 4,
-                Ok("16") => 16,
-                _ => bail!("DS_GGUF_PREFILL_CHUNKS must be 1, 2, 4, or 16"),
-            }
-        } else {
-            1
-        };
         let wave_chunks = match std::env::var("DS_GGUF_PREFILL_WAVE_CHUNKS").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("1") => 1,
             Ok("4") if pipeline => 4,
             _ => bail!("DS_GGUF_PREFILL_WAVE_CHUNKS must be 1, or 4 with pipelined prefill"),
         };
+        let chunks = if pipeline {
+            match std::env::var("DS_GGUF_PREFILL_CHUNKS").as_deref() {
+                Ok("1") => 1,
+                Ok("2") => 2,
+                Ok("4") => 4,
+                Err(std::env::VarError::NotPresent) if stage_rows == 1024 && wave_chunks == 1 => 16,
+                Err(std::env::VarError::NotPresent) => 4,
+                Ok("16") => 16,
+                Ok("32") => 32,
+                Ok("64") => 64,
+                Ok("128") => 128,
+                _ => bail!("DS_GGUF_PREFILL_CHUNKS must be 1, 2, 4, 16, 32, 64, or 128"),
+            }
+        } else {
+            1
+        };
         ensure!(
-            chunks != 16 || (stage_rows == 1024 && !adaptive && wave_chunks == 1),
-            "16 prefill chunks require fixed 1,024-row stages and chunk-major execution"
+            chunks <= 4 || (stage_rows == 1024 && !adaptive && wave_chunks == 1),
+            "More than four prefill chunks require fixed 1,024-row stages and chunk-major execution"
         );
         Ok(Self {
             stage_rows,
@@ -1356,6 +1361,9 @@ impl GgufEmbedding {
 /// on the scheduler thread.
 struct LayerExecution<'a> {
     gguf_gpus: Option<&'a [GpuExecCtx; ds_config::hw::NUM_GPUS]>,
+    attention_matmul: GgufMatmul,
+    shared_matmul: GgufMatmul,
+    routed_matmul: GgufMatmul,
     gguf_embed: Option<&'a GgufEmbedding>,
     gguf_engram: Option<&'a GgufEngramBuffers>,
     scratch: &'a ScratchBuffers,
@@ -1377,6 +1385,88 @@ struct LayerExecution<'a> {
     legacy_engram: bool,
 }
 
+/// Activation precision for native GGUF backbone projections.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GgufActivationMode {
+    /// Use q8_1 INT8 Tensor Cores during prompt prefill.
+    pub prefill: bool,
+    /// Use q8_1 DP4A during generation and speculative verification.
+    pub decode: bool,
+}
+
+fn gguf_bool_env(name: &str) -> Result<Option<bool>> {
+    match std::env::var(name).as_deref() {
+        Ok("0") => Ok(Some(false)),
+        Ok("1") => Ok(Some(true)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        _ => bail!("{name} must be 0 or 1"),
+    }
+}
+
+impl GgufActivationMode {
+    fn from_env() -> Result<Self> {
+        let both = gguf_bool_env("DS_GGUF_Q8_ACT")?.unwrap_or(false);
+        Ok(Self {
+            prefill: gguf_bool_env("DS_GGUF_Q8_PREFILL")?.unwrap_or(both),
+            decode: gguf_bool_env("DS_GGUF_Q8_DECODE")?.unwrap_or(both),
+        })
+    }
+
+    fn kernel(self, prefill: bool) -> GgufMatmul {
+        match (prefill, self.prefill, self.decode) {
+            (true, true, _) => GgufMatmul::Q8Mma,
+            (false, _, true) => GgufMatmul::Q8Dp4a,
+            _ => GgufMatmul::Native,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GgufQ8Projections {
+    attention: bool,
+    shared: bool,
+    routed: bool,
+}
+
+impl GgufQ8Projections {
+    fn from_env() -> Result<Self> {
+        Ok(Self {
+            attention: gguf_bool_env("DS_GGUF_Q8_ATTENTION")?.unwrap_or(true),
+            shared: gguf_bool_env("DS_GGUF_Q8_SHARED")?.unwrap_or(true),
+            routed: gguf_bool_env("DS_GGUF_Q8_ROUTED")?.unwrap_or(true),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GgufMatmul {
+    Native,
+    Q8Mma,
+    Q8Dp4a,
+}
+
+impl GgufMatmul {
+    fn supports(
+        self,
+        format: DsGgufType,
+        activation_elems: usize,
+        scratch: &DeviceBuf<u16>,
+    ) -> bool {
+        const Q8_BLOCK_BYTES: usize = 40;
+        self != Self::Native
+            && format != DsGgufType::MXFP4
+            && (activation_elems / 32) * Q8_BLOCK_BYTES <= scratch.len() * size_of::<u16>()
+    }
+
+    fn tensor(self) -> i32 {
+        i32::from(self == Self::Q8Mma)
+    }
+
+    fn enabled(self, enabled: bool) -> Self {
+        if enabled { self } else { Self::Native }
+    }
+}
+
 struct GgufPipeline {
     decode_graphs: RefCell<[[GgufDecodeGraph; GGUF_DECODE_ROWS]; ds_config::hw::NUM_GPUS]>,
     microbatch_graphs: RefCell<[[GgufDecodeGraph; GGUF_MICROBATCH_ROWS]; ds_config::hw::NUM_GPUS]>,
@@ -1386,6 +1476,8 @@ struct GgufPipeline {
     profile_batches: Option<Cell<[bool; GGUF_DECODE_ROWS]>>,
     profile_prefill: Cell<bool>,
     prefill: GgufPrefillLayout,
+    activation_mode: GgufActivationMode,
+    q8_projections: GgufQ8Projections,
     gpus: [GpuExecCtx; ds_config::hw::NUM_GPUS],
     embed: GgufEmbedding,
     head: ProjectionWeight,
@@ -1399,7 +1491,56 @@ struct GgufVisionInput<'a> {
 
 enum GgufForwardPass {
     Decode,
-    Prefill { seed_draft: bool },
+    Prefill {
+        seed_draft: bool,
+        capture: Option<PrefillWindowCapture>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct PrefillWindowCapture {
+    slot: usize,
+    first_block: usize,
+    end_block: usize,
+    start_pos: usize,
+}
+
+impl PrefillWindowCapture {
+    fn copy_layer(
+        self,
+        buffer: &PinnedHostBuf<u16>,
+        scratch: &ScratchBuffers,
+        stream: &CudaStream,
+        layer: usize,
+        chunk: &std::ops::Range<usize>,
+    ) -> Result<()> {
+        let first = ((self.start_pos + chunk.start) / PREFIX_WIN_BLOCK).max(self.first_block);
+        let end = ((self.start_pos + chunk.end) / PREFIX_WIN_BLOCK).min(self.end_block);
+        let block_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
+        let ring_blocks = scratch.window_ring_cap / PREFIX_WIN_BLOCK;
+        let slot_offset = (RigModelRunner::local_window_layer(true, layer) * scratch.max_batch
+            + self.slot)
+            * scratch.window_ring_cap
+            * ds41::HEAD_DIM;
+        for block in first..end {
+            let src = slot_offset + block % ring_blocks * block_elems;
+            let dst = ((block - self.first_block) * ds41::NUM_HIDDEN_LAYERS + layer) * block_elems;
+            // SAFETY: Each stage writes disjoint layers in the pinned buffer.
+            // The layer's scatter and its next ring write are ordered on this stream.
+            check_cuda(
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        buffer.as_ptr().add(dst).cast_mut().cast(),
+                        scratch.window_kv.as_ptr().add(src).cast(),
+                        block_elems * size_of::<u16>(),
+                        stream.raw(),
+                    )
+                },
+                "capture rolling GGUF prefix window",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 struct GgufSampling<'a> {
@@ -1468,16 +1609,14 @@ impl ScratchBuffers {
             ScratchPlacement::PipelineDevice { prefill_rows, .. } => prefill_rows,
             _ => rows,
         };
-        // Keep older window blocks available for prefix snapshots until the
-        // entire batch has reached the last GPU.
+        // A stage keeps the current chunk plus the preceding attention window.
+        // Completed prefix blocks leave the ring before the next scatter.
         let window_ring_cap = match placement {
-            ScratchPlacement::PipelineDevice { prefill_rows, .. } => {
-                ds41::SLIDING_WINDOW + prefill_rows
-            }
-            ScratchPlacement::PipelineShared => ds41::SLIDING_WINDOW + rows,
+            ScratchPlacement::PipelineDevice { .. } => ds41::SLIDING_WINDOW + rows,
+            ScratchPlacement::PipelineShared { window_rows } => ds41::SLIDING_WINDOW + window_rows,
             ScratchPlacement::SingleDevice => WINDOW_RING_CAP,
         };
-        let device_rows = if matches!(placement, ScratchPlacement::PipelineShared) {
+        let device_rows = if matches!(placement, ScratchPlacement::PipelineShared { .. }) {
             0
         } else {
             rows
@@ -1514,7 +1653,7 @@ impl ScratchBuffers {
                         max_batch * clen * ds41::INDEX_HEAD_DIM,
                     )?);
                 }
-                if src < 3 && !matches!(placement, ScratchPlacement::PipelineShared) {
+                if src < 3 && !matches!(placement, ScratchPlacement::PipelineShared { .. }) {
                     let owns_source = match placement {
                         ScratchPlacement::PipelineDevice { gpu, .. } => gpu == compressor_gpu(src),
                         _ => true,
@@ -2776,9 +2915,6 @@ impl ProjectionWeight {
         unsafe { self.project_rows(input, output, m, 0, self.n, stream) }
     }
 
-    /// Queue a tiled prefill when the projection has native quantized weights.
-    /// The main stream finishes its projections before the shared FFN borrows
-    /// the same staging allocation on the auxiliary stream.
     unsafe fn project_with_staging(
         &self,
         input: *const u16,
@@ -2787,9 +2923,44 @@ impl ProjectionWeight {
         staging: Option<&DeviceBuf<u16>>,
         stream: ffi::DsStream,
     ) -> i32 {
+        unsafe { self.project_with_mode(input, output, m, staging, GgufMatmul::Native, stream) }
+    }
+
+    /// Queue a tiled prefill when the projection has native quantized weights.
+    /// The main stream finishes its projections before the shared FFN borrows
+    /// the same staging allocation on the auxiliary stream.
+    unsafe fn project_with_mode(
+        &self,
+        input: *const u16,
+        output: *mut u16,
+        m: i32,
+        staging: Option<&DeviceBuf<u16>>,
+        matmul: GgufMatmul,
+        stream: ffi::DsStream,
+    ) -> i32 {
         // SAFETY: The caller provides complete activation rows and orders
         // accesses to the staging allocation on the two streams.
         unsafe {
+            if let Some((scratch, format)) = staging.zip(gguf_format(self.dtype))
+                && matmul.supports(format, (m * self.k) as usize, scratch)
+            {
+                let mut slices = [std::ptr::null(); 8];
+                slices[0] = self.weight.as_ptr();
+                return ffi::ds_gguf_q8_matmul(
+                    format as i32,
+                    input,
+                    ffi::DsGgufSlicePtrs { slices },
+                    output,
+                    scratch.as_ptr().cast_mut(),
+                    scratch.len(),
+                    m,
+                    self.n,
+                    self.k,
+                    1,
+                    matmul.tensor(),
+                    stream,
+                );
+            }
             if m >= 16
                 && let Some((scratch, format)) = staging.zip(gguf_format(self.dtype))
             {
@@ -2903,6 +3074,20 @@ impl ProjectionWeight {
         m: i32,
         stream: ffi::DsStream,
     ) -> i32 {
+        unsafe {
+            self.project_grouped_with_mode(input, output, m, None, GgufMatmul::Native, stream)
+        }
+    }
+
+    unsafe fn project_grouped_with_mode(
+        &self,
+        input: *const u16,
+        output: *mut u16,
+        m: i32,
+        staging: Option<&DeviceBuf<u16>>,
+        matmul: GgufMatmul,
+        stream: ffi::DsStream,
+    ) -> i32 {
         let groups = ds41::O_GROUPS;
         let rank = ds41::O_LORA_RANK;
         let k = ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / groups;
@@ -2927,6 +3112,24 @@ impl ProjectionWeight {
                 let slice_bytes = rank * self.row_bytes;
                 let slices =
                     std::array::from_fn(|group| self.weight.as_ptr().add(group * slice_bytes));
+                if let Some(scratch) = staging
+                    && matmul.supports(format, m as usize * groups * k, scratch)
+                {
+                    return ffi::ds_gguf_q8_matmul(
+                        format as i32,
+                        input,
+                        ffi::DsGgufSlicePtrs { slices },
+                        output,
+                        scratch.as_ptr().cast_mut(),
+                        scratch.len(),
+                        m,
+                        rank as i32,
+                        k as i32,
+                        groups as i32,
+                        matmul.tensor(),
+                        stream,
+                    );
+                }
                 return ffi::ds_gguf_grouped_wo_a_bf16_by_value(
                     format as i32,
                     input,
@@ -2971,13 +3174,42 @@ impl ProjectionWeight {
         staging: Option<&DeviceBuf<u16>>,
         stream: ffi::DsStream,
     ) -> i32 {
+        unsafe {
+            self.project_normalized_with_mode(
+                input,
+                stride,
+                norm,
+                normalized,
+                output,
+                m,
+                eps,
+                staging,
+                GgufMatmul::Native,
+                stream,
+            )
+        }
+    }
+
+    unsafe fn project_normalized_with_mode(
+        &self,
+        input: *const u16,
+        stride: i32,
+        norm: *const u16,
+        normalized: *mut u16,
+        output: *mut u16,
+        m: i32,
+        eps: f32,
+        staging: Option<&DeviceBuf<u16>>,
+        matmul: GgufMatmul,
+        stream: ffi::DsStream,
+    ) -> i32 {
         let status = unsafe {
             ffi::ds_rmsnorm_strided_bf16(input, stride, norm, normalized, m, self.k, eps, stream)
         };
         if status != 0 {
             return status;
         }
-        unsafe { self.project_with_staging(normalized, output, m, staging, stream) }
+        unsafe { self.project_with_mode(normalized, output, m, staging, matmul, stream) }
     }
 }
 
@@ -3037,6 +3269,7 @@ struct GgufExpertMatrix<'a> {
 
 struct GgufExpertPrefill<'a> {
     staging: &'a DeviceBuf<u16>,
+    matmul: GgufMatmul,
     transfer: Option<ffi::DsGgufPrefillTransfer>,
     profile: bool,
     staged: bool,
@@ -3308,7 +3541,6 @@ impl GgufExperts {
     ) -> Result<()> {
         let d = ds41::HIDDEN_SIZE;
         let inter = ds41::MOE_INTERMEDIATE_SIZE;
-        let route_plan = route_plan.filter(|_| batch >= 2);
         let rows_per_launch = if route_plan.is_some() {
             GGUF_MAX_STAGE_ROWS
         } else {
@@ -3357,7 +3589,41 @@ impl GgufExperts {
                             )
                         },
                     );
-                    if let Some(prefill) = prefill.as_ref().filter(|_| m >= 16 && !plan.is_null()) {
+                    if let Some((prefill, q8_plan)) = prefill.as_ref().zip(route_plan)
+                        && prefill
+                            .matmul
+                            .supports(w13, rows * d as usize, prefill.staging)
+                        && prefill.matmul.supports(
+                            w2,
+                            rows * topk as usize * inter as usize,
+                            prefill.staging,
+                        )
+                    {
+                        ffi::ds_gguf_q8_moe(
+                            input,
+                            ids,
+                            weights,
+                            table.as_ptr(),
+                            act,
+                            out,
+                            m,
+                            topk,
+                            d,
+                            inter,
+                            ds41::SWIGLU_LIMIT,
+                            count,
+                            w13 as i32,
+                            w2 as i32,
+                            q8_plan.as_ptr().cast_mut(),
+                            scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                            prefill.staging.as_ptr().cast_mut(),
+                            prefill.staging.len(),
+                            prefill.matmul.tensor(),
+                            stream.raw(),
+                        )
+                    } else if let Some(prefill) =
+                        prefill.as_ref().filter(|_| m >= 16 && !plan.is_null())
+                    {
                         ffi::ds_gguf_moe_routed_prefill(
                             input,
                             ids,
@@ -4483,6 +4749,8 @@ impl RigModelRunner {
 
         on_phase("Reserving native KV and per-GPU scratch");
         let prefill = GgufPrefillLayout::from_env()?;
+        let activation_mode = GgufActivationMode::from_env()?;
+        let q8_projections = GgufQ8Projections::from_env()?;
         let mut gpu_contexts = Vec::with_capacity(ds_config::hw::NUM_GPUS);
         for gpu in 0..ds_config::hw::NUM_GPUS {
             gpu_contexts.push(GpuExecCtx::new(&device, gpu, max_batch, prefill)?);
@@ -4501,7 +4769,9 @@ impl RigModelRunner {
             max_batch,
             prefill.batch_rows(),
             0,
-            ScratchPlacement::PipelineShared,
+            ScratchPlacement::PipelineShared {
+                window_rows: prefill.stage_rows,
+            },
         )?;
 
         on_phase("Loading native GGUF weights across the four GPUs");
@@ -4591,7 +4861,10 @@ impl RigModelRunner {
             "Reserved native BF16 KV"
         );
         let win_bounce = Some(WinBlockBouncePool::alloc(layers.len())?);
-        let prefix_bounce_elems = (layers.len() * scratch.window_ring_cap
+        let prefix_window_rows = prefill
+            .batch_rows()
+            .min(MAX_PREFIX_WIN_BLOCKS_PER_SNAP * PREFIX_WIN_BLOCK);
+        let prefix_bounce_elems = (layers.len() * (prefix_window_rows + ds41::SLIDING_WINDOW)
             + ds41::NUM_MTP_LAYERS * WINDOW_RING_CAP)
             * ds41::HEAD_DIM
             + 6 * COMP_STATE_RING * ds41::HEAD_DIM * 2;
@@ -4637,6 +4910,8 @@ impl RigModelRunner {
                         == Some(std::ffi::OsStr::new("1")),
                 ),
                 prefill,
+                activation_mode,
+                q8_projections,
                 gpus,
                 embed,
                 head,
@@ -4762,7 +5037,7 @@ impl RigModelRunner {
         profile: Option<&GgufStepProfile>,
         microbatch: Option<&GgufStageBuffers>,
     ) -> Result<()> {
-        self.layer_execution().record_layer_pre_moe_with_images(
+        self.layer_execution(false).record_layer_pre_moe_with_images(
             lid,
             b,
             real_kv,
@@ -4794,7 +5069,7 @@ impl RigModelRunner {
         fuse_dspark_reject_b6: bool,
         stream: &CudaStream,
     ) -> Result<()> {
-        self.layer_execution().record_layer_post_moe_opts(
+        self.layer_execution(false).record_layer_post_moe_opts(
             lid,
             b,
             real_kv,
@@ -4803,10 +5078,20 @@ impl RigModelRunner {
         )
     }
 
-    fn layer_execution(&self) -> LayerExecution<'_> {
+    fn layer_execution(&self, prefill: bool) -> LayerExecution<'_> {
         let pipeline = self.gguf_pipeline.as_ref();
+        let matmul = |enabled: fn(GgufQ8Projections) -> bool| {
+            pipeline.map_or(GgufMatmul::Native, |p| {
+                p.activation_mode
+                    .kernel(prefill)
+                    .enabled(enabled(p.q8_projections))
+            })
+        };
         LayerExecution {
             gguf_gpus: pipeline.map(|p| &p.gpus),
+            attention_matmul: matmul(|config| config.attention),
+            shared_matmul: matmul(|config| config.shared),
+            routed_matmul: matmul(|config| config.routed),
             gguf_embed: pipeline.map(|p| &p.embed),
             gguf_engram: pipeline.map(|p| p.engram.buffers.as_ref()),
             scratch: &self.scratch,
@@ -4839,6 +5124,7 @@ impl LayerExecution<'_> {
         width: usize,
         images: Option<GgufVisionInput<'_>>,
         vision: Option<&crate::vision::VisionState>,
+        capture: Option<(PrefillWindowCapture, &PinnedHostBuf<u16>)>,
     ) -> Result<()> {
         let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
         let last_gpu = gpu + 1 == ds_config::hw::NUM_GPUS;
@@ -4886,6 +5172,9 @@ impl LayerExecution<'_> {
                     bank,
                 )?;
                 self.record_layer_post_moe_opts(lid, count, true, false, &stage.stream)?;
+                if let Some((capture, target)) = capture {
+                    capture.copy_layer(target, &stage.scratch, &stage.stream, lid, range)?;
+                }
                 if lid + 1 == end && last_gpu {
                     if let Some(capture) = self.dfly2_capture {
                         capture.record_hidden(
@@ -5124,11 +5413,12 @@ impl LayerExecution<'_> {
         };
         check_cuda(
             unsafe {
-                layer.wq_a_kv.project_with_staging(
+                layer.wq_a_kv.project_with_mode(
                     scratch.h_norm.as_ptr(),
                     scratch.qr.as_ptr().cast_mut(),
                     b as i32,
                     staging,
+                    self.attention_matmul,
                     s,
                 )
             },
@@ -5336,11 +5626,12 @@ impl LayerExecution<'_> {
             if b == 1 {
                 check_cuda(
                     unsafe {
-                        layer.wq_b.project_with_staging(
+                        layer.wq_b.project_with_mode(
                             scratch.qr_norm.as_ptr(),
                             scratch.q.as_ptr().cast_mut(),
                             b as i32,
                             staging,
+                            self.attention_matmul,
                             s,
                         )
                     },
@@ -5361,11 +5652,12 @@ impl LayerExecution<'_> {
             } else {
                 check_cuda(
                     unsafe {
-                        layer.wq_b.project_with_staging(
+                        layer.wq_b.project_with_mode(
                             scratch.qr_norm.as_ptr(),
                             scratch.q.as_ptr().cast_mut(),
                             b as i32,
                             staging,
+                            self.attention_matmul,
                             s,
                         )
                     },
@@ -5462,7 +5754,7 @@ impl LayerExecution<'_> {
         } else {
             check_cuda(
                 unsafe {
-                    layer.wq_b.project_normalized(
+                    layer.wq_b.project_normalized_with_mode(
                         scratch.qr.as_ptr(),
                         qr_kv_stride,
                         layer.q_norm.as_ptr(),
@@ -5471,6 +5763,7 @@ impl LayerExecution<'_> {
                         b as i32,
                         ds41::RMS_NORM_EPS,
                         staging,
+                        self.attention_matmul,
                         s,
                     )
                 },
@@ -5608,10 +5901,12 @@ impl LayerExecution<'_> {
         // Apply the first output projection independently to each attention group.
         check_cuda(
             unsafe {
-                layer.wo_a.project_grouped(
+                layer.wo_a.project_grouped_with_mode(
                     scratch.attention_output(),
                     scratch.o_lora.as_ptr().cast_mut(),
                     b as i32,
+                    staging,
+                    self.attention_matmul,
                     s,
                 )
             },
@@ -5619,11 +5914,12 @@ impl LayerExecution<'_> {
         )?;
         check_cuda(
             unsafe {
-                layer.wo_b.project_with_staging(
+                layer.wo_b.project_with_mode(
                     scratch.o_lora.as_ptr(),
                     scratch.sub_out.as_ptr().cast_mut(),
                     b as i32,
                     staging,
+                    self.attention_matmul,
                     s,
                 )
             },
@@ -5778,11 +6074,12 @@ impl LayerExecution<'_> {
         let shared_start = GgufStepProfile::start(profile, aux_stream)?;
         check_cuda(
             unsafe {
-                layer.shared_w13.project_with_staging(
+                layer.shared_w13.project_with_mode(
                     scratch.h_norm.as_ptr(),
                     scratch.ffn_gate.as_ptr().cast_mut(),
                     b as i32,
                     staging,
+                    self.shared_matmul,
                     aux_stream.raw(),
                 )
             },
@@ -5803,11 +6100,12 @@ impl LayerExecution<'_> {
         )?;
         check_cuda(
             unsafe {
-                layer.shared_w2.project_with_staging(
+                layer.shared_w2.project_with_mode(
                     scratch.ffn_act.as_ptr(),
                     scratch.sub_out.as_ptr().cast_mut(),
                     b as i32,
                     staging,
+                    self.shared_matmul,
                     aux_stream.raw(),
                 )
             },
@@ -5911,6 +6209,7 @@ impl LayerExecution<'_> {
             let moe_start = GgufStepProfile::start(profile, stream)?;
             let prefill = stage.map(|gpu| GgufExpertPrefill {
                 staging: &gpu.dequant_bf16_scratch,
+                matmul: self.routed_matmul,
                 transfer: gpu
                     .prefill_dma
                     .as_ref()
@@ -6324,8 +6623,17 @@ impl RigModelRunner {
         pipeline: &GgufPipeline,
         segments: &[std::ops::Range<usize>],
         images: Option<GgufVisionInput<'_>>,
+        capture: Option<PrefillWindowCapture>,
     ) -> Result<()> {
-        let work = self.layer_execution();
+        let capture = capture
+            .map(|capture| {
+                self.prefix_bounce_u16
+                    .as_ref()
+                    .map(|buffer| (capture, buffer))
+                    .context("missing GGUF prefix capture buffer")
+            })
+            .transpose()?;
+        let work = self.layer_execution(true);
         // Keep all four GPUs active on short prompts. A long prompt can run
         // several layer-major waves, with one cold slab copy per layer and wave.
         let width = if segments.len() <= pipeline.prefill.chunks {
@@ -6387,7 +6695,9 @@ impl RigModelRunner {
                     let work = &work;
                     workers.push(scope.spawn(move || -> Result<()> {
                         device.set_device(gpu)?;
-                        work.record_gguf_prefill_wave(gpu, stage, chunks, width, images, vision)
+                        work.record_gguf_prefill_wave(
+                            gpu, stage, chunks, width, images, vision, capture,
+                        )
                     }));
                 }
                 for worker in workers {
@@ -6458,7 +6768,7 @@ impl RigModelRunner {
             .context("native GGUF pipeline missing")?;
         let stage = &pipeline.gpus[gpu];
         let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
-        let work = self.layer_execution();
+        let work = self.layer_execution(prefill);
         let record_layers = |stream: &CudaStream,
                              rows: usize,
                              input: Option<&GgufStageBuffers>|
@@ -6887,7 +7197,11 @@ impl RigModelRunner {
         let forwarded = if pipelined_prefill {
             let segments = pipeline.prefill.segments(rows);
             last_chunk_offset = segments.last().context("empty GGUF prefill batch")?.start;
-            self.run_gguf_prefill_pipeline(pipeline, &segments, images)
+            let capture = match pass {
+                GgufForwardPass::Prefill { capture, .. } => capture,
+                GgufForwardPass::Decode => unreachable!("pipelined decode"),
+            };
+            self.run_gguf_prefill_pipeline(pipeline, &segments, images, capture)
         } else {
             self.run_gguf_pipeline(pipeline, rows, images, decode, profile.as_ref())
         };
@@ -6895,7 +7209,7 @@ impl RigModelRunner {
             .and_then(|()| {
                 let seed_from = match pass {
                     GgufForwardPass::Decode => Some(0),
-                    GgufForwardPass::Prefill { seed_draft } => {
+                    GgufForwardPass::Prefill { seed_draft, .. } => {
                         seed_draft.then(|| rows.saturating_sub(WINDOW_RING_CAP))
                     }
                 };
@@ -6951,6 +7265,128 @@ impl RigModelRunner {
         gathered?;
         report?;
         Ok(sampled)
+    }
+
+    /// Run the native GGUF backbone on fixed teacher tokens and visit the requested logits.
+    /// The prompt is processed in full prefill stages. Positions after it use causal decode
+    /// batches of at most eight tokens, which also exercises the speculation verification path.
+    pub fn evaluate_gguf_teacher_forced(
+        &mut self,
+        tokens: &[u32],
+        prefill_len: usize,
+        first_scored: usize,
+        decode_width: usize,
+        mode: GgufActivationMode,
+        mut visit: impl FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            prefill_len <= tokens.len()
+                && first_scored < tokens.len()
+                && (1..=GGUF_DECODE_ROWS).contains(&decode_width),
+            "invalid GGUF teacher-forcing range"
+        );
+        let pipeline = self
+            .gguf_pipeline
+            .as_mut()
+            .context("teacher forcing requires the GGUF rig")?;
+        ensure!(
+            self.dspark.is_none() && self.dfly2.is_none(),
+            "teacher forcing requires DS_DRAFTER=none"
+        );
+        if pipeline.activation_mode != mode {
+            self.device.set_device(0)?;
+            // Graphs capture projection launches. Drop each on the device that owns it.
+            for gpu in 0..pipeline.gpus.len() {
+                self.device.set_device(gpu)?;
+                pipeline.decode_graphs.get_mut()[gpu] =
+                    std::array::from_fn(|_| GgufDecodeGraph::Cold);
+                pipeline.microbatch_graphs.get_mut()[gpu] =
+                    std::array::from_fn(|_| GgufDecodeGraph::Cold);
+            }
+            self.device.set_device(0)?;
+            pipeline.activation_mode = mode;
+        }
+        let prefill_width = pipeline.prefill.stage_rows;
+        let hasher = self
+            .engram_hasher
+            .as_ref()
+            .context("missing GGUF Engram hasher")?;
+        let mut history = [hasher.pad_compressed_id(); 3];
+        let histories: Vec<_> = tokens
+            .iter()
+            .map(|&token| {
+                let previous = history;
+                history = [history[1], history[2], hasher.compress_id(token)];
+                previous
+            })
+            .collect();
+        let mut logits = vec![0.0; GGUF_DECODE_ROWS * ds41::VOCAB_SIZE];
+        let mut first = 0;
+        while first < tokens.len() {
+            let prefill = first < prefill_len;
+            let end = if prefill {
+                (first + prefill_width).min(prefill_len)
+            } else {
+                (first + decode_width).min(tokens.len())
+            };
+            let positions: Vec<_> = (first..end).map(|pos| pos as i32).collect();
+            self.forward_gguf_rows(
+                &tokens[first..end],
+                &positions,
+                &vec![0; positions.len()],
+                &histories[first..end],
+                None,
+                None,
+                if prefill {
+                    GgufForwardPass::Prefill {
+                        seed_draft: false,
+                        capture: None,
+                    }
+                } else {
+                    GgufForwardPass::Decode
+                },
+            )?;
+            let pipeline = self
+                .gguf_pipeline
+                .as_ref()
+                .context("missing GGUF teacher-forcing pipeline")?;
+            let stage = &pipeline.gpus[GGUF_HEAD_GPU];
+            self.device.set_device(GGUF_HEAD_GPU)?;
+            let scored = (|| -> Result<()> {
+                for pos in (first.max(first_scored)..end).step_by(GGUF_DECODE_ROWS) {
+                    let rows = (end - pos).min(GGUF_DECODE_ROWS);
+                    // SAFETY: The forward pass completed these contiguous hidden rows.
+                    check_cuda(
+                        unsafe {
+                            pipeline.head.project_f32(
+                                stage
+                                    .scratch
+                                    .h_norm
+                                    .as_ptr()
+                                    .add((pos - first) * ds41::HIDDEN_SIZE),
+                                stage.scratch.logits.as_ptr().cast_mut(),
+                                rows as i32,
+                                stage.stream.raw(),
+                            )
+                        },
+                        "project teacher-forced GGUF logits",
+                    )?;
+                    let output = &mut logits[..rows * ds41::VOCAB_SIZE];
+                    stage
+                        .scratch
+                        .logits
+                        .copy_prefix_to_host(output, &stage.stream)?;
+                    for (offset, row) in output.chunks_exact(ds41::VOCAB_SIZE).enumerate() {
+                        visit(pos + offset, row)?;
+                    }
+                }
+                Ok(())
+            })();
+            self.device.set_device(0)?;
+            scored?;
+            first = end;
+        }
+        Ok(())
     }
 
     fn sample_gguf_rows(
@@ -8169,7 +8605,10 @@ impl RigModelRunner {
                 engram_histories,
                 None,
                 None,
-                GgufForwardPass::Prefill { seed_draft: true },
+                GgufForwardPass::Prefill {
+                    seed_draft: true,
+                    capture: None,
+                },
             )?;
             return Ok(());
         }
@@ -9201,7 +9640,7 @@ impl RigModelRunner {
         Ok(draft)
     }
 
-    /// Maximum prompt prefill chunk size supported by this runner (`512` with `PrefillScratch`, else `<= 16`).
+    /// Whether the runner captures completed sliding-window blocks during prefill.
     #[inline]
     pub(crate) fn captures_prefill_windows_inline(&self) -> bool {
         self.gguf_pipeline.is_some() || self.prefill_scratch.is_some()
@@ -9280,7 +9719,7 @@ impl RigModelRunner {
         let max_k = self.max_prefill_chunk();
         ensure!(k > 0 && k <= max_k, "prefill chunk {k} must be in 1..={max_k}");
         let has_img = encoded_images.is_some_and(|imgs| !imgs.is_empty());
-        if self.gguf_pipeline.is_some() {
+        if let Some(layout) = self.gguf_pipeline.as_ref().map(|pipeline| pipeline.prefill) {
             let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefillSmall, k);
             let hasher = self
                 .engram_hasher
@@ -9315,15 +9754,6 @@ impl RigModelRunner {
             let images = encoded_images.map(|images| GgufVisionInput { images, start_pos });
             let seed_draft = is_final
                 || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target);
-            let output = self.forward_gguf_rows(
-                tokens,
-                &positions,
-                &slots,
-                &histories,
-                sample,
-                images,
-                GgufForwardPass::Prefill { seed_draft },
-            )?;
             let slot = seq_slot as usize;
             let blocks = prefill_completed_window_blocks(
                 self.slot_total_win_blocks(slot),
@@ -9332,11 +9762,42 @@ impl RigModelRunner {
                 prompt_len,
                 MAX_PREFIX_WIN_BLOCKS_PER_SNAP,
             );
-            for block in blocks {
-                let block_end = (block + 1) * PREFIX_WIN_BLOCK;
-                let first_seeded = start_pos.max(end.saturating_sub(WINDOW_RING_CAP));
-                let capture_draft = seed_draft && block_end - PREFIX_WIN_BLOCK >= first_seeded;
-                self.capture_prefill_window_block(slot, block_end, capture_draft)?;
+            let capture = if k > layout.segment_rows(k) {
+                blocks
+                    .first()
+                    .zip(blocks.last())
+                    .map(|(&first_block, &last)| PrefillWindowCapture {
+                        slot,
+                        first_block,
+                        end_block: last + 1,
+                        start_pos,
+                    })
+            } else {
+                None
+            };
+            let output = self.forward_gguf_rows(
+                tokens,
+                &positions,
+                &slots,
+                &histories,
+                sample,
+                images,
+                GgufForwardPass::Prefill {
+                    seed_draft,
+                    capture,
+                },
+            )?;
+            let first_seeded = start_pos.max(end.saturating_sub(WINDOW_RING_CAP));
+            if let Some(capture) = capture {
+                self.finish_rolling_window_capture(capture, seed_draft.then_some(first_seeded))?;
+            } else {
+                for block in blocks {
+                    self.capture_prefill_window_block(
+                        slot,
+                        (block + 1) * PREFIX_WIN_BLOCK,
+                        seed_draft && block * PREFIX_WIN_BLOCK >= first_seeded,
+                    )?;
+                }
             }
             return Ok((output.first().copied(), history));
         }
@@ -11560,7 +12021,6 @@ impl RigModelRunner {
         }
         let has_mtp = capture_mtp && self.dspark.is_some();
         if has_mtp {
-            let dsp = self.dspark.as_ref().expect("dspark checked Some");
             let mtp_dst = self
                 .win_bounce
                 .as_ref()
@@ -11569,29 +12029,7 @@ impl RigModelRunner {
                 .mtp_window_kv
                 .as_ptr()
                 .cast_mut();
-            for (m_lid, layer) in dsp.layers.iter().enumerate() {
-                let (_, draft_stream) = Self::cache_gpu(
-                    self.gguf_pipeline.as_ref(),
-                    &self.device,
-                    &self.scratch,
-                    &self.stream,
-                    dspark_layer_gpu(m_lid),
-                )?;
-                let src_off = seq_slot * WINDOW_RING_CAP * ds41::HEAD_DIM
-                    + (block_idx % (WINDOW_RING_CAP / PREFIX_WIN_BLOCK)) * blk_elems;
-                let dst_off = m_lid * blk_elems;
-                check_cuda(
-                    unsafe {
-                        ffi::ds_cuda_memcpy_d2h(
-                            mtp_dst.add(dst_off).cast(),
-                            layer.window_kv.as_ptr().add(src_off).cast(),
-                            blk_elems * 2,
-                            draft_stream,
-                        )
-                    },
-                    "prefix_blk_save_mtp_win_kv",
-                )?;
-            }
+            self.copy_draft_window_block(seq_slot, block_idx, mtp_dst)?;
         }
         if self.gguf_pipeline.is_some() {
             self.finish_prefix_transfers()?;
@@ -11609,6 +12047,96 @@ impl RigModelRunner {
             bounce_slot: 0,
             mtp_bounce_slot: if has_mtp { Some(0) } else { None },
         });
+        Ok(())
+    }
+
+    fn copy_draft_window_block(&self, slot: usize, block: usize, target: *mut u16) -> Result<()> {
+        let draft = self.dspark.as_ref().context("missing DSpark window")?;
+        let block_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
+        let src = slot * WINDOW_RING_CAP * ds41::HEAD_DIM
+            + block % (WINDOW_RING_CAP / PREFIX_WIN_BLOCK) * block_elems;
+        for (index, layer) in draft.layers.iter().enumerate() {
+            let (_, stream) = Self::cache_gpu(
+                self.gguf_pipeline.as_ref(),
+                &self.device,
+                &self.scratch,
+                &self.stream,
+                dspark_layer_gpu(index),
+            )?;
+            // SAFETY: The caller reserves one pinned block across all draft layers.
+            check_cuda(
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        target.add(index * block_elems).cast(),
+                        layer.window_kv.as_ptr().add(src).cast(),
+                        block_elems * size_of::<u16>(),
+                        stream,
+                    )
+                },
+                "prefix_blk_save_mtp_win_kv",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn finish_rolling_window_capture(
+        &mut self,
+        capture: PrefillWindowCapture,
+        first_seeded: Option<usize>,
+    ) -> Result<()> {
+        self.flush_pending_win_blocks()?;
+        let buffer = self
+            .prefix_bounce_u16
+            .as_ref()
+            .context("missing GGUF prefix buffer")?;
+        let block_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
+        let backbone_elems = self.layers.len() * block_elems;
+        let draft_elems = ds41::NUM_MTP_LAYERS * block_elems;
+        let backbone_end = (capture.end_block - capture.first_block) * backbone_elems;
+        let draft_first = first_seeded
+            .filter(|_| self.dspark.is_some())
+            .map_or(capture.end_block, |pos| pos.div_ceil(PREFIX_WIN_BLOCK))
+            .clamp(capture.first_block, capture.end_block);
+        if draft_first < capture.end_block {
+            let transfer = (|| -> Result<()> {
+                for block in draft_first..capture.end_block {
+                    let offset = backbone_end + (block - draft_first) * draft_elems;
+                    self.copy_draft_window_block(
+                        capture.slot,
+                        block,
+                        buffer.as_ptr().wrapping_add(offset).cast_mut(),
+                    )?;
+                }
+                Ok(())
+            })();
+            let drained = self.finish_prefix_transfers();
+            transfer?;
+            drained?;
+        }
+        let data = buffer.as_slice();
+        let blocks = &mut self.slot_win_blocks[capture.slot];
+        let pool = self.win_bounce.as_mut().context("missing window pool")?;
+        for block in capture.first_block..capture.end_block {
+            let offset = (block - capture.first_block) * backbone_elems;
+            let source = &data[offset..offset + backbone_elems];
+            let window_kv = if let Some(mut recycled) = pool.free_win_bufs.pop() {
+                recycled.copy_from_slice(source);
+                recycled
+            } else {
+                source.to_vec()
+            };
+            let mtp_window_kv = (block >= draft_first).then(|| {
+                let offset = backbone_end + (block - draft_first) * draft_elems;
+                data[offset..offset + draft_elems].to_vec()
+            });
+            let approx_bytes =
+                (window_kv.len() + mtp_window_kv.as_ref().map_or(0, Vec::len)) * size_of::<u16>();
+            blocks.push(Arc::new(WindowBlock {
+                window_kv,
+                mtp_window_kv,
+                approx_bytes,
+            }));
+        }
         Ok(())
     }
 
@@ -13150,7 +13678,7 @@ mod tests {
             .prefill;
         let stage_rows = layout.segment_rows(tokens.len());
         assert_eq!(stage_rows, 1024);
-        assert!(matches!(layout.chunks, 4 | 16));
+        assert!(layout.chunks >= 4);
         let hasher = runner
             .engram_hasher
             .as_ref()
@@ -13188,6 +13716,7 @@ mod tests {
             runner.device.set_device(0)?;
             Ok(logits)
         };
+        let end_block = (tokens.len() - 1) / PREFIX_WIN_BLOCK;
         for first in (0..tokens.len()).step_by(stage_rows) {
             let end = first + stage_rows;
             let range = first..end;
@@ -13204,9 +13733,17 @@ mod tests {
                     rng_states: &mut rng,
                 }),
                 None,
-                GgufForwardPass::Prefill { seed_draft: false },
+                GgufForwardPass::Prefill {
+                    seed_draft: false,
+                    capture: None,
+                },
             )?;
+            let first_block = first / PREFIX_WIN_BLOCK;
+            for block in first_block..(end / PREFIX_WIN_BLOCK).min(end_block) {
+                runner.capture_prefill_window_block(0, (block + 1) * PREFIX_WIN_BLOCK, false)?;
+            }
         }
+        runner.flush_pending_win_blocks()?;
         let serial = read_logits(&runner)?;
         let pipeline = runner
             .gguf_pipeline
@@ -13221,6 +13758,12 @@ mod tests {
             pipeline.prefill.wave_chunks = 2;
             pipeline.prefill.chunks = 1;
         }
+        let capture = PrefillWindowCapture {
+            slot: 1,
+            first_block: 0,
+            end_block,
+            start_pos: 0,
+        };
         runner.forward_gguf_rows(
             &tokens,
             &positions,
@@ -13233,8 +13776,25 @@ mod tests {
                 rng_states: &mut [0],
             }),
             None,
-            GgufForwardPass::Prefill { seed_draft: false },
+            GgufForwardPass::Prefill {
+                seed_draft: false,
+                capture: Some(capture),
+            },
         )?;
+        runner.finish_rolling_window_capture(capture, None)?;
+        assert_eq!(runner.slot_win_blocks[0].len(), end_block);
+        assert_eq!(runner.slot_win_blocks[1].len(), end_block);
+        for (index, (expected, actual)) in runner.slot_win_blocks[0]
+            .iter()
+            .zip(&runner.slot_win_blocks[1])
+            .enumerate()
+        {
+            assert!(
+                expected.window_kv == actual.window_kv,
+                "rolling prefix block {index} differs"
+            );
+        }
+        eprintln!("{end_block} captured prefix blocks match across ring wraps");
         let pipelined = read_logits(&runner)?;
         assert!(
             serial
@@ -13268,7 +13828,7 @@ mod tests {
                 .collect();
             std::fs::write(path, values)?;
         }
-        assert!(max_abs < 1e-4);
+        assert_eq!(max_abs, 0.0);
         assert_eq!(argmax_logits(&serial)?, argmax_logits(&pipelined)?);
         Ok(())
     }
@@ -13483,29 +14043,32 @@ mod tests {
         const CHUNKS: usize = 4;
         let mut produced = [0; GPUS];
         let mut received = [0; GPUS];
+        let mut captured = [0; GPUS];
         let path = std::env::temp_dir().join(format!(
             "ds-gguf-prefill-handoff-{}.jsonl",
             std::process::id()
         ));
         let mut trace = std::fs::File::create(&path)?;
-        let mut write_state = |produced, received| {
+        let mut write_state = |produced, received, captured| {
             writeln!(
                 trace,
-                r#"{{"state":{{"produced":{produced:?},"received":{received:?}}}}}"#
+                r#"{{"state":{{"produced":{produced:?},"received":{received:?},"captured":{captured:?}}}}}"#
             )
         };
-        write_state(produced, received)?;
+        write_state(produced, received, captured)?;
         for wave in 0..GPUS + CHUNKS - 1 {
             for gpu in (1..GPUS).rev() {
                 if let Some(chunk) = prefill_chunk_for_stage(wave, gpu, CHUNKS) {
                     received[gpu] = chunk + 1;
-                    write_state(produced, received)?;
+                    write_state(produced, received, captured)?;
                 }
             }
             for gpu in 0..GPUS {
                 if let Some(chunk) = prefill_chunk_for_stage(wave, gpu, CHUNKS) {
                     produced[gpu] = chunk + 1;
-                    write_state(produced, received)?;
+                    write_state(produced, received, captured)?;
+                    captured[gpu] = chunk + 1;
+                    write_state(produced, received, captured)?;
                 }
             }
         }

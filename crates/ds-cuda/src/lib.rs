@@ -237,6 +237,59 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// Quantize BF16 activations to q8_1 and project native GGUF weights.
+        pub fn ds_gguf_q8_matmul(
+            format: i32,
+            input: *const u16,
+            weights: DsGgufSlicePtrs,
+            output: *mut u16,
+            scratch: *mut u16,
+            scratch_elems: usize,
+            m: i32,
+            n: i32,
+            k: i32,
+            groups: i32,
+            tensor: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Run a q8_1 projection with FP32 output.
+        pub fn ds_gguf_q8_matmul_f32(
+            format: i32,
+            input: *const u16,
+            weights: DsGgufSlicePtrs,
+            output: *mut f32,
+            scratch: *mut u16,
+            scratch_elems: usize,
+            m: i32,
+            n: i32,
+            k: i32,
+            groups: i32,
+            tensor: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Run routed gate, up and down projections with q8_1 activations.
+        pub fn ds_gguf_q8_moe(
+            input: *const u16,
+            ids: *const i32,
+            weights: *const f32,
+            experts: *const DsGgufExpertPtrs,
+            intermediate: *mut u16,
+            output: *mut f32,
+            m: i32,
+            top_k: i32,
+            hidden: i32,
+            inter: i32,
+            limit: f32,
+            n_experts: i32,
+            gate_type: i32,
+            down_type: i32,
+            plan: *mut i32,
+            partials: *mut f32,
+            scratch: *mut u16,
+            scratch_elems: usize,
+            tensor: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Queue the native GGUF projection with BF16 output.
         pub fn ds_gguf_gemv_bf16(
             format: i32,
@@ -4119,6 +4172,42 @@ mod tests {
                     .iter()
                     .fold(0.0_f32, |peak, value| peak.max(value.abs()));
                 assert!(peak > 0.0 && error / peak < 0.012, "{error} / {peak}");
+                // This route table drives both resident and mapped experts and
+                // contains jobs on both sides of the q8 tensor threshold.
+                // SAFETY: Buffers cover all token and route rows.
+                check_cuda(
+                    unsafe {
+                        ffi::ds_gguf_q8_moe(
+                            input.as_ptr(),
+                            ids.as_ptr(),
+                            weights.as_ptr(),
+                            table.entries.as_ptr(),
+                            intermediate.as_mut_ptr(),
+                            staged.as_mut_ptr(),
+                            M as i32,
+                            TOP_K as i32,
+                            HIDDEN as i32,
+                            INTER as i32,
+                            7.0,
+                            experts.len() as i32,
+                            format as i32,
+                            format as i32,
+                            workspace.routes.as_mut_ptr(),
+                            workspace.partials.as_mut_ptr(),
+                            staging.as_mut_ptr(),
+                            staging.len(),
+                            1,
+                            stream.raw(),
+                        )
+                    },
+                    "q8_1 mixed resident and mapped expert routes",
+                )?;
+                staged.copy_to_host(&mut actual, &stream)?;
+                let quant_error = gguf_max_abs(&actual, &expected);
+                assert!(
+                    quant_error / peak < 0.05,
+                    "q8_1 routed error {quant_error} / {peak}"
+                );
             }
         }
         Ok(())
@@ -4306,6 +4395,109 @@ mod tests {
                 native_scratch.copy_to_host(&mut native_got, &stream)?;
                 typed_scratch.copy_to_host(&mut typed_got, &stream)?;
                 assert_eq!(native_got, typed_got, "M={m}, mapped={cold}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_q8_activation_kernels_match_scalar() -> Result<()> {
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
+        const M: usize = 1024;
+        const N: usize = 35;
+        const K: usize = 512;
+        let mut input = gguf_test_input(M * K);
+        input[..32].fill(0);
+        let quantized: Vec<_> = input
+            .chunks_exact(32)
+            .flat_map(|block| {
+                let peak = block
+                    .iter()
+                    .copied()
+                    .map(gguf_test_float)
+                    .map(f32::abs)
+                    .fold(0.0, f32::max);
+                let scale = peak / 127.0;
+                block.iter().copied().map(move |q| {
+                    if peak == 0.0 {
+                        0.0
+                    } else {
+                        (gguf_test_float(q) * (127.0 / peak)).round_ties_even() * scale
+                    }
+                })
+            })
+            .collect();
+        let input_dev = DeviceBuf::from_slice(&input, &stream)?;
+        let scratch = DeviceBuf::<u16>::alloc(M * K)?;
+        let mut output = DeviceBuf::<f32>::alloc(M * N)?;
+        for format in GGUF_TEST_FORMATS
+            .into_iter()
+            .filter(|f| *f != DsGgufType::MXFP4)
+        {
+            let (packed, weights) = gguf_test_matrix(format, N, K, 5);
+            let device_weights = DeviceBuf::from_slice(&packed, &stream)?;
+            let mut slices = [std::ptr::null(); 8];
+            slices[0] = device_weights.as_ptr();
+            for (rows, tensor) in [(1, 0), (5, 0), (8, 0), (29, 1), (M, 1)] {
+                let run = || {
+                    // SAFETY: Test buffers cover the complete projection and its q8_1 blocks.
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_gguf_q8_matmul_f32(
+                                format as i32,
+                                input_dev.as_ptr(),
+                                ffi::DsGgufSlicePtrs { slices },
+                                output.as_ptr().cast_mut(),
+                                scratch.as_ptr().cast_mut(),
+                                scratch.len(),
+                                rows as i32,
+                                N as i32,
+                                K as i32,
+                                1,
+                                tensor,
+                                stream.raw(),
+                            )
+                        },
+                        "test q8_1 projection",
+                    )
+                };
+                run()?;
+                let mut actual = vec![0.0; rows * N];
+                output.copy_prefix_to_host(&mut actual, &stream)?;
+                let expected: Vec<_> = quantized[..rows * K]
+                    .chunks_exact(K)
+                    .flat_map(|x| {
+                        weights
+                            .chunks_exact(K)
+                            .map(move |w| x.iter().zip(w).map(|(a, b)| a * b).sum::<f32>())
+                    })
+                    .collect();
+                let peak = expected.iter().map(|v| v.abs()).fold(0.0, f32::max);
+                let error = gguf_max_abs(&actual, &expected);
+                assert!(
+                    error <= peak * 1e-4 + 1e-6,
+                    "{format:?} M={rows}: max error {error} (peak {peak})"
+                );
+                if rows == M {
+                    let q8_us = measure_gguf_test(&stream, run)?;
+                    let native_us = measure_gguf_test(&stream, || {
+                        gguf_gemv_f32(
+                            format,
+                            &input_dev,
+                            &device_weights,
+                            &mut output,
+                            M,
+                            N,
+                            K,
+                            &stream,
+                        )
+                    })?;
+                    eprintln!(
+                        "{format:?} M={M} N={N} K={K} max error {error:.8}: INT8 {q8_us:.2} µs, native {native_us:.2} µs"
+                    );
+                }
             }
         }
         Ok(())

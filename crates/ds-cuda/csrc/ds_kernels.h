@@ -94,6 +94,21 @@ int ds_gguf_iq3_s_gemv_bf16(
 int ds_gguf_mxfp4_gemv_bf16(
     const uint16_t* input, const uint8_t* weights, uint16_t* output,
     int m, int n, int k, ds_stream_t stream);
+int ds_gguf_q8_matmul(
+    int type, const uint16_t* input, DsGgufSlicePtrs weights, uint16_t* output,
+    uint16_t* scratch, size_t scratch_elems, int m, int n, int k, int groups,
+    int tensor, ds_stream_t stream);
+int ds_gguf_q8_matmul_f32(
+    int type, const uint16_t* input, DsGgufSlicePtrs weights, float* output,
+    uint16_t* scratch, size_t scratch_elems, int m, int n, int k, int groups,
+    int tensor, ds_stream_t stream);
+int ds_gguf_q8_moe(
+    const uint16_t* input, const int32_t* ids, const float* weights,
+    const DsGgufExpertPtrs* experts, uint16_t* intermediate, float* output,
+    int m, int top_k, int hidden, int inter, float limit, int n_experts,
+    int gate_type, int down_type, int32_t* plan, float* partials,
+    uint16_t* scratch, size_t scratch_elems, int tensor, ds_stream_t stream);
+
 int ds_gguf_gemv_bf16(
     int gguf_type, const uint16_t* input, const uint8_t* weights, uint16_t* output,
     int m, int n, int k, ds_stream_t stream);

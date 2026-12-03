@@ -166,6 +166,36 @@ fn bench_gguf_prefill(
                     )
                 },
             )?);
+            if rows == 1024 {
+                let mut slices = [std::ptr::null(); 8];
+                slices[0] = weights.as_ptr();
+                results.push(measure_gpu_work(
+                    format!("gguf_{format:?}_q8_mma_m{rows}"),
+                    "GPU 0 device weights (warm)",
+                    bytes,
+                    stream,
+                    || {
+                        // SAFETY: The existing prefill workspace fits all activation blocks.
+                        let status = unsafe {
+                            ffi::ds_gguf_q8_matmul(
+                                format as i32,
+                                input.as_ptr(),
+                                ffi::DsGgufSlicePtrs { slices },
+                                output.as_mut_ptr(),
+                                staging.as_mut_ptr(),
+                                staging.len(),
+                                rows as i32,
+                                N as i32,
+                                K as i32,
+                                1,
+                                1,
+                                stream.raw(),
+                            )
+                        };
+                        check_cuda(status, "q8_1 INT8 MMA prefill")
+                    },
+                )?);
+            }
         }
     }
     Ok(())

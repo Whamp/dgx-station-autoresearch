@@ -111,12 +111,46 @@ runs are shorter and use separate API and engine timings. The default uses
 native BF16 with mapped cold experts. Opt into slab trials with
 `DS_GGUF_PREFILL_COLD_BANKS=1` or `2`. Use
 `DS_GGUF_PREFILL_WAVE_CHUNKS=4` for the long-prompt layer-major schedule.
-For the fastest native long-prompt trial, use `DS_GGUF_PREFILL_CHUNKS=16`
+The fastest native long-prompt trial used `DS_GGUF_PREFILL_CHUNKS=16`
 with fixed 1,024-row stages and chunk-major execution. The wider batch
-uses more sliding-window memory and reduced Fibonacci 96 decode to
+reserved more sliding-window memory and reduced Fibonacci 96 decode to
 33.78 tok/s.
-See the [Cycle 12 receipt](results/latest.md) for parity, serving, and
+See the [Cycle 12 receipt](results/cycle12.md) for parity, serving, and
 the decode cost of reserving the banks.
+
+### Cycle 13 rolling prefill and q8_1 trials
+
+Each GPU stage holds a 1,152-row sliding-window ring at the default 1,024-row
+stage size. During prefill it copies completed 128-token prefix blocks to
+pinned host memory before it reuses the ring. The standard chunk-major run
+processes up to 16 chunks per forward pass. Set `DS_GGUF_PREFILL_CHUNKS` to
+`32`, `64`, or `128` for longer uninterrupted runs. These settings reserve
+more pinned host memory. Mixed prefill and decode still uses at most 1,024
+prefill rows per scheduler turn.
+
+Native BF16/FP32 is the reference and default. `DS_GGUF_Q8_ACT=1` enables
+q8_1 INT8 Tensor Core prefill and DP4A decode/verification for supported
+backbone projections. Override either phase with `DS_GGUF_Q8_PREFILL` or
+`DS_GGUF_Q8_DECODE`. Set `DS_GGUF_Q8_ATTENTION`, `DS_GGUF_Q8_SHARED`, or
+`DS_GGUF_Q8_ROUTED` to `0` to retain native arithmetic for that group.
+The LM head, router, compressed MLA, and draft model keep native precision.
+
+With an approved GPU window, run the teacher-forced benchmarks:
+
+```bash
+DS_DRAFTER=none ./scripts/run_test_cycle.sh --command \
+  ./target/release/ds-bench --mode rig --ear10 prefill
+DS_DRAFTER=none ./scripts/run_test_cycle.sh --command \
+  ./target/release/ds-bench --mode rig --ear10 decode
+DS_DRAFTER=none ./scripts/run_test_cycle.sh --command \
+  ./target/release/ds-bench --mode rig --ear10 verify
+```
+
+Use `--ear10-domain` to run one of the Rust, Python, math, technical, or
+4K needle cases in a separate cycle. The JSON report contains per-position
+metrics and aggregate EAR@10, full-vocabulary EAR, KL divergence, and top-token
+agreement. The benchmark exits with status 1 if a candidate mean EAR@10 falls
+below 0.98. See the [Cycle 13 receipt](results/latest.md) for measured results.
 
 ## Hardware
 

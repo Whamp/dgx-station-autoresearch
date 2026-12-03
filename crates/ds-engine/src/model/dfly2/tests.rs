@@ -163,7 +163,10 @@ fn rig_dfly2_target_capture_trace() -> Result<()> {
             rng_states: &mut [0],
         }),
         None,
-        GgufForwardPass::Prefill { seed_draft: false },
+        GgufForwardPass::Prefill {
+            seed_draft: false,
+            capture: None,
+        },
     )?;
     let anchor = *next.first().context("no target anchor")?;
     runner.prepare_dfly2_context(0, position - 1)?;

@@ -1,0 +1,393 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result, ensure};
+use clap::ValueEnum;
+use ds_engine::{RigModelRunner, model::GgufActivationMode};
+use ds_frontend::{
+    DeepSeekTokenizer,
+    template::{ASSISTANT_TOKEN, BOS_TOKEN, THINK_END, USER_TOKEN},
+};
+use ds_weights::GgufWeightStore;
+use serde::Serialize;
+
+const SCORED_TOKENS: usize = 128;
+const DOMAINS: [&str; 5] = ["rust", "python", "math", "technical", "needle"];
+
+#[derive(Clone, Copy, Debug, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Scope {
+    Prefill,
+    Decode,
+    Verify,
+}
+
+impl Scope {
+    fn decode_width(self) -> usize {
+        if matches!(self, Self::Verify) { 5 } else { 1 }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Metrics {
+    ear10: f64,
+    ear: f64,
+    kl: f64,
+    top1_agreement: bool,
+    top5_overlap: f64,
+}
+
+#[derive(Serialize)]
+struct Position {
+    domain: &'static str,
+    position: usize,
+    token: u32,
+    #[serde(flatten)]
+    metrics: Metrics,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    positions: usize,
+    ear10_mean: f64,
+    ear10_median: f64,
+    ear10_p5: f64,
+    ear10_min: f64,
+    full_vocab_ear_mean: f64,
+    kl_mean: f64,
+    top1_agreement: f64,
+    top5_agreement: f64,
+}
+
+#[derive(Serialize)]
+struct Evaluation {
+    candidate: &'static str,
+    summary: Summary,
+    positions: Vec<Position>,
+}
+
+fn top_tokens(logits: &[f32]) -> [usize; 10] {
+    let mut indices = [usize::MAX; 10];
+    for (idx, &logit) in logits.iter().enumerate() {
+        if indices[9] != usize::MAX && logit <= logits[indices[9]] {
+            continue;
+        }
+        let rank = indices.partition_point(|&prior| prior != usize::MAX && logits[prior] >= logit);
+        indices.copy_within(rank..9, rank + 1);
+        indices[rank] = idx;
+    }
+    indices
+}
+
+struct SoftmaxNormalizer {
+    peak: f64,
+    log_sum: f64,
+}
+
+impl SoftmaxNormalizer {
+    fn new(logits: impl Iterator<Item = f32> + Clone) -> Self {
+        let peak = f64::from(logits.clone().fold(f32::NEG_INFINITY, f32::max));
+        let log_sum = logits
+            .map(|logit| (f64::from(logit) - peak).exp())
+            .sum::<f64>()
+            .ln();
+        Self { peak, log_sum }
+    }
+
+    fn log_probability(&self, logit: f32) -> f64 {
+        f64::from(logit) - self.peak - self.log_sum
+    }
+}
+
+fn compare(reference: &[f32], candidate: &[f32]) -> Result<Metrics> {
+    ensure!(
+        reference.len() >= 10
+            && reference.len() == candidate.len()
+            && reference
+                .iter()
+                .chain(candidate)
+                .all(|value| value.is_finite()),
+        "EAR requires finite and equal-length logits for at least ten tokens"
+    );
+    let reference_top = top_tokens(reference);
+    let candidate_top = top_tokens(candidate);
+    let reference_top_log_z = SoftmaxNormalizer::new(reference_top.iter().map(|&i| reference[i]));
+    let candidate_top_log_z = SoftmaxNormalizer::new(reference_top.iter().map(|&i| candidate[i]));
+    let reference_log_z = SoftmaxNormalizer::new(reference.iter().copied());
+    let candidate_log_z = SoftmaxNormalizer::new(candidate.iter().copied());
+    let ear10 = reference_top
+        .iter()
+        .map(|&i| {
+            let p = reference_top_log_z.log_probability(reference[i]);
+            let q = candidate_top_log_z.log_probability(candidate[i]);
+            p.min(q).exp()
+        })
+        .sum::<f64>();
+    let (mut ear, mut kl) = (0.0, 0.0);
+    for (&reference, &candidate) in reference.iter().zip(candidate) {
+        let p = reference_log_z.log_probability(reference);
+        let q = candidate_log_z.log_probability(candidate);
+        ear += p.min(q).exp();
+        kl += p.exp() * (p - q);
+    }
+    Ok(Metrics {
+        ear10: ear10.min(1.0),
+        ear: ear.min(1.0),
+        kl: kl.max(0.0),
+        top1_agreement: reference_top[0] == candidate_top[0],
+        top5_overlap: reference_top[..5]
+            .iter()
+            .filter(|id| candidate_top[..5].contains(id))
+            .count() as f64
+            / 5.0,
+    })
+}
+
+fn summarize(positions: &[Position]) -> Summary {
+    let mut ear10: Vec<_> = positions.iter().map(|p| p.metrics.ear10).collect();
+    ear10.sort_by(f64::total_cmp);
+    let quantile = |fraction: f64| {
+        let index = fraction * (ear10.len() - 1) as f64;
+        let lower = index.floor() as usize;
+        let fraction = index.fract();
+        ear10[lower] * (1.0 - fraction) + ear10[index.ceil() as usize] * fraction
+    };
+    let n = positions.len() as f64;
+    Summary {
+        positions: positions.len(),
+        ear10_mean: ear10.iter().sum::<f64>() / n,
+        ear10_median: quantile(0.5),
+        ear10_p5: quantile(0.05),
+        ear10_min: ear10[0],
+        full_vocab_ear_mean: positions.iter().map(|p| p.metrics.ear).sum::<f64>() / n,
+        kl_mean: positions.iter().map(|p| p.metrics.kl).sum::<f64>() / n,
+        top1_agreement: positions
+            .iter()
+            .filter(|p| p.metrics.top1_agreement)
+            .count() as f64
+            / n,
+        top5_agreement: positions
+            .iter()
+            .map(|p| p.metrics.top5_overlap)
+            .sum::<f64>()
+            / n,
+    }
+}
+
+fn calibration(tokenizer: &DeepSeekTokenizer, domain: &str) -> Result<(Vec<u32>, usize)> {
+    let (prompt, completion) = match domain {
+        "rust" => (
+            "Implement a bounded queue with a fixed number of slots. Explain how ownership moves through the queue and how the tests cover wraparound.",
+            include_str!("ear_corpus/rust.txt"),
+        ),
+        "python" => (
+            "Write a streaming Python function that aggregates time-aligned measurements. Explain how it handles gaps and multiple channels.",
+            include_str!("ear_corpus/python.txt"),
+        ),
+        "math" => (
+            "Count length-eight binary strings with exactly three ones and no adjacent ones. Give a general derivation and check its boundary cases.",
+            include_str!("ear_corpus/math.txt"),
+        ),
+        "technical" => (
+            "Explain how an SSD controller performs an atomic metadata update after a power interruption. Describe one failure mode and a reproducing test.",
+            include_str!("ear_corpus/technical.txt"),
+        ),
+        "needle" => ("", include_str!("ear_corpus/needle.txt")),
+        _ => anyhow::bail!("unknown EAR domain {domain:?}"),
+    };
+    let mut tokens = if domain == "needle" {
+        let filler: String = (0..512)
+            .map(|i| format!("Ledger sector {i} records routine inventory and a periodic calibration check.\n"))
+            .collect();
+        let mut tokens = tokenizer.encode(&format!("{BOS_TOKEN}{USER_TOKEN}{filler}"))?;
+        let tail = tokenizer.encode(&format!(
+            "\nThe active ledger assigns the audit code 47 to the violet coupler.\n\
+             An archived ledger assigns the inactive coupler 3. Which code is active?\
+             {ASSISTANT_TOKEN}{THINK_END}"
+        ))?;
+        tokens.truncate(4096 - tail.len());
+        tokens.extend(tail);
+        tokens
+    } else {
+        tokenizer.encode(&format!(
+            "{BOS_TOKEN}{USER_TOKEN}{prompt}{ASSISTANT_TOKEN}{THINK_END}"
+        ))?
+    };
+    let prompt_len = tokens.len();
+    let continuation = tokenizer.encode(completion.trim_end())?;
+    ensure!(
+        continuation.len() >= SCORED_TOKENS,
+        "EAR domain {domain} needs {SCORED_TOKENS} teacher tokens"
+    );
+    tokens.extend_from_slice(&continuation[..SCORED_TOKENS]);
+    Ok((tokens, prompt_len))
+}
+
+pub(crate) fn run(
+    scope: Scope,
+    domain: Option<&str>,
+    results_dir: &Path,
+    stamp: &str,
+    deadline: Instant,
+) -> Result<u8> {
+    ensure!(
+        domain.is_none_or(|name| DOMAINS.contains(&name)),
+        "unknown EAR domain {domain:?}"
+    );
+    let model_dir = ds_config::require_model_dir()?;
+    let store = Arc::new(GgufWeightStore::open(
+        &model_dir,
+        ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER,
+    )?);
+    let tokenizer = DeepSeekTokenizer::from_model_dir(&model_dir)?;
+    let mut runner =
+        RigModelRunner::load_full_with_engram(store, None, 8, |phase| eprintln!("{phase}"))?;
+    let candidates = [
+        (
+            "prefill_only",
+            GgufActivationMode {
+                prefill: true,
+                decode: false,
+            },
+        ),
+        (
+            "full_q8",
+            GgufActivationMode {
+                prefill: true,
+                decode: true,
+            },
+        ),
+    ];
+    let mut observations = [Vec::new(), Vec::new()];
+    for domain in DOMAINS
+        .into_iter()
+        .filter(|name| domain.is_none_or(|selected| selected == *name))
+    {
+        ensure!(
+            Instant::now() < deadline,
+            "EAR benchmark reached its time limit before {domain}"
+        );
+        let (mut tokens, prompt_len) = calibration(&tokenizer, domain)?;
+        if matches!(scope, Scope::Prefill) && domain == "needle" {
+            tokens.truncate(prompt_len);
+        }
+        let first_scored = tokens.len() - SCORED_TOKENS;
+        let prefill_len = if matches!(scope, Scope::Prefill) {
+            tokens.len()
+        } else {
+            prompt_len
+        };
+        let mut reference = Vec::with_capacity(SCORED_TOKENS);
+        runner
+            .evaluate_gguf_teacher_forced(
+                &tokens,
+                prefill_len,
+                first_scored,
+                scope.decode_width(),
+                GgufActivationMode::default(),
+                |_, row| {
+                    reference.push(row.to_vec());
+                    Ok(())
+                },
+            )
+            .with_context(|| format!("EAR reference for {domain}"))?;
+        ensure!(
+            reference.len() == SCORED_TOKENS,
+            "incomplete EAR reference for {domain}"
+        );
+        for (index, (name, mode)) in candidates.iter().enumerate() {
+            // Both candidate modes use identical kernels and KV in this scope.
+            if index == 1 && matches!(scope, Scope::Prefill) {
+                continue;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "EAR benchmark reached its time limit before {domain} {name}"
+            );
+            runner
+                .evaluate_gguf_teacher_forced(
+                    &tokens,
+                    prefill_len,
+                    first_scored,
+                    scope.decode_width(),
+                    *mode,
+                    |position, row| {
+                        observations[index].push(Position {
+                            domain,
+                            position,
+                            token: tokens[position],
+                            metrics: compare(&reference[position - first_scored], row)?,
+                        });
+                        Ok(())
+                    },
+                )
+                .with_context(|| format!("EAR candidate {name} for {domain}"))?;
+        }
+        eprintln!("EAR {scope:?} {domain} completed");
+    }
+    let evaluated: Vec<_> = candidates
+        .iter()
+        .zip(observations)
+        .filter(|(_, positions)| !positions.is_empty())
+        .map(|((candidate, _), positions)| Evaluation {
+            candidate,
+            summary: summarize(&positions),
+            positions,
+        })
+        .collect();
+    let report = serde_json::json!({
+        "scope": scope,
+        "checkpoint": model_dir.canonicalize()?,
+        "reference": "native_bf16_fp32",
+        "draft": "none",
+        "cache": "cold",
+        "q8_projections": {
+            "attention": std::env::var("DS_GGUF_Q8_ATTENTION").as_deref() != Ok("0"),
+            "shared": std::env::var("DS_GGUF_Q8_SHARED").as_deref() != Ok("0"),
+            "routed": std::env::var("DS_GGUF_Q8_ROUTED").as_deref() != Ok("0"),
+        },
+        "concurrency": 1,
+        "gate_preferred": 0.99,
+        "gate_minimum": 0.98,
+        "full_q8_prefill_equals_prefill_only": matches!(scope, Scope::Prefill),
+        "evaluations": evaluated,
+    });
+    std::fs::create_dir_all(results_dir)?;
+    let path = results_dir.join(format!("ear10-{stamp}.json"));
+    std::fs::write(&path, serde_json::to_vec_pretty(&report)?)?;
+    for result in &evaluated {
+        println!(
+            "{} {scope:?} mean EAR@10 {:.6} over {} positions",
+            result.candidate, result.summary.ear10_mean, result.summary.positions
+        );
+    }
+    println!(
+        "EAR per-position and aggregate metrics written to {}",
+        path.display()
+    );
+    Ok(u8::from(
+        evaluated
+            .iter()
+            .any(|result| result.summary.ear10_mean < 0.98),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ear10_renormalizes_on_the_references_top_ten() -> Result<()> {
+        let reference = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -20.0];
+        let mut candidate = reference;
+        candidate[10] = 10.0;
+        let m = compare(&reference, &candidate)?;
+        assert!((m.ear10 - 1.0).abs() < 1e-12);
+        assert!(m.ear < 0.002);
+        assert!(m.kl > 6.0);
+        assert!(!m.top1_agreement);
+        assert_eq!(m.top5_overlap, 0.8);
+        Ok(())
+    }
+}

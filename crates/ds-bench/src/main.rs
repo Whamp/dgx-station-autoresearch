@@ -23,6 +23,7 @@ use ds_weights::GgufWeightStore;
 use serde::Serialize;
 use serde_json::json;
 
+mod ear;
 mod rig_bench;
 
 use rig_bench::{KernelBenchResult, bench_sm86_kernels};
@@ -48,6 +49,12 @@ struct Args {
     max_seconds: u64,
     #[arg(long, value_enum, default_value_t = ModeArg::Mock)]
     mode: ModeArg,
+    /// Compare teacher-forced logits using native BF16/FP32 and q8_1 activations.
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "prefill")]
+    ear10: Option<ear::Scope>,
+    /// Evaluate one calibration domain to split long runs (rust, python, math, technical, needle).
+    #[arg(long, requires = "ear10")]
+    ear10_domain: Option<String>,
     /// Optional external Responses API URL (e.g. <http://127.0.0.1:8080/v1/responses>).
     #[arg(long)]
     url: Option<String>,
@@ -1566,6 +1573,36 @@ fn run_main() -> Result<u8> {
     let native_context_length = read_native_context_length();
 
     let hardware = query_rig_4x3090_vram_passive();
+    if let Some(scope) = args.ear10 {
+        ensure!(
+            args.mode == ModeArg::Rig && !is_external && !args.gpu_only && !args.coherence_only,
+            "--ear10 requires local --mode rig"
+        );
+        ensure!(
+            std::env::var("DS_DRAFTER").as_deref() == Ok("none"),
+            "--ear10 requires DS_DRAFTER=none"
+        );
+        ensure!(
+            std::env::var("DS_EXACT_FP16_PREFILL").as_deref() != Ok("1")
+                && (std::env::var("DS_EXACT_FP32_PREFILL").as_deref() == Ok("1")
+                    || ["DS_FP16_PREFILL", "DS_FP16_EXPERT_PREFILL"]
+                        .iter()
+                        .all(|name| std::env::var(name).as_deref() != Ok("1"))),
+            "--ear10 requires native BF16/FP32 reference projections"
+        );
+        ensure!(
+            service_state.project_maya_processes.as_deref() == Some(&[])
+                && hardware.gpus.len() == 4,
+            "EAR requires the operator-approved four-GPU window with Project Maya idle"
+        );
+        return ear::run(
+            scope,
+            args.ear10_domain.as_deref(),
+            &args.results_dir,
+            &cycle_stamp,
+            deadline,
+        );
+    }
     let run_gpu_benchmarks = !is_mock && !is_external && !args.coherence_only;
     let kernels = if run_gpu_benchmarks {
         ensure!(
