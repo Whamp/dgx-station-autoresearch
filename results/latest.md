@@ -1,158 +1,69 @@
-# Autoresearch Cycle 13 on server60
+# Autoresearch Cycle 14 on server60
 
-The rolling BF16 pipeline is the default for fixed 1,024-row stages. Its device
-ring holds 1,152 rows per slot and layer. It publishes completed prefix blocks to
-pinned host memory before the next chunk reuses those rows. The default issues
-16 chunks per forward pass. A 128-chunk setting supports one uninterrupted 131,072-row
-pass. Mixed prefill and decode keeps the 1,024-row scheduler limit.
+Cycle 14 shares each sparse MLA KV tile across 64 heads, reuses routed-expert weight fragments across 32 routes, and copies each Engram input into device workspace once. The host publishes Engram readiness per rolling chunk. One-token grouped output projections stage their full activation row and preserve the original FP32 reduction order.
 
-The q8_1 candidate remains opt-in because its EAR@10 fell below 0.98. The reference
-uses native BF16/FP32, with matching weights, tokenizer, KV precision, and teacher tokens.
-The LM head and sensitive F32 projections stay native in both modes.
+Base revision `c7d19a7` with the Cycle 14 working tree. All live runs used Mix-128G with native BF16 activations and KV, FP32 accumulation, and the four fixed RTX 3090 UUIDs. Project Maya was idle. Native KV reservation was 25.00 GiB across eight 1,048,576-token slots and 524,288 logical pages of 16 tokens. The KV and index payload is in mapped DDR4. The device sliding window uses a 1,152-row ring per slot and layer for 1,024-row stages. Pinned host prefix snapshots have a 16 GiB cap and capture at most 131,072 prefix tokens. The AR=1 serving sweep loaded 12,568 device experts and 2,792 mapped host experts using 18.46 GiB. The four GPUs had 512, 516, 516, 518 MiB free after serving. The 64K run had at least 53.1 GiB host memory available. The checkpoint remains selected through the existing symlink.
 
-Base revision `9c3c390` plus the Cycle 13 working tree. All real-model runs used
-DeepSeek-V4.1-Flash-1017 Mix-128G on the four fixed RTX 3090 UUIDs. Project Maya was
-inactive. The historical Maya measures were 37.9 tok/s AR=1, 48.1 tok/s DSpark at
-131K, and 1,821 prefill tok/s at 131K. The Cycle 13 measurements below use shorter prompts.
+## Cold prefill and retrieval
 
-## Context and cold prefill
+Rate is input tokens divided by SSE TTFT. The ledger fixture is greedy, allows five output tokens, and runs at C=1 with no drafter.
 
-Rate is input tokens divided by SSE TTFT. Each timing is a single cold/restored
-ledger fixture with temperature 0, top-p 1, no drafter and five output tokens allowed.
+| Context | Cycle 13 tok/s | Cycle 14 tok/s | Cycle 13 cold TTFT ms | Cycle 14 cold TTFT ms | Restored TTFT ms | Restored tokens | Cold / restored |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1,317 | 277.60 | 397.53 | 4744.24 | 3312.92 | 37.82 | 1,316 | 47 / 47 |
+| 4,096 | 489.98 | 663.24 | 8359.46 | 6175.74 | 41.65 | 4,095 | 47 / 47 |
+| 16,384 | 677.19 | 1045.94 | 24194.23 | 15664.41 | 61.75 | 16,383 | 47 / 47 |
+| 32,768 | 619.34 | 896.75 | 52907.80 | 36540.69 | 76.57 | 32,767 | 47 / 47 |
+| 65,536 | 642.57 | 845.40 | 101989.67 | 77520.85 | 127.57 | 65,535 | 47 / 47 |
+| 131,072 | not measured | 744.50 | not measured | 176052.80 | 239.75 | 131,071 | 47 / 47 |
 
-| Path | Input tokens | Cold tok/s | Cold TTFT ms | Restored TTFT ms | Restored tokens | Answer |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Rolling BF16 | 1,317 | 277.60 | 4744.24 | 37.91 | 1,316 | 47 / 47 |
-| First q8_1 trial | 1,317 | 307.12 | 4288.18 | 85.16 | 1,316 | 47 / 47 |
-| Rolling BF16 | 4,096 | 489.98 | 8359.46 | 40.70 | 4,095 | 47 / 47 |
-| First q8_1 trial | 4,096 | 559.66 | 7318.67 | 87.52 | 4,095 | 47 / 47 |
-| Rolling BF16 | 16,384 | 677.19 | 24194.23 | 59.21 | 16,383 | 47 / 47 |
-| First q8_1 trial | 16,384 | 773.32 | 21186.71 | 104.12 | 16,383 | 47 / 47 |
-| Rolling BF16 | 32,768 | 619.34 | 52907.80 | 82.86 | 32,767 | 47 / 47 |
-| First q8_1 trial | 32,768 | 686.83 | 47709.30 | 131.37 | 32,767 | 47 / 47 |
-| Rolling BF16, 64 chunks | 65,536 | 642.57 | 101989.67 | 128.44 | 65,535 | 47 / 47 |
+The default 16-chunk 131K run completed after the optional 128-chunk configuration exhausted the cycle cap. [long-131k.log](cycle14-evidence/long-131k.log)
 
-The Cycle 12 fixed-ring 16-chunk trial reached 625.20 tok/s at 16K and 588.42
-tok/s at 32K. Rolling AR=1 loaded 12,567 device experts and 2,793 mapped host experts.
-The previous AR=1 reference held 12,424 device experts. The live reservation remained
-25.00 GiB across eight 1,048,576-token slots. The native MLA payload is 3,200 bytes per
-token and the scheduler accounts for it as 524,288 logical pages of 16 tokens.
-The largest proven retrieval case is in the table. Full-context retrieval quality remains
-unmeasured. Calibration changes the activation operands and leaves this capacity intact.
+[long-131k-default.log](cycle14-evidence/long-131k-default.log) · [long-64k.log](cycle14-evidence/long-64k.log) · [native-serving.log](cycle14-evidence/native-serving.log)
 
-[Rolling BF16](cycle13-evidence/rolling-native.log) · [First q8_1 trial](cycle13-evidence/rolling-q8.log)
+## Decode and concurrency
 
-At 16 chunks, loaded GPU free memory was 528, 526, 526 and 526 MiB by the
-passive `nvidia-smi` observation. Mapped host experts used 18.46 GiB.
-The 64-chunk run loaded 12,560 device experts
-and 2,800 mapped experts. Its additional staging is in host memory.
+C=1 AR=1 median was **37.56 tok/s** across 5 matched 96-token Fibonacci requests. Median SSE ITL was 26.37 ms. The first request had 624.30 ms TTFT. Cycle 13 reported 37.09 tok/s. Maya's historical C=1 AR=1 result was 37.9 tok/s.
 
-## Decode and generation
+| Mode | C | Aggregate decode tok/s | Aggregate end-to-end tok/s | Steady decode tok/s | Median stream tok/s | Median SSE ITL ms | Median TTFT ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AR=1 | 4 | 82.15 | 76.13 | 120.07 | 24.97 | 32.30 | 772.13 |
+| AR=1 | 8 | 82.14 | 79.59 | 136.19 | 13.03 | 58.08 | 1436.72 |
+| DSpark K=4 | 1 | 41.04 | 32.52 | — | 41.04 | 0.02 | 636.98 |
+| DSpark K=5 | 1 | 43.14 | 35.04 | — | 43.14 | 0.03 | 537.52 |
 
-| Mode | C | Decode tok/s | Aggregate end-to-end tok/s | Median stream tok/s | Median stream SSE ITL ms | TTFT ms |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Rolling BF16 AR=1 | 1 | 37.09 | 33.00 | 37.09 | 26.81 | 347.08 |
-| First q8_1 AR=1 | 1 | 25.26 | 22.78 | 25.26 | 39.56 | 452.79 |
-| Optimized q8_1 AR=1 | 1 | 29.56 | 26.86 | 29.56 | 33.72 | 359.48 |
-| Optimized q8_1 AR=1 | 4 | 67.69 | 63.18 | 20.34 | 40.72 | 873.14 |
-| Optimized q8_1 AR=1 | 8 | 68.68 | 66.82 | 10.76 | 72.53 | 1604.76 |
-| q8_1 DSpark K=4 | 1 | 27.80 | 24.78 | 27.80 | 0.03 | 456.26 |
-| q8_1 DSpark K=5 | 1 | 26.04 | 23.40 | 26.04 | 0.03 | 454.70 |
+Steady rates include only traced engine ticks with all streams ready to decode and no prefill rows ready. Speculative SSE ITL includes deltas emitted within one accepted burst.
 
-| Active streams | Fully occupied decode steps | Steady tok/s | Median step ms |
-| ---: | ---: | ---: | ---: |
-| 4 | 238 | 96.31 | 10.15 |
-| 8 | 220 | 109.22 | 17.93 |
+[native-serving.log](cycle14-evidence/native-serving.log) · [decode-final-untraced.log](cycle14-evidence/decode-final-untraced.log) · [dspark-4.log](cycle14-evidence/dspark-4.log) · [dspark-5.log](cycle14-evidence/dspark-5.log)
 
-Steady decode uses fully occupied engine ticks from the traced run.
-[Trace](cycle13-evidence/steady-q8/steps.jsonl)
+## Rolling prefill profile
 
-C=1 uses the matched Fibonacci request with a 96-token limit. Concurrent runs
-issue distinct counting requests with 64-token limits. Decode rate excludes TTFT.
-Median stream statistics describe the individual requests in each batch. Speculative SSE
-ITL includes gaps within one burst of accepted tokens. The target verify step profile
-below measures the GPU time for those batches.
+CUDA event timings for the first 1,024 rows of the same 16K ledger prompt. Values are the Cycle 13 kernel and scheduling reference / Cycle 14 candidate in milliseconds. Shared FFN overlaps the main stream.
 
-- Rolling BF16 exercised `fib(10) == 55`, SSE cancellation with survivor and replacement. [Run log](cycle13-evidence/rolling-native.log)
-- First q8_1 trial exercised `fib(10) == 55`, SSE cancellation with survivor and replacement, stochastic generation at temperature 0.7 and top-p 0.9. [Run log](cycle13-evidence/rolling-q8.log)
-- Optimized q8_1 AR=1 exercised `fib(10) == 55`, SSE cancellation with survivor and replacement, stochastic generation at temperature 0.7 and top-p 0.9. [Run log](cycle13-evidence/ar1-q8.log)
-- q8_1 DSpark K=4 exercised `fib(10) == 55`, stochastic generation at temperature 0.7 and top-p 0.9. [Run log](cycle13-evidence/dspark-4-q8.log)
-- q8_1 DSpark K=5 exercised `fib(10) == 55`, stochastic generation at temperature 0.7 and top-p 0.9. [Run log](cycle13-evidence/dspark-5-q8.log)
-- DSpark K=4 took 144.33 ms across four stage totals for one profiled M=5 target verify step. [Profile](cycle13-evidence/dspark-4-q8/serve.log)
-- DSpark K=5 took 167.48 ms across four stage totals for one profiled M=6 target verify step. [Profile](cycle13-evidence/dspark-5-q8/serve.log)
-- The ledger explanation generated 112 tokens after a
-  16,384-token prompt, with a TTFT of
-  24.84 seconds. [Generation](cycle13-evidence/long-native/generation-cold.json)
+| GPU | Total | Dense, norms and HC | Sparse MLA | Shared FFN | Routed MoE | Engram wait |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1369.11 / 738.46 | 305.17 / 150.74 | 137.08 / 84.27 | 36.10 / 38.91 | 619.62 / 395.93 | 270.41 / 67.83 |
+| 1 | 1129.25 / 692.63 | 317.47 / 144.46 | 172.30 / 104.27 | 36.55 / 38.31 | 602.06 / 404.82 | 0.01 / 0.01 |
+| 2 | 1068.08 / 769.56 | 124.04 / 128.74 | 268.48 / 155.86 | 36.47 / 38.23 | 638.28 / 445.96 | 0.00 / 0.00 |
+| 3 | 1047.26 / 748.06 | 118.81 / 122.56 | 266.62 / 155.65 | 35.91 / 37.59 | 625.15 / 431.51 | 0.00 / 0.00 |
 
-## Teacher-forced quality
+GPUs 0 and 1 own the Engram projections. The device copy lowered their combined projection and gate time from 184–198 ms to about 20–21 ms. Layers 0 and 1 use sliding-window-only attention. Layers 2–19 use compressed KV at ratio 2, while layers 20–39 use ratio 1 and reach the 512-entry compressed shortlist sooner. Indexer scoring and top-k took under 2 ms per GPU for this first chunk.
 
-Every full calibration contains 640 positions across Rust, Python, math, technical
-prose and the 4K ledger prompt. Prefill-only uses native decode. Full q8_1 uses DP4A
-decode. Both modes select the same kernels for prefill. Top-5 reports mean set overlap.
-EAR@10 renormalizes each distribution on the reference's top ten token IDs.
+The Engram-only A/B on the combined candidate reduced the first GPU 0 wait from 450.291 to 67.834 ms and 16K TTFT from 16,319.28 to 15,972.41 ms. 32K TTFT moved from 36,409.48 to 36,477.38 ms in those two single runs.
 
-| Scope | Candidate | Mean EAR@10 | Median | p5 | Min | Full EAR | KL | Top-1 | Top-5 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Prefill, first trial | prefill only | 0.970425 | 0.986434 | 0.898970 | 0.405447 | 0.966840 | 0.015546 | 0.967187 | 0.920937 |
-| Prefill, native attention | prefill only | 0.974202 | 0.990420 | 0.903883 | 0.427142 | 0.970542 | 0.011537 | 0.967187 | 0.924375 |
-| Prefill, optimized | prefill only | 0.972768 | 0.991309 | 0.902888 | 0.379814 | 0.969470 | 0.012874 | 0.964063 | 0.930625 |
-| Prefill, native routed MoE | prefill only | 0.973113 | 0.987756 | 0.898850 | 0.669797 | 0.969892 | 0.010428 | 0.960938 | 0.925937 |
-| Decode M=1 | prefill only | 0.972646 | 0.980410 | 0.915427 | 0.726185 | 0.969383 | 0.007664 | 0.967187 | 0.940625 |
-| Decode M=1 | full q8 | 0.970966 | 0.979277 | 0.912334 | 0.760008 | 0.967787 | 0.008087 | 0.959375 | 0.938125 |
-| Verify M=5 | prefill only | 0.972100 | 0.981127 | 0.909907 | 0.714672 | 0.969145 | 0.007867 | 0.965625 | 0.943437 |
-| Verify M=5 | full q8 | 0.971185 | 0.981671 | 0.914283 | 0.666153 | 0.968045 | 0.008331 | 0.962500 | 0.937188 |
+[rolling-baseline-retry.log](cycle14-evidence/rolling-baseline-retry.log) · [chunk-control.log](cycle14-evidence/chunk-control.log) · [chunk-prefetch.log](cycle14-evidence/chunk-prefetch.log)
 
-[Prefill, first trial](cycle13-evidence/ear-prefill-first/ear10-20261203-040608.json) · [Prefill, native attention](cycle13-evidence/ear-prefill-native-attention/ear10-20261203-040840.json) · [Prefill, optimized](cycle13-evidence/ear-prefill-final/ear10-20261203-042926.json) · [Prefill, native routed MoE](cycle13-evidence/ear-prefill-native-routed/ear10-20261203-043151.json) · [Decode M=1](cycle13-evidence/ear-decode/ear10-20261203-041137.json) · [Verify M=5](cycle13-evidence/ear-verify/ear10-20261203-041509.json)
+## Quality, tests, and handback
 
-## Verification and kernel resources
+- Native teacher-forced EAR@10 was 1.000000 on 640 prefill positions and 1.000000 on 640 decode positions. Both had full top-1 agreement. [ear-tail-retry](cycle14-evidence/ear-tail-retry/summary.json) · [ear-decode-retry](cycle14-evidence/ear-decode-retry/summary.json)
+- Serial versus rolling 4K parity, with exact captured prefix blocks. `4096-token serial vs four-stage prefill max absolute logit error = 0.000000000` [parity-final-summary.log](cycle14-evidence/parity-final-summary.log)
+- Fibonacci returned 55. Stochastic generation and SSE cancellation with a replacement request passed. The 16K generation case emitted 112 tokens. [native-serving.log](cycle14-evidence/native-serving.log) · [long-64k.log](cycle14-evidence/long-64k.log)
+- Workspace tests passed, including the CUDA suite and the Engram trace conformance check. The two real-weight CUDA tests and the formal suite passed. Formal verification checked 19 configurations and caught 24 mutations. [workspace-final-summary.log](cycle14-evidence/workspace-final-summary.log) · [cuda-real-weights-summary.log](cycle14-evidence/cuda-real-weights-summary.log) · [formal-final.log](cycle14-evidence/formal-final.log)
+- Mock and rig cycles passed. The rig rerun used the default logging filter after the profiling filter affected stdout-sensitive CLI tests. The native CUDA build had zero compiler spills across 1,134 GGUF, seven DFly2, and 26 attention entries. [Mock receipt](cycle-20261203-054327.json) · [Rig receipt](cycle-20261203-060436.json) · [Compiler summary](cycle14-evidence/kernel-resources.txt)
+- Rig pinned H2D measured 26.26–26.27 GB/s. Directional P2P measured 26.17–26.27 GB/s. [Rig receipt](cycle-20261203-060436.json)
+- The 1,500 tok/s lower prefill target and the 37.9 tok/s Maya AR=1 target remain open. The full 1M slot size was reserved. Retrieval quality is measured at the context lengths above.
+- All four GPUs were idle at handback. [Final inventory](cycle14-evidence/gpu-final.csv)
 
-- Four-stage vs serial 4K, native: max absolute logit error 0.000000000. It matched 31 exact captured blocks. [Parity](cycle13-evidence/parity-native.log)
-- Four-stage vs serial 4K, q8: max absolute logit error 0.000000000. It matched 31 exact captured blocks. [Parity](cycle13-evidence/parity-q8.log)
-- The production CUDA build reported zero spills in 1,126 GGUF entries and seven DFly2
-  entries. The q8 quantizer uses 15 registers, q8 dense kernels 36–107, and q8 expert kernels
-  39–101. Fourteen unrelated legacy kernel entries still have spills.
-  [Compiler audit](cycle13-evidence/ptxas-final.log) · [INT8 and DP4A instructions](cycle13-evidence/q8-iq1s.sass.log)
-- The live 1,024-row q8_1 MoE profile took 35.93–40.41 ms per layer
-  across the four stages, averaged within each GPU. Cycle 12 measured 46.2–46.9 ms
-  per layer with native BF16 and fully staged experts. [Profile](cycle13-evidence/ar1-q8/serve.log)
-- [TLA+ suite](cycle13-evidence/formal-final.log)
-- [CUDA suite](cycle13-evidence/cuda-final.log)
-- [Workspace suite](cycle13-evidence/workspace-final.log)
-- [Mock cycle](cycle13-evidence/mock-final.log)
-- [Rig cycle](cycle13-evidence/rig-final.log)
-- [Static scan](cycle13-evidence/aislop-final.log)
-- [Clippy](cycle13-evidence/clippy.log)
-- [Workspace formatting baseline](cycle13-evidence/fmt.log)
+The dense and shared staged-cuBLASLt candidate, the original 32-route grouping, the packed decode projection, and the four-stage MLA gather were rejected. [Hypotheses and trial decisions](cycle14-evidence/hypotheses.md)
 
-The matched GPU 0 kernel sweep uses a synthetic expert projection
-with M=1,024, N=2,304 and K=5,120. INT8 timings include activation quantization.
-
-| Format | Native BF16 µs | q8_1 INT8 µs | Native / q8_1 |
-| --- | ---: | ---: | ---: |
-| IQ1_S | 511.53 | 1067.32 | 0.48× |
-| IQ1_M | 623.74 | 1128.93 | 0.55× |
-| IQ2_XXS | 826.32 | 1081.19 | 0.76× |
-| Q4_K | 812.70 | 1377.08 | 0.59× |
-| Q5_K | 1071.71 | 1786.81 | 0.60× |
-| Q6_K | 1058.87 | 1273.64 | 0.83× |
-| Q8_0 | 852.60 | 1839.92 | 0.46× |
-
-Pinned host to device transfers measured 26.25–26.27 GB/s.
-
-Peer to peer transfers measured 26.09–26.27 GB/s.
-
-[Rig cycle JSON](cycle-20261203-044316.json)
-
-The rig rerun passed the Python and Ruby coherence checks and the
-three API concurrency cases. The first run reached the Ruby check without
-a Ruby runtime. The rerun used a temporary local Ruby 3.3.8.
-[Runtime](cycle13-evidence/ruby-runtime.txt) · [First run](cycle13-evidence/rig-missing-ruby.log)
-
-Serving cycle exit codes are in the [run status](cycle13-evidence/serving-status.txt).
-
-## Final state
-
-The symlink targets the installed Mix-128G model. GPU state and compute applications
-were checked after the cycles. [Final GPU inventory](cycle13-evidence/gpu-final.csv)
-
-[Baseline and hypotheses](cycle13-evidence/hypotheses.md) · [Precision commands](cycle13-evidence/verify-precision.sh) · [Serving commands](cycle13-evidence/verify-serving.sh)
+The native reference sets `DS_MLA_PREFILL_SHARE_ALL_HEADS`, `DS_GGUF_MOE_32_ROUTES`, `DS_GGUF_ENGRAM_DEVICE_INPUT`, `DS_GGUF_CHUNK_ENGRAM`, and `DS_GGUF_M1_GROUPED_FULL_STAGE` to 0. The default enables these settings. `ds-bench --ear10-write-native-logits` and `--ear10-read-native-logits` save and compare the same teacher-forced rows. [Serving commands](cycle14-evidence/qualify.sh)

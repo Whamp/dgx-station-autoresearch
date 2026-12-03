@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -65,6 +67,116 @@ struct Evaluation {
     candidate: &'static str,
     summary: Summary,
     positions: Vec<Position>,
+}
+
+/// Native score rows can be transferred between runs with different kernel settings.
+pub(crate) enum NativeLogits<'a> {
+    Write(&'a Path),
+    Read(&'a Path),
+}
+
+enum NativeLogitFile {
+    Write(BufWriter<File>),
+    Read(BufReader<File>),
+}
+
+impl NativeLogitFile {
+    fn open(mode: NativeLogits<'_>, header: &serde_json::Value) -> Result<Self> {
+        match mode {
+            NativeLogits::Write(path) => {
+                let mut output = BufWriter::new(File::create_new(path)?);
+                writeln!(output, "{header}")?;
+                Ok(Self::Write(output))
+            }
+            NativeLogits::Read(path) => {
+                let mut input = BufReader::new(File::open(path)?);
+                let mut line = String::new();
+                input.read_line(&mut line)?;
+                ensure!(
+                    serde_json::from_str::<serde_json::Value>(&line)? == *header,
+                    "native EAR reference checkpoint, scope, or teacher tokens differ"
+                );
+                Ok(Self::Read(input))
+            }
+        }
+    }
+
+    fn score_row(
+        &mut self,
+        candidate: &[f32],
+        bytes: &mut [u8],
+        reference: &mut [f32],
+    ) -> Result<Option<Metrics>> {
+        match self {
+            Self::Write(output) => {
+                for (bytes, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(candidate) {
+                    *bytes = value.to_le_bytes();
+                }
+                output.write_all(bytes)?;
+                Ok(None)
+            }
+            Self::Read(input) => {
+                input.read_exact(bytes)?;
+                for (value, bytes) in reference.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                    *value = f32::from_le_bytes(*bytes);
+                }
+                Ok(Some(compare(reference, candidate)?))
+            }
+        }
+    }
+
+    fn evaluate(
+        &mut self,
+        runner: &mut RigModelRunner,
+        samples: &[(&'static str, Vec<u32>, usize)],
+        scope: Scope,
+        deadline: Instant,
+    ) -> Result<Vec<Position>> {
+        let vocab = ds_config::ds41::VOCAB_SIZE;
+        let mut bytes = vec![0; vocab * size_of::<f32>()];
+        let mut reference = vec![0.0; vocab];
+        let mut positions = Vec::new();
+        for (domain, tokens, prompt_len) in samples {
+            ensure!(
+                Instant::now() < deadline,
+                "native EAR reached its time limit"
+            );
+            let prefill_len = if matches!(scope, Scope::Prefill) {
+                tokens.len()
+            } else {
+                *prompt_len
+            };
+            runner.evaluate_gguf_teacher_forced(
+                tokens,
+                prefill_len,
+                tokens.len() - SCORED_TOKENS,
+                scope.decode_width(),
+                GgufActivationMode::default(),
+                |position, row| {
+                    ensure!(row.len() == vocab, "unexpected native logit row width");
+                    if let Some(metrics) = self.score_row(row, &mut bytes, &mut reference)? {
+                        positions.push(Position {
+                            domain,
+                            position,
+                            token: tokens[position],
+                            metrics,
+                        });
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        self.finish()?;
+        Ok(positions)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        match self {
+            Self::Write(output) => output.flush()?,
+            Self::Read(input) => ensure!(input.fill_buf()?.is_empty(), "extra native EAR scores"),
+        }
+        Ok(())
+    }
 }
 
 fn top_tokens(logits: &[f32]) -> [usize; 10] {
@@ -227,6 +339,7 @@ fn calibration(tokenizer: &DeepSeekTokenizer, domain: &str) -> Result<(Vec<u32>,
 pub(crate) fn run(
     scope: Scope,
     domain: Option<&str>,
+    native_logits: Option<NativeLogits<'_>>,
     results_dir: &Path,
     stamp: &str,
     deadline: Instant,
@@ -241,8 +354,64 @@ pub(crate) fn run(
         ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER,
     )?);
     let tokenizer = DeepSeekTokenizer::from_model_dir(&model_dir)?;
+    let mut samples = Vec::new();
+    for domain in DOMAINS
+        .into_iter()
+        .filter(|name| domain.is_none_or(|selected| selected == *name))
+    {
+        let (mut tokens, prompt_len) = calibration(&tokenizer, domain)?;
+        if matches!(scope, Scope::Prefill) && domain == "needle" {
+            tokens.truncate(prompt_len);
+        }
+        samples.push((domain, tokens, prompt_len));
+    }
+    let mut native_file = native_logits
+        .map(|mode| {
+            NativeLogitFile::open(
+                mode,
+                &serde_json::json!({
+                    "version": 1,
+                    "checkpoint": model_dir.canonicalize()?,
+                    "scope": scope,
+                    "samples": samples,
+                    "vocab_size": ds_config::ds41::VOCAB_SIZE,
+                }),
+            )
+        })
+        .transpose()?;
     let mut runner =
         RigModelRunner::load_full_with_engram(store, None, 8, |phase| eprintln!("{phase}"))?;
+    if let Some(file) = native_file.as_mut() {
+        let positions = file.evaluate(&mut runner, &samples, scope, deadline)?;
+        if matches!(file, NativeLogitFile::Write(_)) {
+            return Ok(0);
+        }
+        ensure!(
+            positions.len() == samples.len() * SCORED_TOKENS,
+            "incomplete native EAR comparison"
+        );
+        let summary = summarize(&positions);
+        let passed = summary.ear10_mean >= 0.999;
+        println!(
+            "Native {scope:?} mean EAR@10 {:.6} over {} positions",
+            summary.ear10_mean, summary.positions
+        );
+        std::fs::create_dir_all(results_dir)?;
+        let report = serde_json::json!({
+            "scope": scope,
+            "checkpoint": model_dir.canonicalize()?,
+            "reference": "saved_native_logits",
+            "candidate": "native_bf16_fp32",
+            "gate_minimum": 0.999,
+            "summary": summary,
+            "positions": positions,
+        });
+        std::fs::write(
+            results_dir.join(format!("ear10-{stamp}.json")),
+            serde_json::to_vec_pretty(&report)?,
+        )?;
+        return Ok(u8::from(!passed));
+    }
     let candidates = [
         (
             "prefill_only",
@@ -260,18 +429,11 @@ pub(crate) fn run(
         ),
     ];
     let mut observations = [Vec::new(), Vec::new()];
-    for domain in DOMAINS
-        .into_iter()
-        .filter(|name| domain.is_none_or(|selected| selected == *name))
-    {
+    for (domain, tokens, prompt_len) in samples {
         ensure!(
             Instant::now() < deadline,
             "EAR benchmark reached its time limit before {domain}"
         );
-        let (mut tokens, prompt_len) = calibration(&tokenizer, domain)?;
-        if matches!(scope, Scope::Prefill) && domain == "needle" {
-            tokens.truncate(prompt_len);
-        }
         let first_scored = tokens.len() - SCORED_TOKENS;
         let prefill_len = if matches!(scope, Scope::Prefill) {
             tokens.len()

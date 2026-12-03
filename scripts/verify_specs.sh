@@ -91,6 +91,7 @@ check_expected_fail "RigEngineCurrent"             specs/RigEngineCurrent.cfg   
 check_expected_fail "GgufPrefillHandoffBrokenOverwrite" specs/GgufPrefillHandoffBrokenOverwrite.cfg specs/GgufPrefillHandoff.tla 12 invariant
 check_expected_fail "GgufPrefillHandoffBrokenIngress" specs/GgufPrefillHandoffBrokenIngress.cfg specs/GgufPrefillHandoff.tla 12 invariant
 check_expected_fail "GgufPrefillHandoffBrokenWindow" specs/GgufPrefillHandoffBrokenWindow.cfg specs/GgufPrefillHandoff.tla 12 invariant
+check_expected_fail "GgufPrefillHandoffBrokenEngram" specs/GgufPrefillHandoffBrokenEngram.cfg specs/GgufPrefillHandoff.tla 12 invariant
 check_expected_fail "GgufColdSlabsBrokenOverwrite" specs/GgufColdSlabsBrokenOverwrite.cfg specs/GgufColdSlabs.tla 12 invariant
 check_expected_fail "SchedulerLaneBroken"            specs/SchedulerLaneBroken.cfg            specs/SchedulerLane.tla       12 invariant
 check_expected_fail "ResponsesSseBroken"             specs/ResponsesSseBroken.cfg             specs/ResponsesSse.tla        12 invariant
@@ -110,4 +111,4 @@ check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirty
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
 
-echo "=== All 19 spec configurations (including 4 liveness checks) + 23 mutation checks verified ==="
+echo "=== All 19 spec configurations (including 4 liveness checks) + 24 mutation checks verified ==="

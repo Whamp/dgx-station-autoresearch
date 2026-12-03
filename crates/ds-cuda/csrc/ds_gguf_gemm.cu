@@ -738,7 +738,8 @@ __device__ __forceinline__ void stage_compact_activation(
 
 // Dense projections use one slice. Grouped attention uses one slice per head
 // group with token strides that skip the other groups' inputs and outputs.
-template <DsGgufType Format, int Batch, int TileK, int Warps, bool Exact, typename Output, typename Slices>
+template <DsGgufType Format, int Batch, int TileK, int Warps, bool Exact, typename Output, typename Slices,
+          bool Compact = Batch == 5 || Batch == 6>
 __global__ void gguf_tiled_gemv_kernel(
     const uint16_t* input, const __grid_constant__ Slices slices, Output* output,
     int m, int n, int k, int groups) {
@@ -759,7 +760,7 @@ __global__ void gguf_tiled_gemv_kernel(
     constexpr bool k_min = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K;
     constexpr int alignment = k_min ? 16 : 2;
     constexpr int stride = TileK + (k_min ? TileK / 32 : 0);
-    constexpr bool compact = Batch == 5 || Batch == 6;
+    constexpr bool compact = Compact;
     auto* staged_bf16 = reinterpret_cast<uint16_t*>(activation);
     auto* compact_sums = activation + Batch * TileK / 2;
     const auto read = [&](int token, int col) {
@@ -1200,6 +1201,9 @@ __device__ __forceinline__ void gguf_prefill_mma_dot(
                 const auto a = load_mma_weight_fragment(unpacked, packed, p0, p1, offset + j, lane);
 #pragma unroll
                 for (int t = 0; t < Tiles; ++t) {
+                    if constexpr (Tiles > 2) {
+                        if (8 * t >= count) continue;
+                    }
                     MmaActivationFragment b;
                     if constexpr (matrix_load) {
                         // Activations are rows of K values, which form the columns of MMA B.
@@ -1889,6 +1893,7 @@ __device__ __forceinline__ ExpertGroup* expert_groups(int32_t* plan, int routes)
     return reinterpret_cast<ExpertGroup*>(plan + 1 + routes);
 }
 
+template <bool PreserveSmallMmaTail = false>
 __global__ void gguf_bucket_expert_routes(
     const int32_t* topk_ids, int32_t* plan, int routes, int n_experts, int group_size) {
     __shared__ int counts[kMaxGroupedExperts];
@@ -1896,6 +1901,7 @@ __global__ void gguf_bucket_expert_routes(
     __shared__ int starts[kMaxGroupedExperts];
     __shared__ int next_route, next_group;
     const int thread = threadIdx.x;
+    const int ordered_rows = PreserveSmallMmaTail ? group_size / 2 : group_size;
     if (thread < n_experts) counts[thread] = 0;
     if (thread == 0) {
         next_route = 0;
@@ -1915,17 +1921,29 @@ __global__ void gguf_bucket_expert_routes(
         starts[thread] = start;
         offsets[thread] = 0;
         const int groups = (count + group_size - 1) / group_size;
-        const int first = atomicAdd(&next_group, groups);
+        const int tail = count % group_size;
+        // Match the 16-route partition's GEMV tail. Merging those rows
+        // into a 32-route MMA tile would change their accumulation order.
+        const bool split_tail = PreserveSmallMmaTail &&
+            tail > ordered_rows && tail < ordered_rows + kTensorMinRoutes;
+        const int first = atomicAdd(&next_group, groups + split_tail);
         auto* descriptors = expert_groups(plan, routes);
         for (int i = 0; i < groups; ++i) {
-            descriptors[first + i] = {thread, start + group_size * i, min(group_size, count - group_size * i)};
+            const int first_route = group_size * i;
+            const int rows = split_tail && i == groups - 1
+                ? ordered_rows : min(group_size, count - first_route);
+            descriptors[first + i] = {thread, start + first_route, rows};
+        }
+        if (split_tail) {
+            const int tail_rows = tail - ordered_rows;
+            descriptors[first + groups] = {thread, start + count - tail_rows, tail_rows};
         }
     }
     __syncthreads();
 
     for (int route = thread; route < routes; route += blockDim.x) {
         const int expert = topk_ids[route];
-        if (expert >= 0 && expert < n_experts && counts[expert] <= group_size) {
+        if (expert >= 0 && expert < n_experts && counts[expert] <= ordered_rows) {
             const int position = atomicAdd(&offsets[expert], 1);
             plan[1 + starts[expert] + position] = route;
         }
@@ -1933,7 +1951,7 @@ __global__ void gguf_bucket_expert_routes(
 
     // Assign split groups in token order. A short final group can use a
     // different dot kernel, so atomic ordering could change a token's math.
-    if (thread < n_experts && counts[thread] > group_size) {
+    if (thread < n_experts && counts[thread] > ordered_rows) {
         int dst = 1 + starts[thread];
         for (int route = 0; route < routes; ++route) {
             if (topk_ids[route] == thread) plan[dst++] = route;
@@ -2174,27 +2192,29 @@ __global__ void gguf_tensor_expert_kernel(
 constexpr int kMoeMmaTiles = 2;
 constexpr int kMoeMmaRows = 8 * kMoeMmaTiles;
 
-template <DsGgufType Format, bool Down, bool StagedWeights = Format != DS_GGUF_Q8_0>
+template <DsGgufType Format, bool Down, bool StagedWeights = Format != DS_GGUF_Q8_0,
+          int Tiles = kMoeMmaTiles>
 __global__ void gguf_moe_mma_kernel(
     const uint16_t* input, const DsGgufExpertPtrs* experts, int32_t* plan, void* output,
     int routes, int top_k, int n, int k, float limit,
     bool resident_only, DsGgufExpertPtrs staged, ExpertGroup staged_group) {
     constexpr int channels = kMmaChannels * (Down ? kWarpsPerBlock : kWarpsPerBlock / 2);
-    __shared__ GgufMmaPanel<Format, kMoeMmaTiles, kWarpsPerBlock, StagedWeights> panel;
-    __shared__ int route[kMoeMmaRows];
-    __shared__ float gate_up[Down ? 1 : 2][Down ? 1 : kMoeMmaRows * channels];
+    constexpr int rows = 8 * Tiles;
+    __shared__ GgufMmaPanel<Format, Tiles, kWarpsPerBlock, StagedWeights> panel;
+    __shared__ int route[rows];
+    __shared__ float gate_up[Down ? 1 : 2][Down ? 1 : rows * channels];
     const int thread = threadIdx.x;
     const int warp = thread >> 5;
     const int first_channel = blockIdx.x * channels;
     const int row = first_channel + (Down ? warp : warp % (kWarpsPerBlock / 2)) * kMmaChannels;
     const auto* descriptors = expert_groups(plan, routes);
     const bool use_staged = staged_group.count > 0;
-    const int jobs = use_staged ? (staged_group.count + kMoeMmaRows - 1) / kMoeMmaRows : plan[0];
+    const int jobs = use_staged ? (staged_group.count + rows - 1) / rows : plan[0];
     for (int job = blockIdx.y; job < jobs; job += gridDim.y) {
-        const int first = job * kMoeMmaRows;
+        const int first = job * rows;
         const auto group = use_staged
             ? ExpertGroup{staged_group.expert, staged_group.start + first,
-                          min(kMoeMmaRows, staged_group.count - first)}
+                          min(rows, staged_group.count - first)}
             : descriptors[job];
         const auto& expert = use_staged ? staged : experts[group.expert];
         if (group.count < kTensorMinRoutes || (resident_only && !expert.is_vram)) continue;
@@ -2577,6 +2597,16 @@ int launch_moe_mma_prefill(
     const size_t down_bytes = gguf_expert_matrix_bytes(dtype_w2, hidden, inter);
     const size_t stride = (max(gate_bytes, down_bytes) + 15) & ~size_t{15};
     const bool overlap = transfer && transfer->stream && staging_elems >= 3 * stride;
+    const auto wide_format = [](int type) {
+        return type == DS_GGUF_IQ1_S || type == DS_GGUF_IQ1_M || type == DS_GGUF_IQ2_XXS;
+    };
+    static const bool wide_enabled = [] {
+        const char* value = std::getenv("DS_GGUF_MOE_32_ROUTES");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    const bool wide = wide_enabled && !overlap && m >= 1024 &&
+        wide_format(dtype_w13) && wide_format(dtype_w2);
+    const int group_rows = wide ? 32 : kMoeMmaRows;
     const auto aux = overlap ? static_cast<cudaStream_t>(transfer->stream) : nullptr;
     ExpertPrefillTiming timing;
     const auto mark = [&](int boundary) {
@@ -2584,8 +2614,13 @@ int launch_moe_mma_prefill(
     };
     int status = mark(0);
     if (status != cudaSuccess) return status;
-    gguf_bucket_expert_routes<<<1, 512, 0, stream>>>(
-        topk_ids, plan, routes, n_experts, kMoeMmaRows);
+    if (wide) {
+        gguf_bucket_expert_routes<true><<<1, 512, 0, stream>>>(
+            topk_ids, plan, routes, n_experts, group_rows);
+    } else {
+        gguf_bucket_expert_routes<><<<1, 512, 0, stream>>>(
+            topk_ids, plan, routes, n_experts, group_rows);
+    }
     if ((status = cudaGetLastError()) != cudaSuccess) return status;
 
     int resident = 0;
@@ -2664,12 +2699,18 @@ int launch_moe_mma_prefill(
                 const unsigned jobs = group.count == 0 ? groups_y :
                     (group.count + kMoeMmaRows - 1) / kMoeMmaRows;
                 const dim3 grid((static_cast<unsigned>(n) + channels - 1) / channels, jobs);
-                const auto project = [&]<bool StagedWeights>() {
-                    gguf_moe_mma_kernel<Format, Down, StagedWeights><<<grid, kThreads, 0, stream>>>(
+                const auto project = [&]<bool StagedWeights, int Tiles = kMoeMmaTiles>() {
+                    gguf_moe_mma_kernel<Format, Down, StagedWeights, Tiles><<<grid, kThreads, 0, stream>>>(
                         Down ? intermediate : input, experts, plan,
                         Down ? static_cast<void*>(partials) : static_cast<void*>(intermediate),
                         routes, top_k, n, k, limit, overlap && group.count == 0, expert, group);
                 };
+                if constexpr (mma_iq1_format<Format> || Format == DS_GGUF_IQ2_XXS) {
+                    if (wide) {
+                        project.template operator()<true, 4>();
+                        return cudaGetLastError();
+                    }
+                }
                 // The exact serial/pipeline parity gate qualifies the direct
                 // kernels when the cold-expert transfer banks are in use.
                 if (overlap) project.template operator()<false>();
@@ -3177,6 +3218,24 @@ int launch_grouped(
     int type, const uint16_t* input, Slices slices, uint16_t* output,
     int m, int groups, int k, int rank, ds_stream_t stream) {
     if (!input || !output || m <= 0 || groups <= 0 || k <= 0 || rank <= 0) return cudaErrorInvalidValue;
+    if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs>) {
+        static const bool stage_full_row = [] {
+            const char* value = std::getenv("DS_GGUF_M1_GROUPED_FULL_STAGE");
+            return !value || std::strcmp(value, "0") != 0;
+        }();
+        // One stage preserves the original eight-element FP32 subblock
+        // sum and dot order, with fewer activation loads and barriers.
+        constexpr int width = 4096;
+        constexpr int warps = 8;
+        if (stage_full_row && type == DS_GGUF_Q5_K && m == 1 && k == width && groups <= 8) {
+            constexpr size_t shared_bytes = width * sizeof(uint16_t) + (width / 32) * sizeof(float);
+            const dim3 grid((static_cast<unsigned>(rank) + warps - 1) / warps, groups);
+            gguf_tiled_gemv_kernel<DS_GGUF_Q5_K, 1, width, warps, true, uint16_t, Slices, true>
+                <<<grid, warps * kWarpSize, shared_bytes, static_cast<cudaStream_t>(stream)>>>(
+                    input, slices, output, m, rank, k, groups);
+            return cudaGetLastError();
+        }
+    }
     return dispatch_gguf(type, [&]<DsGgufType Format>() -> int {
         if (k % block_values<Format>) return cudaErrorInvalidValue;
         if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs> &&
@@ -3254,7 +3313,7 @@ int ds_gguf_q8_moe(
     const int groups = min(routes, m > 8 ? 128 : 16);
     const auto st = static_cast<cudaStream_t>(stream);
     auto* q8 = reinterpret_cast<Q8Activation*>(scratch);
-    gguf_bucket_expert_routes<<<1, 512, 0, st>>>(ids, plan, routes, n_experts, tensor ? kQ8Rows : kBatch);
+    gguf_bucket_expert_routes<><<<1, 512, 0, st>>>(ids, plan, routes, n_experts, tensor ? kQ8Rows : kBatch);
     int status = cudaGetLastError();
     if (status != cudaSuccess) return status;
     status = quantize_q8_1(input, q8, gate_blocks, st);
@@ -3445,7 +3504,7 @@ int ds_gguf_dfly2_moe(
     constexpr int experts_count = 128;
     const int routes = rows * topk;
     const unsigned jobs = min(routes, 16);
-    gguf_bucket_expert_routes<<<1, 512, 0, st>>>(ids, plan, routes, experts_count, kBatch);
+    gguf_bucket_expert_routes<><<<1, 512, 0, st>>>(ids, plan, routes, experts_count, kBatch);
     auto status = cudaGetLastError();
     if (status != cudaSuccess) return status;
     const dim3 gate((inter + kWarpsPerBlock - 1) / kWarpsPerBlock, jobs);
@@ -3492,7 +3551,7 @@ int ds_gguf_moe_routed_forward_typed(
     const bool mma = tensor && moe_mma_enabled();
     const bool try_half = tensor && exact_fp16_prefill_enabled();
     if (grouped) {
-        gguf_bucket_expert_routes<<<1, 512, 0, st>>>(
+        gguf_bucket_expert_routes<><<<1, 512, 0, st>>>(
             topk_ids, route_plan, routes, n_experts, tensor ? kTensorRows : kBatch);
         const auto status = cudaGetLastError();
         if (status != cudaSuccess) return status;
@@ -3617,7 +3676,7 @@ int ds_gguf_moe_routed_prefill(
     };
     if (const auto status = mark(0); status != cudaSuccess) return status;
     const int routes = m * top_k;
-    gguf_bucket_expert_routes<<<1, 512, 0, st>>>(topk_ids, route_plan, routes, n_experts, routes);
+    gguf_bucket_expert_routes<><<<1, 512, 0, st>>>(topk_ids, route_plan, routes, n_experts, routes);
     int status = cudaGetLastError();
     if (status != cudaSuccess) return status;
     std::array<ExpertGroup, kMaxGroupedExperts> groups;

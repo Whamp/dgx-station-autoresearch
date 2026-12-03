@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -1017,12 +1017,45 @@ impl GpuExecCtx {
 struct GgufEngramBuffers {
     embeddings: [PinnedHostBuf<u16>; 2],
     ready: PinnedHostBuf<u32>,
+    chunk_ready: bool,
+    stage_input: bool,
+}
+
+impl GgufEngramBuffers {
+    fn ready_for_row(&self, first_row: usize) -> *mut u32 {
+        // Pipeline segments use their actual row offsets, including a
+        // shortened penultimate segment when the last one needs draft rows.
+        let row = if self.chunk_ready { first_row } else { 0 };
+        self.ready.as_ptr().cast_mut().wrapping_add(2 * row)
+    }
 }
 
 struct GgufEngramJob {
     epoch: u32,
     tokens: Vec<u32>,
     histories: Vec<[i64; 3]>,
+    segments: Option<Vec<std::ops::Range<usize>>>,
+}
+
+struct GgufEngramFailureFlags<'a> {
+    buffers: &'a GgufEngramBuffers,
+    epoch: u32,
+    pending: &'a [std::ops::Range<usize>],
+}
+
+impl Drop for GgufEngramFailureFlags<'_> {
+    fn drop(&mut self) {
+        // Release waiters so the runner can drain a failed pass before
+        // reporting it. Successful gathers advance past their segments.
+        for rows in self.pending {
+            let ready = self.buffers.ready_for_row(rows.start);
+            // SAFETY: These are the two aligned flags for this segment.
+            unsafe {
+                uva_store_release(ready, self.epoch);
+                uva_store_release(ready.add(1), self.epoch);
+            }
+        }
+    }
 }
 
 /// One job at a time. The runner drains both the GPU and worker before
@@ -1037,9 +1070,12 @@ struct GgufEngramWorker {
 impl GgufEngramWorker {
     fn start(store: Arc<GgufWeightStore>, hasher: Arc<EngramHasher>, rows: usize) -> Result<Self> {
         let elems = rows * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+        let chunk_ready = gguf_bool_env("DS_GGUF_CHUNK_ENGRAM")?.unwrap_or(true);
         let buffers = Arc::new(GgufEngramBuffers {
             embeddings: [PinnedHostBuf::alloc(elems)?, PinnedHostBuf::alloc(elems)?],
-            ready: PinnedHostBuf::alloc(2)?,
+            ready: PinnedHostBuf::alloc(if chunk_ready { 2 * rows } else { 2 })?,
+            chunk_ready,
+            stage_input: gguf_bool_env("DS_GGUF_ENGRAM_DEVICE_INPUT")?.unwrap_or(true),
         });
         let (send, jobs) = mpsc::sync_channel::<GgufEngramJob>(1);
         let (complete, completed) = mpsc::sync_channel(1);
@@ -1069,38 +1105,57 @@ impl GgufEngramWorker {
         tables: Result<&EngramTables<'_>, &anyhow::Error>,
         hasher: &EngramHasher,
     ) -> Result<()> {
-        let mut ready = EngramFlagGuard {
-            ready_ptr: buffers.ready.as_ptr().cast_mut(),
+        let full_pass = 0..job.tokens.len();
+        let segments = job
+            .segments
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&full_pass));
+        let mut failed = GgufEngramFailureFlags {
+            buffers,
             epoch: job.epoch,
-            done0: false,
-            done1: false,
+            pending: segments,
         };
         let tables =
             tables.map_err(|err| anyhow::anyhow!("resolve GGUF Engram tables: {err:#}"))?;
-        let elems = job.tokens.len() * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
-        for (layer, table) in tables.tables.iter().enumerate() {
-            // SAFETY: Only this worker writes the mapped embeddings. GPU
-            // readers wait for the release store after this borrow ends.
-            let out = unsafe {
-                std::slice::from_raw_parts_mut(
-                    buffers.embeddings[layer].as_ptr().cast_mut().cast::<bf16>(),
-                    elems,
-                )
-            };
-            hasher.hash_and_gather_table_bf16(layer, &job.tokens, &job.histories, table, out)?;
-            // SAFETY: The mapped flag is aligned, and system-scope acquire in
-            // the wait kernel pairs with this store before accessing the embedding.
-            unsafe { uva_store_release(ready.ready_ptr.add(layer), job.epoch) };
-            if layer == 0 {
-                ready.done0 = true;
-            } else {
-                ready.done1 = true;
+        while let Some((rows, remaining)) = failed.pending.split_first() {
+            let offset = rows.start * ENGRAM_ROW_ELEMS;
+            let elems = rows.len() * ENGRAM_ROW_ELEMS;
+            let ready = buffers.ready_for_row(rows.start);
+            for (layer, table) in tables.tables.iter().enumerate() {
+                // SAFETY: The worker owns these disjoint mapped ranges.
+                // Readers acquire the segment flag after this borrow ends.
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        buffers.embeddings[layer]
+                            .as_ptr()
+                            .add(offset)
+                            .cast_mut()
+                            .cast::<bf16>(),
+                        elems,
+                    )
+                };
+                hasher.hash_and_gather_table_bf16(
+                    layer,
+                    &job.tokens[rows.clone()],
+                    &job.histories[rows.clone()],
+                    table,
+                    out,
+                )?;
+                // SAFETY: The aligned flag belongs to this segment and layer.
+                unsafe { uva_store_release(ready.add(layer), job.epoch) };
             }
+            failed.pending = remaining;
         }
         Ok(())
     }
 
-    fn submit(&self, epoch: u32, tokens: &[u32], histories: &[[i64; 3]]) -> Result<()> {
+    fn submit(
+        &self,
+        epoch: u32,
+        tokens: &[u32],
+        histories: &[[i64; 3]],
+        segments: Option<&[std::ops::Range<usize>]>,
+    ) -> Result<()> {
         self.send
             .as_ref()
             .context("GGUF Engram worker stopped")?
@@ -1108,6 +1163,9 @@ impl GgufEngramWorker {
                 epoch,
                 tokens: tokens.to_vec(),
                 histories: histories.to_vec(),
+                segments: segments
+                    .filter(|_| self.buffers.chunk_ready)
+                    .map(<[_]>::to_vec),
             })
             .map_err(|_| anyhow::anyhow!("GGUF Engram worker stopped"))
     }
@@ -1138,6 +1196,10 @@ unsafe extern "C" {
 }
 
 struct GgufTimingEvent(ffi::DsEvent);
+
+// SAFETY: The runtime supports moving CUDA events between host threads.
+// Each event has one owner and is recorded and queried on its stream's device.
+unsafe impl Send for GgufTimingEvent {}
 
 impl GgufTimingEvent {
     fn record(stream: &CudaStream) -> Result<Self> {
@@ -1184,10 +1246,12 @@ enum GgufProfilePhase {
     EngramWait,
     PeerCopy,
     Sample,
+    Indexer,
+    EngramProjection,
 }
 
 impl GgufProfilePhase {
-    const NAMES: [&str; 8] = [
+    const NAMES: [&str; 10] = [
         "total",
         "dense_attn_norms_hc",
         "sparse_mla",
@@ -1196,6 +1260,8 @@ impl GgufProfilePhase {
         "engram_wait",
         "p2p_handoff",
         "lm_head_sample",
+        "indexer_score_topk_in_dense",
+        "engram_projection_in_dense",
     ];
 }
 
@@ -1208,7 +1274,7 @@ struct GgufProfileSpan {
 
 struct GgufStepProfile {
     rows: usize,
-    spans: RefCell<Vec<GgufProfileSpan>>,
+    spans: Mutex<Vec<GgufProfileSpan>>,
     routes: PinnedHostBuf<i32>,
 }
 
@@ -1216,7 +1282,7 @@ impl GgufStepProfile {
     fn new(rows: usize) -> Result<Self> {
         Ok(Self {
             rows,
-            spans: RefCell::new(Vec::new()),
+            spans: Mutex::new(Vec::new()),
             routes: PinnedHostBuf::alloc(
                 rows * ds41::NUM_EXPERTS_PER_TOK * ds41::NUM_HIDDEN_LAYERS,
             )?,
@@ -1234,12 +1300,16 @@ impl GgufStepProfile {
         stream: &CudaStream,
     ) -> Result<()> {
         if let Some((profile, start)) = profile.zip(start) {
-            profile.spans.borrow_mut().push(GgufProfileSpan {
-                gpu: stream.device_id() as usize,
-                phase,
-                start,
-                end: GgufTimingEvent::record(stream)?,
-            });
+            profile
+                .spans
+                .lock()
+                .map_err(|_| anyhow::anyhow!("GGUF profile lock poisoned"))?
+                .push(GgufProfileSpan {
+                    gpu: stream.device_id() as usize,
+                    phase,
+                    start,
+                    end: GgufTimingEvent::record(stream)?,
+                });
         }
         Ok(())
     }
@@ -1285,7 +1355,10 @@ impl GgufStepProfile {
                 hits += usize::from(*is_resident);
             }
         }
-        let spans = self.spans.borrow();
+        let spans = self
+            .spans
+            .lock()
+            .map_err(|_| anyhow::anyhow!("GGUF profile lock poisoned"))?;
         let routes = self.routes.len();
         eprintln!(
             "DS_PROFILE_STEP rows={} vram_hits={hits}/{routes} ({:.2}%)",
@@ -5125,6 +5198,7 @@ impl LayerExecution<'_> {
         images: Option<GgufVisionInput<'_>>,
         vision: Option<&crate::vision::VisionState>,
         capture: Option<(PrefillWindowCapture, &PinnedHostBuf<u16>)>,
+        profile: Option<&GgufStepProfile>,
     ) -> Result<()> {
         let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
         let last_gpu = gpu + 1 == ds_config::hw::NUM_GPUS;
@@ -5134,6 +5208,8 @@ impl LayerExecution<'_> {
                 .any(|rows| rows.len() >= GGUF_COLD_SLAB_MIN_ROWS)
         });
         let scratch = GgufPrefillResidualBuffers::stage(&stage.scratch);
+        let profile = profile.filter(|_| chunks[0].start == 0);
+        let total_start = GgufStepProfile::start(profile, &stage.stream)?;
         let copy = |dst, src, bytes| {
             // SAFETY: All accesses to per-chunk residuals, including peer
             // transfer waits, are ordered alongside compute on this stream.
@@ -5165,13 +5241,20 @@ impl LayerExecution<'_> {
                     true,
                     &stage.stream,
                     images,
-                    None,
+                    profile,
                     None,
                     Some(offset),
                     vision,
                     bank,
                 )?;
+                let post_start = GgufStepProfile::start(profile, &stage.stream)?;
                 self.record_layer_post_moe_opts(lid, count, true, false, &stage.stream)?;
+                GgufStepProfile::finish(
+                    profile,
+                    post_start,
+                    GgufProfilePhase::Dense,
+                    &stage.stream,
+                )?;
                 if let Some((capture, target)) = capture {
                     capture.copy_layer(target, &stage.scratch, &stage.stream, lid, range)?;
                 }
@@ -5190,6 +5273,7 @@ impl LayerExecution<'_> {
                 }
             }
         }
+        GgufStepProfile::finish(profile, total_start, GgufProfilePhase::Total, &stage.stream)?;
         stage.ev_handoff.record(&stage.stream)
     }
 
@@ -5303,8 +5387,16 @@ impl LayerExecution<'_> {
         // 0. DeepSeek-V4.1 Engram n-gram gating at layers 1 & 14 (0 HBM for 151 GiB NVMe-mapped tables!)
         if real_kv && let Some(ref eng) = layer.engram {
             let (ready, embeddings) = self.gguf_engram.map_or(
-                (&self.scratch.d_engram_ready, &self.scratch.engram_emb_uva),
-                |engram| (&engram.ready, &engram.embeddings),
+                (
+                    self.scratch.d_engram_ready.as_ptr(),
+                    &self.scratch.engram_emb_uva,
+                ),
+                |engram| {
+                    (
+                        engram.ready_for_row(row_offset).cast_const(),
+                        &engram.embeddings,
+                    )
+                },
             );
             if microbatch.is_none() && (stage.is_some() || self.legacy_engram) {
                 GgufStepProfile::finish(profile, dense_start, GgufProfilePhase::Dense, stream)?;
@@ -5312,7 +5404,7 @@ impl LayerExecution<'_> {
                 check_cuda(
                     unsafe {
                         ffi::ds_wait_uva_flag_u32(
-                            ready.as_ptr().add(eng.layer_hash_idx),
+                            ready.add(eng.layer_hash_idx),
                             self.scratch.d_engram_expected.as_ptr(),
                             s,
                         )
@@ -5323,20 +5415,41 @@ impl LayerExecution<'_> {
                 dense_start = GgufStepProfile::start(profile, stream)?;
             }
             // Engram projection and gating complete before attention writes Q.
+            let engram_start = GgufStepProfile::start(profile, stream)?;
             let engram_projection = if stage.is_some() {
                 &scratch.q
             } else {
                 &scratch.engram_kv_proj
             };
+            let mut input = microbatch.map_or(
+                embeddings[eng.layer_hash_idx]
+                    .as_ptr()
+                    .wrapping_add(row_offset * ENGRAM_ROW_ELEMS),
+                |input| input.engram.as_ptr(),
+            );
+            if self.gguf_engram.is_some_and(|engram| engram.stage_input) {
+                let elems = b * ENGRAM_ROW_ELEMS;
+                debug_assert!(scratch.o_lora.len() >= elems);
+                // SAFETY: Engram input is pinned and ready before the copy.
+                // The same stream consumes the copy before attention reuses
+                // the output projection workspace.
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_h2d(
+                            scratch.o_lora.as_ptr().cast_mut().cast(),
+                            input.cast(),
+                            elems * size_of::<u16>(),
+                            s,
+                        )
+                    },
+                    "copy Engram input to device",
+                )?;
+                input = scratch.o_lora.as_ptr();
+            }
             check_cuda(
                 unsafe {
                     eng.wkv.project_with_staging(
-                        microbatch.map_or(
-                            embeddings[eng.layer_hash_idx]
-                                .as_ptr()
-                                .wrapping_add(row_offset * ENGRAM_ROW_ELEMS),
-                            |input| input.engram.as_ptr(),
-                        ),
+                        input,
                         engram_projection.as_ptr().cast_mut(),
                         b as i32,
                         staging,
@@ -5348,6 +5461,12 @@ impl LayerExecution<'_> {
             check_cuda(
                 unsafe { eng.apply_gate(h_a, engram_projection.as_ptr(), b as i32, s) },
                 "engram_gate",
+            )?;
+            GgufStepProfile::finish(
+                profile,
+                engram_start,
+                GgufProfilePhase::EngramProjection,
+                stream,
             )?;
         }
 
@@ -5708,6 +5827,7 @@ impl LayerExecution<'_> {
             let index_q_width = ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM;
             let active_stride = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
             let cand_stride = ds41::CANDIDATE_TOPK_BLOCKS;
+            let indexer_start = GgufStepProfile::start(profile, stream)?;
             for first in (0..b).step_by(GGUF_INDEXER_ROWS) {
                 let rows = (b - first).min(GGUF_INDEXER_ROWS);
                 check_cuda(
@@ -5748,6 +5868,7 @@ impl LayerExecution<'_> {
                     "indexer_score_topk_candidates",
                 )?;
             }
+            GgufStepProfile::finish(profile, indexer_start, GgufProfilePhase::Indexer, stream)?;
             if let Some(capture) = self.dfly2_capture {
                 capture.record_indices(lid, scratch.d_active_topk_idxs.as_ptr(), positions, slots, b, stream)?;
             }
@@ -6624,6 +6745,7 @@ impl RigModelRunner {
         segments: &[std::ops::Range<usize>],
         images: Option<GgufVisionInput<'_>>,
         capture: Option<PrefillWindowCapture>,
+        profile: Option<&GgufStepProfile>,
     ) -> Result<()> {
         let capture = capture
             .map(|capture| {
@@ -6642,6 +6764,7 @@ impl RigModelRunner {
             pipeline.prefill.wave_chunks
         };
         let groups = segments.len().div_ceil(width);
+        let profile = profile.filter(|_| width == 1);
         let vision = self.vision.as_ref();
         for wave in 0..pipeline.gpus.len() + groups - 1 {
             let active = |gpu: usize| {
@@ -6696,7 +6819,7 @@ impl RigModelRunner {
                     workers.push(scope.spawn(move || -> Result<()> {
                         device.set_device(gpu)?;
                         work.record_gguf_prefill_wave(
-                            gpu, stage, chunks, width, images, vision, capture,
+                            gpu, stage, chunks, width, images, vision, capture, profile,
                         )
                     }));
                 }
@@ -6969,7 +7092,7 @@ impl RigModelRunner {
                     epoch = epoch.wrapping_add(1).max(1);
                     pipeline
                         .engram
-                        .submit(epoch, &tokens[..rows], &histories[..rows])?;
+                        .submit(epoch, &tokens[..rows], &histories[..rows], None)?;
                     gather_pending = true;
                 }
                 let launch = (|| -> Result<()> {
@@ -7168,6 +7291,8 @@ impl RigModelRunner {
             .context("native GGUF pipeline missing")?;
         // Warm the normal decode path first, then instrument one eager step
         // per requested batch size. No event allocation occurs in normal runs.
+        let segments = pipelined_prefill.then(|| pipeline.prefill.segments(rows));
+        let profile_rows = segments.as_ref().map_or(rows, |segments| segments[0].len());
         let profile = if let Some(batches) = &pipeline.profile_batches
             && decode
             && matches!(rows, 1 | 4 | 5 | 6)
@@ -7181,27 +7306,29 @@ impl RigModelRunner {
             batches.set(seen);
             Some(GgufStepProfile::new(rows)?)
         } else if !decode
-            && rows == pipeline.prefill.segment_rows(rows)
+            && profile_rows == pipeline.prefill.segment_rows(rows)
+            && segments.as_ref().is_none_or(|segments| {
+                segments.len() <= pipeline.prefill.chunks || pipeline.prefill.wave_chunks == 1
+            })
             && pipeline.profile_prefill.replace(false)
         {
-            Some(GgufStepProfile::new(rows)?)
+            Some(GgufStepProfile::new(profile_rows)?)
         } else {
             None
         };
         pipeline
             .engram
-            .submit(self.engram_epoch, token_ids, histories)?;
+            .submit(self.engram_epoch, token_ids, histories, segments.as_deref())?;
         let last_gpu = pipeline.gpus.len() - 1;
         let last = &pipeline.gpus[last_gpu];
         let mut last_chunk_offset = 0;
-        let forwarded = if pipelined_prefill {
-            let segments = pipeline.prefill.segments(rows);
+        let forwarded = if let Some(segments) = &segments {
             last_chunk_offset = segments.last().context("empty GGUF prefill batch")?.start;
             let capture = match pass {
                 GgufForwardPass::Prefill { capture, .. } => capture,
                 GgufForwardPass::Decode => unreachable!("pipelined decode"),
             };
-            self.run_gguf_prefill_pipeline(pipeline, &segments, images, capture)
+            self.run_gguf_prefill_pipeline(pipeline, segments, images, capture, profile.as_ref())
         } else {
             self.run_gguf_pipeline(pipeline, rows, images, decode, profile.as_ref())
         };
@@ -7237,7 +7364,8 @@ impl RigModelRunner {
                     return Ok(Vec::new());
                 };
                 sample.first_row -= last_chunk_offset;
-                Self::sample_gguf_rows(pipeline, &self.scratch, sample, profile.as_ref())
+                let sample_profile = profile.as_ref().filter(|_| segments.is_none());
+                Self::sample_gguf_rows(pipeline, &self.scratch, sample, sample_profile)
             });
         if result.is_err() {
             // Drain launches before the scheduler may reuse mapped inputs for another request.
@@ -11611,7 +11739,7 @@ impl RigModelRunner {
             self.engram_epoch = self.engram_epoch.wrapping_add(1).max(1);
             pipeline
                 .engram
-                .submit(self.engram_epoch, &[tok_cur], &[init_hist])?;
+                .submit(self.engram_epoch, &[tok_cur], &[init_hist], None)?;
         }
         let draft = if dfly2 {
             self.dfly2_propose(seq_slot as usize, pos, tok_cur, temperature, top_p, rng_state)
@@ -14044,31 +14172,38 @@ mod tests {
         let mut produced = [0; GPUS];
         let mut received = [0; GPUS];
         let mut captured = [0; GPUS];
+        let mut engram_ready = [0; 2];
         let path = std::env::temp_dir().join(format!(
             "ds-gguf-prefill-handoff-{}.jsonl",
             std::process::id()
         ));
         let mut trace = std::fs::File::create(&path)?;
-        let mut write_state = |produced, received, captured| {
+        let mut write_state = |produced, received, captured, engram_ready| {
             writeln!(
                 trace,
-                r#"{{"state":{{"produced":{produced:?},"received":{received:?},"captured":{captured:?}}}}}"#
+                r#"{{"state":{{"produced":{produced:?},"received":{received:?},"captured":{captured:?},"engramReady":{engram_ready:?}}}}}"#
             )
         };
-        write_state(produced, received, captured)?;
+        write_state(produced, received, captured, engram_ready)?;
         for wave in 0..GPUS + CHUNKS - 1 {
+            if wave < CHUNKS {
+                for layer in 0..engram_ready.len() {
+                    engram_ready[layer] += 1;
+                    write_state(produced, received, captured, engram_ready)?;
+                }
+            }
             for gpu in (1..GPUS).rev() {
                 if let Some(chunk) = prefill_chunk_for_stage(wave, gpu, CHUNKS) {
                     received[gpu] = chunk + 1;
-                    write_state(produced, received, captured)?;
+                    write_state(produced, received, captured, engram_ready)?;
                 }
             }
             for gpu in 0..GPUS {
                 if let Some(chunk) = prefill_chunk_for_stage(wave, gpu, CHUNKS) {
                     produced[gpu] = chunk + 1;
-                    write_state(produced, received, captured)?;
+                    write_state(produced, received, captured, engram_ready)?;
                     captured[gpu] = chunk + 1;
-                    write_state(produced, received, captured)?;
+                    write_state(produced, received, captured, engram_ready)?;
                 }
             }
         }

@@ -1,6 +1,7 @@
 #include "ds_common.cuh"
 #include "ds_kernels.h"
 #include <cuda_fp8.h>
+#include <cstdlib>
 
 static constexpr int MLA_MAX_TOTAL_SPLITS = 128;
 static DsDeviceWorkspace<float> mla_split_output;
@@ -1220,7 +1221,7 @@ __device__ __forceinline__ void mla_emit_warp_128d(
 // split_o and Stage-2 merge, and falls back dynamically per-CTA if seq_slots/pos_ids are non-contiguous
 // (100% CUDA Graph safe for both prefill and concurrent decode!).
 template <bool FUSED_ROPE, bool WRITE_MXFP8>
-__global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
+__global__ void __launch_bounds__(128, WRITE_MXFP8 ? 3 : 4) sparse_mla_tc_causal_window_kernel(
     const uint16_t* __restrict__ q_bf16,
     const uint16_t* __restrict__ win_kv_base,
     const int32_t* __restrict__ seq_slots,
@@ -3029,6 +3030,22 @@ int ds_sparse_mla_attn_rope_dual_bf16(
             sparse_mla_tc_causal_window_kernel<true, false><<<g, 128, 0, st>>>(
                 q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, topk, softmax_scale);
+            return static_cast<int>(cudaGetLastError());
+        }
+        static const bool prefill_share_all_heads = [] {
+            const char* value = std::getenv("DS_MLA_PREFILL_SHARE_ALL_HEADS");
+            return !value || value[0] != '0' || value[1] != '\0';
+        }();
+        if (prefill_share_all_heads && comp_kv_base && m >= 64 && n_heads == 64) {
+            auto kernel = sparse_mla_tc_fused_kernel<true, false, true, 4, 2>;
+            constexpr auto shared_bytes = sizeof(MlaWgSmem<4, 2>);
+            const auto status = ensure_mla_smem_attr(reinterpret_cast<const void*>(kernel), shared_bytes);
+            if (status != cudaSuccess) return status;
+            const dim3 grid(1, m);
+            kernel<<<grid, 512, shared_bytes, st>>>(
+                q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, topk,
+                softmax_scale);
             return static_cast<int>(cudaGetLastError());
         }
         if (m >= 32) {

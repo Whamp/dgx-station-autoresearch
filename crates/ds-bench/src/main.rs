@@ -55,6 +55,12 @@ struct Args {
     /// Evaluate one calibration domain to split long runs (rust, python, math, technical, needle).
     #[arg(long, requires = "ear10")]
     ear10_domain: Option<String>,
+    /// Save native BF16/FP32 teacher-forced logits for a later EAR comparison.
+    #[arg(long, requires = "ear10", conflicts_with = "ear10_read_native_logits")]
+    ear10_write_native_logits: Option<PathBuf>,
+    /// Compare this build's native logits against a saved reference.
+    #[arg(long, requires = "ear10")]
+    ear10_read_native_logits: Option<PathBuf>,
     /// Optional external Responses API URL (e.g. <http://127.0.0.1:8080/v1/responses>).
     #[arg(long)]
     url: Option<String>,
@@ -1598,6 +1604,14 @@ fn run_main() -> Result<u8> {
         return ear::run(
             scope,
             args.ear10_domain.as_deref(),
+            args.ear10_write_native_logits
+                .as_deref()
+                .map(ear::NativeLogits::Write)
+                .or_else(|| {
+                    args.ear10_read_native_logits
+                        .as_deref()
+                        .map(ear::NativeLogits::Read)
+                }),
             &args.results_dir,
             &cycle_stamp,
             deadline,
