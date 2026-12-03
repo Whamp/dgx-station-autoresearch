@@ -1298,6 +1298,21 @@ int launch_prefill_mma(const uint16_t* input, Slices slices, Output* output,
                 input, slices, output, m, n, k, groups);
         return cudaGetLastError();
     };
+    if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K || Format == DS_GGUF_Q8_0) {
+        static const bool wide_dense = [] {
+            const char* value = std::getenv("DS_GGUF_DENSE_EIGHT_WARPS");
+            if (!value) return Format != DS_GGUF_Q8_0;
+            return std::strcmp(value, "1") == 0 ||
+                (Format == DS_GGUF_Q5_K && std::strcmp(value, "q5_k") == 0);
+        }();
+        // Giant Q4_K query and output projections benefit from the wider
+        // CTA. The general Q4_K fixture favors four warps.
+        const bool wide_shape = Format != DS_GGUF_Q4_K ||
+            (n == 32768 && k == 1280) || (n == 5120 && k == 8192);
+        if (wide_dense && wide_shape && m >= 256 && n >= 512) {
+            return launch.template operator()<4, 8, Format != DS_GGUF_Q8_0>();
+        }
+    }
     if constexpr (mma_iq1_format<Format>) {
         if (m >= 256) return launch.template operator()<4, 8, true>();
     }
@@ -1923,15 +1938,27 @@ struct ExpertGroup {
     int count;
 };
 
+struct ColdExpertStage {
+    DsGgufExpertPtrs* table;
+    int32_t* slots;
+    uint8_t* packed;
+    size_t gate_bytes;
+    size_t down_bytes;
+    size_t gate_stride;
+    size_t expert_stride;
+    int capacity;
+};
+
 // Workspace is [group count, route indices, group descriptors]. There can be at
 // most one group per route. Group order does not affect output accumulation.
 __device__ __forceinline__ ExpertGroup* expert_groups(int32_t* plan, int routes) {
     return reinterpret_cast<ExpertGroup*>(plan + 1 + routes);
 }
 
-template <bool PreserveSmallMmaTail = false>
+template <bool PreserveSmallMmaTail = false, bool StageCold = false>
 __global__ void gguf_bucket_expert_routes(
-    const int32_t* topk_ids, int32_t* plan, int routes, int n_experts, int group_size) {
+    const int32_t* topk_ids, int32_t* plan, int routes, int n_experts, int group_size,
+    const DsGgufExpertPtrs* experts = nullptr, ColdExpertStage stage = {}) {
     __shared__ int counts[kMaxGroupedExperts];
     __shared__ int offsets[kMaxGroupedExperts];
     __shared__ int starts[kMaxGroupedExperts];
@@ -1994,6 +2021,54 @@ __global__ void gguf_bucket_expert_routes(
         }
     }
     if (thread == 0) plan[0] = next_group;
+
+    if constexpr (StageCold) {
+        // Reuse offsets after the route indices are finished. Stage the mapped
+        // experts with the most routes, breaking ties in expert ID order.
+        __syncthreads();
+        if (thread < stage.capacity) stage.slots[thread] = -1;
+        if (thread < n_experts) {
+            const auto expert = experts[thread];
+            stage.table[thread] = expert;
+            const auto addresses = reinterpret_cast<uintptr_t>(expert.w1) |
+                reinterpret_cast<uintptr_t>(expert.w2) | reinterpret_cast<uintptr_t>(expert.w3);
+            offsets[thread] = (expert.is_vram || addresses % alignof(uint4)) ? 0 : counts[thread];
+        }
+        __syncthreads();
+        if (thread < n_experts && offsets[thread] >= kTensorMinRoutes) {
+            const int count = offsets[thread];
+            int slot = 0;
+            for (int expert = 0; expert < n_experts && slot < stage.capacity; ++expert) {
+                slot += offsets[expert] > count || (offsets[expert] == count && expert < thread);
+            }
+            if (slot < stage.capacity) stage.slots[slot] = thread;
+        }
+    }
+}
+
+__global__ void gguf_stage_cold_experts(const DsGgufExpertPtrs* experts, ColdExpertStage stage) {
+    const int slot = blockIdx.y / 3;
+    const int projection = blockIdx.y % 3;
+    const int id = stage.slots[slot];
+    if (id < 0) return;
+    const auto expert = experts[id];
+    const auto* src = projection == 0 ? expert.w1 : projection == 1 ? expert.w3 : expert.w2;
+    const size_t bytes = projection == 2 ? stage.down_bytes : stage.gate_bytes;
+    auto* dst = stage.packed + slot * stage.expert_stride + projection * stage.gate_stride;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t vectors = bytes / sizeof(uint4);
+    for (size_t item = i; item < vectors; item += blockDim.x * gridDim.x) {
+        reinterpret_cast<uint4*>(dst)[item] = reinterpret_cast<const uint4*>(src)[item];
+    }
+    if (i < bytes % sizeof(uint4)) dst[vectors * sizeof(uint4) + i] = src[vectors * sizeof(uint4) + i];
+    if (i == 0) {
+        if (projection == 0) {
+            stage.table[id].w1 = dst;
+            stage.table[id].is_vram = 1;
+        }
+        else if (projection == 1) stage.table[id].w3 = dst;
+        else stage.table[id].w2 = dst;
+    }
 }
 
 // Each group has at most sixteen routes. Four warps split the K dimension,
@@ -2671,8 +2746,28 @@ cudaError_t copy_cold_expert(
     return cudaSuccess;
 }
 
-// The route plan is copied once per layer to choose packed host transfers.
-// Each staged expert occupies both projections and its down weights in one bank.
+ColdExpertStage cold_expert_stage(
+    uint16_t* scratch, size_t elems, int n_experts, size_t gate_bytes, size_t down_bytes) {
+    const auto align = [](size_t bytes) { return (bytes + 127) & ~size_t{127}; };
+    const size_t table_bytes = align(n_experts * sizeof(DsGgufExpertPtrs));
+    const size_t header_bytes = table_bytes + align(n_experts * sizeof(int32_t));
+    const size_t bytes = elems * sizeof(uint16_t);
+    if (bytes <= header_bytes || !gate_bytes || !down_bytes ||
+        reinterpret_cast<uintptr_t>(scratch) % alignof(uint4)) return {};
+    const size_t gate_stride = align(gate_bytes);
+    const size_t expert_stride = 2 * gate_stride + align(down_bytes);
+    auto* raw = reinterpret_cast<uint8_t*>(scratch);
+    return {
+        reinterpret_cast<DsGgufExpertPtrs*>(raw),
+        reinterpret_cast<int32_t*>(raw + table_bytes),
+        raw + header_bytes,
+        gate_bytes, down_bytes, gate_stride, expert_stride,
+        static_cast<int>(min(static_cast<size_t>(n_experts), (bytes - header_bytes) / expert_stride)),
+    };
+}
+
+// Device staging publishes a scratch table on the compute stream. Legacy DMA
+// uses the route plan on the host to queue one packed expert per bank.
 int launch_moe_mma_prefill(
     const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
     const DsGgufExpertPtrs* experts, const DsGgufExpertPtrs* host_experts,
@@ -2697,6 +2792,13 @@ int launch_moe_mma_prefill(
     const bool wide = wide_enabled && m >= 1024 &&
         wide_format(dtype_w13) && wide_format(dtype_w2);
     const int group_rows = wide ? 32 : kMoeMmaRows;
+    static const bool device_stage_enabled = [] {
+        const char* value = std::getenv("DS_GGUF_EXPERT_GPU_STAGE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const auto device_stage = device_stage_enabled && !overlap && !profile && wide
+        ? cold_expert_stage(staging, staging_elems, n_experts, gate_bytes, down_bytes)
+        : ColdExpertStage{};
     const auto aux = overlap ? static_cast<cudaStream_t>(transfer->stream) : nullptr;
     ExpertPrefillTiming timing;
     const auto mark = [&](int boundary) {
@@ -2704,7 +2806,10 @@ int launch_moe_mma_prefill(
     };
     int status = mark(0);
     if (status != cudaSuccess) return status;
-    if (wide) {
+    if (device_stage.capacity != 0) {
+        gguf_bucket_expert_routes<true, true><<<1, 512, 0, stream>>>(
+            topk_ids, plan, routes, n_experts, group_rows, experts, device_stage);
+    } else if (wide) {
         gguf_bucket_expert_routes<true><<<1, 512, 0, stream>>>(
             topk_ids, plan, routes, n_experts, group_rows);
     } else {
@@ -2779,6 +2884,15 @@ int launch_moe_mma_prefill(
     status = launch_sparse.template operator()<false>(dtype_w13, inter, hidden);
     if (status == cudaSuccess) status = launch_sparse.template operator()<true>(dtype_w2, hidden, inter);
     if (status != cudaSuccess) return drain_on_error(status);
+    const DsGgufExpertPtrs* mma_experts = experts;
+    if (device_stage.capacity != 0) {
+        // The same stream owns the scratch from route bucketing through both
+        // MMA consumers. Sparse routes keep their original accumulation path.
+        gguf_stage_cold_experts<<<dim3(64, 3 * device_stage.capacity), kThreads, 0, stream>>>(
+            experts, device_stage);
+        if ((status = cudaGetLastError()) != cudaSuccess) return status;
+        mma_experts = device_stage.table;
+    }
     if ((status = mark(2)) != cudaSuccess) return drain_on_error(status);
 
     const auto launch = [&]<bool Down>(int type, int n, int k, DsGgufExpertPtrs expert, ExpertGroup group) {
@@ -2791,7 +2905,7 @@ int launch_moe_mma_prefill(
                 const dim3 grid((static_cast<unsigned>(n) + channels - 1) / channels, jobs);
                 const auto project = [&]<bool StagedWeights, int Tiles = kMoeMmaTiles>() {
                     gguf_moe_mma_kernel<Format, Down, StagedWeights, Tiles><<<grid, kThreads, 0, stream>>>(
-                        Down ? intermediate : input, experts, plan,
+                        Down ? intermediate : input, mma_experts, plan,
                         Down ? static_cast<void*>(partials) : static_cast<void*>(intermediate),
                         routes, top_k, n, k, limit, overlap && group.count == 0, expert, group);
                 };

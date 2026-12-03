@@ -14351,6 +14351,50 @@ mod tests {
     }
 
     #[test]
+    fn everystate_conform_gguf_gpu_expert_stage() -> Result<()> {
+        use std::io::Write as _;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs");
+        let path = std::env::temp_dir().join(format!(
+            "ds-gguf-gpu-expert-stage-{}.jsonl",
+            std::process::id()
+        ));
+        let mut trace = std::fs::File::create(&path)?;
+        let mut write_state = |routed, staged, gate, down| {
+            writeln!(
+                trace,
+                r#"{{"state":{{"routed":{routed},"staged":{staged},"gate":{gate},"down":{down}}}}}"#
+            )
+        };
+        write_state(0, 0, 0, 0)?;
+        // Each layer's route plan, copy, gate/up and down kernels use one stream.
+        for previous in 0..3 {
+            let layer = previous + 1;
+            write_state(layer, previous, previous, previous)?;
+            write_state(layer, layer, previous, previous)?;
+            write_state(layer, layer, layer, previous)?;
+            write_state(layer, layer, layer, layer)?;
+        }
+        let output = std::process::Command::new("everystate")
+            .arg("conform")
+            .arg("-config")
+            .arg(root.join("GgufGpuExpertStage.cfg"))
+            .arg("-trace")
+            .arg(&path)
+            .arg(root.join("GgufGpuExpertStage.tla"))
+            .output();
+        std::fs::remove_file(path)?;
+        let output = output?;
+        ensure!(
+            output.status.success(),
+            "GgufGpuExpertStage trace diverged: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
+    }
+
+    #[test]
     fn everystate_conform_gguf_cold_slabs() -> Result<()> {
         use std::io::Write as _;
 

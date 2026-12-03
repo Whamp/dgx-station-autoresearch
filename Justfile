@@ -6,7 +6,7 @@ build:
 install:
     cargo install --profile release --locked --path crates/ds-cli --bin ds --force
 
-# Check 20 TLA+ configurations and 26 broken mutations on the CPU.
+# Check 21 TLA+ configurations and 28 broken mutations on the CPU.
 verify-specs:
     @command -v everystate >/dev/null || { echo 'everystate is required on PATH. Install it with cargo install everystate.' >&2; exit 127; }
     ./scripts/run_test_cycle.sh --command ./scripts/verify_specs.sh
