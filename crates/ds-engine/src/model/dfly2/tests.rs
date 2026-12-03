@@ -52,7 +52,7 @@ fn real_dfly2_forward_trace() -> Result<()> {
     let rig = RigCluster::init()?;
     let mut draft = Dfly2::load(&draft_weights, &rig)?;
     let table = GgufEmbedding::load(&target)?;
-    let head = load_projection(&target, "head", &draft.stages[2].stream)?;
+    let head = load_projection(&target, "head", &draft.correction_stream)?;
     // Use a position where all 640 context entries are distinct. Shortening the
     // retained synthetic history leaves enough high-position coverage to check YaRN.
     let position = 16_384;

@@ -47,15 +47,17 @@ selection in code.
 | GPU | UUID | PCIe address | Link and measured bandwidth |
 | --- | --- | --- | --- |
 | 0 | `GPU-b7d91730-fe96-db79-403e-14436f8d5a4e` | `0000:01:00.0` | Gen4 ×16, ~26.2 GB/s |
-| 1 | `GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017` | `0000:2B:00.0` | Gen4 ×8, ~13.0 GB/s |
-| 2 | `GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d` | `0000:41:00.0` | Gen4 ×16, ~26.2 GB/s |
+| 1 | `GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017` | `0000:2B:00.0` | Gen4 ×16, ~26.3 GB/s |
+| 2 | `GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d` | `0000:41:00.0` | Gen4 ×16, ~26.3 GB/s |
 | 3 | `GPU-4ac7d064-93e5-eca1-73b7-1062935863e8` | `0000:61:00.0` | Gen4 ×16, ~26.2 GB/s |
 
 - Four GeForce RTX 3090s, Ampere SM 8.6. Each has 24,576 MiB (24 GiB) of
   GDDR6X, ~936 GB/s memory bandwidth, and a 230 W power cap. The 96 GiB total
   is split into four separate device budgets. All four GPUs serve inference.
 - One NUMA node, PCIe Gen4 NODE topology, and PCIe peer-to-peer access on all
-  six pairs. There is no NVLink or coherent GPU-to-host memory interconnect.
+  six pairs. All four links are ×16. The backbone assigns ten consecutive
+  layers to each GPU. DSpark and DFly2 each place draft layers on GPUs 0–2.
+  There is no NVLink or coherent GPU-to-host memory interconnect.
 - AMD Ryzen Threadripper PRO 3945WX, 12 cores and 24 threads, Zen 2, AVX2,
   FMA, F16C, and 64 MiB L3. System memory is 128 GB DDR4 (~123 GiB Linux
   usable), with zero swap.
@@ -92,8 +94,7 @@ compilation independent of the live service.
   `cp.async` with explicit staging and barriers. Reuse on-chip state where the
   register and shared-memory budgets permit it.
 - Overlap P2P activation transfers and pinned-host DMA with independent work.
-  Account for GPU 1's ×8 link when assigning layers, transfer volume, and
-  pipeline boundaries. Measure DMA, peer transfers, and contention separately.
+  Measure DMA, peer transfers, and contention separately.
 - Evaluate two CPU work lanes on Zen 2 for Engram and cold expert unpacking.
   Reuse bounded pinned buffers. Use AVX2/FMA/F16C where suitable. Avoid
   `pdep` in IQ1_S/IQ2 hot paths because Zen 2 implements it in slow microcode.
@@ -195,9 +196,14 @@ parity, transfer behavior, and production-scale capacity have separate gates.
 3. Validate 512K and 1M retrieval, native KV capacity, and 16-token prefix reuse
    on multiple tool turns. Measure mixed traffic at C=4 and up to C=8.
 4. Use resource and stall measurements to choose persistent/fused stages.
-   Measure the ×8 PCIe bottleneck and cold-expert and Engram residency costs.
+   Measure PCIe contention and cold-expert and Engram residency costs.
 5. Keep scope exclusively on `DeepSeek-V4.1-Flash-1017` Project Maya GGUFs
    (`Mix-128G`, `Maya-S`). Do not add other model families unless requested.
+
+Cycle 11 measured 491.04 cold prefill tok/s at 4K and 475.33 at 16K with
+balanced native BF16 placement. The historical Maya reference is 1,821
+tok/s at 131K. See the [Cycle 11 receipt](results/latest.md) for the
+exact parity gate, concurrency results, and the rejected FP16 and DMA trials.
 
 ## Workspace commands
 

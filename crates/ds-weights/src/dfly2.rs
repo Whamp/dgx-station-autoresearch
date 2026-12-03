@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
+use ds_config::hw::{DFLY2_STAGE_GPUS as LAYER_GPUS, NUM_GPUS};
 
 use crate::{DType, GgufReader, GgufWeightStore, MemoryTier, Shard, read_gguf_tensors};
 
-const LAYER_GPUS: [u8; 3] = [0, 2, 3];
 const TARGET_LAYERS: [u32; 3] = [28, 32, 36];
 
 enum Metadata {
@@ -203,11 +203,14 @@ impl GgufWeightStore {
         }
 
         let dir = path.parent().context("DFly2 GGUF has no parent")?;
+        let [first, second, third] = LAYER_GPUS.map(u8::try_from);
+        let layer_gpus = [first?, second?, third?];
+        let correction_gpu = u8::try_from(NUM_GPUS - 1)?;
         let store = Self::from_shards(dir.to_path_buf(), vec![shard], metas, |meta| {
             let gpu = match crate::layer_tensor(&meta.name) {
-                Some((layer, _)) => LAYER_GPUS.get(layer).copied(),
-                None if meta.name.starts_with("fusion.") => Some(LAYER_GPUS[0]),
-                None => Some(LAYER_GPUS[2]),
+                Some((layer, _)) => layer_gpus.get(layer).copied(),
+                None if meta.name.starts_with("fusion.") => Some(layer_gpus[0]),
+                None => Some(correction_gpu),
             };
             gpu.map_or(MemoryTier::Skip, MemoryTier::GpuVram)
         })?;

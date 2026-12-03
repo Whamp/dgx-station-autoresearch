@@ -1309,8 +1309,8 @@ mod tests {
         assert_eq!(summary.nvme_engram_bytes, 161_284_798_500);
         for (tensor, gpu) in [
             ("mtp.0.attn.wkv.weight", 0),
-            ("mtp.1.attn.wkv.weight", 2),
-            ("mtp.2.attn.wkv.weight", 3),
+            ("mtp.1.attn.wkv.weight", 1),
+            ("mtp.2.attn.wkv.weight", 2),
             ("mtp.0.main_proj.weight", 3),
         ] {
             assert_eq!(classify_tensor_tier(tensor, 0), MemoryTier::GpuVram(gpu));

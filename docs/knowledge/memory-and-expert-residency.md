@@ -21,11 +21,11 @@ GPU VRAM until an operator-approved window.
 ## Placement and bandwidth
 
 PCIe peer-to-peer is available on all six pairs on the single NUMA node.
-GPU 1 has a Gen4 ×8 link at ~13.0 GB/s. The other three use Gen4 ×16 at
-~26.2 GB/s each. These are link measurements for the rig. Concurrent DMA,
-peer traffic, and the effective rate inside a model step need separate
-measurements. Reserve margin on GPU 1 and test layer assignments and staging
-volumes that minimize traffic on its link.
+All four GPUs use Gen4 ×16. The Cycle 11 transfer probe measured
+26.20–26.27 GB/s host to device and 26.11–26.27 GB/s on the 12 directed
+peer paths. Concurrent DMA, peer traffic, and the effective rate inside
+a model step need separate measurements. Each GPU runs ten consecutive
+backbone layers.
 
 Keep hot expert weights near their compute. Stage cold rows through reusable
 pinned DDR4 buffers and overlap copies with independent GPU work. Keep each

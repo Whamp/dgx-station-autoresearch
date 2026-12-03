@@ -69,8 +69,23 @@ The Project Maya figures use the reference workloads in the baseline table.
 On the matched 669b896 control, native prefill was 132.34 and
 135.85 tok/s at 4K and 16K. Every cold and restored retrieval
 through 16K returned 47. The worst real-weight FP32 relative RMS was
-3.43e-07. The [Cycle 10 receipt](results/latest.md) includes the
+3.43e-07. The [Cycle 10 receipt](results/cycle10-evidence/cycle10.md) includes the
 projection sweep, TTFT, target verification, concurrency, and parity.
+
+### Cycle 11 Mix-128G prefill on four Gen4 ×16 links
+
+The backbone now uses ten layers per GPU. Native BF16 cold prefill
+reached **491.04 tok/s at 4K** and **475.33 tok/s at 16K**. Cold and
+restored retrieval returned 47 at 1,317, 4,096, 16,384, and 32,768
+tokens. Project Maya's 1,821 tok/s reference uses a 131K prompt.
+
+The dense FP16 cuBLASLt trial reached 587.72 tok/s at 4K and failed
+the serial-versus-pipeline logit gate. The default uses native BF16
+and 1,024-row stages. `DS_EXACT_FP32_PREFILL=1` selects the exact
+path when testing FP16 options. `DS_GGUF_PREFILL_STAGE_ROWS=adaptive`
+enables 1,024–4,096 rows for benchmarks. See the
+[Cycle 11 receipt](results/latest.md) for parity, concurrency, and
+the kernel results.
 
 ## Hardware
 
@@ -84,9 +99,13 @@ enabled across all six pairs. There is no NVLink or coherent GPU-to-host link.
 | GPU | UUID | PCIe address | Link and measured bandwidth |
 | --- | --- | --- | --- |
 | 0 | `GPU-b7d91730-fe96-db79-403e-14436f8d5a4e` | `0000:01:00.0` | ×16, ~26.2 GB/s |
-| 1 | `GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017` | `0000:2B:00.0` | ×8, ~13.0 GB/s |
-| 2 | `GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d` | `0000:41:00.0` | ×16, ~26.2 GB/s |
+| 1 | `GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017` | `0000:2B:00.0` | ×16, ~26.3 GB/s |
+| 2 | `GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d` | `0000:41:00.0` | ×16, ~26.3 GB/s |
 | 3 | `GPU-4ac7d064-93e5-eca1-73b7-1062935863e8` | `0000:61:00.0` | ×16, ~26.2 GB/s |
+
+The backbone places ten consecutive layers on each GPU. DSpark and DFly2
+place their three draft layers on GPUs 0–2. GPU 3 owns the backbone LM head,
+the DSpark seed projection, and DFly2 correction.
 
 Build with Rust 1.100.0 (edition 2024, `-C target-cpu=znver2`) and CUDA 12.4.
 The compiler is `/usr/bin/nvcc -gencode=arch=compute_86,code=sm_86`. CUDA headers
@@ -124,9 +143,8 @@ The payload figures are derived before metadata, window state, and scratch.
 Exact 16-token prefix pages can share capacity across streams. Budget each GPU
 and pinned-host buffers separately. Neither GGUF set fits wholly in VRAM.
 Reserve KV, activation and staging scratch, runtime overhead, and safety
-headroom before assigning resident weights. Cycle 8 verified the asymmetric
-4-GPU placement (`[11, 8, 11, 10]` layers, GPU 1 100% VRAM-resident) and
-8 × 1,048,576-token native BF16 KV reservation (25.00 GiB in pinned DDR4). See
+headroom before assigning resident weights. The balanced placement reserves
+8 × 1,048,576-token native BF16 KV slots (25.00 GiB in pinned DDR4). See
 [memory and expert residency](docs/knowledge/memory-and-expert-residency.md).
 
 ## Models: symlinks only

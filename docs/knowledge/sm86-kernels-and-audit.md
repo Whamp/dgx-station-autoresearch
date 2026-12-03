@@ -9,13 +9,17 @@ Keep accumulation, activations, and native BF16 KV at the reference precision.
 - Fuse GGUF block unpacking and scaling with decode GEMV. Compare grouped
   GEMM for mixed prefill and batched routes. Check the CPU and GPU
   reference outputs before timing.
+- Benchmark FP16 cuBLASLt operand staging as an explicit experiment.
+  Cycle 11 measured faster dense projections and a serial-versus-pipeline
+  logit difference above the gate. Keep native BF16 as the default.
+  Enable `DS_EXACT_FP32_PREFILL=1` to select the exact path when testing
+  FP16 options.
 - Evaluate warp-level `mma.sync` and `ldmatrix` for compatible tiles.
   Evaluate `cp.async` for overlapping global-to-shared copies with useful
   compute. Track copy group commits, waits, and bank reuse.
 - Stage inter-GPU P2P and pinned-host copies ahead of consumers where the
-  dependency graph permits it. The ×8 GPU 1 link takes special care when
-  choosing pipeline boundaries. Test transfer volume and overlap at C=1
-  and C=4–8.
+  dependency graph permits it. Test transfer volume and overlap across the
+  four Gen4 ×16 links at C=1 and C=4–8.
 - Check the real block shape and shared memory alongside compiler register
   counts. SM86 provides 65,536 32-bit registers per SM and at most 255
   registers per thread. Up to 48 warps can reside on an SM. The shared-memory

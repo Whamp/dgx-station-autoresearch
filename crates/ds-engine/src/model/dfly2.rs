@@ -1,19 +1,19 @@
 mod attention;
 
 use super::{
-    GGUF_UPLOAD_CHUNK_BYTES, GgufDecodeGraph, GgufEmbedding, GgufExpertMatrix, GgufExperts,
-    ProjectionWeight, RigCluster, load_f32_vram, load_projection, load_stacked_projections,
-    tensor_meta,
+    GGUF_HEAD_GPU, GGUF_UPLOAD_CHUNK_BYTES, GgufDecodeGraph, GgufEmbedding, GgufExpertMatrix,
+    GgufExperts, ProjectionWeight, RigCluster, load_f32_vram, load_projection,
+    load_stacked_projections, tensor_meta,
 };
 use anyhow::{Context, Result, ensure};
 use attention::{Attention, AttentionScratch, DraftRows};
 use ds_config::ds41;
+use ds_config::hw::DFLY2_STAGE_GPUS as GPUS;
 use ds_cuda::{CudaStream, DeviceBuf, DsGgufType, PinnedHostBuf, check_cuda, ffi};
 use ds_weights::GgufWeightStore;
 use std::cell::RefCell;
 
 pub(super) const LAYERS: [usize; 3] = [28, 32, 36];
-pub(super) const GPUS: [usize; 3] = [0, 2, 3];
 pub(super) const BLOCK: usize = 6;
 pub(super) const PROPOSALS: usize = BLOCK - 1;
 pub(super) const CONTEXT_WIDTH: usize = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
@@ -127,6 +127,7 @@ pub(super) struct Dfly2 {
     stages: [Stage; 3],
     fusion: Fusion,
     correction: Correction,
+    correction_stream: CudaStream,
     output_norm: DeviceBuf<f32>,
     tokens: PinnedHostBuf<u32>,
     positions: PinnedHostBuf<i32>,
@@ -696,8 +697,13 @@ impl Correction {
         })
     }
 
-    fn forward(&self, stage: &Stage, slot: usize, rows: &DraftRows) -> Result<()> {
-        let stream = &stage.stream;
+    fn forward(
+        &self,
+        stage: &Stage,
+        slot: usize,
+        rows: &DraftRows,
+        stream: &CudaStream,
+    ) -> Result<()> {
         let s = stream.raw();
         // SAFETY: Slot order ensures all causal keys were written earlier on this stream.
         unsafe {
@@ -860,14 +866,15 @@ impl Dfly2 {
             .context("expected three DFly2 stages")?;
         rig.set_device(GPUS[0])?;
         let fusion = Fusion::load(store, &stages[0].stream)?;
-        rig.set_device(GPUS[2])?;
-        let stream = &stages[2].stream;
-        let correction = Correction::load(store, stream)?;
-        let output_norm = load_f32_vram(store, "output_norm.weight", stream)?;
+        rig.set_device(GGUF_HEAD_GPU)?;
+        let correction_stream = rig.create_stream()?;
+        let correction = Correction::load(store, &correction_stream)?;
+        let output_norm = load_f32_vram(store, "output_norm.weight", &correction_stream)?;
         Ok(Self {
             stages,
             fusion,
             correction,
+            correction_stream,
             output_norm,
             tokens: PinnedHostBuf::alloc(BLOCK)?,
             positions: PinnedHostBuf::alloc(BLOCK)?,
@@ -1017,8 +1024,10 @@ impl Dfly2 {
             }
         }
 
-        let stage = &self.stages[2];
-        let stream = &stage.stream;
+        // The final draft stage has synchronized its hidden state and context.
+        // The correction kernels read them through peer access on the LM head GPU.
+        rig.set_device(GGUF_HEAD_GPU)?;
+        let stream = &self.correction_stream;
         let stochastic = temperature > 0.0;
         if observer.is_some() {
             self.correct_and_sample(table, head, &rows, stochastic, observer)?;
@@ -1049,7 +1058,7 @@ impl Dfly2 {
         mut observer: Option<&mut DraftObserver<'_>>,
     ) -> Result<()> {
         let stage = &self.stages[2];
-        let stream = &stage.stream;
+        let stream = &self.correction_stream;
         rmsnorm(
             stage.collapsed.as_ptr(),
             &self.output_norm,
@@ -1074,7 +1083,7 @@ impl Dfly2 {
                     1,
                     stream,
                 )?;
-                self.correction.forward(stage, slot, rows)?;
+                self.correction.forward(stage, slot, rows, stream)?;
                 if slot == 0 {
                     continue;
                 }

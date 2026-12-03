@@ -1,258 +1,240 @@
-# Cycle 10 · Native SM 8.6 prefill and target verification
+# Cycle 11 · Balanced Gen4 ×16 placement and dense prefill
 
-Mix-128G cold prefill rose from **132.34 to 420.73 tok/s at 4K** and
-from **135.85 to 404.55 tok/s at 16K**. The matched 1,024-row
-profile put GPU 1 resident MoE at **44.61 ms/layer**, from
-**43.92 ms/layer**. All cold and restored retrievals returned 47. The previous default with
-DMA reached 381.53 and 377.18 tok/s on these fixtures.
+Mix-128G native BF16 reached **491.04 prefill tok/s at 4K** and **475.33
+at 16K**. Cycle 10 measured 420.73 at 4K and 404.55 at 16K on the previous
+PCIe topology. A native repeat reached 420.56 tok/s at 32K. Project Maya's historical
+1,821 tok/s result uses a 131K prompt. The Cycle 11 throughput target
+of 1,200–2,000 tok/s remains unmet.
 
-Base revision 669b896 and the Cycle 10 worktree ran on server60 with four
-RTX 3090s, fixed [11, 8, 11, 10] layer placement, and GPU 1 at PCIe Gen4 ×8.
-The checkpoint was DeepSeek-V4.1-Flash-1017 abliterated Mix-128G.
-The matched long-prefill control and the final candidate use mapped
-cold-expert weights. Live tests used loopback Responses SSE, reasoning disabled, and seed 42 on single
-requests. Sampling was greedy or T=0.7, p=0.9 as labeled.
+The reseated Cycle 10 binary ran the 4K and 16K cold requests in
+9.42 and 38.55 seconds to first text. The balanced native control
+reached 491.04 and 475.33 engine tok/s at 8.47 and 34.66 seconds to
+first text. The dense FP16 trial then reached 7.10 and 29.33 seconds.
+[Reseated baseline](cycle11-evidence/base-mix-ar1) ·
+[Balanced native control](cycle11-evidence/placement-ar1) ·
+[Dense-only trial](cycle11-evidence/dense-only).
 
-[Hypothesis](cycle10-evidence/hypothesis.md) · [Checkpoint files](cycle10-evidence/checkpoint-files.txt)
-· [Binary hashes](cycle10-evidence/binary.sha256) · [Source hashes](cycle10-evidence/source.sha256)
-· [Metrics JSON](cycle10-evidence/metrics.json).
-All tests and benchmarks ran through the 300-second cycle runner.
+Cycle 11 uses ten backbone layers per GPU and places draft layers on
+GPUs 0–2. GPU 3 owns the backbone LM head, DSpark's seed projection,
+and DFly2 correction. DSpark has a second native LM-head allocation
+on GPU 2 for its local draft projection. The transfer probe measured
+26.20–26.27 GB/s H2D and 26.11–26.27 GB/s on all 12 directed peer
+paths. The balanced native control held 12,423 backbone experts
+in VRAM, versus 12,290 on the reseated Cycle 10 control.
+[PCIe probe](cycle11-evidence/base-probe.log) ·
+[Placement logs](cycle11-evidence/placement-ar1/serve.log).
 
-## Kernel probes
+The dense FP16 cuBLASLt trial reached 587.72, 561.94, and 478.13
+tok/s at 4K, 16K, and 32K. It returned 47 in every cold and restored
+retrieval. The proposed model default then failed the 4K serial-versus-
+pipeline logit gate with a max absolute difference of 0.106730938.
+The production default uses native BF16. `DS_EXACT_FP32_PREFILL=1`
+selects the exact path when testing FP16 options.
+[Dense default parity failure](cycle11-evidence/parity-model.log) ·
+[Archived dense default prototype](cycle11-evidence/dense-default-experiment.patch).
 
-Base → Cycle 10 on GPU 0 with warm synthetic weights, N=2,304 and K=5,120.
-The separate precision gate used real weights.
+The default stage size stays at 1,024 rows. At 4,096-row capacity the
+adaptive layout held 11,145 resident experts, 1,277 fewer than the
+matched native repeat. It reached 426.56 and 393.32 tok/s at 16K and
+32K. It remains available through `DS_GGUF_PREFILL_STAGE_ROWS=adaptive`.
+[Adaptive native](cycle11-evidence/native-adaptive/serve.log).
 
-| Format | M=64 (µs) | M=256 (µs) | M=1024 (µs) |
-| --- | --- | --- | --- |
-| IQ1_S | 130.3 → 108.7 | 313.4 → 144.6 | 1,376.4 → 512.2 |
-| IQ1_M | 184.3 → 113.5 | 501.9 → 175.5 | 1,997.0 → 603.7 |
-| IQ2_XXS | 158.2 → 137.9 | 312.6 → 243.6 | 1,147.1 → 803.1 |
-| Q4_K | 175.5 → 166.4 | 402.7 → 264.3 | 1,418.0 → 821.0 |
-| Q5_K | 189.3 → 188.9 | 473.2 → 271.3 | 2,136.1 → 1,073.2 |
-| Q6_K | 288.9 → 251.8 | 665.1 → 263.9 | 2,800.0 → 1,044.7 |
-| Q8_0 | 155.2 → 152.5 | 250.0 → 243.8 | 883.1 → 869.6 |
+The native routed kernel stays selected. On GPU 1, with all test weights
+resident at 1,024 rows, native BF16 took 16.671 ms and the best fused
+FP16 variant took 43.831 ms. At 64 routes per expert, native BF16 took
+69.826 ms and FP16 cuBLASLt took 169.110 ms. The adaptive fused FP16
+trial also returned 5 on the cold 16K retrieval with DMA disabled.
+The trial stopped at that gate. The earlier fixed-size fused trial
+returned 47 at all four lengths and generated 112 tokens coherently
+at 16K. Its throughput was lower than the native control. [First fused trial](cycle11-evidence/half-ar1) ·
+[Adaptive fused failure](cycle11-evidence/reuse-adaptive/retrieval-16384-cold.json) ·
+[Archived kernel and test patch](cycle11-evidence/fused-fp16-experiment.patch).
 
-| Format | M=1 (µs) | M=2 (µs) | M=4 (µs) | M=5 (µs) | M=6 (µs) | M=8 (µs) |
-| --- | --- | --- | --- | --- | --- | --- |
-| IQ1_S | 12.5 → 12.5 | 26.6 → 26.6 | 32.4 → 28.5 | 32.5 → 28.7 | 32.6 → 28.9 | 33.3 → 29.4 |
-| IQ1_M | 15.3 → 15.7 | 27.1 → 27.7 | 42.9 → 35.1 | 50.9 → 35.2 | 50.0 → 35.4 | 51.2 → 35.6 |
-| IQ2_XXS | 16.8 → 17.2 | 28.4 → 29.1 | 43.5 → 44.2 | 53.0 → 43.9 | 60.7 → 44.0 | 56.0 → 44.4 |
-| Q4_K | 21.1 → 21.1 | 44.0 → 44.1 | 50.7 → 51.3 | 51.1 → 51.4 | 51.4 → 51.8 | 52.6 → 52.9 |
-| Q5_K | 21.6 → 21.6 | 45.8 → 45.9 | 57.3 → 57.5 | 80.6 → 68.4 | 76.4 → 76.5 | 67.5 → 67.6 |
-| Q6_K | 20.9 → 21.0 | 32.9 → 32.9 | 47.8 → 47.9 | 57.5 → 57.6 | 65.4 → 65.5 | 65.3 → 65.7 |
-| Q8_0 | 20.8 → 20.9 | 30.7 → 30.8 | 46.0 → 46.4 | 55.6 → 56.1 | 63.0 → 63.4 | 63.9 → 64.1 |
+Prefill uses mapped host weights for cold experts. The double-buffered
+DMA trial failed the 4K logit gate with a max absolute difference of
+17.544345856. A live DMA timing comparison was not measured after the
+failed gate. [DMA parity](cycle11-evidence/parity-dma.log).
 
-[Base probe](cycle10-evidence/baseline-probe.log) · [Cycle 10 probe](cycle10-evidence/final-probe.log)
-· [Forced MMA sweep](cycle10-evidence/final-forced-probe.log).
+All live tests used loopback Responses SSE, seed 42, and the
+DeepSeek-V4.1-Flash-1017 GGUF identified in each receipt. Tests used
+greedy generation unless labeled T=0.7, p=0.9. Engine tok/s counts
+prefill rows divided by prefill stage time. TTFT measures the first
+text delta. Save and restore timings come from scheduler traces.
+The clean serving repeat disables scheduler tracing. Every cycle ran
+through the 300-second runner. [Hypothesis and decisions](cycle11-evidence/hypothesis.md) ·
+[Checkpoint files](cycle11-evidence/checkpoint-files.txt) ·
+[Binary hashes](cycle11-evidence/binary.sha256) ·
+[Source hashes](cycle11-evidence/final-source.sha256) ·
+[Metrics JSON](cycle11-evidence/metrics.json).
 
-The selected paths stage packed blocks with warp-cooperative loads. IQ1
-uses exact BF16 grid values and aligned matrix loads for both MMA
-operands in prefill. Large IQ1 dense prefill uses eight warps. Q4_K and
-Q5_K use the direct weight path for narrow dense batches. Small-batch IQ1
-and IQ2_XXS use staged weights at four rows and up. Grouped wo_a uses a
-16-token staged Q5_K MMA tile at 16–32 rows, then a 32-token tile.
-The default MoE path loads packed expert weights from GPU memory or
-mapped host memory. The staged transfer-bank path remains opt-in
-with DS_GGUF_PREFILL_DMA=1 and uses the direct weight kernels.
+## Cold and restored retrieval
 
-| Kernel | Threads per block | Registers per thread | Shared memory per block |
-| --- | ---: | ---: | ---: |
-| IQ1_S dense prefill, eight warps | 256 | 72 | 18,944 B |
-| IQ1_S routed gate/up, four warps | 128 | 80 | 13,632 B |
-| IQ2_XXS routed down, four warps | 128 | 60 | 9,280 B |
-
-At eight groups, K=4,096, and rank 1,024, grouped Q5_K wo_a took
-215.77 µs at 16 rows, compared with 349.69 µs for the earlier fallback.
-[Grouped projection probe](cycle10-evidence/grouped-qualified-probe.log).
-
-Double-buffered activation copies increased several kernel times. Packed
-BF16 conversion and matrix staging on other weight formats lacked a
-consistent gain. The routed verify probe favored MMA when six experts
-handled nearly every row. With sparse routes, the scalar grouped path
-usually won, so verify keeps that path. The pair-per-warp gate/up
-prototype saved 768 B per block and lowered the 16-route gate/up time
-from 2.774 to 2.520 ms. At four routes it took 2.475 ms, from 2.185 ms.
-Eight separate warps took 2.630 ms at 16 routes with 23,040 B of shared
-memory. The production 16-route kernel uses four separate warps.
-
-[Sync layout](cycle10-evidence/layout-sync-ordered.log)
-· [Async layout](cycle10-evidence/layout-async-only-ordered.log)
-· [Grouped Q5_K](cycle10-evidence/grouped-qualified-probe.log)
-· [Routed verify scalar](cycle10-evidence/spec-moe-scalar.log)
-· [Routed verify MMA](cycle10-evidence/spec-moe-packed.log)
-· [Gate/up](cycle10-evidence/paired-gate-up.log).
-
-## Cold and restored Mix-128G retrieval
-
-Cold throughput counts native prefill rows divided by scheduler prefill
-time. TTFT measures the first SSE text delta. Save and restore are
-scheduler spans. The cache repeat uses the same prompt.
-
-| Prompt tokens | Build | Cold tok/s | Cold TTFT ms | Restored TTFT ms | Save ms | Restore ms | Cached tokens | Cold / restored |
+| Mode | Input tokens | Engine tok/s | Cold TTFT ms | Restored TTFT ms | Save ms | Restore ms | Cached tokens | Cold / restored |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1,317 | 669b896 | 105.19 | 12,665.49 | 52.14 | 107.46 | 16.53 | 1,316 | 47 / 47 |
-| 1,317 | Cycle 10 | 251.58 | 5,378.15 | 50.73 | 96.32 | 16.16 | 1,316 | 47 / 47 |
-| 4,096 | 669b896 | 132.34 | 31,084.83 | 51.01 | 103.83 | 14.25 | 4,095 | 47 / 47 |
-| 4,096 | Cycle 10 | 420.73 | 9,887.27 | 51.56 | 114.53 | 16.50 | 4,095 | 47 / 47 |
-| 16,384 | 669b896 | 135.85 | 120,771.51 | 65.62 | 117.60 | 17.47 | 16,383 | 47 / 47 |
-| 16,384 | Cycle 10 | 404.55 | 40,670.58 | 66.04 | 114.45 | 17.97 | 16,383 | 47 / 47 |
+| Balanced native control | 1,317 | 276.53 | 4,901.09 | 45.97 | 92.71 | 14.15 | 1,316 | 47 / 47 |
+| Balanced native control | 4,096 | 491.04 | 8,472.57 | 48.50 | 97.90 | 15.40 | 4,095 | 47 / 47 |
+| Balanced native control | 16,384 | 475.33 | 34,664.30 | 68.05 | 134.04 | 18.22 | 16,383 | 47 / 47 |
+| Balanced native repeat | 1,317 | 273.15 | 4,947.94 | 51.65 | 94.61 | 14.00 | 1,316 | 47 / 47 |
+| Balanced native repeat | 4,096 | 486.97 | 8,551.77 | 51.64 | 106.95 | 14.96 | 4,095 | 47 / 47 |
+| Balanced native repeat | 16,384 | 471.11 | 34,956.20 | 75.89 | 127.85 | 20.06 | 16,383 | 47 / 47 |
+| Balanced native repeat | 32,768 | 420.56 | 78,134.73 | 86.39 | 141.32 | 21.78 | 32,767 | 47 / 47 |
+| Final native, traces disabled | 1,317 | — | 8,716.00 | 49.98 | — | — | 1,316 | 47 / 47 |
+| Final native, traces disabled | 4,096 | — | 8,648.68 | 48.83 | — | — | 4,095 | 47 / 47 |
+| Final native, traces disabled | 16,384 | — | 35,495.24 | 74.55 | — | — | 16,383 | 47 / 47 |
+| Final native, traces disabled | 32,768 | — | 78,788.39 | 95.62 | — | — | 32,767 | 47 / 47 |
+| Fixed 2,048 | 4,096 | 341.89 | 12,227.28 | 64.70 | 183.81 | 30.75 | 4,095 | 47 / 47 |
+| Fixed 2,048 | 16,384 | 470.58 | 35,110.37 | 91.02 | 237.34 | 36.55 | 16,383 | 47 / 47 |
+| Fixed 2,048 | 32,768 | 421.78 | 78,006.66 | 102.14 | 235.01 | 33.48 | 32,767 | 47 / 47 |
+| Adaptive native | 1,317 | 255.35 | 5,584.67 | 88.62 | 396.04 | 54.96 | 1,316 | 47 / 47 |
+| Adaptive native | 4,096 | 436.02 | 9,810.12 | 93.83 | 378.87 | 56.29 | 4,095 | 47 / 47 |
+| Adaptive native | 16,384 | 426.56 | 38,988.06 | 113.96 | 520.92 | 63.53 | 16,383 | 47 / 47 |
+| Adaptive native | 32,768 | 393.32 | 83,916.70 | 138.77 | 542.16 | 60.92 | 32,767 | 47 / 47 |
+| Dense FP16 | 1,317 | 315.05 | 4,308.66 | 48.86 | 96.63 | 15.31 | 1,316 | 47 / 47 |
+| Dense FP16 | 4,096 | 587.72 | 7,103.90 | 53.63 | 100.07 | 15.32 | 4,095 | 47 / 47 |
+| Dense FP16 | 16,384 | 561.94 | 29,329.99 | 72.75 | 118.95 | 20.01 | 16,383 | 47 / 47 |
+| Dense FP16 | 32,768 | 478.13 | 68,767.45 | 99.67 | 157.45 | 21.53 | 32,767 | 47 / 47 |
+| Fused FP16 first trial | 1,317 | 204.58 | 6,578.01 | 48.91 | 99.16 | 15.48 | 1,316 | 47 / 47 |
+| Fused FP16 first trial | 4,096 | 426.95 | 9,728.02 | 49.69 | 100.15 | 15.38 | 4,095 | 47 / 47 |
+| Fused FP16 first trial | 16,384 | 398.20 | 41,312.28 | 73.26 | 115.39 | 20.11 | 16,383 | 47 / 47 |
+| Fused FP16 first trial | 32,768 | 339.58 | 96,710.52 | 100.71 | 147.72 | 21.17 | 32,767 | 47 / 47 |
+| Adaptive fused FP16 | 1,317 | 143.98 | 9,590.31 | 100.01 | 411.84 | 63.18 | 1,316 | 47 / 47 |
+| Adaptive fused FP16 | 4,096 | 256.37 | 16,377.72 | 96.91 | 363.33 | 59.11 | 4,095 | 47 / 47 |
+| Adaptive fused FP16 | 16,384 | 257.19 | 64,204.17 | — | 443.70 | — | — | 5 / — |
+| Maya-S AR=1 | 4,096 | 199.52 | 20,723.39 | 77.45 | 112.86 | 17.30 | 4,095 | 47 / 47 |
 
-The same Cycle 10 retrieval fixtures were repeated with the scheduler
-trace disabled.
+## Dense projection probe in µs, native BF16 / FP16 cuBLASLt
 
-| Prompt tokens | Cold TTFT ms | Restored TTFT ms |
-| --- | --- | --- |
-| 1,317 | 5,385.38 | 50.76 |
-| 4,096 | 9,951.48 | 52.75 |
-| 16,384 | 40,812.81 | 68.69 |
-
-The isolated MoE profile runs one 1,024-row stage serially on the same
-calibration prompt before and after. Time is the mean per layer.
-In the mapped-weight run, the reported tensor MoE phase includes mapped
-experts on GPUs 0, 2, and 3. GPU 1 uses resident weights in both runs.
-
-| GPU | Layers | Route plan ms | Sparse ms | Resident ms | Cold path ms |
-| --- | --- | --- | --- | --- | --- |
-| 0 | 11 | 0.31 → 0.27 | 7.81 → 6.65 | 47.91 → 62.41 | 7.47 → 0.00 |
-| 1 | 8 | 0.29 → 0.26 | 4.69 → 4.24 | 43.92 → 44.61 | 0.00 → 0.00 |
-| 2 | 11 | 0.31 → 0.26 | 11.91 → 10.53 | 55.42 → 54.87 | 8.51 → 0.00 |
-| 3 | 10 | 0.34 → 0.26 | 9.19 → 8.28 | 51.04 → 49.11 | 2.86 → 0.00 |
-
-[Base mapped-weight serving](cycle10-evidence/baseline-mapped-ar1.log)
-· [Base default DMA serving](cycle10-evidence/baseline-ar1.log)
-· [Cycle 10 serving](cycle10-evidence/final-ar1.log)
-· [Base MoE profile](cycle10-evidence/baseline-moe-profile/serve.log)
-· [Cycle 10 MoE profile](cycle10-evidence/final-moe-profile/serve.log).
-
-## Decode and concurrency
-
-Decode throughput, SSE ITL and TTFT come from runs with scheduler
-tracing disabled. Draft and verify phase medians come from the
-matched scheduler records.
-
-| Mode | Fixture | Output tokens | Decode tok/s | SSE ITL p50 ms | TTFT ms | Draft p50 ms | Verify p50 ms |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| AR=1 | Fibonacci 96 | 96 | 36.20 | 27.57 | 381.38 | not measured | not measured |
-| AR=1 | Fibonacci 208 | 208 | 34.13 | 28.64 | 383.48 | not measured | not measured |
-| AR=1 | Counting 64 | 64 | 34.52 | 28.87 | 336.67 | not measured | not measured |
-| AR=1 | Stochastic counting 64 | 64 | 35.34 | 27.95 | 335.70 | not measured | not measured |
-| DSpark K=4 | Fibonacci 96 | 96 | 38.09 | 0.03 | 457.80 | 9.91 | 109.00 |
-| DSpark K=4 | Fibonacci 208 | 208 | 32.45 | 0.03 | 464.04 | 9.97 | 113.64 |
-| DSpark K=4 | Counting 64 | 64 | 29.03 | 0.02 | 395.78 | 9.86 | 109.10 |
-| DSpark K=4 | Stochastic counting 64 | 64 | 42.55 | 0.02 | 394.13 | 9.57 | 126.69 |
-| DSpark K=5 | Fibonacci 96 | 96 | 39.17 | 0.02 | 456.59 | 10.09 | 124.08 |
-| DSpark K=5 | Fibonacci 208 | 208 | 32.96 | 0.03 | 459.71 | 10.17 | 130.02 |
-| DSpark K=5 | Counting 64 | 64 | 27.66 | 0.03 | 391.54 | 10.18 | 123.49 |
-| DFly2 B=6 | Fibonacci 96 | 96 | 38.68 | 0.03 | 458.25 | 14.39 | 120.14 |
-| DFly2 B=6 | Fibonacci 208 | 208 | 31.76 | 0.03 | 458.52 | 14.55 | 127.36 |
-| DFly2 B=6 | Counting 64 | 64 | 30.76 | 0.02 | 393.22 | 14.34 | 125.16 |
-| DFly2 B=6 | Stochastic counting 64 | 64 | 41.65 | 0.01 | 391.26 | 14.22 | 123.36 |
-
-The eager per-GPU decode profile uses a warmup request and sums the
-four stage measurements. Serving used the engine's own timing and
-scheduler records.
-
-| Target rows | Total ms | Dense attention, norms and mHC ms | Routed MoE ms |
-| --- | --- | --- | --- |
-| 1 | 30.71 | 11.61 | 9.90 |
-| 5 | 101.32 | 28.60 | 60.43 |
-| 6 | 116.81 | 30.71 | 71.70 |
-
-Each stream generated 64 tokens. Steady throughput uses ticks when all
-streams can decode and the scheduler has no pending prefill.
-
-| Mode | C | Aggregate decode tok/s | Steady tok/s | Tick p50 ms | Per stream decode tok/s / TTFT ms |
-| --- | --- | --- | --- | --- | --- |
-| 669b896 AR=1 | 4 | 62.43 | 101.56 | 9.41 | 21.0 / 1,467.5<br>16.2 / 474.2<br>18.4 / 983.9<br>24.9 / 1,984.3 |
-| 669b896 AR=1 | 8 | 62.51 | not measured | not measured | 10.7 / 2,499.8<br>11.7 / 3,058.0<br>8.8 / 979.1<br>14.4 / 4,163.2<br>10.0 / 2,004.1<br>9.3 / 1,485.6<br>12.9 / 3,598.8<br>8.4 / 472.7 |
-| Cycle 10 AR=1 | 4 | 69.66 | 100.74 | 9.58 | 19.9 / 691.1<br>18.2 / 334.2<br>25.1 / 1,441.5<br>22.1 / 1,062.6 |
-| Cycle 10 AR=1 | 8 | 70.88 | 115.13 | 17.09 | 9.9 / 683.5<br>9.6 / 330.1<br>10.9 / 1,429.7<br>10.4 / 1,053.5<br>12.3 / 2,233.2<br>11.5 / 1,818.4<br>13.3 / 2,654.6<br>14.4 / 3,078.8 |
-| Cycle 10 DSpark K=4 | 4 | 53.42 | 76.11 | 12.75 | 16.9 / 1,350.9<br>19.0 / 1,800.8<br>15.4 / 904.2<br>13.9 / 397.0 |
-| Cycle 10 DSpark K=4 | 8 | 57.00 | 91.81 | 21.23 | 10.6 / 3,244.1<br>8.1 / 902.6<br>11.5 / 3,753.8<br>9.3 / 2,258.5<br>8.8 / 1,791.0<br>8.4 / 1,336.6<br>9.9 / 2,737.8<br>7.7 / 400.3 |
-
-The SSE runs below used scheduler tracing disabled.
-
-| Mode | C | Aggregate decode tok/s | Per-stream decode tok/s | Per-stream TTFT ms |
+| GGUF format | M=64 | M=256 | M=1,024 | M=4,096 |
 | --- | --- | --- | --- | --- |
-| AR=1 | 4 | 69.63 | 18.2, 19.9, 22.1, 25.0 | 336.1, 691.3, 1,060.1, 1,439.1 |
-| AR=1 | 8 | 71.06 | 9.6, 10.0, 10.4, 11.6, 10.9, 12.3, 14.5, 13.3 | 331.7, 686.6, 1,053.7, 1,819.9, 1,432.4, 2,221.7, 3,073.3, 2,650.3 |
-| DSpark K=4 | 4 | 53.46 | 14.0, 19.0, 16.9, 15.4 | 393.3, 1,795.7, 1,341.9, 900.6 |
-| DSpark K=4 | 8 | 56.92 | 8.4, 7.7, 8.1, 10.6, 11.4, 8.8, 9.3, 9.9 | 1,348.9, 391.6, 905.4, 3,239.4, 3,742.4, 1,797.8, 2,257.2, 2,744.0 |
+| IQ1_S | 111.65 / 145.02 | 173.85 / 165.78 | 519.54 / 350.50 | 1938.36 / 1116.01 |
+| IQ1_M | 135.05 / 169.77 | 210.34 / 190.69 | 631.23 / 389.17 | 2395.20 / 1121.76 |
+| IQ2_XXS | 162.01 / 172.90 | 255.73 / 190.72 | 812.82 / 380.79 | 3265.94 / 1165.41 |
+| Q4_K | 157.05 / 129.88 | 262.85 / 186.26 | 813.33 / 365.92 | 3446.25 / 1096.81 |
+| Q5_K | 193.22 / 129.00 | 276.02 / 179.76 | 1088.76 / 370.44 | 4358.78 / 1140.81 |
+| Q6_K | 247.55 / 111.41 | 265.92 / 167.58 | 1036.55 / 364.80 | 4142.58 / 1147.31 |
+| Q8_0 | 152.12 / 132.29 | 242.90 / 186.13 | 869.35 / 365.78 | 4040.65 / 1090.95 |
 
-[AR=1](cycle10-evidence/final-ar1.log) · [DSpark K=4](cycle10-evidence/final-dspark.log)
-· [DSpark K=5](cycle10-evidence/final-dspark-k5.log) · [DFly2](cycle10-evidence/final-dfly2.log).
-[Clean AR=1](cycle10-evidence/clean-ar1.log) · [Clean K=4](cycle10-evidence/clean-dspark/c1.json)
-· [Clean K=5](cycle10-evidence/clean-dspark-k5/c1.json) · [Clean DFly2](cycle10-evidence/clean-dfly2/c1.json).
+## Resident routed MoE probe in ms per layer
 
-## Memory and correctness
+| GPU | Rows | Rows per expert | Native BF16 | Fused FP16 | Fused FP16 with activation reuse | FP16 expert cuBLASLt |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 1,024 | 16 | 16.326 | 46.965 | 45.912 | 166.000 |
+| 0 | 2,048 | 32 | 36.222 | 50.394 | 49.690 | 166.513 |
+| 0 | 4,096 | 64 | 78.560 | 95.624 | 93.382 | 170.612 |
+| 1 | 1,024 | 16 | 16.671 | 44.866 | 43.831 | 164.126 |
+| 1 | 2,048 | 32 | 34.718 | 48.479 | 47.558 | 164.739 |
+| 1 | 4,096 | 64 | 69.826 | 91.744 | 89.754 | 169.110 |
 
-The runtime reserved **25.00 GiB native BF16 KV** across eight slots of
-1,048,576 tokens each, with 16-token prefix pages. The profile below
-shows actual loaded headroom. Host available memory includes reclaimable
-cache.
+## Live 1,024-row MoE profile in ms per layer
 
-| Mode | GPU 0 used/free MiB | GPU 1 | GPU 2 | GPU 3 | Minimum host available GiB |
+The tensor phase includes resident and mapped experts when DMA is disabled.
+
+| Mode | GPU | Layers | Route plan | Sparse | Tensor phase | DMA phase |
+| --- | --- | --- | --- | --- | --- | --- |
+| Balanced native repeat | 0 | 10 | 0.293 | 6.684 | 60.987 | 0.002 |
+| Balanced native repeat | 1 | 10 | 0.288 | 7.751 | 51.536 | 0.002 |
+| Balanced native repeat | 2 | 10 | 0.287 | 9.374 | 55.467 | 0.002 |
+| Balanced native repeat | 3 | 10 | 0.257 | 9.162 | 51.089 | 0.002 |
+| Adaptive native | 0 | 10 | 0.327 | 8.335 | 70.572 | 0.002 |
+| Adaptive native | 1 | 10 | 0.286 | 9.240 | 59.866 | 0.001 |
+| Adaptive native | 2 | 10 | 0.293 | 11.720 | 62.412 | 0.002 |
+| Adaptive native | 3 | 10 | 0.267 | 11.010 | 64.859 | 0.002 |
+| Dense FP16 | 0 | 10 | 0.273 | 6.945 | 60.616 | 0.002 |
+| Dense FP16 | 1 | 10 | 0.332 | 8.071 | 51.194 | 0.002 |
+| Dense FP16 | 2 | 10 | 0.287 | 9.096 | 54.757 | 0.002 |
+| Dense FP16 | 3 | 10 | 0.287 | 9.962 | 49.517 | 0.002 |
+| Adaptive fused FP16 | 0 | 10 | 0.055 | 6.835 | 169.790 | 0.001 |
+| Adaptive fused FP16 | 1 | 10 | 0.049 | 7.899 | 132.262 | 0.002 |
+| Adaptive fused FP16 | 2 | 10 | 0.054 | 9.818 | 153.817 | 0.002 |
+| Adaptive fused FP16 | 3 | 10 | 0.051 | 9.568 | 149.260 | 0.001 |
+
+## C=1 decode through Responses SSE
+
+| Mode | Fixture | Tokens | Decode tok/s | SSE ITL p50 ms | TTFT ms |
 | --- | --- | --- | --- | --- | --- |
-| AR=1 | 23,658/520 | 22,684/1,494 | 23,662/516 | 23,666/512 | 59.97 |
-| DSpark K=4 | 23,672/506 | 22,704/1,474 | 23,666/512 | 23,676/502 | 53.49 |
-| DSpark K=5 | 23,666/512 | 22,696/1,482 | 23,658/520 | 23,670/508 | 53.77 |
-| DFly2 B=6 | 23,662/516 | 22,696/1,482 | 23,656/522 | 23,666/512 | 53.72 |
+| AR=1 | Fibonacci 96 | 96 | 36.21 | 27.37 | 348.00 |
+| AR=1 | Fibonacci 208 | 208 | 33.83 | 28.93 | 352.84 |
+| AR=1 | Counting 64 | 64 | 35.38 | 27.77 | 316.62 |
+| AR=1 | Stochastic counting 64 | 64 | 35.69 | 27.95 | 315.61 |
+| DSpark K=4 | Fibonacci 96 | 96 | 40.46 | 0.03 | 407.60 |
+| DSpark K=4 | Fibonacci 208 | 208 | 33.20 | 0.03 | 413.39 |
+| DSpark K=4 | Counting 64 | 64 | 27.49 | 0.13 | 370.33 |
+| DSpark K=4 | Stochastic counting 64 | 64 | 39.67 | 0.12 | 365.41 |
+| DSpark K=5 | Fibonacci 96 | 96 | 42.01 | 0.02 | 11,316.93 |
+| DSpark K=5 | Fibonacci 208 | 208 | 34.69 | 0.03 | 412.93 |
+| DSpark K=5 | Counting 64 | 64 | 29.07 | 0.03 | 362.21 |
+| DFly2 B=6 | Fibonacci 96 | 96 | 38.53 | 0.03 | 751.57 |
+| DFly2 B=6 | Fibonacci 208 | 208 | 30.32 | 0.03 | 406.19 |
+| DFly2 B=6 | Counting 64 | 64 | 30.91 | 0.03 | 359.52 |
+| DFly2 B=6 | Stochastic counting 64 | 64 | 41.99 | 0.02 | 355.53 |
+| Final AR=1, traces disabled | Fibonacci 96 | 96 | 35.56 | 27.94 | 352.08 |
+| Final AR=1, traces disabled | Fibonacci 208 | 208 | 33.41 | 29.26 | 356.17 |
+| Final AR=1, traces disabled | Counting 64 | 64 | 34.64 | 28.62 | 320.13 |
+| Final DSpark K=4, traces disabled | Fibonacci 96 | 96 | 40.25 | 0.03 | 416.18 |
+| Final DSpark K=4, traces disabled | Fibonacci 208 | 208 | 34.15 | 0.04 | 419.65 |
+| Final DSpark K=4, traces disabled | Counting 64 | 64 | 30.33 | 0.03 | 368.28 |
+| Final DSpark K=4, traces disabled | Stochastic counting 64 | 64 | 44.62 | 0.02 | 363.82 |
+| Final AR=1 follow-up | Stochastic counting 64 | 64 | 36.18 | 27.50 | 442.73 |
 
-- Maximum real-weight FP32 relative RMS was **3.43e-07** across seven
-  formats and 11 batch sizes. The test forces small-batch MMA and compares
-  with independent single-row native FP32 projections.
-  [Projection parity](cycle10-evidence/final-real-parity.log).
-- **158** workspace tests passed with **7** ignored. All **19**
-  CUDA unit tests passed. All **17** formal configurations and **20** broken
-  mutations passed. [Workspace](cycle10-evidence/final-workspace.log)
-  · [CUDA](cycle10-evidence/final-cuda-tests.log) · [Formal](cycle10-evidence/final-formal.log).
-- The GGUF and DFly2 compiler reports show zero spill stores and loads.
-  [Compiler audit](cycle10-evidence/final-ptxas-audit.txt).
-- The Rust static scan reported zero errors and no findings on the edited
-  lines. [Static scan](cycle10-evidence/qualified-aislop.log).
-- The cancellation fixture received a delta, disconnected, and finished a
-  concurrent survivor and its replacement at 48 tokens each. A separate
-  concise Fibonacci prompt under the 96-token cap and the 208-token
-  fixtures executed fib(10) == 55. [Cancellation](cycle10-evidence/final-ar1/live-cancellation.json)
-  · [Fibonacci 96 check](cycle10-evidence/final-ar1/fibonacci-96-smoke-check.json).
-- **Not measured** in Cycle 10 are 512K and 1M retrieval, multi-turn tool
-  quality, 131K prefill, and hardware stall counters. The live fixtures
-  exercised contexts through 16,384 tokens.
+## Loaded memory headroom
 
-### Serial and pipelined 4K logit parity
+Each GPU column reports used and free MiB. Host available RAM includes reclaimable cache.
 
-| Build and configuration | Maximum absolute difference | Gate | Receipt |
-| --- | --- | --- | --- |
-| Cycle 8 historical debug test | 0.000000000 | passed | [Log](cycle10-evidence/../cycle8-evidence/four-stage-logits.log) |
-| 669b896 exact release control | 0.000000000 | passed | [Log](cycle10-evidence/base-669b896-logit.log) |
-| Pre-Cycle-10 release binary | 10.625781059 | failed | [Log](cycle10-evidence/baseline-logit-same-checkpoint.log) |
-| First candidate, debug | 3.267667532 | failed | [Log](cycle10-evidence/dma-regression/final-serial-pipelined.log) |
-| First candidate, release | 2.780743122 | failed | [Log](cycle10-evidence/candidate-logit-release.log) |
-| First candidate, expert DMA disabled | 0.000000000 | passed | [Log](cycle10-evidence/candidate-logit-no-dma.log) |
-| Original MoE kernel, DMA on | 1.436721802 | failed | [Log](cycle10-evidence/repaired-serial-pipelined.log) |
-| Cycle 10 default, mapped weights | 0.000000000 | passed | [Log](cycle10-evidence/qualified-serial-pipelined.log) |
+| Mode | GPU 0 | GPU 1 | GPU 2 | GPU 3 | Host available GiB |
+| --- | --- | --- | --- | --- | --- |
+| AR=1 | 23,658 / 520 | 23,662 / 516 | 23,662 / 516 | 23,656 / 522 | 63.80 |
+| DSpark K=4 | 23,670 / 508 | 23,670 / 508 | 23,670 / 508 | 23,662 / 516 | 57.71 |
+| DSpark K=5 | 23,664 / 514 | 23,662 / 516 | 23,660 / 518 | 23,660 / 518 | 59.52 |
+| DFly2 | 23,658 / 520 | 23,658 / 520 | 23,658 / 520 | 23,660 / 518 | 59.55 |
+| Adaptive native | 23,656 / 522 | 23,650 / 528 | 23,654 / 524 | 23,658 / 520 | 51.01 |
+| Maya-S | 23,662 / 516 | 23,662 / 516 | 23,668 / 510 | 23,656 / 522 | 30.04 |
 
-The logit check uses the same 4,096-token fixture and requires maximum
-absolute difference below 0.001 in the existing test. The Cycle 10
-research target is below 0.0001. The first candidate failed with
-cold-expert DMA enabled. Restoring the original MoE arithmetic
-alone also failed. The final default uses mapped cold-expert weights.
-The DMA-enabled timings remain experimental.
+## Concurrent decode
 
-All final serving processes exited with status zero. The mapped baseline
-finished its requests and wrote its timing data before the cycle reached
-its deadline during shutdown. The passive check then found all four GPUs
-idle. All four cards returned to **1 MiB used and zero compute applications**
-after the final run. Project Maya stayed
-stopped. [Final GPU state](cycle10-evidence/gpu-final.csv).
+Each stream generated 64 tokens. Steady ticks include only periods with every stream ready to decode and no prefill queued.
 
-## Project Maya and Cycle 9B
+| Mode | C | Aggregate tok/s | Steady tok/s | Tick p50 ms | Per-stream tok/s / TTFT ms |
+| --- | --- | --- | --- | --- | --- |
+| AR=1 | 4 | 78.89 | 117.93 | 8.24 | 20.6 / 316.4<br>29.3 / 1,358.7<br>25.5 / 1,004.9<br>22.7 / 656.1 |
+| AR=1 | 8 | 79.56 | 134.05 | 14.64 | 14.1 / 2,103.5<br>11.7 / 997.3<br>15.3 / 2,501.4<br>10.7 / 311.5<br>13.1 / 1,710.8<br>16.8 / 2,900.1<br>12.3 / 1,348.9<br>11.2 / 650.0 |
+| DSpark K=4 | 4 | 62.21 | 91.16 | 10.64 | 20.1 / 1,236.2<br>16.2 / 365.9<br>22.7 / 1,646.5<br>18.1 / 842.1 |
+| DSpark K=4 | 8 | 66.25 | 109.60 | 18.04 | 13.7 / 3,382.2<br>11.7 / 2,480.6<br>12.6 / 2,930.1<br>10.3 / 1,625.9<br>10.9 / 2,038.8<br>8.9 / 355.9<br>9.4 / 818.1<br>9.8 / 1,220.6 |
+| AR=1, traces disabled | 4 | 78.35 | — | — | 25.5 / 1,026.7<br>29.3 / 1,386.8<br>22.6 / 665.3<br>20.5 / 317.8 |
+| AR=1, traces disabled | 8 | 79.57 | — | — | 12.3 / 1,354.7<br>16.9 / 2,911.8<br>13.1 / 1,717.5<br>11.7 / 1,001.0<br>15.4 / 2,513.3<br>11.2 / 652.1<br>14.1 / 2,114.3<br>10.7 / 315.3 |
+| DSpark K=4, traces disabled | 4 | 62.02 | — | — | 20.0 / 1,243.5<br>22.7 / 1,655.6<br>18.0 / 838.9<br>16.1 / 364.7 |
+| DSpark K=4, traces disabled | 8 | 65.12 | — | — | 9.2 / 835.2<br>10.7 / 2,070.8<br>13.5 / 3,451.3<br>10.1 / 1,651.5<br>11.5 / 2,522.9<br>8.8 / 362.2<br>9.6 / 1,236.7<br>12.4 / 2,989.0 |
 
-Project Maya's historical Mix-128G references are about 37.9 tok/s
-without draft, 48.1 tok/s with DSpark at 131K, and 1,821 prefill tok/s
-at 131K. The 63.4 tok/s calibration figure uses a separate workload.
-Cycle 8 reached 379.15 and 373.80 cold prefill tok/s at 4K and 16K.
-The Cycle 9B Mix-128G Fibonacci 96 figures were 36.09 AR=1,
-36.53 DSpark K=4, and 39.96 DFly2 B=6. These Maya values are historical
-references. [Cycle 9B receipt](cycle10-evidence/cycle9b.md).
+## Numerical and formal checks
+
+- Dense FP16 model default trial had a maximum 4K logit difference of **0.106730938**. The 0.001 gate failed. [Log](cycle11-evidence/parity-model.log).
+- Native BF16, exact override had a maximum 4K logit difference of **0.000000000**. The 0.001 gate passed. [Log](cycle11-evidence/parity-exact.log).
+- Archived fused FP16 trial at 4K had a maximum 4K logit difference of **13.387892723**. The 0.001 gate failed. [Log](cycle11-evidence/parity-half.log).
+- Native BF16 with cold-expert DMA had a maximum 4K logit difference of **17.544345856**. The 0.001 gate failed. [Log](cycle11-evidence/parity-dma.log).
+- Real-weight FP32 projection parity passed across seven formats and 11 batch sizes. The maximum relative RMS error was **3.43e-07**. [Projection parity](cycle11-evidence/real-projection-parity.log).
+- **158** workspace tests passed with **7** ignored. All **19** CUDA unit tests passed. The separate dense and fused tests recovered the native result for a BF16 input of 131,072. [Workspace](cycle11-evidence/workspace.log) · [CUDA](cycle11-evidence/cuda-tests.log) · [Dense overflow](cycle11-evidence/dense-overflow.log) · [Fused overflow](cycle11-evidence/half-overflow.log).
+- All **17** formal configurations and **20** broken mutations passed. The compiler reported zero spill loads and stores for both audited CUDA files. [Formal checks](cycle11-evidence/formal.log) · [Compiler audit](cycle11-evidence/final-ptxas-audit.txt).
+- The archived fused kernel used 71–116 registers per thread for gate/up and 43–56 for down. Shared memory was 25,728 and 15,648 bytes per block. [Prototype compiler audit](cycle11-evidence/reuse-ptxas-audit.txt).
+- The final Rust static scan reported zero errors and no findings on changed lines. [Static scan](cycle11-evidence/aislop-restored.json).
+- The workspace formatting check reports existing differences on the baseline. [Baseline formatting report](cycle11-evidence/fmt-before.log).
+
+## Serving and capacity
+
+The Mix-128G runtime reserved **25.00 GiB of native BF16 KV** for eight slots of 1,048,576 tokens, for 8,388,608 reserved tokens. Prefix pages hold 16 tokens and can share exact matches. The longest exercised prompt was 32,768 tokens. Full-context retrieval at 512K and 1M, 131K prefill, and hardware stall counters were **not measured**.
+
+The final native AR=1 cancellation fixture disconnected after one text delta. The survivor and replacement each reached 48 generated tokens. [Cancellation](cycle11-evidence/shipping-ar1/live-cancellation.json).
+
+The native AR=1 cancellation fixture disconnected after one text delta. The survivor and replacement each reached 48 generated tokens. [Cancellation](cycle11-evidence/native-default/live-cancellation.json).
+
+The DSpark K=4 cancellation fixture disconnected after one text delta. The survivor and replacement each reached 48 generated tokens. [Cancellation](cycle11-evidence/dspark-k4/live-cancellation.json).
+
+The final native 16K prompt generated 112 tokens starting with 47. [Generation receipt](cycle11-evidence/shipping-ar1-follow-up/generation-cold.json).
+
+The first fused FP16 trial 16K prompt generated 112 tokens starting with 47. [Generation receipt](cycle11-evidence/half-ar1/generation-cold.json).
+
+The one-slot non-abliterated Maya-S sanity check returned 47 cold and 47 restored at 4K. Cold TTFT was 20.72 s. The concise Fibonacci request decoded at 11.53 tok/s. [Maya-S receipt](cycle11-evidence/maya-s).
+
+The final native server exited with status zero after all four retrieval sizes and the cancellation and C=1 checks. The run was stopped before its deadline during the 16K generation request. The remaining quality and concurrency checks used a shorter cycle. [Shutdown](cycle11-evidence/shipping-ar1/shutdown.json).
+
+The first fused trial did not capture a shutdown receipt after its fixture outputs. The next passive inventory showed all four GPUs idle. The other completed serving receipts include the server exit status.
+
+The final passive inventory found 1, 1, 17, 1 MiB used on GPUs 0–3 and zero compute applications. The checkpoint link resolves to Mix-128G. [GPU inventory](cycle11-evidence/gpu-final.csv) · [Checkpoint link](cycle11-evidence/model-final.txt).

@@ -124,7 +124,7 @@ fn bench_gguf_prefill(
 ) -> Result<()> {
     const N: usize = 2304;
     const K: usize = 5120;
-    const MAX_ROWS: usize = 1024;
+    const MAX_ROWS: usize = 4096;
     const FORMATS: [(DsGgufType, DType); 7] = [
         (DsGgufType::IQ1_S, DType::IQ1_S),
         (DsGgufType::IQ1_M, DType::IQ1_M),
@@ -140,7 +140,7 @@ fn bench_gguf_prefill(
         let bytes = dtype.tensor_byte_len(N * K)?;
         let weights = DeviceBuf::from_slice(&vec![0x22u8; bytes], stream)?;
         stream.sync()?;
-        for rows in [16, 32, 64, 256, MAX_ROWS] {
+        for rows in [16, 32, 64, 256, 1024, MAX_ROWS] {
             ensure!(
                 Instant::now() < deadline,
                 "SM86 GGUF prefill benchmark deadline exceeded"

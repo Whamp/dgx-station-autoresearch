@@ -23,7 +23,7 @@ ln -s /mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-abliterated-GGUF
 /// Verified UUIDs of `server60`'s four NVIDIA GeForce RTX 3090 GPUs (Ampere SM 8.6, 24 GiB GDDR6X each).
 pub const RTX3090_UUIDS: [&str; 4] = [
     "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e", // NVML 0, PCIe 0000:01:00.0, Gen4 x16 (~26.2 GB/s)
-    "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017", // NVML 1, PCIe 0000:2B:00.0, Gen4 x8  (~13.0 GB/s)
+    "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017", // NVML 1, PCIe 0000:2B:00.0, Gen4 x16
     "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d", // NVML 2, PCIe 0000:41:00.0, Gen4 x16 (~26.2 GB/s)
     "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8", // NVML 3, PCIe 0000:61:00.0, Gen4 x16 (~26.2 GB/s)
 ];
@@ -49,10 +49,10 @@ pub mod hw {
     pub const TOTAL_VRAM_BYTES: usize = TOTAL_VRAM_MIB * 1024 * 1024;
     /// Per-GPU safety headroom reserved for CUDA context, cuBLASLt, and activation scratch (MiB).
     pub const VRAM_SAFETY_RESERVE_MIB: usize = 768;
-    /// Per-GPU PCIe Gen4 link width (note GPU 1 sits on an x8 electrical slot).
-    pub const PCIE_LANES: [u8; 4] = [16, 8, 16, 16];
+    /// Per-GPU PCIe Gen4 link width.
+    pub const PCIE_LANES: [u8; 4] = [16, 16, 16, 16];
     /// Measured per-GPU host↔device PCIe Gen4 bandwidth in GB/s.
-    pub const PCIE_BW_GBS: [f32; 4] = [26.2, 13.0, 26.2, 26.2];
+    pub const PCIE_BW_GBS: [f32; 4] = [26.2, 26.3, 26.3, 26.3];
     /// AMD Ryzen Threadripper PRO 3945WX physical cores (Zen 2, 1 NUMA node, slow microcode `pdep`).
     pub const CPU_CORES: usize = 12;
     /// AMD Ryzen Threadripper PRO 3945WX hardware threads.
@@ -68,12 +68,15 @@ pub mod hw {
     /// Conservative hot-expert count for the static Mix-128G weight estimate.
     /// Live residency uses each device's remaining budget after reserving scratch.
     pub const DEFAULT_HOT_EXPERTS_PER_LAYER: usize = 240;
-    /// Backbone layer ranges, with fewer layers on GPU 1's PCIe ×8 link.
+    /// Backbone layer ranges, ten layers per device.
     pub const PIPELINE_LAYER_RANGES: [(usize, usize); NUM_GPUS] =
-        [(0, 11), (11, 19), (19, 30), (30, 40)];
+        [(0, 10), (10, 20), (20, 30), (30, 40)];
 
     /// Device ordinals for the three DSpark draft stages in execution order.
-    pub const DSPARK_STAGE_GPUS: [usize; super::ds41::NUM_MTP_LAYERS] = [0, 2, 3];
+    pub const DSPARK_STAGE_GPUS: [usize; super::ds41::NUM_MTP_LAYERS] = [0, 1, 2];
+
+    /// Device ordinals for the three DFly2 draft stages in execution order.
+    pub const DFLY2_STAGE_GPUS: [usize; 3] = [0, 1, 2];
 
     /// Return the owning RTX 3090 ordinal (`0..4`) for backbone layer `layer_id`.
     #[inline]
@@ -715,11 +718,17 @@ mod tests {
         assert_eq!(hw::SM_MAJOR, 8);
         assert_eq!(hw::SM_MINOR, 6);
         assert_eq!(hw::MAX_CONCURRENT_SLOTS, 8);
-        assert_eq!(hw::layer_gpu_index(0), 0);
-        assert_eq!(hw::layer_gpu_index(11), 1);
-        assert_eq!(hw::layer_gpu_index(19), 2);
-        assert_eq!(hw::layer_gpu_index(39), 3);
+        assert_eq!(hw::PCIE_LANES, [16; 4]);
+        assert_eq!(hw::DSPARK_STAGE_GPUS, [0, 1, 2]);
+        assert_eq!(hw::DFLY2_STAGE_GPUS, [0, 1, 2]);
+        assert_eq!(
+            ds41::KV_SOURCE_LAYER_IDS.map(hw::layer_gpu_index),
+            [0, 0, 1, 2]
+        );
+        assert_eq!(hw::layer_gpu_index(1), 0);
+        assert_eq!(hw::layer_gpu_index(15), 1);
         for (gpu, (first, end)) in hw::PIPELINE_LAYER_RANGES.into_iter().enumerate() {
+            assert_eq!((first, end), (gpu * 10, (gpu + 1) * 10));
             assert!((first..end).all(|layer| hw::layer_gpu_index(layer) == gpu));
         }
     }

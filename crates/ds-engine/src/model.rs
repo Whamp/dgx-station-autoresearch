@@ -505,8 +505,9 @@ enum ScratchPlacement {
 
 // A chunk scatters its KV before attending, so the ring must also hold
 // one sliding window of older keys for the first token in the chunk.
-const GGUF_MAX_STAGE_ROWS: usize = 2048;
+const GGUF_MAX_STAGE_ROWS: usize = 4096;
 const DSPARK_GPU: usize = DSPARK_STAGE_GPUS[ds41::NUM_MTP_LAYERS - 1];
+const GGUF_HEAD_GPU: usize = ds_config::hw::NUM_GPUS - 1;
 
 const fn dspark_layer_gpu(layer: usize) -> usize {
     DSPARK_STAGE_GPUS[layer]
@@ -528,19 +529,23 @@ const EXPERT_ALLOC_PADDING_BYTES: usize = 64 * 1024 * 1024;
 struct GgufPrefillLayout {
     stage_rows: usize,
     chunks: usize,
+    adaptive: bool,
 }
 
 impl GgufPrefillLayout {
     fn from_env() -> Result<Self> {
         let pipeline = std::env::var_os("DS_GGUF_PIPELINE_PREFILL").as_deref()
             != Some(std::ffi::OsStr::new("0"));
-        let stage_rows = match std::env::var("DS_GGUF_PREFILL_STAGE_ROWS").as_deref() {
-            Ok("256") => 256,
-            Ok("512") => 512,
-            Ok("1024") => 1024,
-            Ok("2048") => 2048,
-            Err(std::env::VarError::NotPresent) => 1024,
-            _ => bail!("DS_GGUF_PREFILL_STAGE_ROWS must be 256, 512, 1024, or 2048"),
+        let (stage_rows, adaptive) = match std::env::var("DS_GGUF_PREFILL_STAGE_ROWS").as_deref() {
+            Ok("256") => (256, false),
+            Ok("512") => (512, false),
+            Ok("1024") | Err(std::env::VarError::NotPresent) => (1024, false),
+            Ok("2048") => (2048, false),
+            Ok("4096") => (4096, false),
+            Ok("adaptive") => (GGUF_MAX_STAGE_ROWS, true),
+            _ => {
+                bail!("DS_GGUF_PREFILL_STAGE_ROWS must be 256, 512, 1024, 2048, 4096, or adaptive")
+            }
         };
         let chunks = if pipeline {
             match std::env::var("DS_GGUF_PREFILL_CHUNKS").as_deref() {
@@ -552,17 +557,30 @@ impl GgufPrefillLayout {
         } else {
             1
         };
-        Ok(Self { stage_rows, chunks })
+        Ok(Self {
+            stage_rows,
+            chunks,
+            adaptive,
+        })
     }
 
     const fn batch_rows(self) -> usize {
         self.stage_rows * self.chunks
     }
 
+    fn segment_rows(self, rows: usize) -> usize {
+        if self.adaptive {
+            (rows.div_ceil(self.chunks).next_power_of_two()).clamp(1024, self.stage_rows)
+        } else {
+            self.stage_rows
+        }
+    }
+
     fn segments(self, rows: usize) -> Vec<std::ops::Range<usize>> {
+        let stage_rows = self.segment_rows(rows);
         let mut chunks: Vec<_> = (0..rows)
-            .step_by(self.stage_rows)
-            .map(|first| first..(first + self.stage_rows).min(rows))
+            .step_by(stage_rows)
+            .map(|first| first..(first + stage_rows).min(rows))
             .collect();
         // Keep the whole DSpark seed window in the last stage's output.
         let len = chunks.len();
@@ -1907,6 +1925,7 @@ pub struct DsparkBatchItem {
 /// Complete DeepSeek-V4.1 DSpark-5 (3-layer MTP) native draft engine on server60.
 pub struct DsparkState {
     embed: ProjectionWeight,
+    head: ProjectionWeight,
     pub main_proj: ProjectionWeight,       // [5120, 15360] Q8_0
     pub main_norm: DeviceBuf<u16>,         // [5120] BF16
     pub final_norm: DeviceBuf<u16>,        // [5120] BF16
@@ -3580,10 +3599,17 @@ impl DsparkState {
         let first_gpu = dspark_layer_gpu(0);
         device.set_device(first_gpu)?;
         let embed = load_projection(store, "embed", &stages[first_gpu].stream)?;
-        device.set_device(DSPARK_GPU)?;
-        let stream = &stages[DSPARK_GPU].stream;
+        device.set_device(GGUF_HEAD_GPU)?;
+        let stream = &stages[GGUF_HEAD_GPU].stream;
         let main_proj = load_projection(store, "mtp.0.main_proj", stream)?;
         let main_norm = load_u16_vram(store, "mtp.0.main_norm.weight", stream)?;
+        let main_hidden = DeviceBuf::alloc(stage_rows * 3 * ds41::HIDDEN_SIZE)?;
+        let main_x_raw = DeviceBuf::alloc(WINDOW_RING_CAP * ds41::HIDDEN_SIZE)?;
+        let main_x = DeviceBuf::alloc(WINDOW_RING_CAP * ds41::HIDDEN_SIZE)?;
+        device.set_device(DSPARK_GPU)?;
+        let stream = &stages[DSPARK_GPU].stream;
+        // Keep the draft projection local to its final stage.
+        let head = load_projection(store, "head", stream)?;
         let final_norm = load_u16_vram(store, "mtp.2.norm.weight", stream)?;
         let markov_embed = load_u16_vram(store, "mtp.2.markov_head.embed.weight", stream)?;
         let markov_head = load_u16_vram(store, "mtp.2.markov_head.head.weight", stream)?;
@@ -3656,9 +3682,7 @@ impl DsparkState {
                 )?,
                 shared_w2: load_projection(store, &format!("{p}.ffn.shared_experts.w2"), stream)?,
                 experts,
-                seed_hidden: DeviceBuf::alloc(
-                    usize::from(gpu != DSPARK_GPU) * WINDOW_RING_CAP * ds41::HIDDEN_SIZE,
-                )?,
+                seed_hidden: DeviceBuf::alloc(WINDOW_RING_CAP * ds41::HIDDEN_SIZE)?,
                 seed_kv: DeviceBuf::alloc(WINDOW_RING_CAP * ds41::HEAD_DIM)?,
                 window_kv,
                 self_kv: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::HEAD_DIM)?,
@@ -3681,15 +3705,16 @@ impl DsparkState {
 
         Ok(Self {
             embed,
+            head,
             main_proj,
             main_norm,
             final_norm,
             markov_embed,
             markov_head,
             layers,
-            main_hidden: DeviceBuf::alloc(stage_rows * 3 * ds41::HIDDEN_SIZE)?,
-            main_x_raw: DeviceBuf::alloc(WINDOW_RING_CAP * ds41::HIDDEN_SIZE)?,
-            main_x: DeviceBuf::alloc(WINDOW_RING_CAP * ds41::HIDDEN_SIZE)?,
+            main_hidden,
+            main_x_raw,
+            main_x,
             d_seed_pos: PinnedHostBuf::alloc(max_batch)?,
             d_seed_slots: PinnedHostBuf::alloc(max_batch)?,
             d_draft_tids: PinnedHostBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
@@ -4172,16 +4197,16 @@ impl RigModelRunner {
 
         // Reserve draft weights after scratch and KV, before the backbone expert budget.
         let dspark = if use_dspark {
-            on_phase("Loading native GGUF DSpark on GPUs 0, 2, and 3");
+            on_phase("Loading native GGUF DSpark layers on GPUs 0, 1, and 2");
             Some(
                 DsparkState::load(store, max_batch, &device, &gpus, prefill.stage_rows)
-                    .context("load native GGUF DSpark on GPUs 0, 2, and 3")?,
+                    .context("load native GGUF DSpark")?,
             )
         } else {
             None
         };
         let (dfly2, dfly2_capture) = if let Some(weights) = dfly2_weights {
-            on_phase("Loading native GGUF DFly2 on GPUs 0, 2, and 3");
+            on_phase("Loading native GGUF DFly2 on GPUs 0, 1, and 2");
             (
                 Some(dfly2::Dfly2::load(&weights, &device)?),
                 Some(dfly2::TargetCapture::alloc(max_batch)?),
@@ -6386,7 +6411,7 @@ impl RigModelRunner {
             .gguf_pipeline
             .as_mut()
             .context("native GGUF pipeline missing")?;
-        let pipelined_prefill = !decode && rows > pipeline.prefill.stage_rows;
+        let pipelined_prefill = !decode && rows > pipeline.prefill.segment_rows(rows);
         if pipelined_prefill {
             for stage in &mut pipeline.gpus {
                 stage.scratch.d_token_ids.as_mut_slice()[..rows].copy_from_slice(token_ids);
@@ -6425,7 +6450,7 @@ impl RigModelRunner {
             batches.set(seen);
             Some(GgufStepProfile::new(rows)?)
         } else if !decode
-            && rows == pipeline.prefill.stage_rows
+            && rows == pipeline.prefill.segment_rows(rows)
             && pipeline.profile_prefill.replace(false)
         {
             Some(GgufStepProfile::new(rows)?)
@@ -7439,7 +7464,7 @@ impl RigModelRunner {
             .gguf_pipeline
             .as_ref()
             .context("speculative decode pipeline missing")?;
-        let stage = &pipeline.gpus[DSPARK_GPU];
+        let stage = &pipeline.gpus[GGUF_HEAD_GPU];
         let (draft_logits, proposals, params, tokens, count) = if let Some(draft) = &mut self.dfly2 {
             (
                 &draft.logits, draft.proposals(), &mut draft.reject_params,
@@ -7460,11 +7485,11 @@ impl RigModelRunner {
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        self.device.set_device(DSPARK_GPU)?;
+        self.device.set_device(GGUF_HEAD_GPU)?;
         let result = (|| -> Result<()> {
             let stream = stage.stream.raw();
             // SAFETY: The target forward pass completed all six rows and the
-            // draft graph completed the five proposal rows on this device.
+            // peer-accessible draft buffers are complete and live through the sync.
             unsafe {
                 check_cuda(
                     pipeline.head.project_f32(
@@ -7883,35 +7908,30 @@ impl RigModelRunner {
             .gguf_pipeline
             .as_ref()
             .context("DSpark seed pipeline missing")?;
-        let source = &pipeline.gpus[DSPARK_GPU];
+        let source = &pipeline.gpus[GGUF_HEAD_GPU];
         source.ev_handoff.record(stream)?;
         for (m_lid, layer) in dsp.layers.iter().enumerate() {
             let gpu = dspark_layer_gpu(m_lid);
             self.device.set_device(gpu)?;
             let stage = &pipeline.gpus[gpu];
             let stage_stream = &stage.stream;
-            let input = if gpu == DSPARK_GPU {
-                dsp.main_x.as_ptr()
-            } else {
-                source.ev_handoff.wait_on(stage_stream)?;
-                // SAFETY: The source event covers the normalized seed rows,
-                // and the final stage waits for the consumer before reuse.
-                unsafe {
-                    self.device.memcpy_peer_async(
-                        layer.seed_hidden.as_ptr().cast_mut().cast(),
-                        gpu,
-                        dsp.main_x.as_ptr().cast(),
-                        DSPARK_GPU,
-                        n_tokens * ds41::HIDDEN_SIZE * size_of::<u16>(),
-                        stage_stream,
-                    )?;
-                }
-                layer.seed_hidden.as_ptr()
-            };
+            source.ev_handoff.wait_on(stage_stream)?;
+            // SAFETY: The source event covers the normalized seed rows,
+            // and the source stream waits for every consumer before reuse.
+            unsafe {
+                self.device.memcpy_peer_async(
+                    layer.seed_hidden.as_ptr().cast_mut().cast(),
+                    gpu,
+                    dsp.main_x.as_ptr().cast(),
+                    GGUF_HEAD_GPU,
+                    n_tokens * ds41::HIDDEN_SIZE * size_of::<u16>(),
+                    stage_stream,
+                )?;
+            }
             check_cuda(
                 unsafe {
                     layer.wkv.project_with_staging(
-                        input,
+                        layer.seed_hidden.as_ptr(),
                         layer.seed_kv.as_ptr().cast_mut(),
                         n_tokens as i32,
                         Some(&stage.dequant_bf16_scratch),
@@ -7940,11 +7960,10 @@ impl RigModelRunner {
                 },
                 "dspark_seed_kv_scatter",
             )?;
-            if gpu != DSPARK_GPU {
-                stage.ev_handoff.record(stage_stream)?;
-            }
+            stage.ev_handoff.record(stage_stream)?;
         }
-        for &gpu in &DSPARK_STAGE_GPUS[..ds41::NUM_MTP_LAYERS - 1] {
+        self.device.set_device(GGUF_HEAD_GPU)?;
+        for gpu in DSPARK_STAGE_GPUS {
             pipeline.gpus[gpu].ev_handoff.wait_on(stream)?;
         }
         Ok(())
@@ -8411,16 +8430,10 @@ impl RigModelRunner {
             "dspark_hc_post_ffn_pre_next",
         )?;
         if is_last {
-            let logits_dst = if probabilistic {
-                dsp.draft_logits.as_ptr().cast_mut()
-            } else {
-                scratch.logits.as_ptr().cast_mut()
-            };
+            let logits_dst = dsp.draft_logits.as_ptr().cast_mut();
             check_cuda(
                 unsafe {
-                    pipeline
-                        .head
-                        .project_f32(scratch.h_norm.as_ptr(), logits_dst, b as i32, s)
+                    dsp.head.project_f32(scratch.h_norm.as_ptr(), logits_dst, b as i32, s)
                 },
                 "dspark_lm_head",
             )?;
@@ -12711,7 +12724,8 @@ mod tests {
             .as_ref()
             .context("missing GGUF pipeline")?
             .prefill;
-        assert_eq!((layout.stage_rows, layout.chunks), (1024, 4));
+        let stage_rows = layout.segment_rows(tokens.len());
+        assert_eq!((stage_rows, layout.chunks), (1024, 4));
         let hasher = runner
             .engram_hasher
             .as_ref()
@@ -12741,17 +12755,17 @@ mod tests {
             runner.device.set_device(0)?;
             Ok(logits)
         };
-        for first in (0..tokens.len()).step_by(layout.stage_rows) {
-            let end = first + layout.stage_rows;
+        for first in (0..tokens.len()).step_by(stage_rows) {
+            let end = first + stage_rows;
             let range = first..end;
             let mut rng = [0];
             runner.forward_gguf_rows(
                 &tokens[range.clone()],
                 &positions[range.clone()],
-                &vec![0; layout.stage_rows],
+                &vec![0; stage_rows],
                 &histories[range],
                 (end == tokens.len()).then_some(GgufSampling {
-                    first_row: layout.stage_rows - 1,
+                    first_row: stage_rows - 1,
                     temperatures: &[0.0],
                     top_ps: &[1.0],
                     rng_states: &mut rng,
@@ -12797,10 +12811,11 @@ mod tests {
 
     #[test]
     fn prefill_segments_keep_the_dspark_tail_and_fit_stage_scratch() {
-        for stage_rows in [256, 512, 1024, 2048] {
+        for stage_rows in [256, 512, 1024, 2048, 4096] {
             let layout = GgufPrefillLayout {
                 stage_rows,
                 chunks: 4,
+                adaptive: false,
             };
             for rows in [stage_rows + 1, 4 * stage_rows - 1, 4 * stage_rows] {
                 let segments = layout.segments(rows);
@@ -12818,6 +12833,16 @@ mod tests {
                 );
                 assert!(segments.windows(2).all(|pair| pair[0].end == pair[1].start));
             }
+        }
+        let adaptive = GgufPrefillLayout {
+            stage_rows: 4096,
+            chunks: 4,
+            adaptive: true,
+        };
+        for (rows, segment_rows) in [(4096, 1024), (8192, 2048), (16384, 4096)] {
+            let segments = adaptive.segments(rows);
+            assert_eq!(segments.len(), 4);
+            assert!(segments.iter().all(|range| range.len() == segment_rows));
         }
     }
 
