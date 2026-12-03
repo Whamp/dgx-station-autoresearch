@@ -61,6 +61,12 @@ struct Args {
     /// Compare this build's native logits against a saved reference.
     #[arg(long, requires = "ear10")]
     ear10_read_native_logits: Option<PathBuf>,
+    /// Save or replay a reference router trace alongside native logits.
+    #[arg(long, requires = "ear10")]
+    ear10_fixed_router: Option<PathBuf>,
+    /// Compare with free routing using the 0.97 native kernel quality gate.
+    #[arg(long, requires = "ear10_read_native_logits")]
+    ear10_free_router: bool,
     /// Optional external Responses API URL (e.g. <http://127.0.0.1:8080/v1/responses>).
     #[arg(long)]
     url: Option<String>,
@@ -1581,6 +1587,12 @@ fn run_main() -> Result<u8> {
     let hardware = query_rig_4x3090_vram_passive();
     if let Some(scope) = args.ear10 {
         ensure!(
+            args.ear10_fixed_router.is_none()
+                || args.ear10_write_native_logits.is_some()
+                || args.ear10_read_native_logits.is_some(),
+            "--ear10-fixed-router requires reading or writing native logits"
+        );
+        ensure!(
             args.mode == ModeArg::Rig && !is_external && !args.gpu_only && !args.coherence_only,
             "--ear10 requires local --mode rig"
         );
@@ -1612,6 +1624,20 @@ fn run_main() -> Result<u8> {
                         .as_deref()
                         .map(ear::NativeLogits::Read)
                 }),
+            args.ear10_fixed_router.as_deref().map_or(
+                if args.ear10_free_router {
+                    ear::NativeRouter::Free
+                } else {
+                    ear::NativeRouter::Legacy
+                },
+                |path| {
+                    if args.ear10_free_router {
+                        ear::NativeRouter::Both(path)
+                    } else {
+                        ear::NativeRouter::Fixed(path)
+                    }
+                },
+            ),
             &args.results_dir,
             &cycle_stamp,
             deadline,

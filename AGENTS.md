@@ -21,14 +21,17 @@ on this rig.
 ## Quality, context, and KV capacity
 
 - Preserve the checkpoint's exact GGUF quant types and the reference's native
-  BF16/FP32 KV cache and accumulation precision. Dynamic `q8_1` matmul
-  activation quantization (for Ampere `sm_86` INT8 Tensor Core `m16n8k32`
-  prefill and `__dp4a` decode/verify, matching Project Maya) is approved when
-  paired with an exact native BF16/FP32 reference toggle and gated on `EAR@10`
-  (Expected Acceptance Rate over the reference's top-10 tokens), long-context
-  retrieval, and generation quality. Forbid additional weight quantization,
-  lossy KV compression, approximate attention, and skipped model computation.
-  Speculation must preserve the target distribution.
+  BF16/FP32 activations, KV cache, and FP32 accumulation precision. Single-pass
+  BF16 weight dequantization into `cuBLASLt` BF16 Tensor Core GEMMs (dense and
+  routed MoE prefill) and non-bit-identical FP32-reordered decode/verify kernels
+  are approved when paired with an exact bit-identical reference toggle and
+  gated on **fixed-router `EAR@10 >= 0.99`** (isolating numerical precision from
+  256-expert MoE router tie-breaking), **end-to-end `EAR@10 >= 0.97`**,
+  long-context retrieval through 131K, and generation quality. Dynamic `q8_1`
+  matmul activation quantization remains opt-in under the same `EAR@10` audit.
+  Forbid additional weight quantization, lossy KV compression, approximate
+  attention, and skipped model computation. Speculation must preserve the target
+  distribution.
 - Support the full native 1,048,576-token context as the goal. Preserve the
   524,288-token Maya operating point and never admit a request by silently
   truncating input or discarding required KV. Report the enforced limit and

@@ -6,7 +6,10 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use ds_engine::{RigModelRunner, model::GgufActivationMode};
+use ds_engine::{
+    RigModelRunner,
+    model::{GgufActivationMode, GgufRouterAudit},
+};
 use ds_frontend::{
     DeepSeekTokenizer,
     template::{ASSISTANT_TOKEN, BOS_TOKEN, THINK_END, USER_TOKEN},
@@ -23,11 +26,16 @@ pub(crate) enum Scope {
     Prefill,
     Decode,
     Verify,
+    VerifySix,
 }
 
 impl Scope {
     fn decode_width(self) -> usize {
-        if matches!(self, Self::Verify) { 5 } else { 1 }
+        match self {
+            Self::Verify => 5,
+            Self::VerifySix => 6,
+            _ => 1,
+        }
     }
 }
 
@@ -38,6 +46,7 @@ struct Metrics {
     kl: f64,
     top1_agreement: bool,
     top5_overlap: f64,
+    max_abs_logit_diff: f64,
 }
 
 #[derive(Serialize)]
@@ -60,6 +69,7 @@ struct Summary {
     kl_mean: f64,
     top1_agreement: f64,
     top5_agreement: f64,
+    max_abs_logit_diff: f64,
 }
 
 #[derive(Serialize)]
@@ -73,6 +83,65 @@ struct Evaluation {
 pub(crate) enum NativeLogits<'a> {
     Write(&'a Path),
     Read(&'a Path),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NativeRouter<'a> {
+    Legacy,
+    Free,
+    Fixed(&'a Path),
+    Both(&'a Path),
+}
+
+impl NativeRouter<'_> {
+    fn gate(self) -> f64 {
+        match self {
+            Self::Legacy => 0.999,
+            Self::Free => 0.97,
+            Self::Fixed(_) | Self::Both(_) => 0.99,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => "native_bf16_fp32",
+            Self::Free => "free_router",
+            Self::Fixed(_) | Self::Both(_) => "fixed_router",
+        }
+    }
+}
+
+fn native_report(
+    scope: Scope,
+    checkpoint: &Path,
+    routing: NativeRouter<'_>,
+    positions: &[Position],
+    expected: usize,
+) -> Result<(bool, serde_json::Value)> {
+    ensure!(
+        positions.len() == expected,
+        "incomplete native EAR comparison"
+    );
+    let summary = summarize(positions);
+    let gate = routing.gate();
+    println!(
+        "{} {scope:?} mean EAR@10 {:.6} over {} positions",
+        routing.label(),
+        summary.ear10_mean,
+        summary.positions
+    );
+    Ok((
+        summary.ear10_mean >= gate,
+        serde_json::json!({
+            "scope": scope,
+            "checkpoint": checkpoint,
+            "reference": "saved_native_logits",
+            "candidate": routing.label(),
+            "gate_minimum": gate,
+            "summary": summary,
+            "positions": positions,
+        }),
+    ))
 }
 
 enum NativeLogitFile {
@@ -130,6 +199,7 @@ impl NativeLogitFile {
         runner: &mut RigModelRunner,
         samples: &[(&'static str, Vec<u32>, usize)],
         scope: Scope,
+        mut router: Option<&mut Self>,
         deadline: Instant,
     ) -> Result<Vec<Position>> {
         let vocab = ds_config::ds41::VOCAB_SIZE;
@@ -146,27 +216,51 @@ impl NativeLogitFile {
             } else {
                 *prompt_len
             };
-            runner.evaluate_gguf_teacher_forced(
-                tokens,
-                prefill_len,
-                tokens.len() - SCORED_TOKENS,
-                scope.decode_width(),
-                GgufActivationMode::default(),
-                |position, row| {
-                    ensure!(row.len() == vocab, "unexpected native logit row width");
-                    if let Some(metrics) = self.score_row(row, &mut bytes, &mut reference)? {
-                        positions.push(Position {
-                            domain,
-                            position,
-                            token: tokens[position],
-                            metrics,
-                        });
-                    }
-                    Ok(())
-                },
-            )?;
+            let first_scored = tokens.len() - SCORED_TOKENS;
+            let score = |position, row: &[f32]| {
+                ensure!(row.len() == vocab, "unexpected native logit row width");
+                if let Some(metrics) = self.score_row(row, &mut bytes, &mut reference)? {
+                    positions.push(Position {
+                        domain,
+                        position,
+                        token: tokens[position],
+                        metrics,
+                    });
+                }
+                Ok(())
+            };
+            if let Some(file) = router.as_deref_mut() {
+                let trace = match file {
+                    Self::Write(_) => GgufRouterAudit::capture(tokens.len())?,
+                    Self::Read(input) => GgufRouterAudit::read(tokens.len(), input)?,
+                };
+                let trace = runner.evaluate_gguf_router_audit(
+                    tokens,
+                    prefill_len,
+                    first_scored,
+                    scope.decode_width(),
+                    trace,
+                    score,
+                )?;
+                if let Self::Write(output) = file {
+                    trace.write(output)?;
+                }
+            } else {
+                runner.evaluate_gguf_teacher_forced(
+                    tokens,
+                    prefill_len,
+                    first_scored,
+                    scope.decode_width(),
+                    GgufActivationMode::default(),
+                    score,
+                )?;
+            }
+            eprintln!("Native EAR {scope:?} {domain} completed");
         }
         self.finish()?;
+        if let Some(file) = router {
+            file.finish()?;
+        }
         Ok(positions)
     }
 
@@ -236,12 +330,14 @@ fn compare(reference: &[f32], candidate: &[f32]) -> Result<Metrics> {
             p.min(q).exp()
         })
         .sum::<f64>();
-    let (mut ear, mut kl) = (0.0, 0.0);
+    let (mut ear, mut kl, mut max_abs_logit_diff) = (0.0, 0.0, 0.0_f64);
     for (&reference, &candidate) in reference.iter().zip(candidate) {
         let p = reference_log_z.log_probability(reference);
         let q = candidate_log_z.log_probability(candidate);
         ear += p.min(q).exp();
         kl += p.exp() * (p - q);
+        max_abs_logit_diff =
+            max_abs_logit_diff.max((f64::from(reference) - f64::from(candidate)).abs());
     }
     Ok(Metrics {
         ear10: ear10.min(1.0),
@@ -253,6 +349,7 @@ fn compare(reference: &[f32], candidate: &[f32]) -> Result<Metrics> {
             .filter(|id| candidate_top[..5].contains(id))
             .count() as f64
             / 5.0,
+        max_abs_logit_diff,
     })
 }
 
@@ -284,6 +381,10 @@ fn summarize(positions: &[Position]) -> Summary {
             .map(|p| p.metrics.top5_overlap)
             .sum::<f64>()
             / n,
+        max_abs_logit_diff: positions
+            .iter()
+            .map(|p| p.metrics.max_abs_logit_diff)
+            .fold(0.0, f64::max),
     }
 }
 
@@ -340,6 +441,7 @@ pub(crate) fn run(
     scope: Scope,
     domain: Option<&str>,
     native_logits: Option<NativeLogits<'_>>,
+    native_router: NativeRouter<'_>,
     results_dir: &Path,
     stamp: &str,
     deadline: Instant,
@@ -365,47 +467,58 @@ pub(crate) fn run(
         }
         samples.push((domain, tokens, prompt_len));
     }
+    let header = serde_json::json!({
+        "version": 1,
+        "checkpoint": model_dir.canonicalize()?,
+        "scope": scope,
+        "samples": samples,
+        "vocab_size": ds_config::ds41::VOCAB_SIZE,
+    });
+    let both_reader = match (&native_logits, native_router) {
+        (Some(NativeLogits::Read(path)), NativeRouter::Both(_)) => Some(*path),
+        _ => None,
+    };
+    let mut router = match (native_router, &native_logits) {
+        (NativeRouter::Fixed(path) | NativeRouter::Both(path), Some(mode)) => {
+            let mode = match mode {
+                NativeLogits::Write(_) => {
+                    ensure!(
+                        std::env::var("DS_GGUF_EXACT_REF").as_deref() == Ok("1"),
+                        "fixed-router capture requires DS_GGUF_EXACT_REF=1"
+                    );
+                    NativeLogits::Write(path)
+                }
+                NativeLogits::Read(_) => NativeLogits::Read(path),
+            };
+            let mut router_header = header.clone();
+            router_header["format"] = "gguf_topk_router_trace".into();
+            Some(NativeLogitFile::open(mode, &router_header)?)
+        }
+        _ => None,
+    };
     let mut native_file = native_logits
-        .map(|mode| {
-            NativeLogitFile::open(
-                mode,
-                &serde_json::json!({
-                    "version": 1,
-                    "checkpoint": model_dir.canonicalize()?,
-                    "scope": scope,
-                    "samples": samples,
-                    "vocab_size": ds_config::ds41::VOCAB_SIZE,
-                }),
-            )
-        })
+        .map(|mode| NativeLogitFile::open(mode, &header))
         .transpose()?;
     let mut runner =
         RigModelRunner::load_full_with_engram(store, None, 8, |phase| eprintln!("{phase}"))?;
     if let Some(file) = native_file.as_mut() {
-        let positions = file.evaluate(&mut runner, &samples, scope, deadline)?;
+        let positions = file.evaluate(&mut runner, &samples, scope, router.as_mut(), deadline)?;
         if matches!(file, NativeLogitFile::Write(_)) {
             return Ok(0);
         }
-        ensure!(
-            positions.len() == samples.len() * SCORED_TOKENS,
-            "incomplete native EAR comparison"
-        );
-        let summary = summarize(&positions);
-        let passed = summary.ear10_mean >= 0.999;
-        println!(
-            "Native {scope:?} mean EAR@10 {:.6} over {} positions",
-            summary.ear10_mean, summary.positions
-        );
+        let checkpoint = model_dir.canonicalize()?;
+        let expected = samples.len() * SCORED_TOKENS;
+        let (mut passed, mut report) =
+            native_report(scope, &checkpoint, native_router, &positions, expected)?;
+        if let Some(path) = both_reader {
+            let mut file = NativeLogitFile::open(NativeLogits::Read(path), &header)?;
+            let positions = file.evaluate(&mut runner, &samples, scope, None, deadline)?;
+            let (free_passed, free_report) =
+                native_report(scope, &checkpoint, NativeRouter::Free, &positions, expected)?;
+            report["free_router"] = free_report;
+            passed &= free_passed;
+        }
         std::fs::create_dir_all(results_dir)?;
-        let report = serde_json::json!({
-            "scope": scope,
-            "checkpoint": model_dir.canonicalize()?,
-            "reference": "saved_native_logits",
-            "candidate": "native_bf16_fp32",
-            "gate_minimum": 0.999,
-            "summary": summary,
-            "positions": positions,
-        });
         std::fs::write(
             results_dir.join(format!("ear10-{stamp}.json")),
             serde_json::to_vec_pretty(&report)?,

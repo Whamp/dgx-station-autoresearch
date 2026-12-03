@@ -400,6 +400,20 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// Try single-pass BF16 weight prefill for a dense matrix or contiguous equal-sized groups.
+        pub fn ds_gguf_bf16_weight_prefill(
+            format: i32,
+            input: *const u16,
+            weights: *const u8,
+            output: *mut u16,
+            scratch: *mut u16,
+            scratch_elems: usize,
+            m: i32,
+            n: i32,
+            k: i32,
+            groups: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Queue both routed MoE stages. Nonnegative IDs must index the expert table.
         pub fn ds_gguf_moe_routed_forward(
             input: *const u16,
@@ -480,6 +494,7 @@ pub mod ffi {
             partials: *mut f32,
             staging: *mut u16,
             staging_elems: usize,
+            bf16_expert_min_routes: i32,
             stream: DsStream,
             transfer: *const DsGgufPrefillTransfer,
             profile: i32,
@@ -4154,6 +4169,7 @@ mod tests {
                     workspace.partials.as_mut_ptr(),
                     staging.as_mut_ptr(),
                     staging.len(),
+                    0,
                     stream.raw(),
                     &raw const transfer,
                     0,

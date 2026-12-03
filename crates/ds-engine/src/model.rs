@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crate::metrics::{EngineMetrics, FlightPhase, FlightSubop};
+pub use crate::router_audit::GgufRouterAudit;
 
 struct FlightGuard {
     metrics: Option<Arc<EngineMetrics>>,
@@ -517,6 +518,10 @@ const GGUF_WINDOW_RING_CAP: usize = ds41::SLIDING_WINDOW + 1024;
 // Indexer strips share scratch without shrinking the per-token score range.
 const GGUF_INDEXER_ROWS: usize = 64;
 const GGUF_DEQUANT_ELEMS: usize = 4096 * 8192;
+const CUDA_ERROR_NOT_SUPPORTED: i32 = 801;
+const GGUF_DEFAULT_BF16_EXPERT_MIN_ROUTES: i32 = 64;
+const GGUF_DEFAULT_BF16_MIN_ROWS: usize = 256;
+const GGUF_TRIAL_BF16_MIN_ROWS: usize = 64;
 const GGUF_DECODE_ROWS: usize = 8;
 const GGUF_UPLOAD_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 // Whole-slab DMA is only worthwhile for a full prefill chunk.
@@ -1447,6 +1452,8 @@ impl GgufEmbedding {
 /// on the scheduler thread.
 struct LayerExecution<'a> {
     gguf_gpus: Option<&'a [GpuExecCtx; ds_config::hw::NUM_GPUS]>,
+    router_audit: Option<&'a GgufRouterAudit>,
+    bf16_expert_prefill: GgufBf16ExpertPrefill,
     attention_matmul: GgufMatmul,
     shared_matmul: GgufMatmul,
     routed_matmul: GgufMatmul,
@@ -1489,8 +1496,49 @@ fn gguf_bool_env(name: &str) -> Result<Option<bool>> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct GgufBf16ExpertPrefill {
+    min_rows: usize,
+    min_routes: i32,
+}
+
+impl GgufBf16ExpertPrefill {
+    fn from_env(exact_reference: bool) -> Result<Self> {
+        if exact_reference {
+            return Ok(Self::default());
+        }
+        match std::env::var("DS_GGUF_BF16_EXPERT_MIN_ROUTES") {
+            Ok(value) => {
+                let min_routes = value
+                    .parse::<i32>()
+                    .context("invalid DS_GGUF_BF16_EXPERT_MIN_ROUTES")?;
+                ensure!(
+                    min_routes == 0 || (4..=512).contains(&min_routes),
+                    "DS_GGUF_BF16_EXPERT_MIN_ROUTES must be 0 or between 4 and 512"
+                );
+                Ok(Self {
+                    min_rows: GGUF_TRIAL_BF16_MIN_ROWS,
+                    min_routes,
+                })
+            }
+            Err(std::env::VarError::NotPresent) => Ok(Self {
+                min_rows: GGUF_DEFAULT_BF16_MIN_ROWS,
+                min_routes: GGUF_DEFAULT_BF16_EXPERT_MIN_ROUTES,
+            }),
+            Err(error) => Err(error).context("invalid DS_GGUF_BF16_EXPERT_MIN_ROUTES"),
+        }
+    }
+
+    fn minimum_routes(self, rows: usize) -> i32 {
+        if rows >= self.min_rows { self.min_routes } else { 0 }
+    }
+}
+
 impl GgufActivationMode {
     fn from_env() -> Result<Self> {
+        if gguf_bool_env("DS_GGUF_EXACT_REF")? == Some(true) {
+            return Ok(Self::default());
+        }
         let both = gguf_bool_env("DS_GGUF_Q8_ACT")?.unwrap_or(false);
         Ok(Self {
             prefill: gguf_bool_env("DS_GGUF_Q8_PREFILL")?.unwrap_or(both),
@@ -1527,11 +1575,16 @@ impl GgufQ8Projections {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum GgufMatmul {
     Native,
+    Bf16Weights(usize),
     Q8Mma,
     Q8Dp4a,
 }
 
 impl GgufMatmul {
+    fn stages_bf16_weights(self, rows: i32) -> bool {
+        matches!(self, Self::Bf16Weights(min_rows) if rows >= min_rows as i32)
+    }
+
     fn supports(
         self,
         format: DsGgufType,
@@ -1539,7 +1592,7 @@ impl GgufMatmul {
         scratch: &DeviceBuf<u16>,
     ) -> bool {
         const Q8_BLOCK_BYTES: usize = 40;
-        self != Self::Native
+        matches!(self, Self::Q8Mma | Self::Q8Dp4a)
             && format != DsGgufType::MXFP4
             && (activation_elems / 32) * Q8_BLOCK_BYTES <= scratch.len() * size_of::<u16>()
     }
@@ -1564,6 +1617,9 @@ struct GgufPipeline {
     prefill: GgufPrefillLayout,
     activation_mode: GgufActivationMode,
     q8_projections: GgufQ8Projections,
+    bf16_dense_min_rows: Option<usize>,
+    bf16_expert_prefill: GgufBf16ExpertPrefill,
+    router_audit: Option<GgufRouterAudit>,
     gpus: [GpuExecCtx; ds_config::hw::NUM_GPUS],
     embed: GgufEmbedding,
     head: ProjectionWeight,
@@ -3050,6 +3106,24 @@ impl ProjectionWeight {
             if m >= 16
                 && let Some((scratch, format)) = staging.zip(gguf_format(self.dtype))
             {
+                if matmul.stages_bf16_weights(m) {
+                    let status = ffi::ds_gguf_bf16_weight_prefill(
+                        format as i32,
+                        input,
+                        self.weight.as_ptr(),
+                        output,
+                        scratch.as_ptr().cast_mut(),
+                        scratch.len(),
+                        m,
+                        self.n,
+                        self.k,
+                        1,
+                        stream,
+                    );
+                    if status != CUDA_ERROR_NOT_SUPPORTED {
+                        return status;
+                    }
+                }
                 return ffi::ds_gguf_gemm_bf16_prefill(
                     format as i32,
                     input,
@@ -3216,6 +3290,26 @@ impl ProjectionWeight {
                         stream,
                     );
                 }
+                if matmul.stages_bf16_weights(m)
+                    && let Some(scratch) = staging
+                {
+                    let status = ffi::ds_gguf_bf16_weight_prefill(
+                        format as i32,
+                        input,
+                        self.weight.as_ptr(),
+                        output,
+                        scratch.as_ptr().cast_mut(),
+                        scratch.len(),
+                        m,
+                        rank as i32,
+                        k as i32,
+                        groups as i32,
+                        stream,
+                    );
+                    if status != CUDA_ERROR_NOT_SUPPORTED {
+                        return status;
+                    }
+                }
                 return ffi::ds_gguf_grouped_wo_a_bf16_by_value(
                     format as i32,
                     input,
@@ -3356,6 +3450,7 @@ struct GgufExpertMatrix<'a> {
 struct GgufExpertPrefill<'a> {
     staging: &'a DeviceBuf<u16>,
     matmul: GgufMatmul,
+    bf16_expert_prefill: GgufBf16ExpertPrefill,
     transfer: Option<ffi::DsGgufPrefillTransfer>,
     profile: bool,
     staged: bool,
@@ -3730,6 +3825,7 @@ impl GgufExperts {
                             partials,
                             prefill.staging.as_ptr().cast_mut(),
                             prefill.staging.len(),
+                            prefill.bf16_expert_prefill.minimum_routes(rows),
                             stream.raw(),
                             prefill.transfer
                                 .as_ref()
@@ -4839,6 +4935,19 @@ impl RigModelRunner {
         let prefill = GgufPrefillLayout::from_env()?;
         let activation_mode = GgufActivationMode::from_env()?;
         let q8_projections = GgufQ8Projections::from_env()?;
+        let exact_reference = gguf_bool_env("DS_GGUF_EXACT_REF")? == Some(true);
+        let bf16_dense_min_rows = if exact_reference {
+            None
+        } else {
+            match gguf_bool_env("DS_GGUF_BF16_DENSE")? {
+                Some(true) => Some(GGUF_TRIAL_BF16_MIN_ROWS),
+                Some(false) => None,
+                // The long-form coherence check regressed with BF16 staging
+                // in short prompts. Stage BF16 weights for bulk prefill.
+                None => Some(GGUF_DEFAULT_BF16_MIN_ROWS),
+            }
+        };
+        let bf16_expert_prefill = GgufBf16ExpertPrefill::from_env(exact_reference)?;
         let mut gpu_contexts = Vec::with_capacity(ds_config::hw::NUM_GPUS);
         for gpu in 0..ds_config::hw::NUM_GPUS {
             gpu_contexts.push(GpuExecCtx::new(&device, gpu, max_batch, prefill)?);
@@ -5000,6 +5109,9 @@ impl RigModelRunner {
                 prefill,
                 activation_mode,
                 q8_projections,
+                bf16_dense_min_rows,
+                bf16_expert_prefill,
+                router_audit: None,
                 gpus,
                 embed,
                 head,
@@ -5168,18 +5280,28 @@ impl RigModelRunner {
 
     fn layer_execution(&self, prefill: bool) -> LayerExecution<'_> {
         let pipeline = self.gguf_pipeline.as_ref();
-        let matmul = |enabled: fn(GgufQ8Projections) -> bool| {
+        let matmul = |enabled: fn(GgufQ8Projections) -> bool, dense| {
             pipeline.map_or(GgufMatmul::Native, |p| {
-                p.activation_mode
+                let mode = p
+                    .activation_mode
                     .kernel(prefill)
-                    .enabled(enabled(p.q8_projections))
+                    .enabled(enabled(p.q8_projections));
+                match p.bf16_dense_min_rows {
+                    Some(min_rows) if mode == GgufMatmul::Native && prefill && dense => {
+                        GgufMatmul::Bf16Weights(min_rows)
+                    }
+                    _ => mode,
+                }
             })
         };
         LayerExecution {
             gguf_gpus: pipeline.map(|p| &p.gpus),
-            attention_matmul: matmul(|config| config.attention),
-            shared_matmul: matmul(|config| config.shared),
-            routed_matmul: matmul(|config| config.routed),
+            router_audit: pipeline.and_then(|p| p.router_audit.as_ref()),
+            bf16_expert_prefill: pipeline
+                .map_or_else(GgufBf16ExpertPrefill::default, |p| p.bf16_expert_prefill),
+            attention_matmul: matmul(|config| config.attention, true),
+            shared_matmul: matmul(|config| config.shared, true),
+            routed_matmul: matmul(|config| config.routed, false),
             gguf_embed: pipeline.map(|p| &p.embed),
             gguf_engram: pipeline.map(|p| p.engram.buffers.as_ref()),
             scratch: &self.scratch,
@@ -6401,6 +6523,15 @@ impl LayerExecution<'_> {
             }
         }
         if let Some(experts) = &layer.gguf_experts {
+            if let Some(audit) = self.router_audit {
+                audit.transfer_routes(
+                    lid,
+                    &input_scratch.d_pos_ids.as_slice()[row_offset..row_offset + b],
+                    &scratch.moe_indices,
+                    &scratch.moe_weights,
+                    stream,
+                )?;
+            }
             GgufStepProfile::finish(profile, moe_start, GgufProfilePhase::RoutedMoe, stream)?;
             ev_join_ffn.wait_on(stream)?;
             if let Some(bank) = cold_bank {
@@ -6410,6 +6541,7 @@ impl LayerExecution<'_> {
             let prefill = stage.map(|gpu| GgufExpertPrefill {
                 staging: &gpu.dequant_bf16_scratch,
                 matmul: self.routed_matmul,
+                bf16_expert_prefill: self.bf16_expert_prefill,
                 transfer: gpu
                     .prefill_dma
                     .as_ref()
@@ -6938,14 +7070,18 @@ impl RigModelRunner {
                     &stage.stream,
                 )?;
             }
-            let graph =
-                if decode && images.is_none() && rows <= GGUF_DECODE_ROWS && profile.is_none() {
-                    Some(RefMut::map(pipeline.decode_graphs.borrow_mut(), |graphs| {
-                        &mut graphs[gpu][rows - 1]
-                    }))
-                } else {
-                    None
-                };
+            let graph = if decode
+                && images.is_none()
+                && rows <= GGUF_DECODE_ROWS
+                && profile.is_none()
+                && pipeline.router_audit.is_none()
+            {
+                Some(RefMut::map(pipeline.decode_graphs.borrow_mut(), |graphs| {
+                    &mut graphs[gpu][rows - 1]
+                }))
+            } else {
+                None
+            };
             self.launch_gguf_stage(gpu, rows, images, profile, None, graph, !decode)?;
             GgufStepProfile::finish(profile, total_start, GgufProfilePhase::Total, &stage.stream)?;
             stage.ev_handoff.record(&stage.stream)?;
@@ -7474,6 +7610,39 @@ impl RigModelRunner {
         Ok(sampled)
     }
 
+    /// Evaluate teacher-forced logits while capturing or replaying each layer's router decisions.
+    ///
+    /// Audited steps bypass CUDA graphs because the pinned trace changes between sequences.
+    pub fn evaluate_gguf_router_audit(
+        &mut self,
+        tokens: &[u32],
+        prefill_len: usize,
+        first_scored: usize,
+        decode_width: usize,
+        audit: GgufRouterAudit,
+        visit: impl FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<GgufRouterAudit> {
+        let pipeline = self
+            .gguf_pipeline
+            .as_mut()
+            .context("GGUF router audit requires the rig")?;
+        pipeline.router_audit = Some(audit);
+        let result = self.evaluate_gguf_teacher_forced(
+            tokens,
+            prefill_len,
+            first_scored,
+            decode_width,
+            GgufActivationMode::default(),
+            visit,
+        );
+        let audit = self
+            .gguf_pipeline
+            .as_mut()
+            .and_then(|p| p.router_audit.take());
+        result?;
+        audit.context("GGUF router audit did not return its trace")
+    }
+
     /// Run the native GGUF backbone on fixed teacher tokens and visit the requested logits.
     /// The prompt is processed in full prefill stages. Positions after it use causal decode
     /// batches of at most eight tokens, which also exercises the speculation verification path.
@@ -7500,6 +7669,11 @@ impl RigModelRunner {
             self.dspark.is_none() && self.dfly2.is_none(),
             "teacher forcing requires DS_DRAFTER=none"
         );
+        let mode = if gguf_bool_env("DS_GGUF_EXACT_REF")? == Some(true) {
+            GgufActivationMode::default()
+        } else {
+            mode
+        };
         if pipeline.activation_mode != mode {
             self.device.set_device(0)?;
             // Graphs capture projection launches. Drop each on the device that owns it.
@@ -7513,7 +7687,9 @@ impl RigModelRunner {
             self.device.set_device(0)?;
             pipeline.activation_mode = mode;
         }
-        let prefill_width = pipeline.prefill.stage_rows;
+        // Teacher logits need every hidden row in the batch. A rolling
+        // prefill retains only the final segment's hidden rows.
+        let prefill_width = pipeline.prefill.segment_rows(pipeline.prefill.stage_rows);
         let hasher = self
             .engram_hasher
             .as_ref()

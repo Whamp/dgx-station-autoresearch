@@ -23,7 +23,7 @@ struct MatmulPlan {
     }
 
     cublasStatus_t init(cublasLtHandle_t handle, int m, int n, int k, int output_stride,
-                        cudaDataType_t input_type, cudaDataType_t output_type) {
+                        cudaDataType_t input_type, cudaDataType_t output_type, int groups) {
         // Column-major view of C^T = W * A^T. The supplied rows stay contiguous.
         cublasStatus_t status = cublasLtMatmulDescCreate(&operation, CUBLAS_COMPUTE_32F, CUDA_R_32F);
         if (status != CUBLAS_STATUS_SUCCESS) return status;
@@ -33,10 +33,22 @@ struct MatmulPlan {
         if (status != CUBLAS_STATUS_SUCCESS) return status;
         status = cublasLtMatrixLayoutCreate(&weights, input_type, k, n, k);
         if (status != CUBLAS_STATUS_SUCCESS) return status;
-        status = cublasLtMatrixLayoutCreate(&input, input_type, k, m, k);
+        status = cublasLtMatrixLayoutCreate(&input, input_type, k, m, int64_t{k} * groups);
         if (status != CUBLAS_STATUS_SUCCESS) return status;
         status = cublasLtMatrixLayoutCreate(&output, output_type, n, m, output_stride);
         if (status != CUBLAS_STATUS_SUCCESS) return status;
+        if (groups > 1) {
+            for (const auto& [layout, stride] : {
+                     std::pair{weights, int64_t{n} * k},
+                     std::pair{input, int64_t{k}}, std::pair{output, int64_t{n}}}) {
+                status = cublasLtMatrixLayoutSetAttribute(
+                    layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &groups, sizeof(groups));
+                if (status != CUBLAS_STATUS_SUCCESS) return status;
+                status = cublasLtMatrixLayoutSetAttribute(
+                    layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride));
+                if (status != CUBLAS_STATUS_SUCCESS) return status;
+            }
+        }
 
         cublasLtMatmulPreference_t preference;
         status = cublasLtMatmulPreferenceCreate(&preference);
@@ -68,7 +80,7 @@ struct LegacyActivation {
 struct CublasLtContext {
     std::mutex mutex;
     cublasLtHandle_t handle = nullptr;
-    std::map<std::tuple<int, int, int, int, cudaDataType_t, cudaDataType_t>, MatmulPlan> plans;
+    std::map<std::tuple<int, int, int, int, cudaDataType_t, cudaDataType_t, int>, MatmulPlan> plans;
     LegacyActivation main_activation;
     LegacyActivation aux_activation;
 };
@@ -100,7 +112,7 @@ cudaError_t current_context(CublasLtContext*& context) {
 int tensor_gemm(
     const uint16_t* input, const uint16_t* weights, void* output,
     int m, int n, int k, int output_stride,
-    cudaDataType_t input_type, cudaDataType_t output_type, ds_stream_t stream) {
+    cudaDataType_t input_type, cudaDataType_t output_type, ds_stream_t stream, int groups = 1) {
     if (m == 0 || n == 0) return cudaSuccess;
     if (m < 0 || n < 0 || k <= 0 || output_stride < n) return cudaErrorInvalidValue;
     CublasLtContext* context;
@@ -112,10 +124,10 @@ int tensor_gemm(
         if (status != CUBLAS_STATUS_SUCCESS) return cublas_error(status);
     }
 
-    auto [entry, added] = context->plans.try_emplace(std::tuple{m, n, k, output_stride, input_type, output_type});
+    auto [entry, added] = context->plans.try_emplace(std::tuple{m, n, k, output_stride, input_type, output_type, groups});
     auto& plan = entry->second;
     if (added) {
-        const auto status = plan.init(context->handle, m, n, k, output_stride, input_type, output_type);
+        const auto status = plan.init(context->handle, m, n, k, output_stride, input_type, output_type, groups);
         if (status != CUBLAS_STATUS_SUCCESS) {
             context->plans.erase(entry);
             return cublas_error(status);
@@ -194,6 +206,14 @@ int ds_cublaslt_bf16_gemm_bf16_strided(
     const uint16_t* input, const uint16_t* weights, uint16_t* output,
     int m, int n, int k, int output_stride, ds_stream_t stream) {
     return tensor_gemm(input, weights, output, m, n, k, output_stride, CUDA_R_16BF, CUDA_R_16BF, stream);
+}
+
+int ds_cublaslt_bf16_gemm_grouped(
+    const uint16_t* input, const uint16_t* weights, uint16_t* output,
+    int m, int n, int k, int groups, ds_stream_t stream) {
+    if (groups <= 0 || groups > 8 || n > INT32_MAX / groups) return cudaErrorInvalidValue;
+    return tensor_gemm(input, weights, output, m, n, k, n * groups,
+                       CUDA_R_16BF, CUDA_R_16BF, stream, groups);
 }
 
 int ds_cublaslt_f16_gemm_f32(

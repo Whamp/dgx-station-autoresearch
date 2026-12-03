@@ -150,6 +150,11 @@ int ds_gguf_dequant_to_bf16(
 int ds_gguf_gemm_bf16_prefill(
     int gguf_type, const uint16_t* input, const uint8_t* weights, uint16_t* output,
     uint16_t* dequant_scratch, size_t scratch_elems, int m, int n, int k, ds_stream_t stream);
+// Experimental BF16 weight staging for dense matrices and contiguous groups.
+// Return cudaErrorNotSupported when the dispatcher should use exact weights.
+int ds_gguf_bf16_weight_prefill(
+    int gguf_type, const uint16_t* input, const uint8_t* weights, uint16_t* output,
+    uint16_t* scratch, size_t scratch_elems, int m, int n, int k, int groups, ds_stream_t stream);
 
 // topk_ids indexes a device-visible table. Negative IDs skip the route.
 int ds_gguf_moe_routed_forward(
@@ -193,7 +198,7 @@ int ds_gguf_moe_routed_prefill(
     const DsGgufExpertPtrs* experts, const DsGgufExpertPtrs* host_experts,
     uint16_t* scratch, float* output, int m, int top_k, int hidden, int inter,
     float swiglu_limit, int n_experts, int dtype_w13, int dtype_w2,
-    int32_t* route_plan, float* partials, uint16_t* staging, size_t staging_elems,
+    int32_t* route_plan, float* partials, uint16_t* staging, size_t staging_elems, int bf16_expert_min_routes,
     ds_stream_t stream, const DsGgufPrefillTransfer* transfer, int profile);
 
 int ds_zero_u16_strided(
@@ -1189,6 +1194,9 @@ int ds_cublaslt_bf16_gemm_bf16(
 int ds_cublaslt_bf16_gemm_bf16_strided(
     const uint16_t* input, const uint16_t* weights, uint16_t* output,
     int m, int n, int k, int output_stride, ds_stream_t stream);
+int ds_cublaslt_bf16_gemm_grouped(
+    const uint16_t* input, const uint16_t* weights, uint16_t* output,
+    int m, int n, int k, int groups, ds_stream_t stream);
 
 int ds_dfly2_rmsnorm_bf16(
     const uint16_t* input, int input_stride, const float* weight,
