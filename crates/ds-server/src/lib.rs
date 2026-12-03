@@ -284,19 +284,39 @@ fn health(state: &AppState) -> HttpResponse {
     )
 }
 
-/// Zero-overhead stream tap for `SIGUSR1` live trace capture (`requests.jsonl`).
+pub(crate) struct RequestTrace {
+    arrival_ms: u64,
+    started_at: Instant,
+    body_json: String,
+}
+
+/// Capture arrival before request preparation so HTTP timings include admission.
+pub(crate) fn capture_request_trace(body: &[u8]) -> Option<RequestTrace> {
+    let arrival_ms = ds_engine::trace_elapsed_ms()?;
+    Some(RequestTrace {
+        arrival_ms,
+        started_at: Instant::now(),
+        body_json: String::from_utf8_lossy(body).into_owned(),
+    })
+}
+
+/// Stream tap for `SIGUSR1` live trace capture (`requests.jsonl`).
 /// Returns `rx` untouched when tracing is inactive.
 pub(crate) fn maybe_tap_request_trace(
     endpoint: &'static str,
-    raw_body: Option<(u64, String)>,
+    request_trace: Option<RequestTrace>,
     fallback_prompt_tokens: usize,
     rx: flume::Receiver<StreamEvent>,
 ) -> flume::Receiver<StreamEvent> {
-    let Some((arrival_ms, body_json)) = raw_body else {
+    let Some(RequestTrace {
+        arrival_ms,
+        started_at,
+        body_json,
+    }) = request_trace
+    else {
         return rx;
     };
     let (tx, out_rx) = flume::unbounded();
-    let started_at = Instant::now();
     monoio::spawn(async move {
         let mut ttft_ms: Option<f64> = None;
         let mut prompt_tokens = fallback_prompt_tokens;
@@ -397,8 +417,7 @@ fn get_model(state: &AppState, id: &str) -> HttpResponse {
 }
 
 async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchResult {
-    let trace_body = ds_engine::trace_elapsed_ms()
-        .map(|ms| (ms, String::from_utf8_lossy(&body).into_owned()));
+    let request_trace = capture_request_trace(&body);
     // ARM64 NEON SIMD JSON parsing via sonic-rs directly on the HTTP body buffer!
     let req: ResponsesRequest = match sonic_rs::from_slice(&body) {
         Ok(r) => r,
@@ -431,7 +450,7 @@ async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchR
             Ok(v) => v,
             Err(resp) => return DispatchResult::Response(resp),
         };
-    let rx = maybe_tap_request_trace("/v1/responses", trace_body, prompt_tokens_len, rx);
+    let rx = maybe_tap_request_trace("/v1/responses", request_trace, prompt_tokens_len, rx);
 
     if stream_mode {
         DispatchResult::StreamResponses(ResponsesSseJob {

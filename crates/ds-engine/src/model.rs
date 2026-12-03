@@ -524,6 +524,9 @@ const GGUF_COLD_SLAB_MIN_ROWS: usize = 1024;
 // Leave room for graph instances and runtime allocations after packing experts.
 const GGUF_EXPERT_RESERVE_BYTES: usize = 480 * 1024 * 1024;
 const GGUF_GRAPH_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
+// One reusable device buffer per stage, sized for the compressed rows in a
+// 128K-token prefix. Longer prefixes use the authoritative mapped pool.
+const GGUF_PREFILL_DEVICE_KV_CONTEXT: usize = 128 * 1024;
 // CUDA rounds the expert slab and descriptor allocations up from their payload sizes.
 const EXPERT_ALLOC_PADDING_BYTES: usize = 64 * 1024 * 1024;
 
@@ -919,6 +922,7 @@ impl<'a> GgufPrefillResidualBuffers<'a> {
 
 struct GpuExecCtx {
     scratch: ScratchBuffers,
+    prefill_compressed_kv: DeviceBuf<u16>,
     microbatch: GgufStageBuffers,
     dequant_bf16_scratch: DeviceBuf<u16>,
     moe_route_plan: DeviceBuf<i32>,
@@ -979,8 +983,17 @@ impl GpuExecCtx {
             state.zero_async(&stream)?;
         }
         stream.sync()?;
+        let prefill_kv_rows = if prefill.batch_rows() > prefill.stage_rows
+            && std::env::var_os("DS_GGUF_PREFILL_KV_DEVICE").as_deref() != Some("0".as_ref())
+        {
+            let min_ratio = if end <= ds41::KV_SOURCE_LAYER_IDS[3] { 2 } else { 1 };
+            GGUF_PREFILL_DEVICE_KV_CONTEXT / min_ratio
+        } else {
+            0
+        };
         Ok(Self {
             scratch,
+            prefill_compressed_kv: DeviceBuf::alloc(prefill_kv_rows * ds41::HEAD_DIM)?,
             microbatch: GgufStageBuffers::alloc(gpu)?,
             dequant_bf16_scratch: DeviceBuf::alloc(GGUF_DEQUANT_ELEMS)?,
             moe_route_plan: DeviceBuf::alloc(unsafe {
@@ -4692,9 +4705,11 @@ impl RigModelRunner {
         }
 
         let (free_before, total) = device.mem_info_dev(gpu)?;
-        // The stage already owns activations, KV, draft weights and dequantization scratch.
+        // Count the allocated compressed KV view against the runtime reserve
+        // so it does not change the expert placement budget.
         let reserve =
-            GGUF_EXPERT_RESERVE_BYTES + GGUF_GRAPH_HEADROOM_BYTES + EXPERT_ALLOC_PADDING_BYTES;
+            GGUF_EXPERT_RESERVE_BYTES + GGUF_GRAPH_HEADROOM_BYTES + EXPERT_ALLOC_PADDING_BYTES
+                - stage.prefill_compressed_kv.len() * size_of::<u16>();
         let matrices = (first..end)
             .map(|lid| {
                 GgufExperts::checkpoint_entries(
@@ -5189,6 +5204,60 @@ impl RigModelRunner {
 }
 
 impl LayerExecution<'_> {
+    /// Queue a bulk copy of the causal compressed KV for a single prefill
+    /// slot. The same stream reads the copy before reusing the buffer.
+    fn prefill_compressed_kv_view(
+        &self,
+        stage: &GpuExecCtx,
+        layer: &LayerWeights,
+        source: usize,
+        rows: std::ops::Range<usize>,
+        stream: &CudaStream,
+    ) -> Result<(*const u16, i32)> {
+        let mapped = &self.scratch.compress_kv[source];
+        let stride = self.scratch.compress_max_lens[source];
+        let fallback = (mapped.as_ptr(), stride as i32);
+        let device = &stage.prefill_compressed_kv;
+        if device.is_empty() {
+            return Ok(fallback);
+        }
+        let slots = &stage.scratch.d_seq_slots.as_slice()[rows.clone()];
+        let slot = slots[0];
+        if slots.iter().any(|&row_slot| row_slot != slot) {
+            return Ok(fallback);
+        }
+        let last_position = stage.scratch.d_pos_ids.as_slice()[rows]
+            .iter()
+            .copied()
+            .max()
+            .context("empty native GGUF prefill KV copy")? as usize;
+        let compressed_rows = (last_position + 1) / layer.compress_ratio;
+        let elems = compressed_rows * ds41::HEAD_DIM;
+        if elems == 0 || elems > device.len() {
+            return Ok(fallback);
+        }
+        // SAFETY: Slot and positions were validated before submitting the
+        // prefill. The producer's event (local KV join or upstream handoff)
+        // has been queued on this stream. Later writes target later rows.
+        check_cuda(
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    device.as_ptr().cast_mut().cast(),
+                    mapped
+                        .as_ptr()
+                        .add(slot as usize * stride * ds41::HEAD_DIM)
+                        .cast(),
+                    elems * size_of::<u16>(),
+                    stream.raw(),
+                )
+            },
+            "copy compressed prefill KV to device",
+        )?;
+        // The attention kernels use the compressed stride only for the
+        // slot base. Zero shares this one-slot view across its query rows.
+        Ok((device.as_ptr(), 0))
+    }
+
     fn record_gguf_prefill_wave(
         &self,
         gpu: usize,
@@ -5917,9 +5986,19 @@ impl LayerExecution<'_> {
         let attention_start = GgufStepProfile::start(profile, stream)?;
         if real_kv {
             let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
+                let (ptr, stride) = if let (Some(stage), Some(first)) =
+                    (stage, pipelined_row_offset)
+                {
+                    self.prefill_compressed_kv_view(stage, layer, src, first..first + b, stream)?
+                } else {
+                    (
+                        self.scratch.compress_kv[src].as_ptr(),
+                        self.scratch.compress_max_lens[src] as i32,
+                    )
+                };
                 (
-                    self.scratch.compress_kv[src].as_ptr(),
-                    self.scratch.compress_max_lens[src] as i32,
+                    ptr,
+                    stride,
                     (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) as i32,
                 )
             } else {
@@ -13822,12 +13901,15 @@ mod tests {
             .collect();
         assert!(tokens.len() <= layout.batch_rows());
         let positions: Vec<i32> = (0..tokens.len() as i32).collect();
-        // The reference uses the mapped table with the same static expert
-        // placement and kernels. Move the bank owners aside until it finishes.
-        let mut slabs = std::array::from_fn::<_, { ds_config::hw::NUM_GPUS }, _>(|gpu| {
-            runner.gguf_pipeline.as_mut().unwrap().gpus[gpu]
-                .cold_expert_slabs
-                .take()
+        // The reference reads mapped experts with the same static placement.
+        // Save both staging options so the rolling pass uses the tested mode.
+        let pipeline = runner
+            .gguf_pipeline
+            .as_mut()
+            .context("missing GGUF pipeline")?;
+        let mut transfers = std::array::from_fn::<_, { ds_config::hw::NUM_GPUS }, _>(|gpu| {
+            let stage = &mut pipeline.gpus[gpu];
+            (stage.cold_expert_slabs.take(), stage.prefill_dma.take())
         });
         let read_logits = |runner: &RigModelRunner| -> Result<Vec<f32>> {
             let gpu = ds_config::hw::NUM_GPUS - 1;
@@ -13877,8 +13959,9 @@ mod tests {
             .gguf_pipeline
             .as_mut()
             .context("missing GGUF pipeline")?;
-        for (stage, slabs) in pipeline.gpus.iter_mut().zip(&mut slabs) {
+        for (stage, (slabs, dma)) in pipeline.gpus.iter_mut().zip(&mut transfers) {
             stage.cold_expert_slabs = slabs.take();
+            stage.prefill_dma = dma.take();
         }
         if pipeline.prefill.wave_chunks > 1 && tokens.len() == 4096 {
             // Use two waves so a stage receives a new wave while sending its
@@ -14221,6 +14304,46 @@ mod tests {
         ensure!(
             output.status.success(),
             "GgufPrefillHandoff trace diverged: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn everystate_conform_gguf_prefill_kv() -> Result<()> {
+        use std::io::Write as _;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs");
+        let path =
+            std::env::temp_dir().join(format!("ds-gguf-prefill-kv-{}.jsonl", std::process::id()));
+        let mut trace = std::fs::File::create(&path)?;
+        let mut write_state = |published, copied, consumed| {
+            writeln!(
+                trace,
+                r#"{{"state":{{"published":{published},"copied":{copied},"consumed":{consumed}}}}}"#
+            )
+        };
+        write_state(0, 0, 0)?;
+        for previous in 0..3 {
+            let view = previous + 1;
+            write_state(view, previous, previous)?;
+            write_state(view, view, previous)?;
+            write_state(view, view, view)?;
+        }
+        let output = std::process::Command::new("everystate")
+            .arg("conform")
+            .arg("-config")
+            .arg(root.join("GgufPrefillKv.cfg"))
+            .arg("-trace")
+            .arg(&path)
+            .arg(root.join("GgufPrefillKv.tla"))
+            .output();
+        std::fs::remove_file(path)?;
+        let output = output?;
+        ensure!(
+            output.status.success(),
+            "GgufPrefillKv trace diverged: {} {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );

@@ -16,7 +16,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::http::{DispatchResult, HttpResponse, SseNext, SseWriter};
-use crate::{AppState, error_response, maybe_tap_request_trace, prepare_generation, unix_ts};
+use crate::{
+    AppState, capture_request_trace, error_response, maybe_tap_request_trace, prepare_generation,
+    unix_ts,
+};
 
 /// Streaming-safe stop sequence filter over visible assistant text.
 ///
@@ -112,8 +115,7 @@ pub(crate) async fn create_chat_completion_route(
     state: Arc<AppState>,
     body: Vec<u8>,
 ) -> DispatchResult {
-    let trace_body = ds_engine::trace_elapsed_ms()
-        .map(|ms| (ms, String::from_utf8_lossy(&body).into_owned()));
+    let request_trace = capture_request_trace(&body);
     let chat_req: ChatCompletionRequest = match sonic_rs::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -163,7 +165,7 @@ pub(crate) async fn create_chat_completion_route(
             Ok(v) => v,
             Err(resp) => return DispatchResult::Response(resp),
         };
-    let rx = maybe_tap_request_trace("/v1/chat/completions", trace_body, prompt_tokens_len, rx);
+    let rx = maybe_tap_request_trace("/v1/chat/completions", request_trace, prompt_tokens_len, rx);
 
     if stream_mode {
         DispatchResult::StreamChat(ChatSseJob {

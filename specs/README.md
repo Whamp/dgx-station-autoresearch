@@ -7,7 +7,7 @@ covering the core concurrent GPU, scheduling, streaming-API, and CLI state machi
 ## Run the checks
 
 ```bash
-# Check 19 configurations, including 4 liveness checks, and 22 broken mutations:
+# Check 20 configurations, including 4 liveness checks, and 26 broken mutations:
 just verify-specs
 
 # Run Rust trace-conformance tests (`everystate conform` inside `cargo test`):
@@ -20,6 +20,7 @@ just test-conform
 | --- | --- | --- | --- |
 | `RigEngine.tla` | `crates/ds-engine/src/model.rs` (prefill, staging banks, lane handoff) | VRAM reserve, safe cold-expert staging, race-free lane switching, Engram epoch agreement, prefill and drain liveness | `RigEngineDeadlock.cfg` (exit 11, unbacked KV overflow exhausts VRAM), `RigEngineCurrent.cfg` (exit 12, early bank reuse violates an invariant) |
 | `GgufPrefillHandoff.tla` | `crates/ds-engine/src/model.rs` (CUDA prefill waves and chunk-level Engram flags) | Causal stage input, unread stage output, rolling KV capture before reuse, and Engram publication before each chunk consumes it | `GgufPrefillHandoffBrokenOverwrite.cfg`, `GgufPrefillHandoffBrokenIngress.cfg`, `GgufPrefillHandoffBrokenWindow.cfg`, and `GgufPrefillHandoffBrokenEngram.cfg` (exit 12) |
+| `GgufPrefillKv.tla` | `crates/ds-engine/src/model.rs` (compressed BF16 prefill KV copy) | Compressed KV is published before copying and the device buffer is read before reuse | `GgufPrefillKvBrokenPublish.cfg`, `GgufPrefillKvBrokenOverwrite.cfg` (exit 12) |
 | `GgufColdSlabs.tla` | `crates/ds-engine/src/model.rs` (packed cold expert banks) | Read after DMA completion and wait for all layer use before overwriting a bank. Checked with one and two banks | `GgufColdSlabsBrokenOverwrite.cfg` (exit 12) |
 | `SchedulerLane.tla` | `crates/ds-engine/src/lane.rs`, `crates/ds-engine/src/scheduler.rs`, `crates/ds-engine/src/kv_block.rs` | `KvAccountingExact`, `NoDecodeStarvation`, `DsparkSyncSoundness`, `CleanIdleSlots`, deadlock-freedom | `SchedulerLaneBroken.cfg` (exit 12: KV reservation leak on abort) |
 | `ResponsesSse.tla` | `crates/ds-server/src/sse_fsm.rs`, `crates/ds-server/src/lib.rs` (`stream_responses_sse`) | `SingleOpenItem`, `NoEmitAfterTerminal`, `AllItemsClosedOnTerminal`, `IndexAccounting`, exact wire `seqNum`, deadlock-freedom | `ResponsesSseBroken.cfg` (exit 12: legacy dual-open reasoning + message item bug) |
@@ -42,6 +43,7 @@ Run the Rust trace-conformance tests with `just test-conform`. The tests feed JS
 - `ds-frontend`: `parser::tests::everystate_conform_dsml_parser_trace` → `specs/DsmlParser.tla`
 - `ds-engine`: `model::tests::everystate_conform_rig_engine` → `specs/RigEngine.tla`
 - `ds-engine`: `model::tests::everystate_conform_gguf_prefill_handoff` → `specs/GgufPrefillHandoff.tla`
+- `ds-engine`: `model::tests::everystate_conform_gguf_prefill_kv` → `specs/GgufPrefillKv.tla`
 - `ds-engine`: `model::tests::everystate_conform_gguf_cold_slabs` → `specs/GgufColdSlabs.tla`
 - `ds-engine`: `vision::tests::everystate_conform_vision_cache_trace` → `specs/VisionCache.tla`
 - `ds-engine`: `lane::tests::everystate_conform_scheduler_lane_trace` → `specs/SchedulerLane.tla`

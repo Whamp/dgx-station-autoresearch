@@ -2308,14 +2308,14 @@ __global__ void gguf_tensor_grouped_wo_a_kernel(
         }, 0.0f);
 }
 
-template <DsGgufType Format>
+template <DsGgufType Format, int GroupRows>
 __device__ __forceinline__ void gguf_iq_group_dot(
-    const uint16_t* const (&activations)[kBatch], const uint8_t* block,
-    int count, int k, int lane, float (&sums)[kBatch]) {
+    const uint16_t* const (&activations)[GroupRows], const uint8_t* block,
+    int count, int k, int lane, float (&sums)[GroupRows]) {
     for (int first = 0; first < k; first += block_values<Format>, block += block_bytes<Format>) {
         const auto grid = decode_iq_grid<Format, true>(block, lane);
 #pragma unroll
-        for (int i = 0; i < kBatch; ++i) {
+        for (int i = 0; i < GroupRows; ++i) {
             if (i < count) {
                 const auto* packed = reinterpret_cast<const uint4*>(activations[i] + first) + lane;
                 const uint4 values = __ldg(packed);
@@ -2326,15 +2326,15 @@ __device__ __forceinline__ void gguf_iq_group_dot(
         }
     }
 #pragma unroll
-    for (int i = 0; i < kBatch; ++i) {
+    for (int i = 0; i < GroupRows; ++i) {
         if (i < count) sums[i] = reduce_gguf_dot<Format>(sums[i]);
     }
 }
 
-template <DsGgufType Format, bool Down>
+template <DsGgufType Format, bool Down, int GroupRows>
 __device__ __forceinline__ void gguf_group_dot(
-    const uint16_t* input, const uint8_t* weights, const int (&routes)[kBatch],
-    int count, int top_k, int row, int k, int lane, float (&sums)[kBatch]) {
+    const uint16_t* input, const uint8_t* weights, const int (&routes)[GroupRows],
+    int count, int top_k, int row, int k, int lane, float (&sums)[GroupRows]) {
     if (count == 1) {
         const int input_row = Down ? routes[0] : routes[0] / top_k;
         sums[0] = typed_expert_dot<Format>(
@@ -2342,9 +2342,9 @@ __device__ __forceinline__ void gguf_group_dot(
         return;
     }
     const uint8_t* block = weight_row<Format>(weights, row, k);
-    const uint16_t* activations[kBatch];
+    const uint16_t* activations[GroupRows];
 #pragma unroll
-    for (int i = 0; i < kBatch; ++i) {
+    for (int i = 0; i < GroupRows; ++i) {
         const int input_row = Down ? routes[i] : routes[i] / top_k;
         activations[i] = input + static_cast<size_t>(input_row) * k;
     }
@@ -2356,23 +2356,23 @@ __device__ __forceinline__ void gguf_group_dot(
         }
     }
     for (int first = 0; first < k; first += block_values<Format>, block += block_bytes<Format>) {
-        accumulate_gguf_block<Format, kBatch, false, false>(block, lane, count,
+        accumulate_gguf_block<Format, GroupRows, false, false>(block, lane, count,
             [&](int token, int offset) { return bf16_to_f32(activations[token][first + offset]); },
             LaneActivationSum{}, sums);
     }
 #pragma unroll
-    for (int i = 0; i < kBatch; ++i) {
+    for (int i = 0; i < GroupRows; ++i) {
         if (i < count) sums[i] = reduce_gguf_dot<Format>(sums[i]);
     }
 }
 
 constexpr int kMoeVerifyRows = 6;
 
-template <DsGgufType Format>
+template <DsGgufType Format, int GroupRows>
 __device__ __forceinline__ void gguf_iq_verify_gate_up_dot(
     const uint16_t* input, const uint8_t* gate_block, const uint8_t* up_block,
-    const int (&routes)[kBatch], int count, int top_k, int k, int lane,
-    float (&gate)[kBatch], float (&up)[kBatch]) {
+    const int (&routes)[GroupRows], int count, int top_k, int k, int lane,
+    float (&gate)[GroupRows], float (&up)[GroupRows]) {
     const uint16_t* activation[kMoeVerifyRows];
 #pragma unroll
     for (int i = 0; i < kMoeVerifyRows; ++i) {
@@ -2401,7 +2401,8 @@ __device__ __forceinline__ void gguf_iq_verify_gate_up_dot(
     }
 }
 
-template <DsGgufType Format, bool Down, bool Dfly2 = false, bool VerifyGateUp = false>
+template <DsGgufType Format, bool Down, bool Dfly2 = false, bool VerifyGateUp = false,
+          int GroupRows = kBatch>
 __global__ void gguf_grouped_expert_kernel(
     const uint16_t* input, const DsGgufExpertPtrs* experts, int32_t* plan, void* output,
     int routes, int top_k, int n, int k, float limit, bool tensor) {
@@ -2412,24 +2413,24 @@ __global__ void gguf_grouped_expert_kernel(
     for (int job = blockIdx.y; job < plan[0]; job += gridDim.y) {
         const auto group = descriptors[job];
         if (tensor && group.count >= kTensorMinRoutes) continue;
-        int route[kBatch] = {};
+        int route[GroupRows] = {};
 #pragma unroll
-        for (int i = 0; i < kBatch; ++i) {
+        for (int i = 0; i < GroupRows; ++i) {
             if (i < group.count) route[i] = plan[1 + group.start + i];
         }
 
         const auto& expert = experts[group.expert];
-        float dots[kBatch] = {};
+        float dots[GroupRows] = {};
         if constexpr (Down) {
             gguf_group_dot<Format, Down>(input, expert.w2, route, group.count, top_k, row, k, lane, dots);
             if (lane == 0) {
 #pragma unroll
-                for (int i = 0; i < kBatch; ++i) {
+                for (int i = 0; i < GroupRows; ++i) {
                     if (i < group.count) static_cast<float*>(output)[static_cast<size_t>(route[i]) * n + row] = dots[i];
                 }
             }
         } else {
-            float up[kBatch] = {};
+            float up[GroupRows] = {};
             bool fused = false;
             if constexpr (iq_format<Format>) {
                 const auto* token = input + static_cast<size_t>(route[0] / top_k) * k;
@@ -2464,7 +2465,7 @@ __global__ void gguf_grouped_expert_kernel(
             }
             if (lane == 0) {
 #pragma unroll
-                for (int i = 0; i < kBatch; ++i) {
+                for (int i = 0; i < GroupRows; ++i) {
                     if (i < group.count) {
                         const auto value = Dfly2 ? dfly2_swiglu(dots[i], up[i], limit) :
                             f32_to_bf16(gguf_swiglu(dots[i], up[i], limit));
@@ -2691,7 +2692,9 @@ int launch_moe_mma_prefill(
         const char* value = std::getenv("DS_GGUF_MOE_32_ROUTES");
         return !value || std::strcmp(value, "0") != 0;
     }();
-    const bool wide = wide_enabled && !overlap && m >= 1024 &&
+    // Staged experts use the same packed-weight tiles and route partition as
+    // mapped experts. Only the weight pointers change.
+    const bool wide = wide_enabled && m >= 1024 &&
         wide_format(dtype_w13) && wide_format(dtype_w2);
     const int group_rows = wide ? 32 : kMoeMmaRows;
     const auto aux = overlap ? static_cast<cudaStream_t>(transfer->stream) : nullptr;
@@ -2784,7 +2787,7 @@ int launch_moe_mma_prefill(
             else {
                 constexpr unsigned channels = kMmaChannels * (Down ? kWarpsPerBlock : kWarpsPerBlock / 2);
                 const unsigned jobs = group.count == 0 ? groups_y :
-                    (group.count + kMoeMmaRows - 1) / kMoeMmaRows;
+                    (group.count + group_rows - 1) / group_rows;
                 const dim3 grid((static_cast<unsigned>(n) + channels - 1) / channels, jobs);
                 const auto project = [&]<bool StagedWeights, int Tiles = kMoeMmaTiles>() {
                     gguf_moe_mma_kernel<Format, Down, StagedWeights, Tiles><<<grid, kThreads, 0, stream>>>(
@@ -3637,9 +3640,18 @@ int ds_gguf_moe_routed_forward_typed(
         tensor_format(dtype_w13) && tensor_format(dtype_w2);
     const bool mma = tensor && moe_mma_enabled();
     const bool try_half = tensor && exact_fp16_prefill_enabled();
+    static const bool six_row_verify_enabled = [] {
+        const char* value = std::getenv("DS_GGUF_VERIFY_SIX_ROWS");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    const bool verify = m == kMoeVerifyRows - 1 || m == kMoeVerifyRows;
+    const bool six_row_verify = verify && six_row_verify_enabled &&
+        (dtype_w13 == DS_GGUF_IQ1_S || dtype_w13 == DS_GGUF_IQ1_M) &&
+        (dtype_w2 == DS_GGUF_IQ1_S || dtype_w2 == DS_GGUF_IQ1_M || dtype_w2 == DS_GGUF_IQ2_XXS);
     if (grouped) {
+        const int group_rows = six_row_verify ? kMoeVerifyRows : tensor ? kTensorRows : kBatch;
         gguf_bucket_expert_routes<><<<1, 512, 0, st>>>(
-            topk_ids, route_plan, routes, n_experts, tensor ? kTensorRows : kBatch);
+            topk_ids, route_plan, routes, n_experts, group_rows);
         const auto status = cudaGetLastError();
         if (status != cudaSuccess) return status;
     }
@@ -3647,7 +3659,14 @@ int ds_gguf_moe_routed_forward_typed(
     const int gate_status = dispatch_gguf(dtype_w13, [&]<DsGgufType Format>() {
         if (grouped) {
             if constexpr (mma_iq1_format<Format>) {
-                if (m == kMoeVerifyRows - 1 || m == kMoeVerifyRows) {
+                if (six_row_verify) {
+                    gguf_grouped_expert_kernel<Format, false, false, true, kMoeVerifyRows>
+                        <<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
+                            input, experts, route_plan, scratch, routes, top_k, inter, hidden,
+                            swiglu_limit, false);
+                    return cudaGetLastError();
+                }
+                if (verify) {
                     gguf_grouped_expert_kernel<Format, false, false, true>
                         <<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
                             input, experts, route_plan, scratch, routes, top_k, inter, hidden,
@@ -3691,6 +3710,15 @@ int ds_gguf_moe_routed_forward_typed(
     if (gate_status != cudaSuccess) return gate_status;
     const int down_status = dispatch_gguf(dtype_w2, [&]<DsGgufType Format>() {
         if (grouped) {
+            if constexpr (mma_iq1_format<Format> || Format == DS_GGUF_IQ2_XXS) {
+                if (six_row_verify) {
+                    gguf_grouped_expert_kernel<Format, true, false, false, kMoeVerifyRows>
+                        <<<dim3(down_tiles, groups), kThreads, 0, st>>>(
+                            scratch, experts, route_plan, partials, routes, top_k, hidden, inter,
+                            0.0f, false);
+                    return cudaGetLastError();
+                }
+            }
             gguf_grouped_expert_kernel<Format, true><<<dim3(down_tiles, groups), kThreads, 0, st>>>(
                 scratch, experts, route_plan, partials, routes, top_k, hidden, inter, 0.0f, tensor);
             if (tensor) {
