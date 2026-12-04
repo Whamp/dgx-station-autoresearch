@@ -192,8 +192,8 @@ planning. Report actual residency and measured supported concurrency separately.
 
 ## Formal verification
 
-The protocol suite runs 21 configurations across 16 TLA+ modules, including
-four liveness checks. It also checks 29 broken mutations. See the
+The protocol suite runs 22 configurations across 17 TLA+ modules, including
+four liveness checks. It also checks 30 broken mutations. See the
 [specifications and code mapping](specs/README.md).
 
 Run `just test` after protocol, scheduler, KV, parser, or API changes. Extend the
@@ -205,7 +205,7 @@ parity, transfer behavior, and production-scale capacity have separate gates.
 
 1. Reduce DSpark verification time on reasoning and improve proposal acceptance
    at 16K/131K. Compare each change with plain decoding on the same prompts.
-2. Implement online dynamic GGUF expert hot-swapping (`95–98%+` VRAM hit rate),
+2. Maintain the live GGUF expert cache’s `95–98%+` decode/verify VRAM hit rate,
    keep the default four full-context slots, and optimize `M=1` and
    `M=6` decode/verify kernels to beat live Project Maya (`55.0 tok/s` plain,
    `83.0 / 68.4 / 52.4 tok/s` DSpark) on 4× Gen4 ×16.

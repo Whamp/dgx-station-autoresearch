@@ -9,7 +9,29 @@ Check GPU ownership and Maya gateway traffic before using the rig. Run compariso
 servers on an isolated loopback port during idle windows. Use a temporary,
 read-only Maya profile and stop the comparison server after each run.
 
-## Project Maya baseline vs target goals
+## Current decode performance
+
+The native GGUF engine promotes frequently routed backbone experts into GPU
+memory during decode. On Mix-128G, the following measurements come from the
+same four RTX 3090s with four 1M-token slots reserved. C=1 is decode tokens/s.
+C=2 and C=4 are aggregate end-to-end tokens/s across concurrent requests.
+
+| Workload | Static placement | Live placement |
+| --- | ---: | ---: |
+| C=1 short code, plain | 43.66 | 47.71 |
+| C=1 short code, greedy DSpark | 73.94 | 78.12 |
+| C=1 reasoning and code, greedy DSpark | 57.22 | 60.89 |
+| C=2 distinct coding requests, sampled DSpark | 57.46 | 64.85 |
+| C=4 counting, greedy DSpark | 76.52 | 84.24 |
+
+In the preceding Maya study, short code reached 54.74 tok/s plain and
+88.80 tok/s with DSpark. See the [Cycle 25 measurements](results/latest.md)
+for TTFT, long-context quality, counter definitions, and the remaining gap.
+Start the engine with `DS_GGUF_LIVE_EXPERTS=0` to reproduce static placement.
+The [expert residency guide](docs/knowledge/memory-and-expert-residency.md)
+describes the memory trade-off and per-GPU metrics.
+
+## Project Maya and Cycle 23 baselines
 
 The live baseline uses the same Mix-128G GGUFs on four PCIe Gen4 ×16 links.
 C is the number of concurrent requests. With drafting disabled, the target
@@ -334,8 +356,8 @@ the stopping reason when the request reaches its allowance.
 
 ## Verification and benchmarks
 
-The [formal suite](specs/README.md) checks 21 configurations across 16
-protocol modules, including 4 liveness checks, and 29 broken mutations. `just test-conform` checks
+The [formal suite](specs/README.md) checks 22 configurations across 17
+protocol modules, including 4 liveness checks, and 30 broken mutations. `just test-conform` checks
 Rust traces against the specs. Run all test and benchmark cycles through
 `./scripts/run_test_cycle.sh`, capped at 300 seconds. Use `just bench [url]`
 or `just bench-pi [url]` to exercise an already running `ds serve`. Other

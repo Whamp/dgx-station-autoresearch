@@ -1,3 +1,67 @@
+# Cycle 25 · Live GGUF expert placement on four RTX 3090s
+
+On Mix-128G, live expert placement increased single-request short-code decode from 43.66 to 47.71 tok/s plain and from 73.94 to 78.12 tok/s with greedy DSpark. Project Maya still leads C=1. The preceding same-rig study measured 54.74 tok/s plain and 88.80 tok/s with DSpark on short code. Its greedy reasoning speed depended on the thinking budget. Two unlimited-thinking runs delivered 67.52 and 63.19 tok/s. [Maya study and controls](cycle24-maya-study.json)
+
+## Seeded C=1 and C=2 coding
+
+| Placement | C=1 plain | C=1 greedy DSpark | C=1 sampled DSpark | C=2 plain | C=2 greedy DSpark | C=2 sampled DSpark |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Static | 43.19 | 51.89 | 44.27 | 64.10 | 38.48 | 57.46 |
+| Live, separate route copy | 48.36 | 57.77 | 48.79 | 66.58 | 40.19 | 61.38 |
+| Live, router writes IDs | 48.98 | 58.25 | 49.07 | 67.30 | 40.58 | 63.08 |
+| Live, prefill also reads GPU copies (default) | 49.71 | 58.03 | 49.32 | 68.40 | 41.20 | 64.85 |
+
+C=1 gives median decode tokens/s over three 128-token LRU-cache requests with high reasoning effort and seed 29. C=2 gives median aggregate end-to-end tokens/s over two pairs of distinct 128-token coding prompts. Each placement and draft setting started a fresh server. DSpark labels identify the server setting. The scheduler uses batched target decode while multiple requests are ready and can resume drafting when one remains. The [receipt](cycle25-qualification.json) includes per-stream C=2 throughput, latency, token counts and output hashes.
+
+| C=1 coding metric | Plain | Greedy DSpark | Sampled DSpark |
+| --- | ---: | ---: | ---: |
+| Static median TTFT (ms) | 424.75 | 462.46 | 463.23 |
+| Static mean inter-token time (ms), median response | 23.16 | 19.27 | 22.59 |
+| Live median TTFT (ms) | 424.03 | 457.91 | 457.14 |
+| Live mean inter-token time (ms), median response | 20.12 | 17.23 | 20.28 |
+
+## Matched greedy workload
+
+| Placement | C=1 short code | C=1 reasoning + code | C=2 counting aggregate | C=4 counting aggregate |
+| --- | ---: | ---: | ---: | ---: |
+| Static, plain | 43.66 | 43.26 | 62.55 | 89.42 |
+| Live, plain | 47.71 | 47.64 | 64.32 | 90.52 |
+| Static, DSpark | 73.94 | 57.22 | 64.29 | 76.52 |
+| Live, DSpark | 78.12 | 60.89 | 68.41 | 84.24 |
+
+C=1 counts decode tokens/s. C=2 and C=4 count end-to-end tokens/s. Maya's preceding isolated C=2 DSpark counting measurement was 72.79 aggregate tok/s.
+
+## Memory, transfers and quality
+
+Plain served 99.20% of 483,600 observed backbone routes from VRAM, committed 707 promotions and queued 4.65 GiB of uploads. DSpark served 98.63% of 989,280 observed backbone routes from VRAM, committed 923 promotions and queued 6.06 GiB of uploads. These totals include speculative rows that the target evaluated and later rejected. All 40 layers used live placement. With DSpark the pinned expert backing grew from 23.25 to 27.45 GiB. Every Mix-128G server reserved 13,421,772,800 bytes of native BF16 KV for four requests of 1,048,576 tokens including generation.
+
+The shipped build matched 21 of 21 full seeded C=1 and C=2 response texts against static placement. The two intermediate builds matched 19/21 (separate route copy) and 21/21 (router mirror). An additional static/live A/B on the exact same router-mirror executable with the second request submitted 50 ms later matched all ten texts. During a concurrent pair the scheduler can alternate between a single ready request and batched decode.
+
+Decode fixed-router and free-router EAR@10 were 0.999344 and 0.992181, respectively, over 640 positions. Prefill fixed-router and free-router EAR@10 were 0.999554 and 0.993338, respectively, over 640 positions. The original and mirrored SM86 routers each used 99 registers, 48 shared bytes and zero spills. The workspace suite passed 145 tests. All 22 CUDA tests, 22 formal configurations and 30 negative mutations passed.
+
+
+## Cold long-context retrieval
+
+| Input | Placement | TTFT (s) | Effective prefill (tok/s) | Decode (tok/s) |
+| ---: | --- | ---: | ---: | ---: |
+| 16,411 | Static (Cycle 23) | 7.95 | 2,064 | 42.16 |
+| 16,411 | Live, fixed prefill table | 8.33 | 1,970 | 46.01 |
+| 16,411 | Live, published prefill table | 7.89 | 2,080 | 45.95 |
+| 131,099 | Static (Cycle 23) | 54.60 | 2,401 | 43.49 |
+| 131,099 | Live, fixed prefill table | 58.02 | 2,260 | 48.31 |
+| 131,099 | Live, published prefill table | 53.73 | 2,440 | 48.36 |
+
+
+All six requests retrieved ledger value 47 with zero cached input tokens. Effective prefill is input tokens divided by time to first output. The new 131K run recovered the initial prefill regression and kept the decode gain. Its layer allocations are identical under the final host-memory cap. The earlier 512K/1M retrieval checks were not repeated.
+
+## Maya-S
+
+The larger checkpoint served C=1 short code and reasoning at 29.01 and 23.86 tok/s with greedy DSpark. The three short-code responses delivered 29.01, 29.98, 2.94 tok/s. The slow response took about 32 seconds to decode. Its cause remains open. C=2 and C=4 counting delivered 25.15 and 38.32 aggregate tok/s. Three more C=2 pairs delivered 36.58, 37.61, 38.22 tok/s. Four native 1M slots were reserved. Minimum available host memory was 11.0 GiB. The cache served 82.23% of observed expert routes from VRAM and published 358 promotions. The initial 16-slot cache missed its startup deadline. The default allows four live slots per layer with at least 1 GiB of existing cold backing. Numerical EAR and long retrieval used Mix-128G.
+
+The [replay bundle](cycle25-workload.zip) contains clients, fixtures and bounded commands for the four-GPU rig. The [qualification receipt](cycle25-qualification.json) contains per-request timings, hashes, placement counters and device allocations.
+
+---
+
 # Cycle 24 · How Project Maya achieves its decode speed
 
 On four RTX 3090s, live expert promotion raised Maya's median greedy short-code decode from 46.65 to 54.74 tok/s plain and from 73.80 to 88.80 tok/s with DSpark. Its checkpoint-based confidence cutoffs raised greedy reasoning with DSpark from 54.98 to 72.65 tok/s. These are controlled measurements within Maya. Our serving implementation in this cycle is the Cycle 23 binary.

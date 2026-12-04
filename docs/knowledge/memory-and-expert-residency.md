@@ -46,6 +46,33 @@ resident draft and vision bytes raise the amount needed off device. Engram
 alone exceeds Linux-usable DDR4. Keep its cache bounded so that other host
 allocations and the live system have room.
 
+## Live placement during GGUF decode
+
+The loader uses checkpoint routing counts to place the initial weights. During
+decode and speculative verification the router also records the experts it
+actually selects. For a partially resident backbone layer whose experts share
+one native layout, the loader reserves up to 16 of its lowest-ranked local
+expert slots. A layer with at least 1 GiB of cold backing uses at most four
+slots to leave host memory available for checkpoint paging. One stays free for uploads. The others start with their original
+weights. All selected experts retain a pinned host copy. Fully resident layers
+and layers with incompatible formats keep their startup placement.
+
+A low-priority stream copies all three matrices into the free slot. After the
+copy completes and the stage finishes reading its previous mapping, the
+scheduler updates two descriptors on the compute stream. The evicted slot
+becomes the next free slot. A stage starts at most two uploads per wave, with
+at most one in flight per layer. The default prefill reads the published GPU
+table and takes a matching snapshot for CPU-dispatched expert GEMMs. The
+mapping stays fixed until prefill finishes. Optional slab-staged prefill uses
+its own descriptor table. The cache uses the existing expert VRAM budget.
+Its pinned host copies and descriptor tables add memory overhead.
+
+`DS_GGUF_LIVE_EXPERTS=0` selects the static control at launch. The per-GPU
+`ds_gguf_expert_*` counters at `/metrics` report observed routes, VRAM hits,
+completed promotions, and uploaded weight bytes. Divide hits by routes for the
+observed backbone decode and verification hit rate. A rejected speculative row
+still counts if the target evaluated it.
+
 ## KV capacity
 
 Each 16-token page carries 50 KiB of native BF16 compressed MLA payload
