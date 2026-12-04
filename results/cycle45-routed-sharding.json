@@ -1,0 +1,213 @@
+{
+  "cycle": 45,
+  "source_base": "6a10896",
+  "scope": "Isolated single-token routed layer on four RTX 3090s. Actual weights from the two checkpoints, fixed seeded BF16 input, six distinct routes and one fixed layer of each tested format. A device timing is not model token throughput.",
+  "results": {
+    "mix-IQ1_S-0": {
+      "exit": 0,
+      "valid": [
+        [
+          "valid",
+          "IQ1_S",
+          "0",
+          "1",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ1_S",
+          "0",
+          "2",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ1_S",
+          "0",
+          "4",
+          "13824",
+          "5120"
+        ]
+      ],
+      "microseconds": {
+        "1": 153.173,
+        "2": 115.627,
+        "4": 114.773
+      }
+    },
+    "mix-IQ1_S-1": {
+      "exit": 0,
+      "valid": [
+        [
+          "valid",
+          "IQ1_S",
+          "1",
+          "1",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ1_S",
+          "1",
+          "2",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ1_S",
+          "1",
+          "4",
+          "13824",
+          "5120"
+        ]
+      ],
+      "microseconds": {
+        "1": 377.856,
+        "2": 240.128,
+        "4": 315.477
+      }
+    },
+    "mayas-IQ3_S-0": {
+      "exit": 0,
+      "valid": [
+        [
+          "valid",
+          "IQ3_S",
+          "0",
+          "1",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ3_S",
+          "0",
+          "2",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ3_S",
+          "0",
+          "4",
+          "13824",
+          "5120"
+        ]
+      ],
+      "microseconds": {
+        "1": 259.584,
+        "2": 166.827,
+        "4": 143.957
+      }
+    },
+    "mayas-IQ3_S-1": {
+      "exit": 0,
+      "valid": [
+        [
+          "valid",
+          "IQ3_S",
+          "1",
+          "1",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ3_S",
+          "1",
+          "2",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ3_S",
+          "1",
+          "4",
+          "13824",
+          "5120"
+        ]
+      ],
+      "microseconds": {
+        "1": 861.696,
+        "2": 451.157,
+        "4": 354.133
+      }
+    },
+    "mayas-IQ3_XXS-0": {
+      "exit": 0,
+      "valid": [
+        [
+          "valid",
+          "IQ3_XXS",
+          "0",
+          "1",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ3_XXS",
+          "0",
+          "2",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ3_XXS",
+          "0",
+          "4",
+          "13824",
+          "5120"
+        ]
+      ],
+      "microseconds": {
+        "1": 278.272,
+        "2": 170.581,
+        "4": 139.349
+      }
+    },
+    "mayas-IQ3_XXS-1": {
+      "exit": 0,
+      "valid": [
+        [
+          "valid",
+          "IQ3_XXS",
+          "1",
+          "1",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ3_XXS",
+          "1",
+          "2",
+          "13824",
+          "5120"
+        ],
+        [
+          "valid",
+          "IQ3_XXS",
+          "1",
+          "4",
+          "13824",
+          "5120"
+        ]
+      ],
+      "microseconds": {
+        "1": 698.027,
+        "2": 376.149,
+        "4": 261.632
+      }
+    }
+  },
+  "decision": "The two-card split reduced the all-resident Mix routed layer from 153.17 to 115.63 us, and the one-mapped-route layer from 377.86 to 240.13 us. The four-card split had the lowest time on both Maya-S formats (resident 2, or 1.8 times as fast; with one mapped route 2.67, or 2.43 times as fast). All 13,824 BF16 intermediate values and 5,120 FP32 output values matched at every GPU count. Weight stripes across GPUs are promising for the serial target pass. The standalone probe reuses one six-expert set and does not establish an end-to-end speedup or account for other requests using the peers.",
+  "archive_sha256": "67c802d819db7554b9135e8ebb9ddcc555bfd33d2d4f0ca29801b6b05bfb5859"
+}
