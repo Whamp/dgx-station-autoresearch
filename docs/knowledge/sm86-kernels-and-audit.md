@@ -201,3 +201,72 @@ revision. A future implementation that changes the result needs a new proof
 and receipt. A positive numerical specification that preserves FP32 needs an
 input-range hypothesis, a reference evaluation order or error tolerance, and
 an absolute error bound that accounts for cancellation.
+
+## Bounded FP32 and BF16 error for IQ1_S gate/up
+
+Cycle 29 keeps the native FP32 accumulators and BF16 store. The reference
+decodes the same IQ1_S weights and evaluates both 5,120-term dots in exact
+real arithmetic. It clamps the gate above at 10 and the up projection to
+[−10, 10], then computes `gate * sigmoid(gate) * up`. Each bound applies to
+one routed token and output channel. The compiler may use an eight-product
+ordered sum or two four-product sums followed by an addition.
+
+Let `S = Σ |x[i] * w[i]|` for one projection. With finite native IQ1_S
+weights and every BF16 input coordinate in [−192, 192], the modeled FP32
+projection stays finite. Its absolute error is at most
+`0.000002 × (S + 2⁻⁴⁴)` for the ordered sum and
+`0.0000018 × (S + 2⁻⁴⁴)` for the split sum. This covers cancellation down
+to an exact dot of zero. The proof expands both schedules to the same 5,120
+terms, counts the maximum rounding depth through all twenty quantization
+blocks and five warp additions, and includes input and result flush-to-zero.
+[Dot proof](../../specs/tensorlean/IQ1Row.lean) ·
+[TensorLean rounding model and induction](../../specs/tensorlean/BoundedDot.lean)
+
+For context, the largest absolute feed-forward RMSNorm gain in the 40
+Mix-128G backbone layers is 2.59375 (layer 36). In exact arithmetic,
+a coordinate after RMS normalization has magnitude at most √5120 times
+the gain, or 185.594 with this checkpoint. The theorem places its 192 limit
+on the BF16 value actually entering the kernel. Proving every upstream
+floating-point operation respects that limit would be a separate result.
+Lean also checks every finite FP16 block scale with all eight odd multipliers
+and all 32,768 emitted codebook elements. [Coefficient checks](../../specs/tensorlean/IQ1Scales.lean)
+
+When **both** gate and up have `S ≤ 32`, the absolute error of the FP32
+SwiGLU result is at most **0.05**. The stored BF16 is finite and its absolute
+error is at most **0.45**, measured against the same unrounded real reference.
+The proof uses the emitted log₂(e) multiplier, bounds NVIDIA's approximate
+base-two exponential across its stated two-ULP interval and checks that the
+reciprocal denominator stays positive. It models each subsequent multiply
+and the final conversion with its actual rounding mode.
+[Stored-result theorem](../../specs/tensorlean/BoundedSwiGLU.lean) ·
+[NVIDIA exponential contract](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#floating-point-instructions-ex2)
+
+The compiled-entry checks read the accumulator operands at all 48 static
+eight-product dot sites, the full-mask shuffle offsets and the expressions
+feeding all 14 BF16 store sites. The grouped entry contains both accumulation
+orders. The arithmetic theorem assumes the kernel supplied the intended
+activation, decoded weight, block and routed row at each position. A general
+proof of address calculation, loop control and race freedom for every legal
+launch remains open. The numerical assumptions describe the input to an
+individual channel. Coverage across prompts, experts and layers needs direct
+measurement. [Compiled dot checks](../../specs/tensorlean/CompiledDots.lean) ·
+[Store checks](../../specs/tensorlean/WholeProofs.lean)
+
+The hardware replay uses two installed Mix-128G experts from layer zero. For
+expert 0 it constructs six distinct dense BF16 rows. For expert 142 it uses the
+saved 5,120-coordinate activation from an actual C=1 decode of “What is two
+plus two?” and repeats it in the six verifier slots. Each test installs the
+same expert matrices at six route destinations. The checker decodes the
+native blocks independently, accumulates the signed and absolute products
+as integers, verifies the range conditions and compares the device stores
+with a binary64 SwiGLU reference. The proof uses real arithmetic for that
+last comparison. [Cycle 29 receipt](../../results/cycle29-bounded-numerics.json)
+
+Build the additional modules in the pinned TensorLean checkout. Run from the
+repository root with the corresponding Lean toolchain on `PATH`. The optional
+`--gpu` argument requires an idle RTX 3090 and the selected Mix-128G checkpoint.
+
+```bash
+lake -d /path/to/TensorLean/lean build Frontend.Kernel PtxSem.Semantics.WarpStep Reconstruct.Numerics.FloatSemantics Reconstruct.Numerics.Approximate Mathlib.Analysis.Complex.ExponentialBounds
+TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --bounds --gpu
+```

@@ -12,6 +12,15 @@ theorem verify_all_store_paths : ∃ k, parseEntry verifySource = .ok k ∧ Stor
 theorem gate_all_store_expressions : allStoreExpressions gateSource = true := by native_decide
 theorem verify_all_store_expressions : allStoreExpressions verifySource = true := by native_decide
 
+-- A reciprocal changed from round-to-nearest to approximate still parses,
+-- but it would violate the rounding model used in the bounded proof.
+private def rejectsApproxRecip (src : String) : Bool :=
+  let mutant := src.replace "rcp.rn.ftz" "rcp.approx.ftz"
+  (parseEntry mutant).isOk && !allStoreExpressions mutant
+
+theorem gate_rejects_approx_recip : rejectsApproxRecip gateSource = true := by native_decide
+theorem verify_rejects_approx_recip : rejectsApproxRecip verifySource = true := by native_decide
+
 -- Reverse the lane predicate at a real store guard. Both mutants must translate.
 private def bypassRejected (source before after : String) : Bool := Id.run do
   let .ok k := parseEntry (source.replace before after) | return false

@@ -1,3 +1,9 @@
+# Cycle 29 · Bounded error for native IQ1_S gate/up arithmetic
+
+TensorLean proves a forward absolute error bound for both FP32 accumulation orders. At width 5,120 and SwiGLU limit 10, assume every BF16 activation has magnitude at most 192 and each gate and up sum of absolute products is at most 32. The FP32 output is within 0.05 of the exact real reference, and the stored BF16 is within 0.45. The projection-only bounds also cover larger sums. The theorem assumes the kernel selected the correct operands and routes.
+
+All 2,304 channels of one routed expert in a live Mix-128G request met those conditions. The RTX 3090's largest BF16 error was 0.0016642. Replaying the saved activation in the C=1 and M=6 kernels reproduced the live output bits for that route. [Proof and replay instructions](../docs/knowledge/sm86-kernels-and-audit.md#bounded-fp32-and-bf16-error-for-iq1_s-gateup) · [Receipt](cycle29-bounded-numerics.json)
+
 # Cycle 28 · A finite-input counterexample for both IQ1_S gate/up kernels
 
 TensorLean and the RTX 3090 disprove an unconditional finite numerical error bound. Two finite BF16 activations with cancelling projections produce an exact zero. With the model's clamp of 10, the device stored BF16 NaN in all 13,824 C=1 cells and all 82,944 six-token verification cells. TensorLean traces the cause to FP32 overflow and a subsequent multiplication of negative infinity by zero.

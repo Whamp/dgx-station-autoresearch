@@ -13,8 +13,8 @@ fi
 cycles=()
 case "$*" in
   "") ;;
-  --whole|--numerics|"--numerics --gpu") cycles=("$root/scripts/run_test_cycle.sh" --command) ;;
-  *) echo "usage: $0 [--whole | --numerics [--gpu]]" >&2; exit 2 ;;
+  --whole|--bounds|"--bounds --gpu"|--numerics|"--numerics --gpu") cycles=("$root/scripts/run_test_cycle.sh" --command) ;;
+  *) echo "usage: $0 [--whole | --bounds [--gpu] | --numerics [--gpu]]" >&2; exit 2 ;;
 esac
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
@@ -28,6 +28,18 @@ if [[ -n ${1:-} ]]; then
   project_path=$(lake env printenv LEAN_PATH)
   export LEAN_PATH="$work:$project_path"
   "${cycles[@]}" lean --root="$work" -DwarningAsError=true -o "$work/WholeKernel.olean" "$work/WholeKernel.lean"
+  if [[ $1 == --bounds ]]; then
+    for module in BoundedDot IQ1Scales IQ1Row BoundedSwiGLU CompiledDots; do
+      cp "$root/specs/tensorlean/$module.lean" "$work/"
+      "${cycles[@]}" lean --root="$work" -DwarningAsError=true -o "$work/$module.olean" "$work/$module.lean"
+    done
+    "${cycles[@]}" lean -DwarningAsError=true "$work/WholeProofs.lean"
+    if [[ ${2:-} == --gpu ]]; then
+      "${cycles[@]}" bash "$root/specs/tensorlean/replay_numerics.sh" "$work" bounded
+    fi
+    (cd "$work" && sha256sum gate-whole.ptx verify-whole.ptx)
+    exit
+  fi
   if [[ $1 == --numerics ]]; then
     cp "$root"/specs/tensorlean/{NumericalWitness,WitnessProofs}.lean "$work/"
     "${cycles[@]}" lean --root="$work" -DwarningAsError=true -o "$work/NumericalWitness.olean" "$work/NumericalWitness.lean"

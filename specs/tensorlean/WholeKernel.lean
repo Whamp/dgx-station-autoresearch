@@ -63,12 +63,12 @@ private def reached (p : Program) (cuts : List Nat) (stop : Option Nat := none) 
 
 -- Certify non-reachability when execution stops at a candidate definition.
 -- Recheck every outgoing edge to make the DFS budget irrelevant to soundness.
-private def dominates (p : Program) (definition use : Nat) : Bool :=
+def dominates (p : Program) (definition use : Nat) : Bool :=
   let s := reached p [] (some definition)
   s[0]?.getD false && !(s[use]?.getD true) && (List.range p.size).all fun pc =>
     pc == definition || !(s[pc]?.getD false) || (successors p [] pc).all fun q => s[q]?.getD false
 
-private def singleDef (p : Program) (ty : Ty) (r : Nat) : Option Nat :=
+def singleDef (p : Program) (ty : Ty) (r : Nat) : Option Nat :=
   match (List.range p.size).filter (fun pc => p[pc]?.any (fun op => op.instr.dsts.contains (ty,r))) with
   | [i] => some i
   | _ => none
@@ -159,7 +159,7 @@ private def storeExpr (p : Program) (pc : Nat) : Option Bool := do
   let i ← singleDef p (.bits .w16) val.idx
   let some {instr := .cvt none mode (.flt .bf16) (.flt .f32) .w16 .w32 _ (.reg src),
             guard := none, ..} := p[i]? | none
-  guard (i ≥ 6 && mode.rnd == some .rn && !mode.sat && dominates p i pc)
+  guard (i ≥ 6 && mode == {rnd := some .rn : FMods} && dominates p i pc)
   let start := i-6
   guard (p.all fun op => match op.instr with
     | .bra target => !(start < target && target ≤ i)
@@ -170,10 +170,11 @@ private def storeExpr (p : Program) (pc : Nat) : Option Bool := do
     guard op.guard.isNone
     match op.instr with
     | .fbin f m .f32 dst a b =>
-      guard (!m.sat)
+      guard (m == {ftz := true : FMods})
       env := upd env dst.idx (.bin f (← operand env a) (← operand env b))
     | .fun1 f m .f32 dst a =>
-      guard (!m.sat)
+      let expected : FMods := if f == .ex2 then {ftz := true, approx := true} else {ftz := true, rnd := some .rn}
+      guard (m == expected)
       env := upd env dst.idx (.unary f (← operand env a))
     | _ => none
   let expr := env src.idx

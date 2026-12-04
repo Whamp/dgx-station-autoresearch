@@ -1,0 +1,228 @@
+{
+  "cycle": 29,
+  "hypothesis": "Cycle 28 disproved finite error without input bounds. Derive a forward absolute error bound for the ordered and reordered IQ1_S arithmetic, including conversion to BF16. Use explicit input inequalities, native rounding, FTZ and the ISA exp2 approximation. Keep inference unchanged. Check with Lean and the existing real-weight cancellation case.",
+  "base_revision": "ad3d8a3a1bf1f37186109054e61c8f0b1922b958",
+  "decision": "Preserve native FP32 and BF16. Use a forward absolute error contract for routed, 5120-wide IQ1_S gate/up arithmetic at SwiGLU limit 10.",
+  "toolchain": {
+    "cuda": "12.4.131",
+    "ptx": "8.4 sm_86, nvcc -O3 --use_fast_math, ptxas -arch=sm_86",
+    "lean": "4.34.1",
+    "tensorlean": "84150a0d0a1e95e6b8c41c82310a048af23abf0a"
+  },
+  "ptx_sha256": {
+    "gate-whole.ptx": "9dbba80f20562a93bedc8bed2b5053ee9eeeebb0ea48b1de5665139483d95f6b",
+    "verify-whole.ptx": "0f7e877b2475a0df22630b3f7fe55d542ce60e51d15db8336e54a08adf7f10fd"
+  },
+  "theorems": {
+    "domain": "Finite BF16 coordinates |x[i]| <= 192, finite native IQ1_S scales, 20 blocks x 32 warp lanes x 8 values. Define S = sum_i |x[i]*w[i]| separately for each gate and up projection.",
+    "projection": "Finite FP32 operations. Absolute error <= 0.000002*(S+2^-44) ordered and <= 0.0000018*(S+2^-44) split.",
+    "stored": "If S_gate <= 32 and S_up <= 32, the modeled FP32 and BF16 results are finite. Absolute error vs ideal clamped SwiGLU <= 0.05 before the BF16 store and <= 0.45 after it.",
+    "isa": "Round to nearest even, FP32 flush-to-zero, approximate ex2 with the stated two-ULP contract, rounded reciprocal and BF16 conversion.",
+    "coefficient_checks": "All 63,488 finite FP16 bit patterns with all eight odd multipliers. All 32,768 emitted IQ1_S offsets/digits checked against original ternary codes.",
+    "input_range_context": {
+      "backbone_ffn_norm_tensors": 40,
+      "max_gain": 2.59375,
+      "max_gain_layer": 36,
+      "ideal_coordinate_bound": 185.59364213248256,
+      "scope": "Exact RMSNorm with nonnegative epsilon. The proof takes the actual BF16 input bound as a hypothesis."
+    },
+    "static_ptx_sites": {
+      "decode": {
+        "ordered_dots": 10,
+        "split_dots": 0,
+        "5_stage_shuffle_groups": 6,
+        "bf16_stores": 1
+      },
+      "grouped": {
+        "ordered_dots": 12,
+        "split_dots": 26,
+        "5_stage_shuffle_groups": 38,
+        "bf16_stores": 13
+      }
+    },
+    "fault_injections": "Drop one FMA addend in decode and change round-to-nearest reciprocal to approximate in either entry. All three mutants parse and fail the corresponding check.",
+    "proof_boundary": "The arithmetic theorem starts with correctly selected decoded operands. Static shape/modifier checks and hardware replays exercise the compiled entries. General routing, address/loop invariants, all-schedule safety, prompt-wide coverage and SASS refinement have no universal proof here."
+  },
+  "device": {
+    "device": "RTX 3090, GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+    "matrix_width": 5120,
+    "matrix_rows": 2304,
+    "routes_per_token": 6,
+    "batches": [
+      1,
+      6
+    ],
+    "notes": "Replay duplicates each expert at six routed destinations. The captured fixture repeats one activation across the six verifier slots. One native C=1 request ran on all four GPUs to obtain that activation."
+  },
+  "samples": {
+    "constructed": {
+      "model": "Mix-128G",
+      "layer": 0,
+      "expert": 0,
+      "input": "Dense seeded signs, six magnitudes (1..6)/32. Decode reads the first.",
+      "max_abs_coordinate": 0.1875,
+      "max_S_gate": 24.5179933,
+      "max_S_up": 24.3887207,
+      "replay": {
+        "decode": {
+          "compared_bf16_cells": 13824,
+          "max_abs_error": 2.43765961419e-05,
+          "first_route_output_sha256": "02a514131432ed84b84f7d92e75f09bbe109b14d1ad6286c59a907956469858f"
+        },
+        "grouped": {
+          "compared_bf16_cells": 82944,
+          "max_abs_error": 0.000971379298028,
+          "first_route_output_sha256": "02a514131432ed84b84f7d92e75f09bbe109b14d1ad6286c59a907956469858f"
+        }
+      }
+    },
+    "captured": {
+      "model": "Mix-128G",
+      "layer": 0,
+      "expert": 142,
+      "prompt": "What is two plus two?",
+      "request": {
+        "temperature": 0,
+        "max_output_tokens": 8,
+        "input_tokens": 36,
+        "output_tokens": 8,
+        "cached_tokens": 0,
+        "draft": "disabled",
+        "concurrency": 1,
+        "endpoint": "isolated local /v1/responses"
+      },
+      "provenance": "After the private server was ready, a process-scoped CUDA graph observer copied the layer-zero activation, route-zero expert id and live BF16 output during the request. Retained the last observed decode row. Re-read the selected matrices from the installed checkpoint. Replay matches the live 2304-channel output hash.",
+      "fixture": "specs/tensorlean/fixtures/mix-layer0-expert142.bf16",
+      "input_sha256": "c4b9bc48f4984000dfc5745f26ff720f9c66db3e4a5efb6eaff3db3c4f783382",
+      "live_output_sha256": "481af377155c4daf7106600a4031e8f534ebbccfc90f1fff1e3f275630017dd1",
+      "max_abs_coordinate": 0.67578125,
+      "max_S_gate": 15.224237492094403,
+      "max_S_up": 12.75443217368354,
+      "in_range_channels": 2304,
+      "live_max_abs_error": 0.0016641944637998396,
+      "replay": {
+        "decode": {
+          "compared_bf16_cells": 13824,
+          "max_abs_error": 0.0016641944638,
+          "first_route_output_sha256": "481af377155c4daf7106600a4031e8f534ebbccfc90f1fff1e3f275630017dd1"
+        },
+        "grouped": {
+          "compared_bf16_cells": 82944,
+          "max_abs_error": 0.0016641944638,
+          "first_route_output_sha256": "481af377155c4daf7106600a4031e8f534ebbccfc90f1fff1e3f275630017dd1"
+        }
+      }
+    }
+  },
+  "matrix_sha256": {
+    "layers.0.ffn.experts.0.w1.weight": "2b2c996a51764c65959c9ddc9dae122fc2fe48c43e46d9819d856865ba701803",
+    "layers.0.ffn.experts.0.w3.weight": "7a7f5e3b9fefc508f24b884db677300d1343c238363e10cf7e186e50eaf1ebaf",
+    "layers.0.ffn.experts.142.w1.weight": "640425c400f16b3e0c2d6785859ae77fe67d302bf716920b9d70186b5218a7ea",
+    "layers.0.ffn.experts.142.w3.weight": "c5a2b7fb3aa7f0b8c436eef9a874f6aaded5476b3acb24980371a1429513adcd"
+  },
+  "commands": {
+    "positive": "TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --bounds --gpu",
+    "counterexample": "TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --numerics --gpu"
+  },
+  "verification": {
+    "cycle_cap_seconds": 300,
+    "positive_stages": [
+      {
+        "cycle": "20261204-153952",
+        "seconds": 5,
+        "command": "command:lean",
+        "exit_code": 0
+      },
+      {
+        "cycle": "20261204-153957",
+        "seconds": 4,
+        "command": "command:lean",
+        "exit_code": 0
+      },
+      {
+        "cycle": "20261204-154001",
+        "seconds": 15,
+        "command": "command:lean",
+        "exit_code": 0
+      },
+      {
+        "cycle": "20261204-154016",
+        "seconds": 3,
+        "command": "command:lean",
+        "exit_code": 0
+      },
+      {
+        "cycle": "20261204-154019",
+        "seconds": 9,
+        "command": "command:lean",
+        "exit_code": 0
+      },
+      {
+        "cycle": "20261204-154028",
+        "seconds": 19,
+        "command": "command:lean",
+        "exit_code": 0
+      },
+      {
+        "cycle": "20261204-154047",
+        "seconds": 49,
+        "command": "command:lean",
+        "exit_code": 0
+      },
+      {
+        "cycle": "20261204-154136",
+        "seconds": 17,
+        "command": "command:bash",
+        "exit_code": 0
+      }
+    ],
+    "regression": "Both Lean counterexamples and the GPU overflow, control and real-weight cancellation cases passed.",
+    "regression_device_output": [
+      "synthetic decode cancel_control cells=13824 reference=0x0000 observed=0x0000",
+      "synthetic decode cancel_overflow cells=13824 reference=0x0000 observed=0x7fff",
+      "synthetic decode residual_control cells=13824 reference=0x26c4 observed=0x26c4",
+      "synthetic decode cancel_normal cells=13824 reference=0x26c4 observed=0x0000",
+      "synthetic grouped cancel_control cells=82944 reference=0x0000 observed=0x0000",
+      "synthetic grouped cancel_overflow cells=82944 reference=0x0000 observed=0x7fff",
+      "synthetic grouped residual_control cells=82944 reference=0x26c4 observed=0x26c4",
+      "synthetic grouped cancel_normal cells=82944 reference=0x26c4 observed=0x26c4",
+      "Mix-128G decode residual_control cells=6 reference=0x9e7c observed=0x9e7c",
+      "Mix-128G decode cancel_normal cells=6 reference=0x9e7c observed=0x0000",
+      "Mix-128G grouped residual_control cells=36 reference=0x9e7c observed=0x9e7c",
+      "Mix-128G grouped cancel_normal cells=36 reference=0x9e7c observed=0x9e7c"
+    ],
+    "source_sha256": {
+      "crates/ds-cuda/csrc/ds_gguf_gemm.cu": "c3ee22275b0c47972acb02785bc8cab286d8b73b08da8c303df9209f91adab37",
+      "specs/tensorlean/BoundedDot.lean": "f850b75d6232a997c2043c08ff96f78038fab4e4bf26439703d357bc062b71df",
+      "specs/tensorlean/BoundedSwiGLU.lean": "4dea2871e4c62e9885761fba2cc43c73e5510b00fba7aa31ef45cbc8a551924f",
+      "specs/tensorlean/Check.lean": "131d3af61a86bb5114b5613faac33441916845ad776d42a647a13c810a150c44",
+      "specs/tensorlean/CompiledDots.lean": "111c5001670c64363cdce15204f2bb30e1e978827a5da03895d138f6f84e00ab",
+      "specs/tensorlean/IQ1Row.lean": "633a1a41a0df37cd7ef287407baa421cee4514ca854d2099aa351b055fe9a31a",
+      "specs/tensorlean/IQ1Scales.lean": "03309483a99d83eb7e0b6d4c2ef59b0cd597b07aaf6ae79a2cfbcd8fcaab9dd0",
+      "specs/tensorlean/NumericalWitness.lean": "8d9ab869123e9620e586f555cdd0ebcab475d649b62e5d92efc5b52111f84b59",
+      "specs/tensorlean/WholeKernel.lean": "f99bf8c71648e907c72a65d9dae5da00e95e7f27a4c10dc89210116528603e91",
+      "specs/tensorlean/WholeProofs.lean": "5d0f4aa7b4f9e7126fdc3aaddaed5c7b89f71747f6577988fa01f72cffa516ec",
+      "specs/tensorlean/WitnessProofs.lean": "c9831761956217b40f8611d7365900359c92e9d67629b8315a58b3106d0e34e9",
+      "specs/tensorlean/bounded_replay.py": "46268478940abb7c10cdb535d681b516d78e6e136fcd12e9351b7c05ac16c7b5",
+      "specs/tensorlean/extract.py": "7373167ed0c4a32c96963d6c9cbd00f156e3a08aab3c131c06dd254559bbfe52",
+      "specs/tensorlean/mix_witness.py": "e713bffb5ec1a974d6ec076361398f9ddce08b87d71498f795463f527c3143b9",
+      "specs/tensorlean/replay_numerics.sh": "36136ffc740919bc50c0b07cd716ba6fb8707cf3447f65a2a6bf8294abe3f965",
+      "specs/tensorlean/verify.sh": "7915998f2539a04b157779204bcb1f8b577a813037af46382536c7c5d1c85bf1",
+      "specs/tensorlean/ReplayNumerics.cpp": "da9308a34eaeeeb0c97f2f0644af454a273d1f305083399f6dcfe6409480f336"
+    }
+  },
+  "handback": {
+    "compute_processes": [],
+    "maya_8080_connections": [],
+    "per_gpu_used_MiB": [
+      1,
+      1,
+      17,
+      1
+    ]
+  },
+  "not_measured": [
+    "Population frequency of in-range channels across serving workloads",
+    "Generation quality, EAR@10, KV capacity, long context and serving throughput"
+  ]
+}

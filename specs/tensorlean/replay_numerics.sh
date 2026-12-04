@@ -19,11 +19,20 @@ if [[ -n $gpu_clients || -n $maya_connections ]]; then
 fi
 runner=("$work/replay-numerics" "$work/gate.cubin" "$(symbol "$work/gate-whole.ptx")"
   "$work/verify.cubin" "$(symbol "$work/verify-whole.ptx")")
-"${runner[@]}"
+if [[ ${2:-} != bounded ]]; then "${runner[@]}"; fi
 model=models/deepseek-4.1-flash-1017
 if [[ $(basename "$(readlink -f "$model")") == Mix-128G ]]; then
-  python3 specs/tensorlean/mix_witness.py "$work"
-  "${runner[@]}" "$work" "$(< "$work/mix-bits")"
+  if [[ ${2:-} == bounded ]]; then
+    for sample in dense captured; do
+      python3 specs/tensorlean/bounded_replay.py "$sample" "$work"
+      "${runner[@]}" "$work" bounded
+      python3 specs/tensorlean/bounded_replay.py check "$work"
+    done
+  else
+    python3 specs/tensorlean/mix_witness.py "$work"
+    "${runner[@]}" "$work" "$(< "$work/mix-bits")"
+  fi
 else
+  if [[ ${2:-} == bounded ]]; then echo "Bounded replay requires Mix-128G" >&2; exit 1; fi
   echo "Mix-128G checkpoint witness not measured (Mix-128G is not selected)."
 fi

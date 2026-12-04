@@ -11,7 +11,7 @@ from pathlib import Path
 MODEL = Path("models/deepseek-4.1-flash-1017")
 
 
-def prepare(work: Path) -> None:
+def copy_expert(work: Path, expert: int) -> None:
     if not MODEL.is_symlink():
         raise ValueError("expected the installed Maya model symlink")
     records = [
@@ -21,10 +21,8 @@ def prepare(work: Path) -> None:
     ]
     shards = {r[1]: MODEL / r[2] for r in records if r[0] == "file"}
     tensors = {r[1]: r[2:] for r in records if r[0] == "t"}
-    grid = (work / "iq1-table.txt").read_text().splitlines()
-    dots = []
     for projection in ("w1", "w3"):
-        name = f"layers.0.ffn.experts.0.{projection}.weight"
+        name = f"layers.0.ffn.experts.{expert}.{projection}.weight"
         kind, shard, offset, length, rows, cols = tensors[name]
         if (kind, rows, cols, length) != ("IQ1_S", "2304", "5120", "2304000"):
             raise ValueError(f"{name}: expected the Mix-128G IQ1_S matrix")
@@ -34,6 +32,15 @@ def prepare(work: Path) -> None:
         if len(matrix) != int(length):
             raise ValueError(f"{name}: incomplete matrix")
         (work / projection).write_bytes(matrix)
+        print(name, hashlib.sha256(matrix).hexdigest())
+
+
+def prepare(work: Path) -> None:
+    copy_expert(work, 0)
+    grid = (work / "iq1-table.txt").read_text().splitlines()
+    dots = []
+    for projection in ("w1", "w3"):
+        matrix = (work / projection).read_bytes()
         # Input coordinates 0, 1 and 2 use three digits of the first code.
         header = int.from_bytes(matrix[34:36], "little")
         index = matrix[2] | ((header & 7) << 8)
@@ -46,9 +53,9 @@ def prepare(work: Path) -> None:
             scale * (((word >> (8 * j)) & 15) - 1 + delta) for j in range(3)
         ]
         if coefficients[0] != coefficients[2] or not coefficients[1]:
-            raise ValueError(f"{name}: selected cancellation no longer applies")
+            raise ValueError(f"{projection}: selected cancellation no longer applies")
         dots.append(coefficients[1] / 2**26)
-        print(name, hashlib.sha256(matrix).hexdigest(), *coefficients)
+        print(projection, *coefficients)
     with localcontext() as context:
         context.prec = 70
         gate, up = (Decimal(x.numerator) / x.denominator for x in dots)

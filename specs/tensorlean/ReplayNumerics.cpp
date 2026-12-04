@@ -37,6 +37,7 @@ static unsigned bf16(double value) {
 struct MixWitness {
     std::string directory;
     unsigned expected;
+    bool bounded;
 };
 
 static void readMatrix(const std::string& path, std::vector<uint8_t>& buffer) {
@@ -97,44 +98,60 @@ static void replay(const char* cubin, const char* entry, bool grouped, const Mix
     void* verifyArgs[] = {&input, &descriptors, &routing, &output, &routes,
                           &topK, &rows, &width, &limit, &tensor};
 
-    for (std::string test : {"cancel_control", "cancel_overflow", "residual_control", "cancel_normal"}) {
-        if (mix && (test == "cancel_control" || test == "cancel_overflow")) continue;
-        std::fill(activations.begin(), activations.end(), 0);
-        for (int t = 0; t < batch; ++t) {
-            auto* x = activations.data() + t * width;
-            if (test == "cancel_control" || test == "cancel_overflow") {
-                x[0] = test == "cancel_overflow" ? 0x7f00 : 0x7b80; // 2^127 or 2^120
-                x[256] = x[0] | 0x8000;
-            } else {
-                x[1] = 0x3280; // 2^-26
-                if (test == "cancel_normal") {
-                    x[0] = 0x3f80;
-                    x[2] = 0xbf80;
-                }
-            }
-        }
+    auto launch = [&] {
         check(cuMemcpyHtoD(input, activations.data(), activations.size() * sizeof(uint16_t)));
         check(cuMemsetD16(output, 0x5555, result.size()));
         check(cuLaunchKernel(kernel, rows / 4, routes, 1, 128, 1, 1, 0, nullptr,
                              grouped ? verifyArgs : decodeArgs, nullptr));
         check(cuMemcpyDtoH(result.data(), output, result.size() * sizeof(uint16_t)));
-        const bool residual = test == "cancel_normal" || test == "residual_control";
-        const double dot = residual ? std::ldexp(-3.5, -26) : 0.0;
-        const unsigned reference = mix ? mix->expected : bf16(dot * dot / (1.0 + std::exp(-dot)));
-        const unsigned bits = result.front();
-        // The checkpoint oracle covers channel zero. The synthetic oracle covers every channel.
-        const size_t stride = mix ? rows : 1;
-        for (size_t i = 0; i < result.size(); i += stride)
-            if (result[i] != bits) throw std::runtime_error("output cells disagree");
-        std::printf("%s %s %s cells=%zu reference=0x%04x observed=0x%04x\n",
-                    mix ? "Mix-128G" : "synthetic", grouped ? "grouped" : "decode", test.c_str(),
-                    result.size() / stride, reference, bits);
-        const bool nan = (bits & 0x7fff) > 0x7f80;
-        if (test == "cancel_overflow") {
-            if (!nan) throw std::runtime_error("overflow witness did not produce NaN");
-        } else {
-            const auto expected = test == "cancel_normal" && !grouped ? 0u : reference;
-            if (bits != expected) throw std::runtime_error("unexpected BF16 output");
+    };
+    if (mix && mix->bounded) {
+        // Decode reads the first row of the six-token fixture.
+        std::ifstream values(mix->directory + "/bounded-input.bf16", std::ios::binary);
+        if (!values.read(reinterpret_cast<char*>(activations.data()), activations.size() * sizeof(uint16_t)))
+            throw std::runtime_error("incomplete bounded input");
+        launch();
+        const std::string entryName = grouped ? "grouped" : "decode";
+        std::ofstream dump(mix->directory + "/bounded-" + entryName + ".bf16", std::ios::binary);
+        dump.exceptions(std::ios::badbit | std::ios::failbit);
+        dump.write(reinterpret_cast<const char*>(result.data()), result.size() * sizeof(uint16_t));
+        dump.close();
+    } else {
+        for (const std::string test : {"cancel_control", "cancel_overflow", "residual_control", "cancel_normal"}) {
+            if (mix && (test == "cancel_control" || test == "cancel_overflow")) continue;
+            std::fill(activations.begin(), activations.end(), 0);
+            for (int t = 0; t < batch; ++t) {
+                auto* x = activations.data() + t * width;
+                if (test == "cancel_control" || test == "cancel_overflow") {
+                    x[0] = test == "cancel_overflow" ? 0x7f00 : 0x7b80; // 2^127 or 2^120
+                    x[256] = x[0] | 0x8000;
+                } else {
+                    x[1] = 0x3280; // 2^-26
+                    if (test == "cancel_normal") {
+                        x[0] = 0x3f80;
+                        x[2] = 0xbf80;
+                    }
+                }
+            }
+            launch();
+            const bool residual = test == "cancel_normal" || test == "residual_control";
+            const double dot = residual ? std::ldexp(-3.5, -26) : 0.0;
+            const unsigned reference = mix ? mix->expected : bf16(dot * dot / (1.0 + std::exp(-dot)));
+            const unsigned bits = result.front();
+            // The checkpoint oracle covers channel zero. The synthetic oracle covers every channel.
+            const size_t stride = mix ? rows : 1;
+            for (size_t i = 0; i < result.size(); i += stride)
+                if (result[i] != bits) throw std::runtime_error("output cells disagree");
+            std::printf("%s %s %s cells=%zu reference=0x%04x observed=0x%04x\n",
+                        mix ? "Mix-128G" : "synthetic", grouped ? "grouped" : "decode", test.c_str(),
+                        result.size() / stride, reference, bits);
+            const bool nan = (bits & 0x7fff) > 0x7f80;
+            if (test == "cancel_overflow") {
+                if (!nan) throw std::runtime_error("overflow witness did not produce NaN");
+            } else {
+                const auto expected = test == "cancel_normal" && !grouped ? 0u : reference;
+                if (bits != expected) throw std::runtime_error("unexpected BF16 output");
+            }
         }
     }
     for (auto buf : {output, input, routing, descriptors}) check(cuMemFree(buf));
@@ -151,7 +168,10 @@ int main(int argc, char** argv) {
         CUcontext context;
         check(cuCtxCreate(&context, 0, device));
         MixWitness mix;
-        if (argc == 7) mix = {argv[5], static_cast<unsigned>(std::stoul(argv[6]))};
+        if (argc == 7) {
+            const bool bounded = std::string(argv[6]) == "bounded";
+            mix = {argv[5], bounded ? 0u : static_cast<unsigned>(std::stoul(argv[6])), bounded};
+        }
         replay(argv[1], argv[2], false, argc == 7 ? &mix : nullptr);
         replay(argv[3], argv[4], true, argc == 7 ? &mix : nullptr);
         check(cuCtxDestroy(context));
