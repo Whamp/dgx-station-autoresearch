@@ -1,0 +1,267 @@
+{
+  "cycle": 28,
+  "claim": "A finite absolute error bound against the ideal GGUF/SwiGLU reference for both entries on all finite BF16 activations and finite IQ1_S weights at native dimensions.",
+  "outcome": "disproved",
+  "hypothesis": "Cycle 27 left full arbitrary-input numerical equivalence and a hardware error bound open. Test an adversarial but finite IQ1_S block cancellation with an exactly zero reference. If either actual SM86 gate/up kernel stores a nonfinite BF16 at limit 10, unconditional finite numerical error for that kernel is false. Also compare a normal-range in-block cancellation with an isolated-residual control. Measure output bits, not serving time.",
+  "base_revision": "b029d5fcf5f4152851606e4cb3fee18d645c6240",
+  "toolchain": {
+    "cuda": "12.4.131",
+    "ptx": "8.4 sm_86, nvcc -O3 --use_fast_math, ptxas -arch=sm_86",
+    "lean": "4.34.1",
+    "tensorlean": "84150a0d0a1e95e6b8c41c82310a048af23abf0a"
+  },
+  "source_sha256": {
+    "crates/ds-cuda/csrc/ds_gguf_gemm.cu": "c3ee22275b0c47972acb02785bc8cab286d8b73b08da8c303df9209f91adab37",
+    "specs/tensorlean/WholeKernel.lean": "a507da564b6cbefaccc842cf9becf2a8bbb4d461e7d2196e465ee11fddb9408f",
+    "specs/tensorlean/NumericalWitness.lean": "8d9ab869123e9620e586f555cdd0ebcab475d649b62e5d92efc5b52111f84b59",
+    "specs/tensorlean/WitnessProofs.lean": "c9831761956217b40f8611d7365900359c92e9d67629b8315a58b3106d0e34e9",
+    "specs/tensorlean/verify.sh": "357a4df72746d17646db85b2d3e25121e8d31c0f2eac3c52b18378124762cd7d",
+    "specs/tensorlean/extract.py": "7373167ed0c4a32c96963d6c9cbd00f156e3a08aab3c131c06dd254559bbfe52",
+    "specs/tensorlean/ReplayNumerics.cpp": "97e558d5b2a85de5aa81c14c4a4229418dadaca8e8ced0fb2a90b7ff8e8c7973",
+    "specs/tensorlean/mix_witness.py": "93a7060fc31e8dc2bc5227ac46dddaa8c020a12b3f979d39f29ba3ba208a5967",
+    "specs/tensorlean/replay_numerics.sh": "a396ac2514b49357ae94435b459ac3d4508004c5318d7f0358f27fd82a6a1214"
+  },
+  "ptx_sha256": {
+    "gate-whole.ptx": "9dbba80f20562a93bedc8bed2b5053ee9eeeebb0ea48b1de5665139483d95f6b",
+    "verify-whole.ptx": "0f7e877b2475a0df22630b3f7fe55d542ce60e51d15db8336e54a08adf7f10fd"
+  },
+  "run": "TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --numerics --gpu",
+  "launch": {
+    "device": "NVIDIA GeForce RTX 3090, GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+    "width": 5120,
+    "channels": 2304,
+    "top_k": 6,
+    "experts": 384,
+    "swiglu_limit": 10,
+    "threads": 128,
+    "decode_grid": [
+      576,
+      6,
+      1
+    ],
+    "grouped_grid": [
+      576,
+      36,
+      1
+    ],
+    "grouped_tokens": 6,
+    "grouped_specialization": "GroupRows=6, VerifyGateUp=true, Reordered=true",
+    "weight_addresses": "Read-only, separate allocations for each expert and projection."
+  },
+  "synthetic_weights": {
+    "block_scale_bits": "0x4400",
+    "code_and_header": 0,
+    "decoded_weight": "-7/2",
+    "case_inputs": {
+      "cancel_overflow": "BF16 0x7f00 at 0, 0xff00 at 256. Others zero.",
+      "cancel_control": "2^120 at 0 and -2^120 at 256. Others zero.",
+      "cancel_normal": "1, 2^-26, -1 at 0,1,2. Others zero.",
+      "residual_control": "2^-26 at 1. Others zero."
+    }
+  },
+  "formal_observation": "For each complete PTX entry, warp zero of CTA (0,0,0) produces the exact zero output in the ideal semantics. Under the TensorLean hardware arithmetic it reaches a multiply with -infinity and zero and no numerical result. The hardware trace only admits ex2.approx on positive infinity, where the ISA fixes the value. Hardware NaN bits come from the device replay.",
+  "mix_weights": {
+    "selection": "Layer 0, expert 0 complete gate and up matrices; same values copied into all six selected expert descriptors. Check channel zero at every active route. Activations are synthetic.",
+    "tensor_sha256": {
+      "layers.0.ffn.experts.0.w1.weight": "2b2c996a51764c65959c9ddc9dae122fc2fe48c43e46d9819d856865ba701803",
+      "layers.0.ffn.experts.0.w3.weight": "7a7f5e3b9fefc508f24b884db677300d1343c238363e10cf7e186e50eaf1ebaf"
+    },
+    "gate_coefficients": [
+      "-9603/2097152",
+      "-9603/2097152",
+      "-9603/2097152"
+    ],
+    "up_coefficients": [
+      "-85617/4194304",
+      "110079/4194304",
+      "-85617/4194304"
+    ],
+    "reference_before_bf16": "-1.334233438486745230458834630642272185485406954919309031987870215357263E-20"
+  },
+  "device_observations": [
+    {
+      "weights": "synthetic",
+      "entry": "decode",
+      "case": "cancel_control",
+      "cells": 13824,
+      "exact_reference_bf16": "0x0000",
+      "observed_bf16": "0x0000"
+    },
+    {
+      "weights": "synthetic",
+      "entry": "decode",
+      "case": "cancel_overflow",
+      "cells": 13824,
+      "exact_reference_bf16": "0x0000",
+      "observed_bf16": "0x7fff"
+    },
+    {
+      "weights": "synthetic",
+      "entry": "decode",
+      "case": "residual_control",
+      "cells": 13824,
+      "exact_reference_bf16": "0x26c4",
+      "observed_bf16": "0x26c4"
+    },
+    {
+      "weights": "synthetic",
+      "entry": "decode",
+      "case": "cancel_normal",
+      "cells": 13824,
+      "exact_reference_bf16": "0x26c4",
+      "observed_bf16": "0x0000"
+    },
+    {
+      "weights": "synthetic",
+      "entry": "grouped",
+      "case": "cancel_control",
+      "cells": 82944,
+      "exact_reference_bf16": "0x0000",
+      "observed_bf16": "0x0000"
+    },
+    {
+      "weights": "synthetic",
+      "entry": "grouped",
+      "case": "cancel_overflow",
+      "cells": 82944,
+      "exact_reference_bf16": "0x0000",
+      "observed_bf16": "0x7fff"
+    },
+    {
+      "weights": "synthetic",
+      "entry": "grouped",
+      "case": "residual_control",
+      "cells": 82944,
+      "exact_reference_bf16": "0x26c4",
+      "observed_bf16": "0x26c4"
+    },
+    {
+      "weights": "synthetic",
+      "entry": "grouped",
+      "case": "cancel_normal",
+      "cells": 82944,
+      "exact_reference_bf16": "0x26c4",
+      "observed_bf16": "0x26c4"
+    },
+    {
+      "weights": "Mix-128G",
+      "entry": "decode",
+      "case": "residual_control",
+      "cells": 6,
+      "exact_reference_bf16": "0x9e7c",
+      "observed_bf16": "0x9e7c"
+    },
+    {
+      "weights": "Mix-128G",
+      "entry": "decode",
+      "case": "cancel_normal",
+      "cells": 6,
+      "exact_reference_bf16": "0x9e7c",
+      "observed_bf16": "0x0000"
+    },
+    {
+      "weights": "Mix-128G",
+      "entry": "grouped",
+      "case": "residual_control",
+      "cells": 36,
+      "exact_reference_bf16": "0x9e7c",
+      "observed_bf16": "0x9e7c"
+    },
+    {
+      "weights": "Mix-128G",
+      "entry": "grouped",
+      "case": "cancel_normal",
+      "cells": 36,
+      "exact_reference_bf16": "0x9e7c",
+      "observed_bf16": "0x9e7c"
+    }
+  ],
+  "steps": [
+    {
+      "step": "compile production PTX",
+      "id": "20261204-145003",
+      "seconds": 100,
+      "cap": 300,
+      "exit_code": 0
+    },
+    {
+      "step": "compile full-entry interpreter",
+      "id": "20261204-145148",
+      "seconds": 4,
+      "cap": 300,
+      "exit_code": 0
+    },
+    {
+      "step": "check input decoding and SM86 FP32 FMA",
+      "id": "20261204-145152",
+      "seconds": 4,
+      "cap": 300,
+      "exit_code": 0
+    },
+    {
+      "step": "prove both whole-entry counterexamples",
+      "id": "20261204-145156",
+      "seconds": 143,
+      "cap": 300,
+      "exit_code": 0
+    },
+    {
+      "step": "read device BF16 stores and compare with controls",
+      "id": "20261204-145419",
+      "seconds": 3,
+      "cap": 300,
+      "exit_code": 0
+    },
+    {
+      "step": "recheck all ten previous whole-entry theorems",
+      "id": "20261204-145439",
+      "seconds": 38,
+      "cap": 300,
+      "exit_code": 0
+    }
+  ],
+  "passive_hardware": {
+    "gpus": [
+      {
+        "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+        "free_gib": 23.609375,
+        "used_gib": 0.0009765625,
+        "total_gib": 24
+      },
+      {
+        "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+        "free_gib": 23.609375,
+        "used_gib": 0.0009765625,
+        "total_gib": 24
+      },
+      {
+        "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+        "free_gib": 23.59375,
+        "used_gib": 0.0166015625,
+        "total_gib": 24
+      },
+      {
+        "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+        "free_gib": 23.609375,
+        "used_gib": 0.0009765625,
+        "total_gib": 24
+      }
+    ],
+    "aggregate_vram_gib": {
+      "free": 94.421875,
+      "used": 0.01953125,
+      "total": 96
+    },
+    "gpu_state_source": "nvidia-smi (passive)"
+  },
+  "service_state": {
+    "project_maya_processes": [],
+    "live_services_modified": false,
+    "note": "The runner passively reads process names and GPU memory."
+  },
+  "limits": [
+    "The overflow witness uses synthetic weights and activations. It does not establish that the checkpoint reaches them in serving.",
+    "Full-chip race freedom, universal termination, and a range-restricted numerical bound were not established by this disproof.",
+    "Generation quality, EAR, context, KV capacity and throughput were not measured. No serving code changed."
+  ]
+}

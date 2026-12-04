@@ -1,3 +1,9 @@
+# Cycle 28 · A finite-input counterexample for both IQ1_S gate/up kernels
+
+TensorLean and the RTX 3090 disprove an unconditional finite numerical error bound. Two finite BF16 activations with cancelling projections produce an exact zero. With the model's clamp of 10, the device stored BF16 NaN in all 13,824 C=1 cells and all 82,944 six-token verification cells. TensorLean traces the cause to FP32 overflow and a subsequent multiplication of negative infinity by zero.
+
+A separate input bounded by one also distinguishes the arithmetic orders on installed Mix-128G weights. At layer 0, expert 0, channel 0, ordered C=1 decode returned zero and reordered six-row verification returned the reference BF16 value `0x9e7c`. Both matched the reference with the cancelling pair removed. Serving performance and generation quality were not measured. [Receipt](cycle28-numerics.json) · [Proofs and device replay](../docs/knowledge/sm86-kernels-and-audit.md#numerical-counterexample-on-sm86)
+
 # Cycle 27 · Whole-entry TensorLean checks for IQ1_S decode and verification
 
 TensorLean translated the complete 1,123-instruction C=1 decode entry and the 3,506-instruction grouped verification entry. Lean checked the lane guards and the arithmetic feeding all 14 output store sites. Four deliberate changes to store guards or addresses failed their checks.

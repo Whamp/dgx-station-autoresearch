@@ -155,3 +155,49 @@ values across a format conversion. Its separate error-analysis layer models
 hardware rounding, flush-to-zero and approximate instructions. A successful
 ideal BF16 store does not certify the 16 bits written by an RTX 3090.
 [TensorLean floating-point semantics](https://github.com/TensorLean/TensorLean/blob/84150a0d0a1e95e6b8c41c82310a048af23abf0a/lean/PtxSem/Semantics/Float.lean)
+
+## Numerical counterexample on SM86
+
+Cycle 28 tested whether both IQ1_S kernels have a finite error bound for every
+finite BF16 activation and finite native GGUF weight. A counterexample disproves
+this claim. The witness uses 5,120 inputs, 2,304 channels, six routed experts and
+the model's SwiGLU limit of 10. In every native IQ1_S block, set the FP16 scale
+to 4 and the code and header to zero. Each decoded weight is −7/2. Set the
+first activation to 2¹²⁷ and activation 256 to −2¹²⁷. All other activations
+are zero. Both exact projections cancel, so the real-valued output is zero.
+
+Lean evaluates the first warp of each complete PTX entry twice. TensorLean's
+ideal operators produce the zero output. Its SM86 hardware operators put
+negative infinity in the FP32 accumulator on the first scaled FMA. Adding the
+opposite block to that accumulator leaves it infinite. The clamp only puts an
+upper bound on the gate. The sigmoid reciprocal is zero, and the next multiply
+evaluates negative infinity times zero. TensorLean gives that multiply no
+numerical value. The RTX 3090 writes BF16 NaN. Lowering the input magnitude to
+2¹²⁰ returns zero in both entries. The kernels have separate gate, up, input
+and output buffers. [Formal witnesses](../../specs/tensorlean/WitnessProofs.lean) ·
+[Hardware and ideal arithmetic](../../specs/tensorlean/NumericalWitness.lean)
+
+There is also a rounding discrepancy without overflow. Put `[1, 2^-26, -1]`
+in the first three coordinates of the same synthetic input row. The C=1 ordered
+FP32 sum loses the middle term. The six-row specialization with reordered
+accumulation preserves it. With only the middle activation present, both kernels
+agree. The device replay also checks channel zero with the complete gate and
+up matrices of layer zero, expert zero, from the installed Mix-128G checkpoint.
+It installs an independent copy for each of the six routed experts. These
+activations are constructed. The result does not establish how often the two
+kernels differ while serving prompts. [Measurements](../../results/cycle28-numerics.json)
+
+Build TensorLean's hardware arithmetic in the pinned checkout before running
+the proofs. Add `--gpu` to the last command to read BF16 output bits on an idle
+RTX 3090. The device check also reads the checkpoint when Mix-128G is selected.
+
+```bash
+lake -d /path/to/TensorLean/lean build Frontend.Kernel PtxSem.Semantics.WarpStep Reconstruct.Numerics.FloatSemantics
+TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --numerics
+```
+
+The executable checks in this mode reproduce a disproof for the compiled
+revision. A future implementation that changes the result needs a new proof
+and receipt. A positive numerical specification that preserves FP32 needs an
+input-range hypothesis, a reference evaluation order or error tolerance, and
+an absolute error bound that accounts for cancellation.

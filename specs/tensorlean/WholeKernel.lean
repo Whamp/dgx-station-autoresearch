@@ -231,23 +231,28 @@ private def initThread : Thread ℚ :=
     pred := fun _ => false, b8 := fun _ => .int 0, b16 := fun _ => .int 0,
     b32 := fun _ => .int 0, b64 := fun _ => .int 0, b128 := fun _ => .int 0 } }
 
+abbrev LaneStep := Launch ℚ → Nat → GInstr → Thread ℚ → CTAShared ℚ → Except String (Outcome ℚ)
+
+def idealStep : LaneStep := fun l tid op t sh => do
+  unless exactDomain op.instr t do throw s!"nonintegral or unsupported elementary function at {t.pc}"
+  return execG l tid op t sh
+
 -- Run a lane until it exits or blocks at its next warp instruction.
-private def runLane (k : Frontend.Kernel) (l : Launch ℚ) (tid fuel : Nat) (t : Thread ℚ)
+private def runLane (step : LaneStep) (k : Frontend.Kernel) (l : Launch ℚ) (tid fuel : Nat) (t : Thread ℚ)
     (sh : CTAShared ℚ) : Except String (Thread ℚ × CTAShared ℚ) := do
   match fuel with
   | 0 => throw "lane step budget"
   | fuel+1 =>
     if t.status == .exited then return (t, sh)
     let some op := k.prog[t.pc]? | throw "PC outside kernel"
-    unless exactDomain op.instr t do throw s!"nonintegral or unsupported elementary function at {t.pc}"
-    match execG l tid op t sh with
-    | .next next mem => runLane k l tid fuel next mem
+    match ← step l tid op t sh with
+    | .next next mem => runLane step k l tid fuel next mem
     | .block => return (t, sh)
     | .wrong e => throw s!"lane {tid}, PC {t.pc}, PTX line {k.ptxLine[t.pc]!}: {e}"
 
 -- The programs have only full-mask shuffles. Every lane runs to its next
 -- wait; use TensorLean's mask grouping and warp transition to release it.
-private def runWarp (k : Frontend.Kernel) (l : Launch ℚ) (base fuel : Nat)
+private def runWarp (step : LaneStep) (k : Frontend.Kernel) (l : Launch ℚ) (base fuel : Nat)
     (threads : Array (Thread ℚ)) (sh : CTAShared ℚ) : Except String (CTAShared ℚ) := do
   match fuel with
   | 0 => throw "warp step budget"
@@ -255,7 +260,7 @@ private def runWarp (k : Frontend.Kernel) (l : Launch ℚ) (base fuel : Nat)
     let mut ts := threads
     let mut mem := sh
     for i in [:32] do
-      let (t, m) ← runLane k l (base+i) 4000 (ts[i]?.getD initThread) mem
+      let (t, m) ← runLane step k l (base+i) 4000 (ts[i]?.getD initThread) mem
       ts := ts.set! i t
       mem := m
     if ts.all (fun t => t.status == .exited) then return mem
@@ -270,7 +275,11 @@ private def runWarp (k : Frontend.Kernel) (l : Launch ℚ) (base fuel : Nat)
     unless ws.all (fun (_,w) => w.instr matches .shfl ..) do throw "unexpected collective"
     let (advanced, nextMem) ← execWarp l ws mem
     for (n, t) in advanced do ts := ts.set! (n-base) t.next
-    runWarp k l base fuel ts nextMem
+    runWarp step k l base fuel ts nextMem
+
+def runInitialWarp (step : LaneStep) (k : Frontend.Kernel) (l : Launch ℚ) (warp : Nat)
+    (sh : CTAShared ℚ) : Except String (CTAShared ℚ) :=
+  runWarp step k l (warp*32) 4000 (Array.replicate 32 initThread) sh
 
 private def input := 0x100000
 private def experts := 0x200000
@@ -332,7 +341,7 @@ def fixture (k : Frontend.Kernel) (grouped : Bool) (width batch : Nat) (resident
     throw "IQ1 global overlaps another address window"
   let mut sh : CTAShared ℚ := {global := m, shared := .empty, mbar := fun _ => none}
   for warp in warps do
-    sh ← runWarp k l (warp*32) 4000 (Array.replicate 32 initThread) sh
+    sh ← runInitialWarp idealStep k l warp sh
   unless sh.global.cells.size == m.cells.size + slots.length*warps.length do throw "wrong output footprint"
   let gateSum : ℚ := if clamped then -(2^23) else 2^23
   let exponent : ℤ := if clamped then 12102203 else -12102203

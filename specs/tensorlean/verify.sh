@@ -11,10 +11,10 @@ if [[ $(git -C "$upstream" rev-parse HEAD) != "$revision" ]] ||
 fi
 
 cycles=()
-case "${1:-}" in
+case "$*" in
   "") ;;
-  --whole) cycles=("$root/scripts/run_test_cycle.sh" --command) ;;
-  *) echo "usage: $0 [--whole]" >&2; exit 2 ;;
+  --whole|--numerics|"--numerics --gpu") cycles=("$root/scripts/run_test_cycle.sh" --command) ;;
+  *) echo "usage: $0 [--whole | --numerics [--gpu]]" >&2; exit 2 ;;
 esac
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
@@ -22,12 +22,22 @@ cd "$root"
 "${cycles[@]}" /usr/bin/nvcc -ptx -arch=compute_86 -O3 --use_fast_math -std=c++20 \
   -Icrates/ds-cuda/csrc crates/ds-cuda/csrc/ds_gguf_gemm.cu -o "$work/native.ptx"
 python3 specs/tensorlean/extract.py "$work/native.ptx" "$work"
-if [[ ${1:-} == --whole ]]; then
+if [[ -n ${1:-} ]]; then
   cp specs/tensorlean/{WholeKernel,WholeProofs}.lean "$work/"
   cd "$upstream/lean"
   project_path=$(lake env printenv LEAN_PATH)
   export LEAN_PATH="$work:$project_path"
   "${cycles[@]}" lean --root="$work" -DwarningAsError=true -o "$work/WholeKernel.olean" "$work/WholeKernel.lean"
+  if [[ $1 == --numerics ]]; then
+    cp "$root"/specs/tensorlean/{NumericalWitness,WitnessProofs}.lean "$work/"
+    "${cycles[@]}" lean --root="$work" -DwarningAsError=true -o "$work/NumericalWitness.olean" "$work/NumericalWitness.lean"
+    "${cycles[@]}" lean -DwarningAsError=true "$work/WitnessProofs.lean"
+    if [[ ${2:-} == --gpu ]]; then
+      "${cycles[@]}" bash "$root/specs/tensorlean/replay_numerics.sh" "$work"
+    fi
+    (cd "$work" && sha256sum gate-whole.ptx verify-whole.ptx)
+    exit
+  fi
   "${cycles[@]}" lean -DwarningAsError=true "$work/WholeProofs.lean"
   run=(lean -DwarningAsError=true --run "$work/WholeKernel.lean")
   "${cycles[@]}" "${run[@]}" "$work/gate-whole.ptx" 5120 1 resident all
