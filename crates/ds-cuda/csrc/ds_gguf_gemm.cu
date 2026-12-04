@@ -2320,7 +2320,7 @@ __global__ void stage_iq3_decode_experts(
     for (int j = 0; j < slot; ++j) if (ids[j] == id) return;
     auto expert = source[id];
     const int ordinal = __popc(misses & ((1u << slot) - 1));
-    if (__popc(misses) >= 2 && (misses & (1u << slot)) && ordinal < capacity) {
+    if ((misses & (1u << slot)) && ordinal < capacity) {
         auto* base = buffer + ordinal * (2 * gate_words + down_words);
         const int projection = blockIdx.z;
         const uint8_t* weights = projection == 0 ? expert.w1 : (projection == 1 ? expert.w2 : expert.w3);
@@ -4436,7 +4436,7 @@ int ds_gguf_iq3_decode_table(
     const size_t header = (count * sizeof(DsGgufExpertPtrs) + 15) & ~size_t(15);
     if (bytes <= header) return cudaSuccess;
     const int capacity = min(size_t(kMoeDecodeRoutes), (bytes - header) / ((2 * gate + down) * sizeof(uint4)));
-    if (capacity < 2) return cudaSuccess;
+    if (capacity == 0) return cudaSuccess;
     auto* table = static_cast<DsGgufExpertPtrs*>(scratch);
     auto* buffer = reinterpret_cast<uint4*>(static_cast<uint8_t*>(scratch) + header);
     stage_iq3_decode_experts<<<dim3(48, kMoeDecodeRoutes, 3), 128, 0, static_cast<cudaStream_t>(stream)>>>(

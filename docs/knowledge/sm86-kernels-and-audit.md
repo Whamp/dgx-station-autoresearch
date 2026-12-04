@@ -376,7 +376,7 @@ The proof covers count packing, radix rank and stable output positions. The hard
 
 ## Maya-S single-token routed experts
 
-Maya-S uses IQ3_XXS down weights in 32 layers and IQ3_S in eight. Single-token decode assigns a warp to each of the six selected experts for an output channel. The lane that owns the output still accumulates the six FP32 terms in route order. When at least two distinct selected experts are host-resident, the GPU copies their original gate, down and up matrices into the stage's existing 64 MiB prefill buffer. That stream finishes using the buffer before the next layer reuses it. Experts beyond the available space keep their original pointers.
+Maya-S uses IQ3_XXS down weights in 32 layers and IQ3_S in eight. Single-token decode assigns a warp to each of the six selected experts for an output channel. The lane that owns the output still accumulates the six FP32 terms in route order. When a selected expert is host-resident, the GPU copies its original gate, down and up matrices into the stage's existing 64 MiB prefill buffer. That stream finishes using the buffer before the next layer reuses it. Experts beyond the available space keep their original pointers.
 
 Set both `DS_GGUF_IQ3_PARALLEL_DOWN=0` and `DS_GGUF_IQ3_STAGE_EXPERTS=0` to run the previous Maya-S path. `DS_GGUF_EXACT_REF=1` also selects the original kernels. Mix-128G has no IQ3 down weights. These changes require no additional KV or weight allocation.
 
