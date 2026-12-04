@@ -211,6 +211,9 @@ pub struct EngineMetrics {
     pub kv_blocks_total: AtomicUsize,
     pub prefix_cache_snapshots: AtomicUsize,
 
+    /// Per GPU: observed backbone routes, VRAM hits, published promotions, and uploaded bytes.
+    pub(crate) gguf_expert_counts: [[AtomicU64; 4]; ds_config::hw::NUM_GPUS],
+
     // Token & prefix-cache counters
     pub prompt_tokens_total: AtomicU64,
     pub generation_tokens_total: AtomicU64,
@@ -277,6 +280,7 @@ impl EngineMetrics {
             kv_blocks_used: AtomicUsize::new(0),
             kv_blocks_total: AtomicUsize::new(0),
             prefix_cache_snapshots: AtomicUsize::new(0),
+            gguf_expert_counts: Default::default(),
             prompt_tokens_total: AtomicU64::new(0),
             generation_tokens_total: AtomicU64::new(0),
             prefix_cache_queries_total: AtomicU64::new(0),
@@ -666,6 +670,17 @@ impl EngineMetrics {
         );
         let _ = writeln!(out, "# TYPE ds_prefix_cache_snapshots gauge");
         let _ = writeln!(out, "ds_prefix_cache_snapshots{{{labels}}} {snapshots}");
+
+        for (index, name) in ["routes", "vram_hits", "promotions", "upload_bytes"]
+            .iter()
+            .enumerate()
+        {
+            let _ = writeln!(out, "# TYPE ds_gguf_expert_{name}_total counter");
+            for (gpu, counters) in self.gguf_expert_counts.iter().enumerate() {
+                let value = counters[index].load(Ordering::Relaxed);
+                let _ = writeln!(out, "ds_gguf_expert_{name}_total{{gpu=\"{gpu}\"}} {value}");
+            }
+        }
 
         // --- Token & request counters ---
         let _ = writeln!(

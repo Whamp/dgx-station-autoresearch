@@ -1117,6 +1117,16 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_moe_gate_topk_live(
+            logits: *const f32,
+            bias: *const f32,
+            weights: *mut f32,
+            indices: *mut i32,
+            mapped_ids: *mut i32,
+            rows: i32,
+            scale: f32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_moe_gate_topk(
             logits_f32: *const f32,
             bias_f32: *const f32,

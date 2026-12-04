@@ -9,12 +9,13 @@ __device__ __forceinline__ float sqrt_softplus(float x) {
 
 // Specialized zero-stack-frame 100%-register warp-parallel Top-6 over 384 experts!
 // Hoisted parallel loads + branchless sqrt_softplus (~1.5us vs 8.5us)!
+template<bool mirror_routes>
 __global__ void moe_gate_topk_384_6_kernel(
     const float* __restrict__ logits_f32,
     const float* __restrict__ bias_f32,
     float* __restrict__ out_weights,
     int32_t* __restrict__ out_indices,
-    float route_scale) {
+    float route_scale, int32_t* __restrict__ mapped_ids) {
     int tok = blockIdx.x;
     int lane = threadIdx.x;
     const float* row = logits_f32 + static_cast<size_t>(tok) * 384;
@@ -79,7 +80,9 @@ __global__ void moe_gate_topk_384_6_kernel(
     __syncwarp();
     if (lane < 6) {
         float inv = route_scale / (sum_w + 1e-20f);
-        out_indices[static_cast<size_t>(tok) * 6 + lane] = s_idx[lane];
+        const size_t pos = static_cast<size_t>(tok) * 6 + lane;
+        out_indices[pos] = s_idx[lane];
+        if constexpr (mirror_routes) mapped_ids[pos] = s_idx[lane];
         out_weights[static_cast<size_t>(tok) * 6 + lane] = s_w[lane] * inv;
     }
 }
@@ -749,6 +752,14 @@ int ds_moe_gate_topk_and_group(
     return static_cast<int>(cudaGetLastError());
 }
 
+int ds_moe_gate_topk_live(const float* logits, const float* bias, float* weights,
+                          int32_t* indices, int32_t* mapped_ids, int rows,
+                          float scale, ds_stream_t stream) {
+    moe_gate_topk_384_6_kernel<true><<<rows, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, bias, weights, indices, scale, mapped_ids);
+    return static_cast<int>(cudaGetLastError());
+}
+
 int ds_moe_gate_topk(
     const float* logits_f32,
     const float* bias_f32,
@@ -761,8 +772,8 @@ int ds_moe_gate_topk(
     ds_stream_t stream) {
     if (m <= 0) return 0;
     if (n_experts == 384 && topk == 6) {
-        moe_gate_topk_384_6_kernel<<<m, 32, 0, static_cast<cudaStream_t>(stream)>>>(
-            logits_f32, bias_f32, out_weights, out_indices, route_scale);
+        moe_gate_topk_384_6_kernel<false><<<m, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits_f32, bias_f32, out_weights, out_indices, route_scale, nullptr);
     } else {
         moe_gate_topk_kernel<<<m, 32, 0, static_cast<cudaStream_t>(stream)>>>(
             logits_f32, bias_f32, out_weights, out_indices, n_experts, topk, route_scale);

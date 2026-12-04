@@ -70,6 +70,7 @@ check_pass "RigEngine (liveness)"   specs/RigEngineLiveness.cfg specs/RigEngine.
 check_pass "GgufPrefillHandoff"     specs/GgufPrefillHandoff.cfg specs/GgufPrefillHandoff.tla auto
 check_pass "GgufPrefillKv"          specs/GgufPrefillKv.cfg      specs/GgufPrefillKv.tla auto
 check_pass "GgufGpuExpertStage"     specs/GgufGpuExpertStage.cfg specs/GgufGpuExpertStage.tla auto
+check_pass "GgufLiveExperts" specs/GgufLiveExperts.cfg specs/GgufLiveExperts.tla auto
 check_pass "GgufColdSlabs (1 bank)" specs/GgufColdSlabs1.cfg specs/GgufColdSlabs.tla auto
 check_pass "GgufColdSlabs (2 banks)" specs/GgufColdSlabs2.cfg specs/GgufColdSlabs.tla auto
 check_pass "SchedulerLane (3-slot)"   specs/SchedulerLane.cfg       specs/SchedulerLane.tla auto
@@ -98,6 +99,7 @@ check_expected_fail "GgufPrefillKvBrokenPublish" specs/GgufPrefillKvBrokenPublis
 check_expected_fail "GgufPrefillKvBrokenOverwrite" specs/GgufPrefillKvBrokenOverwrite.cfg specs/GgufPrefillKv.tla 12 invariant
 check_expected_fail "GgufGpuExpertStageBrokenCopy" specs/GgufGpuExpertStageBrokenCopy.cfg specs/GgufGpuExpertStage.tla 12 invariant
 check_expected_fail "GgufGpuExpertStageBrokenReuse" specs/GgufGpuExpertStageBrokenReuse.cfg specs/GgufGpuExpertStage.tla 12 invariant
+check_expected_fail "GgufLiveExpertsBrokenEarlyPublish" specs/GgufLiveExpertsBrokenEarlyPublish.cfg specs/GgufLiveExperts.tla 12 invariant
 check_expected_fail "GgufColdSlabsBrokenOverwrite" specs/GgufColdSlabsBrokenOverwrite.cfg specs/GgufColdSlabs.tla 12 invariant
 check_expected_fail "SchedulerLaneBroken"            specs/SchedulerLaneBroken.cfg            specs/SchedulerLane.tla       12 invariant
 check_expected_fail "SchedulerLaneBrokenPairSeed"    specs/SchedulerLaneBrokenPairSeed.cfg    specs/SchedulerLane.tla       12 invariant
@@ -118,4 +120,4 @@ check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirty
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
 
-echo "=== All 21 spec configurations (including 4 liveness checks) + 29 mutation checks verified ==="
+echo "=== All 22 spec configurations (including 4 liveness checks) + 30 mutation checks verified ==="

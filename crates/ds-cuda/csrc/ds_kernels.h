@@ -789,6 +789,10 @@ int ds_sparse_mla_attn_bf16(
     ds_stream_t stream);
 
 // MoE routing + clamped SwiGLU + weighted accumulate + argmax
+// Native 384-expert, top-six router with an additional mapped host output.
+int ds_moe_gate_topk_live(const float* logits, const float* bias, float* weights,
+                          int32_t* indices, int32_t* mapped_ids, int rows,
+                          float scale, ds_stream_t stream);
 int ds_moe_gate_topk(
     const float* logits_f32,  // [M, n_experts]
     const float* bias_f32,    // [n_experts]

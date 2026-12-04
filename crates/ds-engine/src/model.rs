@@ -960,6 +960,7 @@ struct PrefillChunk<'a> {
 }
 
 struct GpuExecCtx {
+    live_transfer: Option<CudaStream>,
     scratch: ScratchBuffers,
     prefill_compressed_kv: DeviceBuf<u16>,
     prefill_index_keys: Option<PrefillIndexKeyMirror>,
@@ -1031,6 +1032,10 @@ impl GpuExecCtx {
                 0
             };
         Ok(Self {
+            live_transfer: gguf_bool_env("DS_GGUF_LIVE_EXPERTS")?
+                .unwrap_or(true)
+                .then(|| device.create_stream_with_priority(false))
+                .transpose()?,
             scratch,
             prefill_compressed_kv: DeviceBuf::alloc(prefill_kv_rows * ds41::HEAD_DIM)?,
             prefill_index_keys: None,
@@ -1390,7 +1395,7 @@ impl GgufStepProfile {
         )
     }
 
-    fn report(&self, layers: &[LayerWeights], device: &RigCluster) -> Result<()> {
+    fn report(&self, layers: &[LayerWeights], device: &RigCluster, decode: bool) -> Result<()> {
         let count = self.rows * ds41::NUM_EXPERTS_PER_TOK;
         let mut hits = 0;
         for (layer, ids) in layers
@@ -1406,7 +1411,15 @@ impl GgufStepProfile {
                     .resident
                     .get(id as usize)
                     .context("invalid expert ID in GGUF profile")?;
-                hits += usize::from(*is_resident);
+                let hit = if let Some(live) = experts.live.as_ref().filter(|_| {
+                    (decode && self.rows <= GGUF_DECODE_ROWS)
+                        || (!decode && experts.staged_table.is_none())
+                }) {
+                    live.resident(id as usize)?
+                } else {
+                    *is_resident
+                };
+                hits += usize::from(hit);
             }
         }
         let spans = self
@@ -1487,6 +1500,7 @@ impl GgufEmbedding {
 /// enqueues layers on its own device. Request, graph, and cache state stays
 /// on the scheduler thread.
 struct LayerExecution<'a> {
+    prefill: bool,
     gguf_gpus: Option<&'a [GpuExecCtx; ds_config::hw::NUM_GPUS]>,
     router_audit: Option<&'a GgufRouterAudit>,
     bf16_expert_prefill: GgufBf16ExpertPrefill,
@@ -2878,6 +2892,17 @@ fn save_hot_expert_cache(counts: &[Vec<u64>]) {
 
 impl Drop for RigModelRunner {
     fn drop(&mut self) {
+        if let Some(pipeline) = &self.gguf_pipeline {
+            for (gpu, stage) in pipeline.gpus.iter().enumerate() {
+                if let Some(transfer) = &stage.live_transfer
+                    && self.device.set_device(gpu).is_ok()
+                {
+                    let _ = transfer.sync();
+                    let _ = stage.stream.sync();
+                }
+            }
+            let _ = self.device.set_device(0);
+        }
         if !self.is_probe_mode
             && self
                 .cumulative_expert_hits
@@ -3474,6 +3499,8 @@ fn unpack_mxfp4(raw: &[u8], packed: &mut [u8], scales: &mut [u8]) {
 }
 
 mod dfly2;
+mod live_experts;
+use live_experts::LiveExperts;
 
 struct GgufExpertMatrix<'a> {
     format: DsGgufType,
@@ -3482,6 +3509,7 @@ struct GgufExpertMatrix<'a> {
 }
 
 struct GgufExpertPrefill<'a> {
+    decode: bool,
     staging: &'a DeviceBuf<u16>,
     busy_groups: &'a PinnedHostBuf<u32>,
     matmul: GgufMatmul,
@@ -3492,6 +3520,7 @@ struct GgufExpertPrefill<'a> {
 }
 
 struct GgufExperts {
+    live: Option<LiveExperts>,
     _vram: DeviceBuf<u8>,
     cold_host: PinnedHostBuf<u8>,
     table: DeviceBuf<ffi::DsGgufExpertPtrs>,
@@ -3501,8 +3530,9 @@ struct GgufExperts {
     resident: Vec<bool>,
 }
 
-// SAFETY: Both copies of the descriptors point only to this object's immutable
-// allocations. A forward pass waits for its stream before reuse or drop.
+// SAFETY: Prefill workers read a stable placement and immutable weights. Only
+// the scheduler updates the decode table, after the owning stage joins. Live
+// DMA writes a separate unpublished slot, and the runner drains it on drop.
 unsafe impl Send for GgufExperts {}
 unsafe impl Sync for GgufExperts {}
 
@@ -3633,6 +3663,29 @@ impl GgufExperts {
         Self::load_entries_with_mask(entries, hot, staging, stream)
     }
 
+    fn load_backbone(
+        entries: &[[GgufExpertMatrix<'_>; 3]],
+        mut hot: Vec<bool>,
+        profile: &[u32],
+        live: bool,
+        staging: &mut PinnedHostBuf<u8>,
+        stream: &CudaStream,
+    ) -> Result<(Self, usize, usize)> {
+        let slots = if live {
+            LiveExperts::reserve(entries, &mut hot, profile)
+        } else {
+            Vec::new()
+        };
+        let (mut experts, fixed, host_bytes) =
+            Self::load_entries_with_mask(entries, hot, staging, stream)?;
+        if slots.is_empty() {
+            return Ok((experts, fixed, host_bytes));
+        }
+        let widths = entries[0].each_ref().map(|m| m.bytes.len());
+        experts.live = Some(LiveExperts::new(&experts, &slots, widths, profile, stream)?);
+        Ok((experts, fixed + slots.len() - 1, host_bytes))
+    }
+
     fn load_entries_with_mask(
         entries: &[[GgufExpertMatrix<'_>; 3]],
         hot: Vec<bool>,
@@ -3732,6 +3785,7 @@ impl GgufExperts {
         let hot_count = hot.iter().filter(|&&resident| resident).count();
         Ok((
             Self {
+                live: None,
                 _vram: vram,
                 cold_host: host,
                 table,
@@ -3792,7 +3846,21 @@ impl GgufExperts {
         } else {
             &scratch.moe_act
         };
-        let (table, host_table) = if prefill.as_ref().is_some_and(|prefill| prefill.staged) {
+        let live = self.live.as_ref().filter(|_| {
+            prefill
+                .as_ref()
+                .is_some_and(|p| !p.staged && (!p.decode || batch <= GGUF_DECODE_ROWS))
+        });
+        let host_snapshot = live
+            .filter(|_| prefill.as_ref().is_some_and(|p| !p.decode))
+            .map(LiveExperts::prefill_descriptors)
+            .transpose()?;
+        let (table, host_table) = if let Some(live) = live {
+            (
+                &live.table,
+                host_snapshot.as_ref().unwrap_or(&self.host_table),
+            )
+        } else if prefill.as_ref().is_some_and(|prefill| prefill.staged) {
             let (table, host_table) = self
                 .staged_table
                 .as_ref()
@@ -4969,9 +5037,11 @@ impl RigModelRunner {
                 if lid + 1 < end {
                     store.prefetch_layer(lid + 1);
                 }
-                let (experts, hot, host_bytes) = GgufExperts::load_entries_with_mask(
+                let (experts, hot, host_bytes) = GgufExperts::load_backbone(
                     &entries,
                     mask,
+                    &bb_counts[lid - first],
+                    stage.live_transfer.is_some(),
                     &mut staging,
                     &stage.stream,
                 )
@@ -5021,6 +5091,12 @@ impl RigModelRunner {
             let orders: Vec<_> = (first..end)
                 .map(|lid| expert_priority_order(store, lid, ds41::N_ROUTED_EXPERTS))
                 .collect();
+            let profiles: Vec<_> = (first..end)
+                .map(|lid| {
+                    expert_profile_counts(store, lid, ds41::N_ROUTED_EXPERTS)
+                        .unwrap_or_else(|| vec![0; ds41::N_ROUTED_EXPERTS])
+                })
+                .collect();
             let staged_budget = if cold_banks == 0 {
                 None
             } else {
@@ -5036,8 +5112,19 @@ impl RigModelRunner {
                     let needed = matrices
                         .iter()
                         .zip(&orders)
-                        .map(|(entries, order)| {
-                            GgufExperts::select_resident_experts(entries, order, budget).2
+                        .zip(&profiles)
+                        .map(|((entries, order), profile)| {
+                            let (mut hot, _, host) =
+                                GgufExperts::select_resident_experts(entries, order, budget);
+                            if stage.live_transfer.is_none() {
+                                return host;
+                            }
+                            let slots = LiveExperts::reserve(entries, &mut hot, profile);
+                            host + slots.len()
+                                * entries[0]
+                                    .iter()
+                                    .map(|m| m.bytes.len().next_multiple_of(16))
+                                    .sum::<usize>()
                         })
                         .max()
                         .unwrap_or_default();
@@ -5067,10 +5154,12 @@ impl RigModelRunner {
                     let (free, _) = device.mem_info_dev(gpu)?;
                     free.saturating_sub(reserve) / (end - lid)
                 };
-                let (mut experts, hot, host_bytes) = GgufExperts::load_entries(
+                let (mask, _, _) = GgufExperts::select_resident_experts(&entries, &order, budget);
+                let (mut experts, hot, host_bytes) = GgufExperts::load_backbone(
                     &entries,
-                    order,
-                    budget,
+                    mask,
+                    &profiles[lid - first],
+                    stage.live_transfer.is_some(),
                     &mut staging,
                     &stage.stream,
                 )
@@ -5088,6 +5177,19 @@ impl RigModelRunner {
                     "Loaded native GGUF layer"
                 );
             }
+        }
+        if stage.live_transfer.is_some() {
+            let caches = layers
+                .iter()
+                .filter_map(|l| l.gguf_experts.as_ref()?.live.as_ref());
+            let (count, bytes) =
+                caches.fold((0usize, 0usize), |(n, b), c| (n + 1, b + c.capacity()));
+            info!(
+                gpu,
+                layers = count,
+                cache_bytes = bytes,
+                "GGUF live decode expert placement"
+            );
         }
         let uva_experts = (end - first) * ds41::N_ROUTED_EXPERTS - hbm_experts;
         let (free_after, _) = device.mem_info_dev(gpu)?;
@@ -5549,6 +5651,7 @@ impl RigModelRunner {
             })
         };
         LayerExecution {
+            prefill,
             gguf_gpus: pipeline.map(|p| &p.gpus),
             router_audit: pipeline.and_then(|p| p.router_audit.as_ref()),
             bf16_expert_prefill: pipeline
@@ -6825,7 +6928,7 @@ impl LayerExecution<'_> {
                     "moe_gate_topk_and_group",
                 )?;
             } else {
-                Self::route_topk_rows(layer, scratch, b, router_width, images, stream)?;
+                self.route_topk_rows(layer, scratch, b, router_width, images, stream)?;
             }
         }
         if let Some(experts) = &layer.gguf_experts {
@@ -6841,6 +6944,13 @@ impl LayerExecution<'_> {
                     &scratch.moe_weights,
                     stream,
                 )?;
+                if let Some(cache) = experts
+                    .live
+                    .as_ref()
+                    .filter(|_| !self.prefill && b <= GGUF_DECODE_ROWS)
+                {
+                    cache.record_routes(&scratch.moe_indices, b, stream)?;
+                }
             }
             GgufStepProfile::finish(profile, moe_start, GgufProfilePhase::RoutedMoe, stream)?;
             ev_join_ffn.wait_on(stream)?;
@@ -6849,6 +6959,7 @@ impl LayerExecution<'_> {
             }
             let moe_start = GgufStepProfile::start(profile, stream)?;
             let prefill = stage.map(|gpu| GgufExpertPrefill {
+                decode: !self.prefill,
                 staging: &gpu.dequant_bf16_scratch,
                 busy_groups: &gpu.moe_busy_groups,
                 matmul: self.routed_matmul,
@@ -6906,6 +7017,7 @@ impl LayerExecution<'_> {
     }
 
     fn route_topk_rows(
+        &self,
         layer: &LayerWeights,
         scratch: &ScratchBuffers,
         rows: usize,
@@ -6913,22 +7025,47 @@ impl LayerExecution<'_> {
         images: Option<GgufVisionInput<'_>>,
         stream: &CudaStream,
     ) -> Result<()> {
+        let live = layer
+            .gguf_experts
+            .as_ref()
+            .and_then(|e| e.live.as_ref())
+            .filter(|_| !self.prefill && rows <= GGUF_DECODE_ROWS && self.router_audit.is_none());
         let run = |first: usize, end: usize, bias: &DeviceBuf<f32>| {
             let topk = ds41::NUM_EXPERTS_PER_TOK;
             // SAFETY: Each run covers contiguous, initialized logit rows and
             // writes to the corresponding nonoverlapping routing rows.
             let status = unsafe {
-                ffi::ds_moe_gate_topk(
-                    scratch.gate_logits.as_ptr().add(first * router_width as usize),
-                    bias.as_ptr(),
-                    scratch.moe_weights.as_ptr().cast_mut().add(first * topk),
-                    scratch.moe_indices.as_ptr().cast_mut().add(first * topk),
-                    (end - first) as i32,
-                    router_width,
-                    topk as i32,
-                    ds41::ROUTED_SCALING_FACTOR,
-                    stream.raw(),
-                )
+                let logits = scratch
+                    .gate_logits
+                    .as_ptr()
+                    .add(first * router_width as usize);
+                let weights = scratch.moe_weights.as_ptr().cast_mut().add(first * topk);
+                let indices = scratch.moe_indices.as_ptr().cast_mut().add(first * topk);
+                let count = (end - first) as i32;
+                if let Some(cache) = live {
+                    ffi::ds_moe_gate_topk_live(
+                        logits,
+                        bias.as_ptr(),
+                        weights,
+                        indices,
+                        cache.route_output().add(first * topk),
+                        count,
+                        ds41::ROUTED_SCALING_FACTOR,
+                        stream.raw(),
+                    )
+                } else {
+                    ffi::ds_moe_gate_topk(
+                        logits,
+                        bias.as_ptr(),
+                        weights,
+                        indices,
+                        count,
+                        router_width,
+                        topk as i32,
+                        ds41::ROUTED_SCALING_FACTOR,
+                        stream.raw(),
+                    )
+                }
             };
             check_cuda(status, "moe_gate_topk")
         };
@@ -7356,6 +7493,40 @@ impl RigModelRunner {
         self.device.set_device(pipeline.gpus.len() - 1)
     }
 
+    // Called after this stage joins. Completed copies publish before its next
+    // graph launch. Prefill reads this mapping until its workers have joined.
+    fn update_live_experts(&self, gpu: usize, stage: &GpuExecCtx, rows: usize) -> Result<()> {
+        let Some(transfer) = &stage.live_transfer else {
+            return Ok(());
+        };
+        if self.in_warmup || rows == 0 || rows > GGUF_DECODE_ROWS {
+            return Ok(());
+        }
+        self.device.set_device(gpu)?;
+        let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
+        let mut totals = [0u64; 4];
+        let mut copies = 0;
+        for layer in &self.layers[first..end] {
+            let experts = layer
+                .gguf_experts
+                .as_ref()
+                .context("missing backbone experts")?;
+            if let Some(cache) = &experts.live {
+                let stats = cache.observe(rows, copies < 2, &stage.stream, transfer)?;
+                copies += usize::from(stats[3] != 0);
+                for (total, value) in totals.iter_mut().zip(stats) {
+                    *total += value;
+                }
+            }
+        }
+        if let Some(metrics) = &self.metrics {
+            for (counter, total) in metrics.gguf_expert_counts[gpu].iter().zip(totals) {
+                counter.fetch_add(total, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
     fn run_gguf_pipeline(
         &self,
         pipeline: &GgufPipeline,
@@ -7687,6 +7858,9 @@ impl RigModelRunner {
                 if stages.iter().all(Option::is_none) {
                     break;
                 }
+                let wave_rows = stages
+                    .each_ref()
+                    .map(|batch| batch.as_ref().map_or(0, |b| b.rows.len()));
                 let mut gather_pending = false;
                 if let Some(batch) = &stages[0] {
                     let mut tokens = [0; GGUF_MICROBATCH_ROWS];
@@ -7819,6 +7993,9 @@ impl RigModelRunner {
                         self.device.set_device(gpu)?;
                         pipeline.gpus[gpu].stream.sync()?;
                     }
+                }
+                for (gpu, rows) in wave_rows.into_iter().enumerate() {
+                    self.update_live_experts(gpu, &pipeline.gpus[gpu], rows)?;
                 }
                 // After a mismatch, already-launched stages have now joined. No later
                 // proposal can commit, and the next pass overwrites its speculative KV.
@@ -8030,7 +8207,7 @@ impl RigModelRunner {
             && result.is_ok()
             && gathered.is_ok()
         {
-            profile.report(&self.layers, &self.device)
+            profile.report(&self.layers, &self.device, decode)
         } else {
             Ok(())
         };
@@ -8038,6 +8215,12 @@ impl RigModelRunner {
         let sampled = result?;
         gathered?;
         report?;
+        if decode {
+            for (gpu, stage) in pipeline.gpus.iter().enumerate() {
+                self.update_live_experts(gpu, stage, rows)?;
+            }
+            self.device.set_device(0)?;
+        }
         Ok(sampled)
     }
 
