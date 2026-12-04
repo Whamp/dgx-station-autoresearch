@@ -76,6 +76,7 @@ check_pass "GgufColdSlabs (2 banks)" specs/GgufColdSlabs2.cfg specs/GgufColdSlab
 check_pass "SchedulerLane (3-slot)"   specs/SchedulerLane.cfg       specs/SchedulerLane.tla auto
 check_pass "ResponsesSse"             specs/ResponsesSse.cfg        specs/ResponsesSse.tla  auto
 check_pass "StreamPrinter"            specs/StreamPrinter.cfg          specs/StreamPrinter.tla       auto
+check_pass "PromptLogits" specs/PromptLogits.cfg specs/PromptLogits.tla auto
 check_pass "PrefixCacheThinking"      specs/PrefixCacheThinking.cfg    specs/PrefixCacheThinking.tla auto
 check_pass "ChatCompletionsSse"       specs/ChatCompletionsSse.cfg     specs/ChatCompletionsSse.tla  auto
 check_pass "HttpApiSurface"           specs/HttpApiSurface.cfg         specs/HttpApiSurface.tla      auto
@@ -105,6 +106,8 @@ check_expected_fail "SchedulerLaneBroken"            specs/SchedulerLaneBroken.c
 check_expected_fail "SchedulerLaneBrokenPairSeed"    specs/SchedulerLaneBrokenPairSeed.cfg    specs/SchedulerLane.tla       12 invariant
 check_expected_fail "ResponsesSseBroken"             specs/ResponsesSseBroken.cfg             specs/ResponsesSse.tla        12 invariant
 check_expected_fail "StreamPrinterBroken"            specs/StreamPrinterBroken.cfg            specs/StreamPrinter.tla       12 invariant
+check_expected_fail "PromptLogitsBrokenPrefix" specs/PromptLogitsBrokenPrefix.cfg specs/PromptLogits.tla 12 invariant
+check_expected_fail "PromptLogitsBrokenDraw" specs/PromptLogitsBrokenDraw.cfg specs/PromptLogits.tla 12 invariant
 check_expected_fail "PrefixCacheThinkingBrokenSnap"  specs/PrefixCacheThinkingBrokenSnap.cfg  specs/PrefixCacheThinking.tla 12 invariant
 check_expected_fail "PrefixCacheThinkingBrokenEvict" specs/PrefixCacheThinkingBrokenEvict.cfg specs/PrefixCacheThinking.tla 12 invariant
 check_expected_fail "ChatCompletionsSseBroken"       specs/ChatCompletionsSseBroken.cfg       specs/ChatCompletionsSse.tla  12 invariant
@@ -120,4 +123,4 @@ check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirty
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
 
-echo "=== All 22 spec configurations (including 4 liveness checks) + 30 mutation checks verified ==="
+echo "=== All 23 spec configurations (including 4 liveness checks) + 32 mutation checks verified ==="

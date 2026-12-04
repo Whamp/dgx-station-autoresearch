@@ -192,8 +192,8 @@ planning. Report actual residency and measured supported concurrency separately.
 
 ## Formal verification
 
-The protocol suite runs 22 configurations across 17 TLA+ modules, including
-four liveness checks. It also checks 30 broken mutations. See the
+The protocol suite runs 23 configurations across 18 TLA+ modules, including
+four liveness checks. It also checks 32 broken mutations. See the
 [specifications and code mapping](specs/README.md).
 
 Run `just test` after protocol, scheduler, KV, parser, or API changes. Extend the

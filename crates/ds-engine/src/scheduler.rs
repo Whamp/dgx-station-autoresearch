@@ -674,20 +674,40 @@ impl EngineHandle {
                                 } else {
                                     Some(seq.encoded_images.as_slice())
                                 };
-                                let res = r.forward_real_prefill_chunk(
-                                    slot,
-                                    cur,
-                                    &seq.req.prompt_tokens[cur..cur + k],
-                                    next_tokens,
-                                    hist,
-                                    temp,
-                                    top_p,
-                                    is_final,
-                                    plen,
-                                    target,
-                                    enc_imgs,
-                                    &mut seq_rng,
-                                );
+                                let cache_prompt = cur == 0
+                                    && is_final
+                                    && seq.req.images.is_empty()
+                                    && r.can_cache_prompt_logits(plen);
+                                let cached = if cache_prompt {
+                                    r.sample_cached_prompt(
+                                        slot as usize,
+                                        &seq.req.prompt_tokens,
+                                        temp,
+                                        top_p,
+                                        &mut seq_rng,
+                                    )
+                                } else {
+                                    Ok(None)
+                                };
+                                let reused_logits = matches!(cached, Ok(Some(_)));
+                                let res = match cached {
+                                    Ok(Some((token, hist))) => Ok((Some(token), hist)),
+                                    Ok(None) => r.forward_real_prefill_chunk(
+                                        slot,
+                                        cur,
+                                        &seq.req.prompt_tokens[cur..cur + k],
+                                        next_tokens,
+                                        hist,
+                                        temp,
+                                        top_p,
+                                        is_final,
+                                        plen,
+                                        target,
+                                        enc_imgs,
+                                        &mut seq_rng,
+                                    ),
+                                    Err(error) => Err(error),
+                                };
                                 active[p_idx].rng_state = seq_rng;
                                 if let Some(t0) = trace_t0 {
                                     let prefill_cnt = active
@@ -728,6 +748,9 @@ impl EngineHandle {
                                         active[p_idx].prefill_idx = new_pos;
                                         active[p_idx].pos = new_pos;
                                         active[p_idx].engram_hist = new_hist;
+                                        if reused_logits {
+                                            active[p_idx].cached_tokens = plen;
+                                        }
                                         if (!captures_inline || k <= 16)
                                             && new_pos.is_multiple_of(128) && new_pos < plen {
                                             let capture_mtp = prefill_block_has_dspark_seed(
@@ -817,6 +840,8 @@ impl EngineHandle {
                                                 || active[p_idx].cached_tokens == 0
                                                 || plen.saturating_sub(active[p_idx].cached_tokens)
                                                     >= ds41::SLIDING_WINDOW;
+                                            let save_tokens = (cache_prompt && !reused_logits)
+                                                .then(|| active[p_idx].req.prompt_tokens.clone());
                                             emit_rig_tokens_and_retire(
                                                 &mut active,
                                                 p_idx,
@@ -830,6 +855,11 @@ impl EngineHandle {
                                                 &stats_tx_thread,
                                                 &metrics_thread,
                                             );
+                                            if let Some(tokens) = save_tokens
+                                                && let Err(err) = r.save_prompt_logits(slot_u, &tokens, new_hist)
+                                            {
+                                                tracing::warn!(%err, "could not save short prompt snapshot");
+                                            }
                                         }
                                     }
                                     Err(e) => {

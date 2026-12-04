@@ -1,3 +1,30 @@
+# Cycle 32 · Short prompt reuse and long-context attention
+
+A repeated 48-token coding request reached its first token in 1.28 ms versus 25.37 ms on live Project Maya. Both servers used Mix-128G, four slots and a 1,048,576-token context. The native engine saves the unsampled FP32 logits and the populated KV rows for complete undrafted text prompts of 16–64 tokens. A separate paired run measured 418.83 → 1.18 ms median on six repeats. All 15 paired responses matched the original engine, including changed prompts and different random seeds. The cold prompt took 440 → 436 ms.
+
+| Undrafted serving | This engine | Project Maya |
+| --- | ---: | ---: |
+| C=1 short decode, tokens/s | 50.09 | 53.03 |
+| C=1 mean inter-token interval, ms | 19.96 | 18.86 |
+| C=2 aggregate, first / repeated batch, tokens/s | 67.31 / 89.47 | 56.26 / 69.96 |
+| C=4 aggregate, first / repeated batch, tokens/s | 103.49 / 133.61 | 77.99 / 91.68 |
+| 16K cold prefill / decode, tokens/s | 2,129 / 38.90 | 1,829 / 44.18 |
+| 131K cold prefill / decode, tokens/s | 2,456 / 37.64 | 2,290 / 46.62 |
+
+| DSpark serving | This engine | Project Maya |
+| --- | ---: | ---: |
+| C=1 short code, median tokens/s | 78.17 | 77.00 |
+| C=1 reasoning and code, tokens/s | 61.18 | 57.06 |
+| C=2 / C=4 counting, aggregate tokens/s | 56.68 / 83.83 | 60.01 / 63.00 |
+| 16K cold prefill / decode, tokens/s | 2,035 / 42.48 | 1,737 / 43.55 |
+| 131K cold prefill / decode, tokens/s | 2,340 / 49.61 | 2,147 / 55.23 |
+
+The attention index uses 2.50 GiB on its three GPU owners before expert placement. Its keys remain BF16. Host memory still reserves 12.50 GiB for the compressed payload and index staging across the four full slots. In isolation, device indexing raised median repeated 131K decode from 35.91 to 38.52 tokens/s. Moving another 4 GiB of compressed values onto GPU 2 regressed it to 33.84 tokens/s. DS_GGUF_DEVICE_INDEX_KEYS=0 selects the previous host index.
+
+The 640-position decode audit scored 0.999344 fixed-router and 0.992181 free-router EAR@10. All long ledger requests returned 47. The two-turn tool request selected the correct function and returned 47 after receiving its result. The Rust suite, 23 protocol configurations and 32 broken mutations passed. This cycle exercised lengths through 131,099 tokens. The four-slot reservation is a memory measurement.
+
+The [measurement receipt](cycle32-serving.json) contains per-stream timings, cold TTFT, the conditions for each comparison and the measured limits. The [reproduction archive](cycle32-workload.zip) contains the request drivers, raw replies, profiles and checks. The short DSpark lead is small enough for run-to-run variation to reverse it.
+
 # Cycle 31 · Faster C=1 IQ1_S decode on four RTX 3090s
 
 The final kernel shares two native GGUF blocks in each warp shuffle. In a running Mix-128G server it won all 16 paired coding and reasoning comparisons. Median C=1 decode rose from 49.81 to 50.84 tok/s. The median within-pair gain was 2.24% (95% paired bootstrap interval 1.83–2.52%). Every paired response matched. C=2 aggregate throughput moved from 63.59 to 64.22 tok/s on the paired workload.

@@ -492,6 +492,8 @@ pub struct ScratchBuffers {
     pub cand_blocks: DeviceBuf<i32>,             // [B, 2048] (128 KiB HBM for Layers 24/28/32/36)
     pub compress_kv: Vec<PinnedHostBuf<u16>>, // 4 KV sources in mapped pinned DDR4: [B, max_comp_len[src], 512]
     pub compress_max_lens: [usize; 4],        // [524288, 524288, 524288, 1048576]
+    // When present these hold the live index. The pinned arrays below stage snapshots.
+    device_index_keys: Vec<DeviceBuf<u16>>,
     pub index_k: Vec<PinnedHostBuf<u16>>, // 4 owners in mapped pinned DDR4: [B, max_comp_len[src], 128]
     pub comp_kv_state: Vec<DeviceBuf<f32>>, // 3 ratio=2 sources: [B, 32, 512]
     pub comp_sc_state: Vec<DeviceBuf<f32>>, // 3 ratio=2 sources: [B, 32, 512]
@@ -1754,6 +1756,12 @@ impl ScratchBuffers {
         }
     }
 
+    fn index_key_ptr(&self, source: usize) -> *const u16 {
+        self.device_index_keys
+            .get(source)
+            .map_or_else(|| self.index_k[source].as_ptr(), DeviceBuf::as_ptr)
+    }
+
     fn prefix_compressed_ranges(
         &self,
         source: usize,
@@ -1974,6 +1982,7 @@ impl ScratchBuffers {
             compress_kv,
             compress_max_lens,
             index_k,
+            device_index_keys: Vec::new(),
             comp_kv_state,
             comp_sc_state,
         })
@@ -2692,10 +2701,12 @@ impl WinBlockBouncePool {
 /// Exact prefix KV in ordinary host RAM. Device-resident rings and compressor state
 /// pass through a reusable pinned DMA buffer. Only populated compressed rows are saved.
 struct PrefixSnapshot {
+    // Complete short text prompts also retain the unsampled final distribution.
+    logits: Option<Vec<f32>>,
     prefix_tokens: Vec<u32>,
     engram_hist: [i64; 3],
-    window_kv: Vec<u16>,             // [40, 256, 512] (exact tail ring at prefix_tokens.len())
-    mtp_window_kv: Option<Vec<u16>>, // [3, 256, 512]
+    window_kv: Vec<u16>,             // [40, min(prefix length, main ring capacity), 512]
+    mtp_window_kv: Option<Vec<u16>>, // [3, min(prefix length, draft ring capacity), 512]
     /// 128-token block history covering `[0 .. window_blocks.len() * 128)` for arbitrary partial-prefix reuse!
     window_blocks: Vec<Arc<WindowBlock>>,
     compress_kv: Vec<Vec<u16>>,      // 4 x [comp_len, 512]
@@ -2704,6 +2715,14 @@ struct PrefixSnapshot {
     comp_sc_state: Vec<Vec<f32>>,    // 3 x [32, 512]
     approx_bytes: usize,
     last_used: u64,
+}
+
+fn completed_prompt_logits<'a>(
+    saved: &[u32],
+    logits: Option<&'a [f32]>,
+    requested: &[u32],
+) -> Option<&'a [f32]> {
+    logits.filter(|_| saved == requested)
 }
 
 const MAX_PREFIX_SNAPSHOTS: usize = 64;
@@ -5273,7 +5292,7 @@ impl RigModelRunner {
         let aux_stream = device.create_stream_with_priority(false)?;
         let swap_stream = device.create_stream_with_priority(false)?;
         let step_arena = PinnedArena::new(64 * 1024 * 1024)?;
-        let scratch = ScratchBuffers::alloc_for_device(
+        let mut scratch = ScratchBuffers::alloc_for_device(
             0,
             max_batch,
             prefill.batch_rows(),
@@ -5282,6 +5301,17 @@ impl RigModelRunner {
                 window_rows: prefill.stage_rows,
             },
         )?;
+
+        // Reserve the canonical BF16 index on each compressor owner before placing experts.
+        if gguf_bool_env("DS_GGUF_DEVICE_INDEX_KEYS")?.unwrap_or(true) {
+            for (source, host) in scratch.index_k.iter().enumerate() {
+                device.set_device(compressor_gpu(source))?;
+                scratch
+                    .device_index_keys
+                    .push(DeviceBuf::alloc(host.len())?);
+            }
+            device.set_device(0)?;
+        }
 
         on_phase("Loading native GGUF weights across the four GPUs");
         let embed = GgufEmbedding::load(store)?;
@@ -5410,6 +5440,11 @@ impl RigModelRunner {
             slots = max_batch,
             context_tokens = scratch.max_seq_len,
             kv_bytes,
+            device_index_bytes = scratch
+                .device_index_keys
+                .iter()
+                .map(|keys| keys.len() * size_of::<u16>())
+                .sum::<usize>(),
             "Reserved native BF16 KV"
         );
         let win_bounce = Some(WinBlockBouncePool::alloc(layers.len())?);
@@ -5689,7 +5724,7 @@ impl LayerExecution<'_> {
     fn copy_prefill_kv_view(
         stage: &GpuExecCtx,
         device: &DeviceBuf<u16>,
-        mapped: &PinnedHostBuf<u16>,
+        source_base: *const u16,
         slot_elems: usize,
         row_elems: usize,
         ratio: usize,
@@ -5729,9 +5764,9 @@ impl LayerExecution<'_> {
         // has been queued on this stream. Later writes target later rows.
         check_cuda(
             unsafe {
-                ffi::ds_cuda_memcpy_h2d(
+                ffi::ds_cuda_memcpy_default(
                     device.as_ptr().cast_mut().cast(),
-                    mapped.as_ptr().add(slot as usize * slot_elems).cast(),
+                    source_base.add(slot as usize * slot_elems).cast(),
                     elems * size_of::<u16>(),
                     stream.raw(),
                 )
@@ -6232,7 +6267,7 @@ impl LayerExecution<'_> {
                                 rope_ptr,
                                 positions,
                                 slots,
-                                self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
+                                self.scratch.index_key_ptr(comp.kv_src_idx).cast_mut(),
                                 self.scratch.compress_kv[comp.kv_src_idx]
                                     .as_ptr()
                                     .cast_mut(),
@@ -6391,7 +6426,7 @@ impl LayerExecution<'_> {
             let active_stride = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
             let cand_stride = ds41::CANDIDATE_TOPK_BLOCKS;
             let indexer_start = GgufStepProfile::start(profile, stream)?;
-            let mapped_keys = &self.scratch.index_k[idx.kv_src_idx];
+            let index_base = self.scratch.index_key_ptr(idx.kv_src_idx);
             let max_comp_len = self.scratch.compress_max_lens[idx.kv_src_idx];
             let (index_keys, index_slots) = if let Some((stage, first)) =
                 stage.zip(pipelined_row_offset)
@@ -6400,7 +6435,7 @@ impl LayerExecution<'_> {
                 && let Some(keys) = Self::copy_prefill_kv_view(
                     stage,
                     &mirror.keys,
-                    mapped_keys,
+                    index_base,
                     max_comp_len * ds41::INDEX_HEAD_DIM,
                     ds41::INDEX_HEAD_DIM,
                     idx.ratio,
@@ -6414,7 +6449,7 @@ impl LayerExecution<'_> {
                 // logical context length so scoring and row strides stay exact.
                 (keys, Some(mirror.zero_slots.as_ptr()))
             } else {
-                (mapped_keys.as_ptr(), None)
+                (index_base, None)
             };
             for first in (0..b).step_by(GGUF_INDEXER_ROWS) {
                 let rows = (b - first).min(GGUF_INDEXER_ROWS);
@@ -6512,7 +6547,7 @@ impl LayerExecution<'_> {
                     && let Some(ptr) = Self::copy_prefill_kv_view(
                         stage,
                         &stage.prefill_compressed_kv,
-                        mapped,
+                        mapped.as_ptr(),
                         max_comp_len * ds41::HEAD_DIM,
                         ds41::HEAD_DIM,
                         layer.compress_ratio,
@@ -7975,6 +8010,7 @@ impl RigModelRunner {
                             rng_states: &mut rng_states[..rows],
                         },
                         None,
+                        true,
                     )?;
                     for (row, rng) in batch.rows.iter_mut().zip(rng_states) {
                         row.rng_state = rng;
@@ -8188,7 +8224,7 @@ impl RigModelRunner {
                 };
                 sample.first_row -= last_chunk_offset;
                 let sample_profile = profile.as_ref().filter(|_| segments.is_none());
-                Self::sample_gguf_rows(pipeline, &self.scratch, sample, sample_profile)
+                Self::sample_gguf_rows(pipeline, &self.scratch, sample, sample_profile, true)
             });
         if result.is_err() {
             // Drain launches before the scheduler may reuse mapped inputs for another request.
@@ -8423,6 +8459,7 @@ impl RigModelRunner {
         shared: &ScratchBuffers,
         sample: GgufSampling<'_>,
         profile: Option<&GgufStepProfile>,
+        project_head: bool,
     ) -> Result<Vec<u32>> {
         let stage = &pipeline.gpus[pipeline.gpus.len() - 1];
         let logits = stage.scratch.logits.as_ptr();
@@ -8468,20 +8505,22 @@ impl RigModelRunner {
             // SAFETY: The final layer produces one normalized row for every input.
             // Each sample selects initialized rows and writes into a reserved mapped output.
             unsafe {
-                let first_hidden = stage
-                    .scratch
-                    .h_norm
-                    .as_ptr()
-                    .add(sample.first_row * ds41::HIDDEN_SIZE);
-                check_cuda(
-                    pipeline.head.project_f32(
-                        first_hidden,
-                        logits.cast_mut(),
-                        rows as i32,
-                        stream.raw(),
-                    ),
-                    "gguf_lm_head",
-                )?;
+                if project_head {
+                    let first_hidden = stage
+                        .scratch
+                        .h_norm
+                        .as_ptr()
+                        .add(sample.first_row * ds41::HIDDEN_SIZE);
+                    check_cuda(
+                        pipeline.head.project_f32(
+                            first_hidden,
+                            logits.cast_mut(),
+                            rows as i32,
+                            stream.raw(),
+                        ),
+                        "gguf_lm_head",
+                    )?;
+                }
                 let status = if greedy {
                     ffi::ds_argmax_f32(
                         logits,
@@ -8506,7 +8545,12 @@ impl RigModelRunner {
             }
             Ok(())
         };
-        if greedy && sample.first_row == 0 && rows <= GGUF_DECODE_ROWS && profile.is_none() {
+        if project_head
+            && greedy
+            && sample.first_row == 0
+            && rows <= GGUF_DECODE_ROWS
+            && profile.is_none()
+        {
             pipeline.greedy_head_graphs.borrow_mut()[rows - 1]
                 .enqueue(&stage.stream, enqueue)
                 .context("launch native GGUF greedy head")?;
@@ -11792,7 +11836,7 @@ impl RigModelRunner {
                                         rope_ptr,
                                         pos_s,
                                         slot_s,
-                                        self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
+                                        self.scratch.index_key_ptr(comp.kv_src_idx).cast_mut(),
                                         self.scratch.compress_kv[comp.kv_src_idx]
                                             .as_ptr()
                                             .cast_mut(),
@@ -11900,7 +11944,7 @@ impl RigModelRunner {
                                     ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
                                         prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
                                         prefill.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
-                                        self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                                        self.scratch.index_key_ptr(idx.kv_src_idx),
                                         pos_s.add(off),
                                         slot_s.add(off),
                                         self.scratch.idx_score_scratch.as_ptr().cast_mut(),
@@ -13367,17 +13411,92 @@ impl RigModelRunner {
         engram_hist: [i64; 3],
         save_mtp: bool,
     ) -> Result<()> {
+        self.save_snapshot(seq_slot, prefix_tokens, engram_hist, save_mtp, None)
+    }
+
+    pub(crate) fn can_cache_prompt_logits(&self, len: usize) -> bool {
+        (crate::kv_cache::KV_BLOCK_TOKENS..=64).contains(&len)
+            && self.gguf_pipeline.is_some()
+            && !self.has_dspark()
+            && !self.has_dfly2()
+    }
+
+    pub(crate) fn save_prompt_logits(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        hist: [i64; 3],
+    ) -> Result<()> {
+        let pipeline = self
+            .gguf_pipeline
+            .as_ref()
+            .context("missing native GGUF head")?;
+        let head = &pipeline.gpus[GGUF_HEAD_GPU];
+        let mut logits = vec![0.0; ds41::VOCAB_SIZE];
+        self.device.set_device(GGUF_HEAD_GPU)?;
+        let copied = head
+            .scratch
+            .logits
+            .copy_prefix_to_host(&mut logits, &head.stream);
+        self.device.set_device(0)?;
+        copied?;
+        self.save_snapshot(slot, tokens, hist, false, Some(logits))
+    }
+
+    pub(crate) fn sample_cached_prompt(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        temperature: f32,
+        top_p: f32,
+        rng: &mut u64,
+    ) -> Result<Option<(u32, [i64; 3])>> {
+        let Some((_, hist, _)) = self.restore_snapshot(slot, tokens, true)? else {
+            return Ok(None);
+        };
+        let pipeline = self
+            .gguf_pipeline
+            .as_ref()
+            .context("missing native GGUF head")?;
+        self.device.set_device(GGUF_HEAD_GPU)?;
+        let sampled = Self::sample_gguf_rows(
+            pipeline,
+            &self.scratch,
+            GgufSampling {
+                first_row: 0,
+                temperatures: &[temperature],
+                top_ps: &[top_p],
+                rng_states: std::slice::from_mut(rng),
+            },
+            None,
+            false,
+        );
+        self.device.set_device(0)?;
+        Ok(Some((sampled?[0], hist)))
+    }
+
+    fn save_snapshot(
+        &mut self,
+        seq_slot: usize,
+        prefix_tokens: &[u32],
+        engram_hist: [i64; 3],
+        save_mtp: bool,
+        logits: Option<Vec<f32>>,
+    ) -> Result<()> {
         let len = prefix_tokens.len();
-        if len < 64 || self.is_probe_mode {
+        let min_len = if logits.is_some() {
+            crate::kv_cache::KV_BLOCK_TOKENS
+        } else {
+            64
+        };
+        if len < min_len || self.is_probe_mode {
             return Ok(());
         }
         self.flush_async_prefill()?;
         let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefixSave, len);
-        if self
-            .prefix_cache
-            .iter()
-            .any(|s| s.prefix_tokens.as_slice() == prefix_tokens)
-        {
+        if self.prefix_cache.iter().any(|s| {
+            s.prefix_tokens.as_slice() == prefix_tokens && s.logits.is_some() == logits.is_some()
+        }) {
             return Ok(());
         }
         let started = Instant::now();
@@ -13391,8 +13510,10 @@ impl RigModelRunner {
 
         // Reuse ONE pre-allocated pinned bounce buffer for HBM window_kv + mtp_window_kv + comp_state
         // (eliminates ~16 per-turn `cudaHostAlloc` calls that caused 600-1,000ms stalls!).
-        let win_total = n_layers * win_elems;
-        let mtp_total = ds41::NUM_MTP_LAYERS * mtp_win_elems;
+        let saved_win_elems = len.min(self.scratch.window_ring_cap) * ds41::HEAD_DIM;
+        let saved_mtp_elems = len.min(WINDOW_RING_CAP) * ds41::HEAD_DIM;
+        let win_total = n_layers * saved_win_elems;
+        let mtp_total = ds41::NUM_MTP_LAYERS * saved_mtp_elems;
         let st_elems = COMP_STATE_RING * ds41::HEAD_DIM;
         let st_u16_elems = st_elems * 2;
         let bounce_ptr = self
@@ -13408,13 +13529,13 @@ impl RigModelRunner {
             )?;
             let local_lid = Self::local_window_layer(self.gguf_pipeline.is_some(), lid);
             let src_off = (local_lid * max_b + seq_slot) * win_elems;
-            let dst_off = lid * win_elems;
+            let dst_off = lid * saved_win_elems;
             check_cuda(
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
                         bounce_ptr.add(dst_off).cast(),
                         scratch.window_kv.as_ptr().add(src_off).cast(),
-                        win_elems * 2,
+                        saved_win_elems * 2,
                         layer_stream,
                     )
                 },
@@ -13433,13 +13554,13 @@ impl RigModelRunner {
                     dspark_layer_gpu(m_lid),
                 )?;
                 let src_off = seq_slot * mtp_win_elems;
-                let dst_off = win_total + m_lid * mtp_win_elems;
+                let dst_off = win_total + m_lid * saved_mtp_elems;
                 check_cuda(
                     unsafe {
                         ffi::ds_cuda_memcpy_d2h(
                             bounce_ptr.add(dst_off).cast(),
                             layer.window_kv.as_ptr().add(src_off).cast(),
-                            mtp_win_elems * 2,
+                            saved_mtp_elems * 2,
                             draft_stream,
                         )
                     },
@@ -13476,6 +13597,32 @@ impl RigModelRunner {
                 "prefix_save_comp_sc_st",
             )?;
         }
+        for (source, keys) in self.scratch.device_index_keys.iter().enumerate() {
+            let (_, range) = self.scratch.prefix_compressed_ranges(source, seq_slot, len);
+            let (_, stream) = Self::cache_gpu(
+                self.gguf_pipeline.as_ref(),
+                &self.device,
+                &self.scratch,
+                &self.stream,
+                compressor_gpu(source),
+            )?;
+            // The pinned snapshot staging is read only after all owner streams join below.
+            check_cuda(
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        self.scratch.index_k[source]
+                            .as_ptr()
+                            .cast_mut()
+                            .add(range.start)
+                            .cast(),
+                        keys.as_ptr().add(range.start).cast(),
+                        range.len() * size_of::<u16>(),
+                        stream,
+                    )
+                },
+                "save device index keys",
+            )?;
+        }
         // Single stream sync guarantees both bounce D2H copies and GPU mapped KV writes are visible to host.
         self.finish_prefix_transfers()?;
         let dma_done = started.elapsed();
@@ -13502,7 +13649,11 @@ impl RigModelRunner {
 
         let mut compress_kv = Vec::with_capacity(4);
         let mut index_k = Vec::with_capacity(4);
-        let mut approx_bytes = win_total * 2 + 6 * st_elems * 4;
+        let mut approx_bytes = win_total * 2
+            + 6 * st_elems * 4
+            + logits
+                .as_ref()
+                .map_or(0, |row| row.len() * size_of::<f32>());
         if mtp_window_kv.is_some() {
             approx_bytes += mtp_total * 2;
         }
@@ -13553,6 +13704,7 @@ impl RigModelRunner {
         }
         if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
             self.prefix_cache.push(PrefixSnapshot {
+                logits,
                 prefix_tokens: prefix_tokens.to_vec(),
                 engram_hist,
                 window_kv,
@@ -13592,6 +13744,15 @@ impl RigModelRunner {
         seq_slot: usize,
         prompt_tokens: &[u32],
     ) -> Result<Option<(usize, [i64; 3], bool)>> {
+        self.restore_snapshot(seq_slot, prompt_tokens, false)
+    }
+
+    fn restore_snapshot(
+        &mut self,
+        seq_slot: usize,
+        prompt_tokens: &[u32],
+        complete: bool,
+    ) -> Result<Option<(usize, [i64; 3], bool)>> {
         self.reset_slot_prefix_blocks(seq_slot);
         if self.is_probe_mode || self.prefix_cache.is_empty() || prompt_tokens.len() <= 1 {
             return Ok(None);
@@ -13609,6 +13770,24 @@ impl RigModelRunner {
         let mut best_exact = false;
 
         for (i, snap) in self.prefix_cache.iter().enumerate() {
+            if complete {
+                if completed_prompt_logits(
+                    &snap.prefix_tokens,
+                    snap.logits.as_deref(),
+                    prompt_tokens,
+                )
+                .is_some()
+                {
+                    best_idx = Some(i);
+                    best_len = prompt_tokens.len();
+                    best_exact = true;
+                    break;
+                }
+                continue;
+            }
+            if snap.logits.is_some() {
+                continue;
+            }
             let slen = snap.prefix_tokens.len();
             let lcp = snap
                 .prefix_tokens
@@ -13617,9 +13796,6 @@ impl RigModelRunner {
                 .take(max_strict)
                 .take_while(|(a, b)| a == b)
                 .count();
-            if lcp < 64 {
-                continue;
-            }
             let (cand_len, is_exact) = if lcp == slen {
                 (slen, true)
             } else {
@@ -13685,8 +13861,10 @@ impl RigModelRunner {
         if use_tail_ring {
             dspark_restored &= window_snapshot_covers(best_len, slen, WINDOW_RING_CAP);
         }
-        let win_total = n_layers * win_elems;
-        let mtp_total = ds41::NUM_MTP_LAYERS * mtp_win_elems;
+        let saved_win_elems = slen.min(window_ring_cap) * ds41::HEAD_DIM;
+        let saved_mtp_elems = slen.min(WINDOW_RING_CAP) * ds41::HEAD_DIM;
+        let win_total = n_layers * saved_win_elems;
+        let mtp_total = ds41::NUM_MTP_LAYERS * saved_mtp_elems;
         let st_elems = COMP_STATE_RING * ds41::HEAD_DIM;
         let st_u16_elems = st_elems * 2;
         let st_base_u16 = win_total + mtp_total;
@@ -13733,13 +13911,13 @@ impl RigModelRunner {
                 )?;
                 let local_lid = Self::local_window_layer(self.gguf_pipeline.is_some(), lid);
                 let dst_off = (local_lid * max_b + seq_slot) * win_elems;
-                let src_off = lid * win_elems;
+                let src_off = lid * saved_win_elems;
                 check_cuda(
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
                             scratch.window_kv.as_ptr().cast_mut().add(dst_off).cast(),
                             bounce_ptr.add(src_off).cast(),
-                            win_elems * 2,
+                            saved_win_elems * 2,
                             layer_stream,
                         )
                     },
@@ -13756,13 +13934,13 @@ impl RigModelRunner {
                         dspark_layer_gpu(m_lid),
                     )?;
                     let dst_off = seq_slot * mtp_win_elems;
-                    let src_off = win_total + m_lid * mtp_win_elems;
+                    let src_off = win_total + m_lid * saved_mtp_elems;
                     check_cuda(
                         unsafe {
                             ffi::ds_cuda_memcpy_h2d(
                                 layer.window_kv.as_ptr().cast_mut().add(dst_off).cast(),
                                 bounce_ptr.add(src_off).cast(),
-                                mtp_win_elems * 2,
+                                saved_mtp_elems * 2,
                                 draft_stream,
                             )
                         },
@@ -13875,8 +14053,29 @@ impl RigModelRunner {
             let i_elems = i_rows.len();
             self.scratch.compress_kv[src].as_mut_slice()[c_rows]
                 .copy_from_slice(&snap.compress_kv[src][..c_elems]);
+            let index_start = i_rows.start;
             self.scratch.index_k[src].as_mut_slice()[i_rows]
                 .copy_from_slice(&snap.index_k[src][..i_elems]);
+            if let Some(keys) = self.scratch.device_index_keys.get(src) {
+                let (_, stream) = Self::cache_gpu(
+                    self.gguf_pipeline.as_ref(),
+                    &self.device,
+                    &self.scratch,
+                    &self.stream,
+                    compressor_gpu(src),
+                )?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_h2d(
+                            keys.as_ptr().cast_mut().add(index_start).cast(),
+                            self.scratch.index_k[src].as_ptr().add(index_start).cast(),
+                            i_elems * size_of::<u16>(),
+                            stream,
+                        )
+                    },
+                    "restore device index keys",
+                )?;
+            }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
@@ -13889,6 +14088,26 @@ impl RigModelRunner {
             *slot_v = inherited;
         }
 
+        if let Some(logits) = &snap.logits {
+            let pipeline = self
+                .gguf_pipeline
+                .as_ref()
+                .context("missing native GGUF head")?;
+            let head = &pipeline.gpus[GGUF_HEAD_GPU];
+            self.device.set_device(GGUF_HEAD_GPU)?;
+            // The snapshot owns the source row through the stream join below.
+            check_cuda(
+                unsafe {
+                    ffi::ds_cuda_memcpy_h2d(
+                        head.scratch.logits.as_ptr().cast_mut().cast(),
+                        logits.as_ptr().cast(),
+                        logits.len() * size_of::<f32>(),
+                        head.stream.raw(),
+                    )
+                },
+                "restore prompt logits",
+            )?;
+        }
         self.finish_prefix_transfers()?;
         Ok(Some((best_len, hist, dspark_restored)))
     }
@@ -15319,6 +15538,55 @@ mod tests {
             "GgufPrefillHandoff trace diverged: {} {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn everystate_conform_completed_prompt_logits() -> Result<()> {
+        use std::io::Write;
+
+        let specs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs");
+        let path =
+            std::env::temp_dir().join(format!("ds-prompt-logits-{}.jsonl", std::process::id()));
+        let mut trace = std::fs::File::create(&path)?;
+        let mut state = |saved: &[u32], draw: u32, requested: &[u32], sampled_from: &[u32]| {
+            writeln!(
+                trace,
+                r#"{{"state":{{"saved":{saved:?},"lastDraw":{draw},"requested":{requested:?},"draw":{draw},"sampledFrom":{sampled_from:?},"sampledDraw":{draw}}}}}"#
+            )
+        };
+        state(&[], 0, &[], &[])?;
+        let mut saved: &[u32] = &[];
+        let mut row: Option<&[f32]> = None;
+        let a: &[u32] = &[1, 2];
+        let b: &[u32] = &[1, 3];
+        let longer: &[u32] = &[1, 2, 3];
+        for (key, draw) in [(a, 0), (a, 1), (longer, 0), (a, 0), (b, 1)] {
+            let hit = completed_prompt_logits(saved, row, key).is_some();
+            let sampled_from = if hit { saved } else { key };
+            if !hit {
+                saved = key;
+                row = Some(&[0.25, 0.75]);
+            }
+            state(saved, draw, key, sampled_from)?;
+        }
+        drop(trace);
+        let output = std::process::Command::new("everystate")
+            .arg("conform")
+            .arg("-config")
+            .arg(specs.join("PromptLogits.cfg"))
+            .arg("-trace")
+            .arg(&path)
+            .arg(specs.join("PromptLogits.tla"))
+            .output();
+        std::fs::remove_file(path)?;
+        let output = output?;
+        ensure!(
+            output.status.success(),
+            "PromptLogits trace diverged: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         Ok(())
     }

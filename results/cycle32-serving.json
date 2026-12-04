@@ -1,0 +1,602 @@
+{
+  "cycle": 32,
+  "base_revision": "0afea89f66a56b0de2ad8ae04d2179cf2da910a9",
+  "rig": "server60, four 24 GiB RTX 3090, 230 W, PCIe Gen4 x16, ~123 GiB host, no swap, CUDA 12.4.131",
+  "checkpoint": "/mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G",
+  "checkpoint_manifest_sha256": "9b4819c3ff55fa8f07fd1d675527ea42c5d11c302dcd610aa3d30b949b13f254",
+  "perf_binary_sha256": "47c9797882704ac44a656553892fdba954d44876e0672fcef8c8e0d9caf6c0d5",
+  "reproduction_archive_sha256": "d5dba90b0c153dc514255c782ca57746241c4b334ab8497e8999f855b01da02b",
+  "configuration": {
+    "slots": 4,
+    "tokens_per_slot": 1048576,
+    "unique_native_bf16_payload_gib": 12.5,
+    "device_index_gib": 2.5,
+    "host_pinned_payload_and_snapshot_staging_gib": 12.5,
+    "draft_modes": [
+      "none",
+      "dspark"
+    ],
+    "native_chunks": 128,
+    "maya": "--tp 2 --parallel 4 --max-context 1048576 --profile-readonly using a private port; undrafted reference sets --dspark none --suffix-draft 0"
+  },
+  "h2h": {
+    "native-field": {
+      "plain_repeated_c1_median": {
+        "decode_tps": 50.088,
+        "ttft_ms": 1.284,
+        "itl_ms": 19.965
+      },
+      "plain_c2": [
+        {
+          "aggregate_e2e_tps": 67.31,
+          "per_stream_decode_tps": [
+            37.96,
+            43.36
+          ],
+          "ttft_ms": [
+            430.06,
+            822.98
+          ]
+        },
+        {
+          "aggregate_e2e_tps": 89.47,
+          "per_stream_decode_tps": [
+            45.49,
+            45.38
+          ],
+          "ttft_ms": [
+            1.56,
+            11.72
+          ]
+        }
+      ],
+      "plain_c4": [
+        {
+          "aggregate_e2e_tps": 103.49,
+          "per_stream_decode_tps": [
+            26.88,
+            26.57,
+            29.7,
+            34.63
+          ],
+          "ttft_ms": [
+            1.21,
+            12.23,
+            410.19,
+            808.86
+          ]
+        },
+        {
+          "aggregate_e2e_tps": 133.61,
+          "per_stream_decode_tps": [
+            35.7,
+            34.83,
+            34.53,
+            35.19
+          ],
+          "ttft_ms": [
+            1.12,
+            10.88,
+            6.4,
+            22.57
+          ]
+        }
+      ],
+      "cold_long": {
+        "16k": {
+          "status": "completed",
+          "input_tokens": 16411,
+          "cached_tokens": 0,
+          "output_tokens": 59,
+          "ttft_ms": 7708.54,
+          "decode_s": 1.491,
+          "decode_tps": 38.9,
+          "e2e_s": 9.2272,
+          "itl_p50_ms": 26.046,
+          "prefill_tps": 2128.94,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        },
+        "131k": {
+          "status": "completed",
+          "input_tokens": 131099,
+          "cached_tokens": 0,
+          "output_tokens": 57,
+          "ttft_ms": 53376.75,
+          "decode_s": 1.4876,
+          "decode_tps": 37.64,
+          "e2e_s": 54.8917,
+          "itl_p50_ms": 26.931,
+          "prefill_tps": 2456.11,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        }
+      }
+    },
+    "maya": {
+      "plain_repeated_c1_median": {
+        "decode_tps": 53.027,
+        "ttft_ms": 25.365,
+        "itl_ms": 18.858
+      },
+      "plain_c2": [
+        {
+          "aggregate_e2e_tps": 56.26,
+          "per_stream_decode_tps": [
+            31.68,
+            35.73
+          ],
+          "ttft_ms": [
+            515.94,
+            943.53
+          ]
+        },
+        {
+          "aggregate_e2e_tps": 69.96,
+          "per_stream_decode_tps": [
+            35.44,
+            35.65
+          ],
+          "ttft_ms": [
+            34.66,
+            44.16
+          ]
+        }
+      ],
+      "plain_c4": [
+        {
+          "aggregate_e2e_tps": 77.99,
+          "per_stream_decode_tps": [
+            19.75,
+            19.84,
+            21.67,
+            23.97
+          ],
+          "ttft_ms": [
+            29.52,
+            37.04,
+            418.51,
+            806.55
+          ]
+        },
+        {
+          "aggregate_e2e_tps": 91.68,
+          "per_stream_decode_tps": [
+            23.48,
+            23.25,
+            23.42,
+            23.74
+          ],
+          "ttft_ms": [
+            24.26,
+            32.14,
+            29.41,
+            33.68
+          ]
+        }
+      ],
+      "cold_long": {
+        "16k": {
+          "status": "completed",
+          "input_tokens": 16411,
+          "cached_tokens": 0,
+          "output_tokens": 57,
+          "ttft_ms": 8970.44,
+          "decode_s": 1.2676,
+          "decode_tps": 44.18,
+          "e2e_s": 10.2634,
+          "itl_p50_ms": 23.226,
+          "prefill_tps": 1829.45,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        },
+        "131k": {
+          "status": "completed",
+          "input_tokens": 131099,
+          "cached_tokens": 0,
+          "output_tokens": 56,
+          "ttft_ms": 57246.65,
+          "decode_s": 1.1798,
+          "decode_tps": 46.62,
+          "e2e_s": 58.4503,
+          "itl_p50_ms": 21.426,
+          "prefill_tps": 2290.07,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        }
+      }
+    },
+    "draft-field": {
+      "short_code_median_tps": 78.17,
+      "short_code_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 372.07,
+          "decode_s": 1.2154,
+          "decode_tps": 78.17,
+          "e2e_s": 1.5876,
+          "itl_p50_ms": 0.026,
+          "prefill_tps": 91.38,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 367.66,
+          "decode_s": 1.1616,
+          "decode_tps": 81.78,
+          "e2e_s": 1.5296,
+          "itl_p50_ms": 0.037,
+          "prefill_tps": 92.48,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 369.28,
+          "decode_s": 1.2389,
+          "decode_tps": 76.68,
+          "e2e_s": 1.6083,
+          "itl_p50_ms": 0.029,
+          "prefill_tps": 92.07,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        }
+      ],
+      "reasoning_code": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 522.65,
+        "decode_s": 4.1683,
+        "decode_tps": 61.18,
+        "e2e_s": 4.6912,
+        "itl_p50_ms": 0.045,
+        "prefill_tps": 105.23,
+        "text_head": "",
+        "reasoning_len": 1112
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.387,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 56.68,
+        "per_stream_decode_tps": [
+          82.02,
+          85.11
+        ],
+        "min_stream_tps": 82.02,
+        "max_stream_tps": 85.11,
+        "sum_stream_decode_tps": 167.13,
+        "ttft_ms": [
+          375.86,
+          2254.08
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 4.581,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 83.83,
+        "per_stream_decode_tps": [
+          24.02,
+          32.27,
+          28.56,
+          25.68
+        ],
+        "min_stream_tps": 24.02,
+        "max_stream_tps": 32.27,
+        "sum_stream_decode_tps": 110.53,
+        "ttft_ms": [
+          374.78,
+          1635.23,
+          1223.73,
+          812.76
+        ]
+      },
+      "cold_long": {
+        "16k": {
+          "status": "completed",
+          "input_tokens": 16411,
+          "cached_tokens": 0,
+          "output_tokens": 59,
+          "ttft_ms": 8062.79,
+          "decode_s": 1.3652,
+          "decode_tps": 42.48,
+          "e2e_s": 9.4282,
+          "itl_p50_ms": 0.047,
+          "prefill_tps": 2035.4,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        },
+        "131k": {
+          "status": "completed",
+          "input_tokens": 131099,
+          "cached_tokens": 0,
+          "output_tokens": 57,
+          "ttft_ms": 56015.04,
+          "decode_s": 1.1287,
+          "decode_tps": 49.61,
+          "e2e_s": 57.1982,
+          "itl_p50_ms": 0.037,
+          "prefill_tps": 2340.43,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        }
+      }
+    },
+    "maya-draft": {
+      "short_code_median_tps": 77.0,
+      "short_code_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 573.48,
+          "decode_s": 1.3619,
+          "decode_tps": 69.76,
+          "e2e_s": 1.9358,
+          "itl_p50_ms": 0.058,
+          "prefill_tps": 59.29,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 471.34,
+          "decode_s": 1.2337,
+          "decode_tps": 77.0,
+          "e2e_s": 1.7055,
+          "itl_p50_ms": 0.121,
+          "prefill_tps": 72.14,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 467.57,
+          "decode_s": 1.1106,
+          "decode_tps": 85.54,
+          "e2e_s": 1.5786,
+          "itl_p50_ms": 0.122,
+          "prefill_tps": 72.72,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        }
+      ],
+      "reasoning_code": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 616.83,
+        "decode_s": 4.4691,
+        "decode_tps": 57.06,
+        "e2e_s": 5.0877,
+        "itl_p50_ms": 0.122,
+        "prefill_tps": 89.17,
+        "text_head": "",
+        "reasoning_len": 1171
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.199,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 60.01,
+        "per_stream_decode_tps": [
+          34.79,
+          42.52
+        ],
+        "min_stream_tps": 34.79,
+        "max_stream_tps": 42.52,
+        "sum_stream_decode_tps": 77.31,
+        "ttft_ms": [
+          463.45,
+          960.02
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 6.095,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 63.0,
+        "per_stream_decode_tps": [
+          17.19,
+          18.52,
+          20.73,
+          23.72
+        ],
+        "min_stream_tps": 17.19,
+        "max_stream_tps": 23.72,
+        "sum_stream_decode_tps": 80.16,
+        "ttft_ms": [
+          466.69,
+          962.6,
+          1509.04,
+          2087.37
+        ]
+      },
+      "cold_long": {
+        "16k": {
+          "status": "completed",
+          "input_tokens": 16411,
+          "cached_tokens": 0,
+          "output_tokens": 52,
+          "ttft_ms": 9448.29,
+          "decode_s": 1.1711,
+          "decode_tps": 43.55,
+          "e2e_s": 10.6208,
+          "itl_p50_ms": 0.138,
+          "prefill_tps": 1736.93,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        },
+        "131k": {
+          "status": "completed",
+          "input_tokens": 131099,
+          "cached_tokens": 0,
+          "output_tokens": 50,
+          "ttft_ms": 61060.08,
+          "decode_s": 0.8872,
+          "decode_tps": 55.23,
+          "e2e_s": 62.0083,
+          "itl_p50_ms": 0.152,
+          "prefill_tps": 2147.05,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        }
+      }
+    }
+  },
+  "hot_prompt": {
+    "exact_prompt_tokens": 48,
+    "scope": "single whole text-only native undrafted prefill, 16 through 64 tokens; FP32 logits sampled using each new request parameters",
+    "cold_ttft_ms": [
+      439.65,
+      435.56
+    ],
+    "repeat_median_ttft_ms": [
+      418.826,
+      1.179
+    ],
+    "exact_rendered_output_pairs": 15,
+    "different_seeds_diverged": true
+  },
+  "placement_ablations": {
+    "index-control": {
+      "short_median_decode_tps": 50.211,
+      "cold_long": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 52036.95,
+        "decode_s": 1.5876,
+        "decode_tps": 35.27,
+        "e2e_s": 53.6549,
+        "itl_p50_ms": 28.562,
+        "prefill_tps": 2519.34,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "warm_long_tps": [
+        35.47,
+        35.91,
+        35.96
+      ],
+      "warm_long_ttft_ms": [
+        227.73,
+        244.94,
+        240.8
+      ]
+    },
+    "index-trial": {
+      "short_median_decode_tps": 50.043,
+      "cold_long": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 53541.1,
+        "decode_s": 1.5047,
+        "decode_tps": 37.22,
+        "e2e_s": 55.0738,
+        "itl_p50_ms": 27.23,
+        "prefill_tps": 2448.57,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "warm_long_tps": [
+        38.08,
+        38.52,
+        38.67
+      ],
+      "warm_long_ttft_ms": [
+        230.38,
+        249.49,
+        273.2
+      ]
+    },
+    "hc-trial": {
+      "short_median_decode_tps": 50.411,
+      "cold_long": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 56,
+        "ttft_ms": 52665.08,
+        "decode_s": 1.5752,
+        "decode_tps": 34.92,
+        "e2e_s": 54.2705,
+        "itl_p50_ms": 28.94,
+        "prefill_tps": 2489.3,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "warm_long_tps": [
+        35.6,
+        35.92,
+        35.95
+      ],
+      "warm_long_ttft_ms": [
+        318.22,
+        257.85,
+        224.1
+      ]
+    },
+    "values-late": {
+      "short_median_decode_tps": 47.637,
+      "cold_long": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 65083.15,
+        "decode_s": 1.7452,
+        "decode_tps": 32.09,
+        "e2e_s": 66.8608,
+        "itl_p50_ms": 31.452,
+        "prefill_tps": 2014.33,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "warm_long_tps": [
+        33.29,
+        33.84,
+        34.02
+      ],
+      "warm_long_ttft_ms": [
+        358.14,
+        257.68,
+        256.63
+      ]
+    }
+  },
+  "quality": {
+    "fixed_router_EAR10": 0.999344,
+    "free_router_EAR10": 0.992181,
+    "positions_per_mode": 640,
+    "cold_long_answers_all_47": true,
+    "dspark_tool_round_trip": "lookup_audit_code(violet coupler), then 47",
+    "protocol": "23 checked configurations; 32 rejected mutations. just test passed."
+  },
+  "decision": "Keep exact complete-short-prompt logits and canonical device index keys. The 4 GiB late value placement lowered both short and long decode, the managed-memory trial failed at initialization, the split HC path did not improve long decode, and the dense kernel sweep saved at most 2.3% of one projection. None shipped.",
+  "limits": "This cycle used Mix-128G, long cold inputs through 131099 and up to four simultaneous streams. Allocated four full native KV slots. This cycle did not fill four unrelated 1M histories. Sparse-index profile is from the native engine. Drafted and plain workloads differ; only compare within a workload. Timing is local and gains below run-to-run spread need repeated comparisons."
+}
