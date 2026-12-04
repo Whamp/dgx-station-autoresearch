@@ -1,3 +1,11 @@
+# Cycle 24 · How Project Maya achieves its decode speed
+
+On four RTX 3090s, live expert promotion raised Maya's median greedy short-code decode from 46.65 to 54.74 tok/s plain and from 73.80 to 88.80 tok/s with DSpark. Its checkpoint-based confidence cutoffs raised greedy reasoning with DSpark from 54.98 to 72.65 tok/s. These are controlled measurements within Maya. Our serving implementation in this cycle is the Cycle 23 binary.
+
+The [study](../docs/knowledge/project-maya-decode.md) compares the two engines at C=1 and C=2 and explains which mechanisms could transfer to native BF16 serving. The [receipt](cycle24-maya-study.json) includes individual timings, token hashes, per-GPU startup allocations, and the route replay. The [workload](cycle24-maya-workload.zip) reproduces the experiments.
+
+---
+
 # Cycle 23 · C=1 decode profiling on four RTX 3090s
 
 Interleaving work across six selected IQ1_S experts raised matched greedy C=1 decode from 72.52 to 73.81 tokens/s on short code and from 56.15 to 57.02 on reasoning. The high-effort seeded C=1 workload improved on two fresh starts in both greedy and sampled modes. C=2 remained close to its previous throughput. The engine still trails Project Maya at C=1.
