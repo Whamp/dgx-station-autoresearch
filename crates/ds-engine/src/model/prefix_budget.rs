@@ -1,0 +1,233 @@
+//! Bound optional host copies independently of the live KV allocation.
+use super::{
+    COMP_STATE_RING, MAX_PREFIX_SNAPSHOT_BYTES, MAX_PREFIX_SNAPSHOTS,
+    MAX_PREFIX_WIN_BLOCKS_PER_SNAP, PREFIX_WIN_BLOCK, PrefixSnapshot, RigModelRunner,
+    WINDOW_RING_CAP, WindowBlock, ds41,
+};
+
+// Reserve Linux memory for active requests and non-cache work on the zero-swap rig.
+const PREFIX_HOST_HEADROOM: usize = 6 * 1024 * 1024 * 1024;
+
+// gdp: law allocations stay within available memory: result <= available
+// gdp: law a depleted reserve admits no copy: available <= reserved implies result == 0
+// gdp: law a funded reserve remains available: available >= reserved implies result + reserved == available
+pub(super) fn prefix_copy_budget(available: usize, reserved: usize) -> usize {
+    if available <= reserved {
+        0
+    } else {
+        available - reserved
+    }
+}
+
+/// Earlier window pages accelerate arbitrary branch points. The snapshot's
+/// complete tail ring and compressor states remain usable after pages are dropped.
+fn discard_window_tail(
+    blocks: &mut Vec<std::sync::Arc<WindowBlock>>,
+    bytes: &mut usize,
+    excess: usize,
+) -> usize {
+    let mut reclaimed = 0;
+    while reclaimed < excess {
+        let Some(block) = blocks.pop() else { break };
+        reclaimed += block.approx_bytes;
+    }
+    *bytes -= reclaimed;
+    reclaimed
+}
+
+fn earlier_revision(saved: &[u32], incoming: &[u32]) -> bool {
+    // Prompt extensions can replace the question at the end of a ledger.
+    // Compare exact tokens outside that tail before preferring this eviction.
+    let shared = saved.len().saturating_sub(ds41::SLIDING_WINDOW);
+    shared >= ds41::SLIDING_WINDOW
+        && saved.len() <= incoming.len()
+        && incoming.starts_with(&saved[..shared])
+}
+
+pub(super) fn make_snapshot_space(
+    cache: &mut Vec<PrefixSnapshot>,
+    tokens: &[u32],
+    windows: &mut Vec<std::sync::Arc<WindowBlock>>,
+    bytes: &mut usize,
+) {
+    let charged: usize = cache.iter().map(|snap| snap.approx_bytes).sum();
+    let mut excess = (charged + *bytes).saturating_sub(MAX_PREFIX_SNAPSHOT_BYTES);
+    if excess > 0 {
+        let mut oldest: Vec<_> = cache
+            .iter_mut()
+            .filter(|s| !s.window_blocks.is_empty())
+            .collect();
+        oldest.sort_unstable_by_key(|s| s.last_used);
+        for snap in oldest {
+            let freed =
+                discard_window_tail(&mut snap.window_blocks, &mut snap.approx_bytes, excess);
+            excess = excess.saturating_sub(freed);
+            if excess == 0 {
+                break;
+            }
+        }
+        let freed = discard_window_tail(windows, bytes, excess);
+        excess = excess.saturating_sub(freed);
+    }
+    while !cache.is_empty() && (excess > 0 || cache.len() >= MAX_PREFIX_SNAPSHOTS) {
+        let Some((victim, _)) = cache
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| (!earlier_revision(&s.prefix_tokens, tokens), s.last_used))
+        else {
+            break;
+        };
+        let old = cache.swap_remove(victim);
+        excess = excess.saturating_sub(old.approx_bytes);
+    }
+}
+
+impl RigModelRunner {
+    pub(super) fn prefix_copy_bytes(&self, len: usize, save_draft: bool, logits: usize) -> usize {
+        let compressed_words: usize = (0..4)
+            .map(|source| {
+                let (kv, index) = self.scratch.prefix_compressed_ranges(source, 0, len);
+                kv.len() + index.len()
+            })
+            .sum();
+        let windows = self.layers.len() * len.min(self.scratch.window_ring_cap) * ds41::HEAD_DIM;
+        let draft = if save_draft {
+            ds41::NUM_MTP_LAYERS * len.min(WINDOW_RING_CAP) * ds41::HEAD_DIM
+        } else {
+            0
+        };
+        (compressed_words + windows + draft) * size_of::<u16>()
+            + (6 * COMP_STATE_RING * ds41::HEAD_DIM + logits + len) * size_of::<u32>()
+    }
+
+    pub(super) fn window_capture_limit(&self, existing: usize, prompt_len: usize) -> usize {
+        if prompt_len < PREFIX_WIN_BLOCK || existing >= MAX_PREFIX_WIN_BLOCKS_PER_SNAP {
+            return MAX_PREFIX_WIN_BLOCKS_PER_SNAP;
+        }
+        let Some(available) = crate::metrics::read_host_ram_available_bytes() else {
+            return MAX_PREFIX_WIN_BLOCKS_PER_SNAP;
+        };
+        let draft = self.has_dspark();
+        let per_block = (self.layers.len() + if draft { ds41::NUM_MTP_LAYERS } else { 0 })
+            * PREFIX_WIN_BLOCK
+            * ds41::HEAD_DIM
+            * size_of::<u16>();
+        let pending = self.win_bounce.as_ref().map_or(0, |pool| {
+            pool.banks.iter().map(|bank| bank.pending.len()).sum()
+        });
+        let reserved = PREFIX_HOST_HEADROOM
+            + self.prefix_copy_bytes(prompt_len, draft, 0)
+            + pending * per_block;
+        let new_blocks = prefix_copy_budget(available as usize, reserved) / per_block.max(1);
+        MAX_PREFIX_WIN_BLOCKS_PER_SNAP.min(existing.saturating_add(new_blocks))
+    }
+
+    fn evict_oldest_prefix(&mut self) -> bool {
+        let Some((index, _)) = self
+            .prefix_cache
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, snap)| snap.last_used)
+        else {
+            return false;
+        };
+        self.prefix_cache.swap_remove(index);
+        true
+    }
+
+    pub(super) fn has_room_for_prefix_copy(&mut self, bytes: usize) -> bool {
+        while let Some(available) = crate::metrics::read_host_ram_available_bytes() {
+            if bytes <= prefix_copy_budget(available as usize, PREFIX_HOST_HEADROOM) {
+                return true;
+            }
+            if let Some(pool) = self.win_bounce.as_mut()
+                && !pool.free_win_bufs.is_empty()
+            {
+                pool.free_win_bufs.clear();
+                continue;
+            }
+            if !self.evict_oldest_prefix() {
+                tracing::info!(
+                    bytes,
+                    available,
+                    "Skipped optional prefix snapshot to preserve host headroom"
+                );
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const GIB: usize = 1 << 30;
+
+    fn snapshot(key: u32, retained: usize, history: usize, last_used: u64) -> PrefixSnapshot {
+        let window_blocks = (history > 0)
+            .then(|| {
+                std::sync::Arc::new(WindowBlock {
+                    window_kv: vec![],
+                    mtp_window_kv: None,
+                    approx_bytes: history,
+                })
+            })
+            .into_iter()
+            .collect();
+        PrefixSnapshot {
+            prefix_tokens: vec![key; 1024],
+            engram_hist: [0; 3],
+            logits: None,
+            window_kv: vec![],
+            mtp_window_kv: None,
+            window_blocks,
+            compress_kv: vec![],
+            index_k: vec![],
+            comp_kv_state: vec![],
+            comp_sc_state: vec![],
+            approx_bytes: retained + history,
+            last_used,
+        }
+    }
+
+    #[test]
+    fn four_independent_snapshots_fit_by_evicting_optional_branches() {
+        let mut cache: Vec<_> = (1..4)
+            .map(|k| snapshot(k, GIB, 4 * GIB, k.into()))
+            .collect();
+        let mut next = snapshot(4, GIB, 4 * GIB, 4);
+        make_snapshot_space(
+            &mut cache,
+            &next.prefix_tokens,
+            &mut next.window_blocks,
+            &mut next.approx_bytes,
+        );
+        cache.push(next);
+        assert_eq!(cache.len(), 4);
+        assert!(cache[0].window_blocks.is_empty());
+        assert_eq!(cache[0].approx_bytes, GIB);
+        assert_eq!(
+            cache.iter().map(|s| s.approx_bytes).sum::<usize>(),
+            MAX_PREFIX_SNAPSHOT_BYTES
+        );
+    }
+
+    #[test]
+    fn a_revised_long_prompt_keeps_the_other_three_conversations() {
+        let mut cache: Vec<_> = (1..=4).map(|k| snapshot(k, 4 * GIB, 0, k.into())).collect();
+        let mut next = snapshot(4, 4 * GIB, 0, 5);
+        next.prefix_tokens.truncate(990);
+        next.prefix_tokens.extend([99; 80]);
+        make_snapshot_space(
+            &mut cache,
+            &next.prefix_tokens,
+            &mut next.window_blocks,
+            &mut next.approx_bytes,
+        );
+        assert_eq!(
+            cache.iter().map(|s| s.prefix_tokens[0]).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+    }
+}

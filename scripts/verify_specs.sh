@@ -109,6 +109,7 @@ check_expected_fail "StreamPrinterBroken"            specs/StreamPrinterBroken.c
 check_expected_fail "PromptLogitsBrokenPrefix" specs/PromptLogitsBrokenPrefix.cfg specs/PromptLogits.tla 12 invariant
 check_expected_fail "PromptLogitsBrokenDraw" specs/PromptLogitsBrokenDraw.cfg specs/PromptLogits.tla 12 invariant
 check_expected_fail "PromptLogitsBrokenSeed" specs/PromptLogitsBrokenSeed.cfg specs/PromptLogits.tla 12 invariant
+check_expected_fail "PromptLogitsBrokenBudget" specs/PromptLogitsBrokenBudget.cfg specs/PromptLogits.tla 12 invariant
 check_expected_fail "PrefixCacheThinkingBrokenSnap"  specs/PrefixCacheThinkingBrokenSnap.cfg  specs/PrefixCacheThinking.tla 12 invariant
 check_expected_fail "PrefixCacheThinkingBrokenEvict" specs/PrefixCacheThinkingBrokenEvict.cfg specs/PrefixCacheThinking.tla 12 invariant
 check_expected_fail "ChatCompletionsSseBroken"       specs/ChatCompletionsSseBroken.cfg       specs/ChatCompletionsSse.tla  12 invariant
@@ -124,4 +125,4 @@ check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirty
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
 
-echo "=== All 23 spec configurations (including 4 liveness checks) + 33 mutation checks verified ==="
+echo "=== All 23 spec configurations (including 4 liveness checks) + 34 mutation checks verified ==="

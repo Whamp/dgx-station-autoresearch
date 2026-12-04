@@ -3556,6 +3556,7 @@ fn unpack_mxfp4(raw: &[u8], packed: &mut [u8], scales: &mut [u8]) {
 
 mod dfly2;
 mod peer_rows;
+mod prefix_budget;
 mod live_experts;
 use live_experts::LiveExperts;
 
@@ -11061,12 +11062,13 @@ impl RigModelRunner {
             let seed_draft = is_final
                 || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target);
             let slot = seq_slot as usize;
+            let existing = self.slot_total_win_blocks(slot);
             let blocks = prefill_completed_window_blocks(
-                self.slot_total_win_blocks(slot),
+                existing,
                 start_pos,
                 k,
                 prompt_len,
-                MAX_PREFIX_WIN_BLOCKS_PER_SNAP,
+                self.window_capture_limit(existing, prompt_len),
             );
             let capture = if k > layout.segment_rows(k) {
                 blocks
@@ -11261,7 +11263,7 @@ impl RigModelRunner {
                 start_pos,
                 k,
                 prompt_len,
-                MAX_PREFIX_WIN_BLOCKS_PER_SNAP,
+                self.window_capture_limit(existing_blocks, prompt_len),
             )
         };
         debug_assert!(block_ids.len() <= MAX_WIN_BOUNCE_SLOTS);
@@ -13314,7 +13316,7 @@ impl RigModelRunner {
         }
         let block_idx = end_pos / PREFIX_WIN_BLOCK - 1;
         if block_idx != self.slot_total_win_blocks(seq_slot)
-            || block_idx >= MAX_PREFIX_WIN_BLOCKS_PER_SNAP
+            || block_idx >= self.window_capture_limit(block_idx, end_pos)
         {
             return Ok(());
         }
@@ -13579,6 +13581,14 @@ impl RigModelRunner {
         let started = Instant::now();
         // Ensure all asynchronously captured WindowBlocks and GPU mapped KV writes are visible to host.
         self.flush_pending_win_blocks()?;
+        let copy_bytes = self.prefix_copy_bytes(
+            len,
+            save_mtp && self.has_dspark(),
+            logits.as_ref().map_or(0, Vec::len),
+        );
+        if !self.has_room_for_prefix_copy(copy_bytes) {
+            return Ok(());
+        }
         let window_drain = started.elapsed();
         let n_layers = self.layers.len();
         let max_b = self.scratch.max_batch;
@@ -13742,10 +13752,8 @@ impl RigModelRunner {
         }
 
         let want_blocks = len / PREFIX_WIN_BLOCK;
-        let window_blocks: Vec<Arc<WindowBlock>> = self
-            .slot_win_blocks
-            .get(seq_slot)
-            .map_or_default(|v| {
+        let mut window_blocks: Vec<Arc<WindowBlock>> =
+            self.slot_win_blocks.get(seq_slot).map_or_default(|v| {
                 if v.len() >= want_blocks {
                     v[..want_blocks].to_vec()
                 } else {
@@ -13757,28 +13765,12 @@ impl RigModelRunner {
         }
 
         self.prefix_cache_clock += 1;
-        while !self.prefix_cache.is_empty()
-            && (self.prefix_cache.len() >= MAX_PREFIX_SNAPSHOTS
-                || self
-                    .prefix_cache
-                    .iter()
-                    .map(|sn| sn.approx_bytes)
-                    .sum::<usize>()
-                    .saturating_add(approx_bytes)
-                    > MAX_PREFIX_SNAPSHOT_BYTES)
-        {
-            if let Some((lru_idx, _)) = self
-                .prefix_cache
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, snap)| snap.last_used)
-            {
-                let evicted = self.prefix_cache.swap_remove(lru_idx);
-                if let Some(ref mut pool) = self.win_bounce {
-                    pool.recycle_blocks(evicted.window_blocks);
-                }
-            }
-        }
+        prefix_budget::make_snapshot_space(
+            &mut self.prefix_cache,
+            prefix_tokens,
+            &mut window_blocks,
+            &mut approx_bytes,
+        );
         if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
             self.prefix_cache.push(PrefixSnapshot {
                 logits,
@@ -15660,32 +15652,37 @@ mod tests {
                          sampled_from: &[u32],
                          needs_draft: bool,
                          seeded: bool,
-                         draft_from: &[u32]| {
+                         draft_from: &[u32],
+                         room: bool,
+                         copied: bool| {
             writeln!(
                 trace,
-                r#"{{"state":{{"saved":{saved:?},"lastDraw":{draw},"requested":{requested:?},"draw":{draw},"sampledFrom":{sampled_from:?},"sampledDraw":{draw},"needsDraft":{needs_draft},"savedDraft":{seeded},"draftFrom":{draft_from:?}}}}}"#
+                r#"{{"state":{{"saved":{saved:?},"lastDraw":{draw},"requested":{requested:?},"draw":{draw},"sampledFrom":{sampled_from:?},"sampledDraw":{draw},"needsDraft":{needs_draft},"savedDraft":{seeded},"draftFrom":{draft_from:?},"room":{room},"copied":{copied}}}}}"#
             )
         };
-        state(&[], 0, &[], &[], false, false, &[])?;
+        state(&[], 0, &[], &[], false, false, &[], false, false)?;
         let mut saved: &[u32] = &[];
         let mut row: Option<&[f32]> = None;
         let mut seeded = false;
         let a: &[u32] = &[1, 2];
         let b: &[u32] = &[1, 3];
         let longer: &[u32] = &[1, 2, 3];
-        for (key, draw, needs_draft, expected_hit) in [
-            (a, 0, false, false),
-            (a, 1, false, true),
-            (a, 0, true, false),
-            (a, 1, true, true),
-            (longer, 0, true, false),
-            (a, 0, false, false),
-            (b, 1, true, false),
+        for (key, draw, needs_draft, expected_hit, available) in [
+            (a, 0, false, false, 2),
+            (a, 0, false, false, 10),
+            (a, 1, false, true, 10),
+            (a, 0, true, false, 10),
+            (a, 1, true, true, 10),
+            (longer, 0, true, false, 10),
+            (a, 0, false, false, 10),
+            (b, 1, true, false, 10),
         ] {
             let hit = completed_prompt_logits(saved, row, key, needs_draft, seeded).is_some();
             assert_eq!(hit, expected_hit);
             let sampled_from = if hit { saved } else { key };
-            if !hit {
+            let room = prefix_budget::prefix_copy_budget(available, 3) >= 1;
+            let copied = !hit && room;
+            if copied {
                 saved = key;
                 row = Some(&[1.0, -1.0]);
                 seeded = needs_draft;
@@ -15699,6 +15696,8 @@ mod tests {
                 needs_draft,
                 seeded,
                 draft_from,
+                room,
+                copied,
             )?;
         }
         drop(trace);

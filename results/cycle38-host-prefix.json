@@ -1,0 +1,198 @@
+{
+  "cycle": 38,
+  "base": "c5b041a",
+  "checkpoint": "Maya-S, non-abliterated DeepSeek-V4.1-Flash-1017 GGUF. Native BF16/FP32, DS_DRAFTER=none, DS_GGUF_PREFILL_CHUNKS=16, gather disabled for host-budget isolation. Four native full slots.",
+  "hypothesis": "Charge optional prefix copies against actual host RAM while keeping all active KV available. Reclaim optional historical window blocks before evicting distinct complete conversations.",
+  "host_policy": {
+    "host_reserve_gib": 6,
+    "logical_snapshot_cap_gib": 16,
+    "test_stop_if_available_below_gib": 5
+  },
+  "previous": {
+    "boot_seconds": 177.5648132310016,
+    "131k_outcome": "Private server stopped at its host memory cutoff",
+    "at_stop_available_kib": 4672496,
+    "16k": {
+      "status": "completed",
+      "input_tokens": 16411,
+      "cached_tokens": 0,
+      "output_tokens": 92,
+      "ttft_ms": 16647.8,
+      "decode_s": 6.7466,
+      "decode_tps": 13.49,
+      "e2e_s": 23.4637,
+      "itl_p50_ms": 75.78,
+      "prefill_tps": 985.78,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+      "reasoning_len": 0
+    },
+    "short": {
+      "C1_short_code_median": 13.95,
+      "C1_reasoning_and_code": 16.47,
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 14.09,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 13.63,
+        "per_stream_decode_tps": [
+          20.24,
+          20.27
+        ],
+        "min_stream_tps": 20.24,
+        "max_stream_tps": 20.27,
+        "sum_stream_decode_tps": 40.51,
+        "ttft_ms": [
+          846.47,
+          9399.41
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 9.408,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 40.82,
+        "per_stream_decode_tps": [
+          11.48,
+          16.57,
+          14.41,
+          12.71
+        ],
+        "min_stream_tps": 11.48,
+        "max_stream_tps": 16.57,
+        "sum_stream_decode_tps": 55.17,
+        "ttft_ms": [
+          870.19,
+          3673.46,
+          2737.61,
+          1768.29
+        ]
+      }
+    }
+  },
+  "release": {
+    "boot": {
+      "seconds": 161.84802133098128,
+      "stages": 4,
+      "prefill_chunks": 16
+    },
+    "minimum_host_available_bytes": 6275584000,
+    "16k": {
+      "status": "completed",
+      "input_tokens": 16411,
+      "cached_tokens": 0,
+      "output_tokens": 92,
+      "ttft_ms": 16461.44,
+      "decode_s": 6.7643,
+      "decode_tps": 13.45,
+      "e2e_s": 23.2952,
+      "itl_p50_ms": 76.081,
+      "prefill_tps": 996.94,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+      "reasoning_len": 0
+    },
+    "131k": {
+      "status": "completed",
+      "input_tokens": 131099,
+      "cached_tokens": 0,
+      "output_tokens": 63,
+      "ttft_ms": 117475.47,
+      "decode_s": 4.7045,
+      "decode_tps": 13.18,
+      "e2e_s": 122.2537,
+      "itl_p50_ms": 77.54,
+      "prefill_tps": 1115.97,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+      "reasoning_len": 0
+    },
+    "short": {
+      "C1_short_code_median": 13.93,
+      "C1_reasoning_and_code": 16.46,
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 39.442,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 4.87,
+        "per_stream_decode_tps": [
+          20.17,
+          20.24
+        ],
+        "min_stream_tps": 20.17,
+        "max_stream_tps": 20.24,
+        "sum_stream_decode_tps": 40.41,
+        "ttft_ms": [
+          848.92,
+          34745.09
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 9.365,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 41.0,
+        "per_stream_decode_tps": [
+          11.55,
+          14.42,
+          16.69,
+          12.8
+        ],
+        "min_stream_tps": 11.55,
+        "max_stream_tps": 16.69,
+        "sum_stream_decode_tps": 55.46,
+        "ttft_ms": [
+          876.34,
+          2707.94,
+          3670.23,
+          1779.61
+        ]
+      }
+    },
+    "warm_LRU_median_tps": 17.450329250977678,
+    "expert_hit_rate": 0.793271750524109
+  },
+  "historical_Maya_S_reference": {
+    "C1_short_code_median": 30.62,
+    "C1_reasoning_and_code": 30.79,
+    "c2": {
+      "concurrency": 2,
+      "wall_s": 4.198,
+      "total_output_tokens": 192,
+      "agg_e2e_tps": 45.74,
+      "per_stream_decode_tps": [
+        25.54,
+        28.8
+      ],
+      "min_stream_tps": 25.54,
+      "max_stream_tps": 28.8,
+      "sum_stream_decode_tps": 54.34,
+      "ttft_ms": [
+        462.06,
+        882.94
+      ]
+    },
+    "c4": {
+      "concurrency": 4,
+      "wall_s": 5.494,
+      "total_output_tokens": 384,
+      "agg_e2e_tps": 69.9,
+      "per_stream_decode_tps": [
+        18.74,
+        20.08,
+        21.57,
+        23.55
+      ],
+      "min_stream_tps": 18.74,
+      "max_stream_tps": 23.55,
+      "sum_stream_decode_tps": 83.94,
+      "ttft_ms": [
+        359.42,
+        730.58,
+        1087.12,
+        1456.58
+      ]
+    }
+  },
+  "scope": "The private 131K run measures retrieval with four slots reserved. It does not measure four unrelated Maya-S requests at 1M or establish a speed win. The earlier live Maya-S reference is from a separate run. Its concurrency values include prefill. The 34.7-second second-stream cold TTFT in the latest native C2 trial is included.",
+  "correctness": "just test passed, including 23 protocol configurations, four liveness checks, 34 rejected mutations and the Rust trace. Two Rust regressions exercise retention of four unrelated conversations and replacement of a revised history. Three headroom arithmetic laws passed gdp-wired using the extracted Rust function. The workspace-integrated gdp-wired build could not find its workspace root; the workspace tests were verified separately.",
+  "archive_sha256": "da800f3d7f9c148f0480f35cb62eb1fee6377c82466a9a501fc9eca7da631b1b",
+  "release_binary_sha256": "e93d4ea39775d8b0d629d94491cb90ea887aad6a463637fa501b8a2e2676f551"
+}
