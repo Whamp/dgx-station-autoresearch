@@ -1,0 +1,176 @@
+{
+  "cycle": 43,
+  "base": "6a10896",
+  "hypothesis": "Split the exact vocabulary projection across four active RTX 3090s. The last stage alone took 625.53 microseconds per scalar output in the prior 20-token Nsight Systems capture. Each GPU computes independent rows and returns the native FP32 results in vocabulary order.",
+  "protocol": "A separate 4x1M server for each setting; no activation quantization, 128 prefill chunks, identical request order, pinned checkpoint and GPU order. Per-stream timing is preserved in the archive.",
+  "results": {
+    "mix_kernel": {
+      "FP32_words_per_candidate": 2327040,
+      "median_microseconds": {
+        "1": {
+          "1": 1308.416,
+          "2": 662.016,
+          "4": 340.352
+        },
+        "2": {
+          "1": 1796.2240000000002,
+          "2": 915.8399999999999,
+          "4": 476.0745
+        },
+        "4": {
+          "1": 1981.2694999999999,
+          "2": 1016.704,
+          "4": 513.749
+        },
+        "5": {
+          "1": 2328.7470000000003,
+          "2": 1188.864,
+          "4": 633.7280000000001
+        },
+        "6": {
+          "1": 2349.952,
+          "2": 1200.5120000000002,
+          "4": 618.155
+        }
+      }
+    },
+    "mayas_kernel": {
+      "FP32_words_per_candidate": 2327040,
+      "median_microseconds": {
+        "1": {
+          "1": 1401.259,
+          "2": 709.205,
+          "4": 364.629
+        },
+        "2": {
+          "1": 1857.536,
+          "2": 944.5545,
+          "4": 488.66150000000005
+        },
+        "4": {
+          "1": 2523.0935,
+          "2": 1304.96,
+          "4": 679.467
+        },
+        "5": {
+          "1": 3057.2799999999997,
+          "2": 1553.92,
+          "4": 809.1310000000001
+        },
+        "6": {
+          "1": 3347.371,
+          "2": 1708.1175,
+          "4": 879.8295
+        }
+      }
+    },
+    "none": {
+      "profiles": {
+        "head-none-0-0": {
+          "c1_coding": 50.501,
+          "c1_reasoning": 50.119,
+          "c1_itl_ms": 19.931,
+          "c1_ttft_ms": 1.149,
+          "c2": 90.065,
+          "c4": 133.594
+        },
+        "head-none-1-1": {
+          "c1_coding": 51.477,
+          "c1_reasoning": 50.924,
+          "c1_itl_ms": 19.583,
+          "c1_ttft_ms": 1.143,
+          "c2": 90.99,
+          "c4": 132.211
+        },
+        "head-none-2-1": {
+          "c1_coding": 51.329,
+          "c1_reasoning": 50.806,
+          "c1_itl_ms": 19.635,
+          "c1_ttft_ms": 1.152,
+          "c2": 90.887,
+          "c4": 130.3
+        },
+        "head-none-3-0": {
+          "c1_coding": 50.574,
+          "c1_reasoning": 50.115,
+          "c1_itl_ms": 19.918,
+          "c1_ttft_ms": 1.165,
+          "c2": 89.936,
+          "c4": 133.69
+        }
+      },
+      "ratios": {
+        "c1_coding": 1.0171258966114272,
+        "c1_reasoning": 1.0149250753237422,
+        "c2": 1.0104221643213094,
+        "c4": 0.9821425899043715
+      },
+      "full_output_matches_of_28": [
+        28,
+        28,
+        28,
+        28
+      ],
+      "matched_and_cold_evidence": "head-field-none"
+    },
+    "dspark": {
+      "profiles": {
+        "head-dspark-0-0": {
+          "c1_coding": 57.845,
+          "c1_reasoning": 69.938,
+          "c1_itl_ms": 15.953,
+          "c1_ttft_ms": 1.372,
+          "c2": 54.002,
+          "c4": 118.171
+        },
+        "head-dspark-1-1": {
+          "c1_coding": 58.716,
+          "c1_reasoning": 70.89,
+          "c1_itl_ms": 15.759,
+          "c1_ttft_ms": 1.181,
+          "c2": 54.721,
+          "c4": 121.643
+        },
+        "head-dspark-2-1": {
+          "c1_coding": 58.594,
+          "c1_reasoning": 70.943,
+          "c1_itl_ms": 15.776,
+          "c1_ttft_ms": 1.204,
+          "c2": 54.617,
+          "c4": 121.141
+        },
+        "head-dspark-3-0": {
+          "c1_coding": 58.077,
+          "c1_reasoning": 70.188,
+          "c1_itl_ms": 15.926,
+          "c1_ttft_ms": 1.207,
+          "c2": 54.238,
+          "c4": 118.488
+        }
+      },
+      "ratios": {
+        "c1_coding": 1.011973568433947,
+        "c1_reasoning": 1.0121818934387623,
+        "c2": 1.0101441241685143,
+        "c4": 1.0258811200926228
+      },
+      "full_output_matches_of_28": [
+        28,
+        28,
+        28,
+        28
+      ],
+      "matched_and_cold_evidence": "head-field-dspark"
+    },
+    "EAR_check_required": true,
+    "ear10": [
+      0.9993442513030303,
+      0.9921806675606973
+    ]
+  },
+  "decision": "Enable the four-way vocabulary head on the qualified Mix-128G Q6_K checkpoint with plain and DSpark decoding. The repeated A/B/B/A runs improved both coding and reasoning at C=1 and C=2 in both modes, and C=4 with DSpark. All 28 output strings and lengths agreed across every paired comparison. Accept the observed 1.8% C=4 plain throughput cost in favor of the primary C=1 use case. Independent short plain decode improved from 51.39 to 52.58 tok/s, still behind Maya at 53.11. Cold 131K plain returned 47 at 42.29 tok/s vs 43.22 previously and Maya 46.62. DSpark reached 53.13 at 131K vs 52.08 previously and Maya 55.23. Long-context cold samples are individual runs. DS_GGUF_SHARD_HEAD=0 restores the single-GPU head. Exact reference always uses the single-GPU head. Maya-S Q8_0 and DFly2 keep the previous default until full serving comparisons qualify a change.",
+  "formal_verification": "HeadShards.lean checks the 129,280-row partition into four 32,320-row submatrices, unique writers, row strides, and equal output bits for an unchanged evaluator and input bytes. Device replay compares all FP32 logits.",
+  "formal_wrapper": 0,
+  "candidate_sha256": "e2c0b67da7c48250a9829283602e1982973fdc1899c2f344df931b94389e42ef",
+  "reproduction_sha256": "96f8ad23083557319aae7cfb7d26025f0097eb8b4abc3191fd9fff56cf34f1d4"
+}

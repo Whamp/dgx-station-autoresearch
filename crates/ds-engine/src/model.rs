@@ -1711,6 +1711,7 @@ struct GgufPipeline {
     gpus: [GpuExecCtx; ds_config::hw::NUM_GPUS],
     embed: GgufEmbedding,
     head: ProjectionWeight,
+    head_shards: Option<head_shards::HeadShards>,
 }
 
 #[derive(Clone, Copy)]
@@ -3555,6 +3556,7 @@ fn unpack_mxfp4(raw: &[u8], packed: &mut [u8], scales: &mut [u8]) {
 }
 
 mod dfly2;
+mod head_shards;
 mod peer_rows;
 mod prefix_budget;
 mod live_experts;
@@ -5407,6 +5409,14 @@ impl RigModelRunner {
         device.set_device(last_gpu)?;
         let final_norm = load_u16_vram(store, "norm.weight", &gpus[last_gpu].stream)?;
         let head = load_projection(store, "head", &gpus[last_gpu].stream)?;
+        let head_shards = if !exact_reference
+            && gguf_bool_env("DS_GGUF_SHARD_HEAD")?
+                .unwrap_or(head.dtype == DType::Q6_K && dfly2_weights.is_none())
+        {
+            head_shards::HeadShards::load(store, &device, &head)?
+        } else {
+            None
+        };
 
         // Reserve draft dense weights after scratch and KV, before the joint
         // per-GPU backbone + DSpark expert knapsack budget.
@@ -5582,6 +5592,7 @@ impl RigModelRunner {
                 gpus,
                 embed,
                 head,
+                head_shards,
             }),
             device,
             aux_stream,
@@ -8518,21 +8529,18 @@ impl RigModelRunner {
                 for pos in (first.max(first_scored)..end).step_by(GGUF_DECODE_ROWS) {
                     let rows = (end - pos).min(GGUF_DECODE_ROWS);
                     // SAFETY: The forward pass completed these contiguous hidden rows.
-                    check_cuda(
-                        unsafe {
-                            pipeline.head.project_f32(
-                                stage
-                                    .scratch
-                                    .h_norm
-                                    .as_ptr()
-                                    .add((pos - first) * ds41::HIDDEN_SIZE),
-                                stage.scratch.logits.as_ptr().cast_mut(),
-                                rows as i32,
-                                stage.stream.raw(),
-                            )
-                        },
-                        "project teacher-forced GGUF logits",
-                    )?;
+                    unsafe {
+                        pipeline.project_logits(
+                            stage
+                                .scratch
+                                .h_norm
+                                .as_ptr()
+                                .add((pos - first) * ds41::HIDDEN_SIZE),
+                            stage.scratch.logits.as_ptr().cast_mut(),
+                            rows,
+                            &stage.stream,
+                        )
+                    }?;
                     let output = &mut logits[..rows * ds41::VOCAB_SIZE];
                     stage
                         .scratch
@@ -8608,15 +8616,7 @@ impl RigModelRunner {
                         .h_norm
                         .as_ptr()
                         .add(sample.first_row * ds41::HIDDEN_SIZE);
-                    check_cuda(
-                        pipeline.head.project_f32(
-                            first_hidden,
-                            logits.cast_mut(),
-                            rows as i32,
-                            stream.raw(),
-                        ),
-                        "gguf_lm_head",
-                    )?;
+                    pipeline.project_logits(first_hidden, logits.cast_mut(), rows, stream)?;
                 }
                 let status = if greedy {
                     ffi::ds_argmax_f32(
@@ -9665,17 +9665,14 @@ impl RigModelRunner {
                 return Ok((2 + count, accepted));
             }
             // SAFETY: The dense forward pass produced six contiguous hidden rows.
-            check_cuda(
-                unsafe {
-                    pipeline.head.project_f32(
-                        stage.scratch.h_norm.as_ptr(),
-                        stage.scratch.logits.as_ptr().cast_mut(),
-                        6,
-                        stage.stream.raw(),
-                    )
-                },
-                "speculative target LM head",
-            )?;
+            unsafe {
+                pipeline.project_logits(
+                    stage.scratch.h_norm.as_ptr(),
+                    stage.scratch.logits.as_ptr().cast_mut(),
+                    6,
+                    &stage.stream,
+                )
+            }?;
             self.sample_gguf_verified_rows(stage, 0, 0..5, 0)
         })();
         self.device.set_device(0)?;
@@ -10618,17 +10615,14 @@ impl RigModelRunner {
         let b = ds41::DSPARK_BLOCK_SIZE;
         let s = stream.raw();
         let logits_dst = dsp.draft_logits.as_ptr().cast_mut();
-        check_cuda(
-            unsafe {
-                pipeline.head.project_f32(
-                    head_stage.scratch.h_norm.as_ptr(),
-                    logits_dst,
-                    b as i32,
-                    s,
-                )
-            },
-            "dspark_lm_head",
-        )?;
+        unsafe {
+            pipeline.project_logits(
+                head_stage.scratch.h_norm.as_ptr(),
+                logits_dst,
+                b,
+                stream,
+            )
+        }?;
         for i in 0..k_steps.min(b) {
             if probabilistic {
                 check_cuda(
