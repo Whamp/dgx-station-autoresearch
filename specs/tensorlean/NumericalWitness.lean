@@ -43,7 +43,7 @@ private def hardwareStep : LaneStep := fun l tid op t sh => do
       unless !ftz || FP.flushIn ty {ftz := true} x == x do throw "subnormal comparison"
     return execG l tid op t sh
   | .cvt _ _ (.int ..) (.int ..) .. | .ld .. | .ldv .. | .st .. | .stv ..
-  | .cvtaToGlobal .. | .mov .. | .movSReg .. | .ibin .. | .iun .. | .shl .. | .shr .. | .mulWide ..
+  | .pack .. | .cvtaToGlobal .. | .mov .. | .movSReg .. | .ibin .. | .iun .. | .shl .. | .shr .. | .mulWide ..
   | .bfi .. | .prmt .. | .selp .. | .setp .. | .pbin .. | .pnot .. | .bra .. | .ret
   | .shfl .. => return execG l tid op t sh
   | _ => throw s!"unhandled instruction at PC {t.pc}"

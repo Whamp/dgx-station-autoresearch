@@ -314,3 +314,50 @@ TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --bounds --routed
 [Independent checker](../../specs/tensorlean/routed/AuditRouted.cpp) ·
 [Recorded results](../../results/cycle30-routed-numerics.json) ·
 [Capture and timing workload](../../results/cycle30-workload.zip)
+
+## C=1 IQ1_S weight reads on the four RTX 3090s
+
+Nsight Compute sampled four launches of the original resident gate/up kernel
+on the six experts selected by a real Mix-128G prompt. Of 5,882 samples where
+an outstanding memory operation prevented a warp from issuing, 4,378 fell on
+the first shuffle that consumes a packed gate or up weight. Another 949 fell
+on the activation and 371 on the codebook. These counts locate the wait within
+this kernel. They do not measure whole-model wall time.
+
+Each lane reads one native halfword from each of two consecutive 50-byte
+blocks. It packs both into a register. Three warp shuffles then distribute the
+scale, codes and header for both blocks. The kernel uses the existing codebook,
+ordered FP32 dot and BF16 store. The single-token, six-expert, 5,120-by-2,304
+dispatch uses it for aligned resident experts. Mapped experts use their
+existing separate gate and up passes. The release entry uses 58 registers with
+zero spills. It adds no KV, scratch or weight storage. The existing
+`DS_GGUF_EXACT_REF=1` switch selects the original kernel.
+
+The final source cut median all-resident gate/up time from 138.27 to 130.69 µs.
+With one mapped expert the same comparison ran at 253.95 and 254.66 µs.
+With two mapped experts it ran at 525.82 and 517.78 µs. In the final SASS the
+four weight loads issue before the first dependent shuffle. The paired test
+entry matches all 1,168 instructions in the release executable after relocating
+the codebook pointer. A fresh profile of the release attributed 2,090 of
+3,912 long-scoreboard samples (53.4%) to the instructions packing the gate
+and up weights at offsets `0x1030` and `0x1050`. The first use of the loaded
+weights remains the largest sampled wait on this route.
+
+We alternated the original and release entries in the same live CUDA graphs.
+Both used the same model, dynamic expert placement and KV slots. The coding
+and reasoning prompts each supplied eight 128-token pairs in balanced order.
+The release won all 16, with a median paired improvement of **2.24%** and a
+paired bootstrap interval of 1.83–2.52%. All 16 rendered replies matched.
+C=2 aggregate throughput was 63.59 and 64.22 tok/s on four 96-token request
+pairs per mode. All eight per-stream replies matched.
+
+TensorLean checks the 14 static FP32 dot chains in the release entry, the eight
+five-stage warp reductions, every compiled store path and its BF16 epilogue.
+The two-halfword packing and byte extraction identities hold for all bit
+patterns. A model-width execution checks all four final-tile outputs. Moving
+the second gate load back by one halfword produces a wrong value. The GPU
+replay compares both production decode entries with the six captured requests.
+The arithmetic bound retains the operand and input-range assumptions above.
+
+[Measurements and limits](../../results/cycle31-resident-decode.json) ·
+[Workload and Nsight profile](../../results/cycle31-workload.zip)

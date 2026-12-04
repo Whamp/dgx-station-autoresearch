@@ -1,3 +1,21 @@
+# Cycle 31 · Faster C=1 IQ1_S decode on four RTX 3090s
+
+The final kernel shares two native GGUF blocks in each warp shuffle. In a running Mix-128G server it won all 16 paired coding and reasoning comparisons. Median C=1 decode rose from 49.81 to 50.84 tok/s. The median within-pair gain was 2.24% (95% paired bootstrap interval 1.83–2.52%). Every paired response matched. C=2 aggregate throughput moved from 63.59 to 64.22 tok/s on the paired workload.
+
+| Separate private servers, undrafted Mix-128G | Release | Project Maya |
+| --- | ---: | ---: |
+| C=1 decode, tok/s | 51.65 | 53.26 |
+| C=1 inter-token latency, ms | 19.36 | 18.78 |
+| C=1 time to first token, ms | 419.9 | 25.5 |
+| C=2 aggregate incl. first token, tok/s | 68.95 | 63.29 |
+| C=4 aggregate incl. first token, tok/s | 86.56 | 85.17 |
+
+The C=1 comparison used five repeated 48-token coding prompts with 128 output tokens. Maya reused 47 prompt tokens. The release reused zero. Separate C=2 and C=4 numbers use two request batches at each concurrency. Per-stream rates, both Maya runs and the full timing data are in the [receipt](cycle31-resident-decode.json).
+
+Both engines retrieved the ledger value 47 from cold prompts. At 16,411 tokens, prefill ran at 2,163 tok/s for the release and 1,832 for Maya. At 131,099 tokens those rates were 2,498 and 2,294. Release and Maya decode rates were 40.91 and 44.44 tok/s at 16K, and 35.95 and 46.78 at 131K. These are single retrievals. Maya's C=4 batches ranged from 78.30 to 92.04 aggregate tok/s, so the C=4 comparison does not establish a winner.
+
+The release reserved four 1,048,576-token BF16 KV slots (12.50 GiB payload). Decode matched all 2,985,984 captured BF16 words in each memory layout. The fixed-router and free-router decode EAR@10 scores passed their gates. Full-context generation and speculative decoding were not measured in this cycle. [Kernel and TensorLean checks](../docs/knowledge/sm86-kernels-and-audit.md#c1-iq1_s-weight-reads-on-the-four-rtx-3090s) · [Reproduction workload](cycle31-workload.zip)
+
 # Cycle 30 · Real routed IQ1_S accuracy and C=1 expert placement
 
 The wider TensorLean error bound covered all 2,985,984 channel inputs captured across six requests and every Mix-128G IQ1_S layer. The prior bound covered 58.6%. The rebuilt C=1 kernel reproduced every captured BF16 word with both GPU-resident and mixed host/GPU weights. The six-row verifier differed from C=1 in two cells. Both kernels stayed within 0.052579 of the independent reference. The proof allows 0.316 after BF16 storage under its stated input bounds. [Proof, scope and replay](../docs/knowledge/sm86-kernels-and-audit.md#routed-mix-128g-numerical-replay)

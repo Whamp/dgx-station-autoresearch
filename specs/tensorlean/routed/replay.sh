@@ -9,6 +9,7 @@ unzip -q specs/tensorlean/fixtures/routed-mix-128g.zip -d "$work/decode"
 g++ -O3 -std=c++20 -Wall -Wextra -Werror "$src/AuditRouted.cpp" -o "$work/audit"
 g++ -O3 -std=c++20 -Wall -Wextra -Werror -Icrates/ds-cuda/csrc "$src/ReplayRouted.cpp" -lcuda -o "$work/grouped"
 ptxas -arch=sm_86 "$work/verify-whole.ptx" -o "$work/grouped.cubin"
+ptxas -arch=sm_86 "$work/paired-whole.ptx" -o "$work/paired.cubin"
 ptxas -arch=sm_86 "$work/gate-whole.ptx" -o "$work/gate.cubin"
 entry=$(awk '/^\.entry / { sub(/\($/, "", $2); print $2 }' "$work/verify-whole.ptx")
 clients=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)
@@ -18,7 +19,9 @@ if [[ -n $clients || -n $traffic ]]; then
   exit 1
 fi
 gate=$(awk '/^\.entry / { sub(/\($/, "", $2); print $2 }' "$work/gate-whole.ptx")
+paired=$(awk '/^\.entry / { sub(/\($/, "", $2); print $2 }' "$work/paired-whole.ptx")
 for layout in resident mixed; do
+  "$work/grouped" "$work/decode" "$work/paired-$layout" "$work/grouped.cubin" "$entry" "$work/paired.cubin" "$paired" "$layout"
   "$work/grouped" "$work/decode" "$work/$layout" "$work/grouped.cubin" "$entry" "$work/gate.cubin" "$gate" "$layout"
 done
 for prompt in 1 2 3 4 5 6; do

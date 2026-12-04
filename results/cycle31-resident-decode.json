@@ -1,0 +1,1036 @@
+{
+  "cycle": 31,
+  "base_revision": "026a72633e967cd29729b78f604374b6ebde1f9e",
+  "hypothesis": "Cycle 31, base 026a726, Mix-128G. C=1, six routed IQ1_S experts, native FP32 order and BF16 store. Previous Nsight sample spent 51% on long scoreboards. Prior layout sweeps did not remove the dependent codebook fetch. First test three ways to issue aligned weight loads (direct, hybrid, paired fields) and preload grid and lookup data one native block ahead. Compare to the same compiled source control in randomized CUDA-event trials with all weights resident, then one and two host-backed experts. Require bit equality to real model outputs, full replay for finalists and real server A/B, reserving four native KV slots.",
+  "rig": "server60, four 24 GiB RTX 3090, 230 W, PCIe Gen4 x16, ~123 GiB host, no swap, CUDA 12.4.131",
+  "checkpoint": "/mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G",
+  "checkpoint_manifest_sha256": "9b4819c3ff55fa8f07fd1d675527ea42c5d11c302dcd610aa3d30b949b13f254",
+  "performance_binary_sha256": {
+    "before": "408f038eb4827d9e9e520c20793b33f5ba413217909af22ea19e1b037f817a25",
+    "release": "8a30944a10af0052e300c3bfad1fb3576d103e2a0b23b308e3881f8d4a06556f"
+  },
+  "configuration": {
+    "draft": "none",
+    "sampling": "temperature 0, top_p 1, high reasoning, native seed 29, Maya omits unsupported seed",
+    "sequence_slots": 4,
+    "context_per_slot": 1048576,
+    "native_KV_bytes": 13421772800,
+    "changes_to_weight_or_KV_layout": false,
+    "prefix_page_tokens": 16,
+    "capacity_test": "Model log verified allocation. 16K and 131K generated retrieval separately. Four unrelated 1M generations not measured."
+  },
+  "profile": {
+    "tool": "Nsight Compute, SourceCounters, PC sampling across four all-resident production gate/up launches on the captured layer-0 route, no clock or cache control",
+    "not_issued_samples": 8235,
+    "long_scoreboard_samples": 5882,
+    "first_gate_weight_use_0x7f0": 3776,
+    "first_up_weight_use_0x810": 602,
+    "input_activation_use_0xac0": 949,
+    "codebook_use_0xae0_and_0xb70": [
+      236,
+      135
+    ],
+    "first_weight_share_of_long_scoreboard": 0.7443046582794968,
+    "scope": "Samples measure the stalled instruction, not the fraction of total model wall time.",
+    "release_after_change": {
+      "scope": "Four all-resident gate/up launches on captured layer-0 routing; sampled waiting instructions, no clock or cache control.",
+      "long_scoreboard_samples": 3912,
+      "not_issued_samples": 6696,
+      "largest_long_scoreboard_pcs": [
+        {
+          "offset": "0x1030",
+          "samples": 1880,
+          "instruction": "PRMT R51, R51, 0x5410, R14"
+        },
+        {
+          "offset": "0x1650",
+          "samples": 579,
+          "instruction": "SHF.L.U32 R8, R20, 0x10, RZ"
+        },
+        {
+          "offset": "0x12d0",
+          "samples": 564,
+          "instruction": "SHF.L.U32 R25, R16, 0x10, RZ"
+        },
+        {
+          "offset": "0x12e0",
+          "samples": 215,
+          "instruction": "IMAD.U32 R22, R8, 0x10000, RZ"
+        },
+        {
+          "offset": "0x1050",
+          "samples": 210,
+          "instruction": "PRMT R49, R49, 0x5410, R8"
+        },
+        {
+          "offset": "0x1300",
+          "samples": 176,
+          "instruction": "IMAD.U32 R27, R12, 0x10000, RZ"
+        },
+        {
+          "offset": "0x1660",
+          "samples": 115,
+          "instruction": "IMAD.U32 R13, R24, 0x10000, RZ"
+        },
+        {
+          "offset": "0x1670",
+          "samples": 74,
+          "instruction": "IMAD.U32 R9, R28, 0x10000, RZ"
+        },
+        {
+          "offset": "0x380",
+          "samples": 63,
+          "instruction": "ISETP.GE.AND P0, PT, R30, c[0x0][0x194], PT"
+        },
+        {
+          "offset": "0x650",
+          "samples": 33,
+          "instruction": "LOP3.LUT R11, R54, 0x1, R42, 0xc8, !PT"
+        },
+        {
+          "offset": "0x680",
+          "samples": 3,
+          "instruction": "ISETP.EQ.OR P0, PT, R10, RZ, P0"
+        },
+        {
+          "offset": "0x0",
+          "samples": 0,
+          "instruction": "IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28]"
+        }
+      ]
+    }
+  },
+  "kernel_bench": {
+    "units": "median microseconds per launch, warm after two discarded rounds, six untimed warmups and 64 timed event launches per variant per round, 17 shuffled measured rounds, seed 3090. Compare within each experiment and placement.",
+    "labels_by_experiment": {
+      "pipeline": "load strategy and full lookahead",
+      "lookup": "codebook layouts",
+      "rows": "several outputs per thread block",
+      "prepared": "exact activation preparation incl preparation time",
+      "packed": "activation and unpacking alternatives",
+      "asm": "assembler register/cache/optimization settings",
+      "repack": "diagnostic resident layout variants",
+      "down": "routed down projection grid",
+      "split": "down split and join",
+      "prefetch": "cache prefetch distance",
+      "addr": "row addressing",
+      "raw": "control, paired native halfwords, four and five native blocks, two and four physically repacked blocks",
+      "ring": "lookahead ring depth",
+      "tile": "resident weight tile layouts",
+      "fused": "baseline, fixed-width halfword entry, fixed-width shared shuffles",
+      "general": "baseline, halfword prototype, shared shuffle prototype with scalar fallback",
+      "field-mini": "baseline, shared shuffle prototype, final source with shared shuffles and scalar fallback"
+    },
+    "layout_counts": "0, 1 or 2 of 6 experts mapped to pinned host RAM",
+    "parity": "Gate/up compared against 13824 captured BF16 values before timing. Down projection compared with 5120 reference FP32 outputs from real checkpoint weights with generated router weights.",
+    "timings_us": {
+      "pipeline": {
+        "0": {
+          "0": 130.816,
+          "1": 144.672,
+          "2": 156.112,
+          "3": 135.296,
+          "4": 138.592,
+          "5": 142.592
+        },
+        "1": {
+          "0": 252.08,
+          "1": 278.752,
+          "2": 340.096,
+          "3": 253.536,
+          "4": 246.048,
+          "5": 251.312
+        },
+        "2": {
+          "0": 525.152,
+          "1": 663.36,
+          "2": 822.544,
+          "3": 522.258,
+          "4": 506.208,
+          "5": 504.432
+        }
+      },
+      "lookup": {
+        "0": {
+          "0": 110.88,
+          "1": 122.352,
+          "2": 122.56,
+          "3": 120.512,
+          "4": 303.424,
+          "5": 330.336
+        },
+        "1": {
+          "0": 253.232,
+          "1": 258.336,
+          "2": 257.584,
+          "3": 258.448,
+          "4": 299.28,
+          "5": 353.856
+        },
+        "2": {
+          "0": 527.309,
+          "1": 532.768,
+          "2": 533.728,
+          "3": 534.496,
+          "4": 603.904,
+          "5": 602.368
+        }
+      },
+      "rows": {
+        "0": {
+          "0": 122.992,
+          "1": 122.832,
+          "2": 138.72,
+          "3": 179.2,
+          "4": 145.6,
+          "5": 136.96
+        },
+        "1": {
+          "0": 252.592,
+          "1": 250.461,
+          "2": 310.48,
+          "3": 382.704,
+          "4": 473.136,
+          "5": 295.568
+        },
+        "2": {
+          "0": 527.28,
+          "1": 535.824,
+          "2": 672.576,
+          "3": 786.128,
+          "4": 960.092,
+          "5": 649.296
+        }
+      },
+      "prepared": {
+        "0": {
+          "0": 99.456,
+          "1": 174.8,
+          "2": 176.784,
+          "3": 483.872,
+          "4": 358.752,
+          "5": 671.712
+        },
+        "1": {
+          "0": 249.072,
+          "1": 292.288,
+          "2": 289.888,
+          "3": 546.752,
+          "4": 522.448,
+          "5": 534.224
+        },
+        "2": {
+          "0": 519.488,
+          "1": 655.12,
+          "2": 654.64,
+          "3": 685.088,
+          "4": 602.32,
+          "5": 538.112
+        }
+      },
+      "packed": {
+        "0": {
+          "0": 92.512,
+          "1": 111.136,
+          "2": 114.832,
+          "3": 111.216,
+          "4": 534.272,
+          "5": 697.488
+        },
+        "1": {
+          "0": 250.992,
+          "1": 362.688,
+          "2": 348.243,
+          "3": 363.2,
+          "4": 511.104,
+          "5": 450.242
+        },
+        "2": {
+          "0": 529.692,
+          "1": 817.17,
+          "2": 768.512,
+          "3": 817.888,
+          "4": 546.208,
+          "5": 542.64
+        }
+      },
+      "asm": {
+        "0": {
+          "0": 139.776,
+          "1": 167.232,
+          "2": 153.712,
+          "3": 143.488,
+          "4": 160.896,
+          "5": 137.744,
+          "6": 137.968,
+          "7": 137.536,
+          "8": 137.424,
+          "9": 135.888,
+          "10": 139.328,
+          "11": 135.936
+        },
+        "1": {
+          "0": 254.672,
+          "1": 378.496,
+          "2": 304.448,
+          "3": 378.112,
+          "4": 372.384,
+          "5": 254.688,
+          "6": 254.656,
+          "7": 255.616,
+          "8": 255.536,
+          "9": 254.768,
+          "10": 254.768,
+          "11": 254.72
+        },
+        "2": {
+          "0": 528.672,
+          "1": 869.44,
+          "2": 700.544,
+          "3": 859.136,
+          "4": 845.936,
+          "5": 529.488,
+          "6": 528.416,
+          "7": 530.224,
+          "8": 530.256,
+          "9": 528.704,
+          "10": 528.448,
+          "11": 530.173
+        }
+      },
+      "repack": {
+        "0": {
+          "0": 134.448,
+          "1": 148.8,
+          "2": 148.368,
+          "3": 145.104,
+          "4": 148.992,
+          "5": 191.616
+        },
+        "1": {
+          "0": 253.248,
+          "1": 251.664,
+          "2": 254.734,
+          "3": 254.016,
+          "4": 292.16,
+          "5": 257.632
+        },
+        "2": {
+          "0": 523.568,
+          "1": 519.408,
+          "2": 545.695,
+          "3": 520.688,
+          "4": 681.65,
+          "5": 525.326
+        }
+      },
+      "down": {
+        "0": {
+          "0": 78.64,
+          "1": 79.216,
+          "2": 79.92,
+          "3": 85.152,
+          "4": 83.632,
+          "5": 91.6
+        },
+        "1": {
+          "0": 127.088,
+          "1": 130.464,
+          "2": 126.944,
+          "3": 126.56,
+          "4": 125.616,
+          "5": 133.936
+        },
+        "2": {
+          "0": 247.168,
+          "1": 255.696,
+          "2": 247.088,
+          "3": 242.288,
+          "4": 240.496,
+          "5": 247.28
+        }
+      },
+      "split": {
+        "0": {
+          "0": 75.056,
+          "1": 71.36,
+          "2": 74.336,
+          "3": 71.488,
+          "4": 87.76,
+          "5": 140.016
+        },
+        "1": {
+          "0": 161.536,
+          "1": 174.16,
+          "2": 174.368,
+          "3": 170.304,
+          "4": 173.936,
+          "5": 174.96
+        },
+        "2": {
+          "0": 246.738,
+          "1": 349.28,
+          "2": 335.424,
+          "3": 307.712,
+          "4": 307.456,
+          "5": 266.208
+        }
+      },
+      "prefetch": {
+        "0": {
+          "0": 132.608,
+          "1": 145.904,
+          "2": 145.456,
+          "3": 134.096,
+          "4": 135.888,
+          "5": 144.864
+        },
+        "1": {
+          "0": 253.84,
+          "1": 374.192,
+          "2": 374.896,
+          "3": 255.776,
+          "4": 255.44,
+          "5": 302.352
+        },
+        "2": {
+          "0": 524.754,
+          "1": 842.656,
+          "2": 841.184,
+          "3": 526.192,
+          "4": 525.696,
+          "5": 692.864
+        }
+      },
+      "addr": {
+        "0": {
+          "0": 138.256,
+          "1": 138.72,
+          "2": 139.264,
+          "3": 138.176,
+          "4": 148.688,
+          "5": 139.088
+        },
+        "1": {
+          "0": 252.0,
+          "1": 252.192,
+          "2": 251.922,
+          "3": 252.96,
+          "4": 373.808,
+          "5": 253.2
+        },
+        "2": {
+          "0": 519.746,
+          "1": 515.776,
+          "2": 521.2,
+          "3": 522.0,
+          "4": 834.24,
+          "5": 523.728
+        }
+      },
+      "raw": {
+        "0": {
+          "0": 136.016,
+          "1": 132.192,
+          "2": 133.504,
+          "3": 134.16,
+          "4": 128.8,
+          "5": 132.64
+        },
+        "1": {
+          "0": 252.352,
+          "1": 254.032,
+          "2": 253.776,
+          "3": 249.92,
+          "4": 260.272,
+          "5": 267.504
+        },
+        "2": {
+          "0": 527.089,
+          "1": 526.093,
+          "2": 518.688,
+          "3": 520.435,
+          "4": 528.48,
+          "5": 519.936
+        }
+      },
+      "ring": {
+        "0": {
+          "0": 138.288,
+          "1": 142.848,
+          "2": 136.736,
+          "3": 135.776,
+          "4": 140.288,
+          "5": 137.712
+        },
+        "1": {
+          "0": 253.728,
+          "1": 252.672,
+          "2": 308.992,
+          "3": 314.624,
+          "4": 254.128,
+          "5": 312.992
+        },
+        "2": {
+          "0": 529.36,
+          "1": 523.726,
+          "2": 679.138,
+          "3": 680.128,
+          "4": 529.952,
+          "5": 685.472
+        }
+      },
+      "tile": {
+        "0": {
+          "0": 138.064,
+          "1": 137.936,
+          "2": 136.944,
+          "3": 138.016,
+          "4": 137.872,
+          "5": 142.128
+        },
+        "1": {
+          "0": 253.92,
+          "1": 259.952,
+          "2": 273.824,
+          "3": 255.792,
+          "4": 252.128,
+          "5": 254.224
+        },
+        "2": {
+          "0": 528.448,
+          "1": 529.456,
+          "2": 530.576,
+          "3": 530.432,
+          "4": 524.288,
+          "5": 525.2
+        }
+      },
+      "fused": {
+        "0": {
+          "0": 136.16,
+          "1": 136.992,
+          "2": 124.56
+        },
+        "1": {
+          "0": 251.536,
+          "1": 306.944,
+          "2": 309.904
+        },
+        "2": {
+          "0": 526.72,
+          "1": 695.728,
+          "2": 670.224
+        }
+      },
+      "general": {
+        "0": {
+          "0": 133.376,
+          "1": 133.152,
+          "2": 123.84
+        },
+        "1": {
+          "0": 283.075,
+          "1": 282.752,
+          "2": 283.072
+        },
+        "2": {
+          "0": 521.504,
+          "1": 518.512,
+          "2": 513.392
+        }
+      },
+      "field-mini": {
+        "0": {
+          "0": 138.272,
+          "1": 130.176,
+          "2": 130.688
+        },
+        "1": {
+          "0": 253.952,
+          "1": 253.28,
+          "2": 254.656
+        },
+        "2": {
+          "0": 525.824,
+          "1": 516.48,
+          "2": 517.776
+        }
+      }
+    }
+  },
+  "model_timing": {
+    "paired_method": "16 paired 128-token replies across two prompts, crossed prompt/order, 2 x 128 warmup, persistent same-server CUDA graph selection. Four C2 pairs per mode, 96 output tokens per stream, 50 ms stagger. Bootstrap uses 20000 within-pair resamples, seed 3090. CI describes these prompts and this run.",
+    "separate_method": "Fresh private release/native/Maya server each. Five identical LRU prompts, 128 tokens after a 16-token warmup. Two C2 FIFO and memoization prompt pairs, 128 tokens per stream, 50 ms stagger. C2 throughput includes time to first token and tail. SSE ITL = elapsed first to last delta / (output tokens - 1).",
+    "cache": "Repeated LRU prompts report 0 cached tokens on native and 47/48 on Maya. TTFT includes this cache difference.",
+    "standalone": {
+      "baseline": {
+        "decode_tps": 50.075597295622714,
+        "ttft_ms": 423.6868360021617,
+        "itl_ms": 19.969806732338537,
+        "C2_median_e2e_tps": 68.73849819354422,
+        "C2_per_stream_median_decode_tps": [
+          38.7594507545308,
+          44.28786267049646
+        ]
+      },
+      "assembly-o2": {
+        "decode_tps": 50.20498410421075,
+        "ttft_ms": 426.43327501718886,
+        "itl_ms": 19.918341133706857,
+        "C2_median_e2e_tps": 68.40468153177201,
+        "C2_per_stream_median_decode_tps": [
+          38.58580692459152,
+          44.138904667169975
+        ]
+      },
+      "matched-control": {
+        "decode_tps": 50.20927298120036,
+        "ttft_ms": 427.0882490091026,
+        "itl_ms": 19.916639708653534,
+        "C2_median_e2e_tps": 68.01316720881115,
+        "C2_per_stream_median_decode_tps": [
+          38.343164603305446,
+          43.85020657481028
+        ]
+      },
+      "raw-two": {
+        "decode_tps": 51.61246437971243,
+        "ttft_ms": 425.67601799964905,
+        "itl_ms": 19.375164740110243,
+        "C2_median_e2e_tps": 68.97660114499911,
+        "C2_per_stream_median_decode_tps": [
+          38.924064927089645,
+          44.55860976586277
+        ]
+      },
+      "integrated": {
+        "decode_tps": 50.28692485928339,
+        "ttft_ms": 415.4977349971887,
+        "itl_ms": 19.885884905435642,
+        "C2_median_e2e_tps": 68.63259368251128,
+        "C2_per_stream_median_decode_tps": [
+          38.659511926695885,
+          43.95534117450626
+        ]
+      },
+      "maya": {
+        "decode_tps": 52.837096860670194,
+        "ttft_ms": 26.631768996594474,
+        "itl_ms": 18.926096614221052,
+        "C2_median_e2e_tps": 62.87018317126446,
+        "C2_per_stream_median_decode_tps": [
+          33.11442042233978,
+          35.15549880163838
+        ]
+      },
+      "integrated-final": {
+        "decode_tps": 51.64547098334237,
+        "ttft_ms": 419.90356499445625,
+        "itl_ms": 19.362782078655805,
+        "C2_median_e2e_tps": 68.95164608746995,
+        "C2_per_stream_median_decode_tps": [
+          38.82866193066616,
+          44.34323505086283
+        ],
+        "C4_median_e2e_tps": 86.56205130990956,
+        "C4_e2e_tps_samples": [
+          86.1274811709738,
+          86.99662144884533
+        ],
+        "C4_per_stream_median_decode_tps": [
+          24.26883838326785,
+          34.68939551204802,
+          30.08948774607144,
+          26.8696325627945
+        ]
+      },
+      "maya-final": {
+        "decode_tps": 53.262139819012134,
+        "ttft_ms": 25.547542987624183,
+        "itl_ms": 18.775062425168393,
+        "C2_median_e2e_tps": 63.29248596916358,
+        "C2_per_stream_median_decode_tps": [
+          33.65633078372058,
+          35.8308469713073
+        ],
+        "C4_median_e2e_tps": 85.1699203765301,
+        "C4_e2e_tps_samples": [
+          78.300899102327,
+          92.03894165073321
+        ],
+        "C4_per_stream_median_decode_tps": [
+          21.71502259728866,
+          21.633182653145447,
+          22.637021987401077,
+          23.9490214198522
+        ]
+      }
+    },
+    "paired": {
+      "paired": {
+        "n": 16,
+        "positive_pairs": 16,
+        "median_paired_percent": 2.2426637909740643,
+        "bootstrap_95_percent": [
+          1.915420803447998,
+          2.7136736855213783
+        ],
+        "identical_responses": 16,
+        "0": {
+          "C1_median_decode_tps": 49.63107676702164,
+          "C1_median_ttft_ms": 449.9120234977454,
+          "C1_median_itl_ms": 20.14867321248478,
+          "C2_median_e2e_tps": 63.54636098556945,
+          "C2_per_stream_median_decode_tps": [
+            36.99948856237339,
+            45.10636071358957
+          ]
+        },
+        "1": {
+          "C1_median_decode_tps": 50.84762646838971,
+          "C1_median_ttft_ms": 449.7108975047013,
+          "C1_median_itl_ms": 19.66660196068385,
+          "C2_median_e2e_tps": 64.12892951235449,
+          "C2_per_stream_median_decode_tps": [
+            37.3937120963398,
+            45.70741416863525
+          ]
+        },
+        "C2_exact_text_pairs": 8,
+        "graph_instrumentation": "paired launches base=11676 trial=11676",
+        "prompts": {
+          "LRU": [
+            50.211,
+            51.127
+          ],
+          "urn": [
+            49.291,
+            50.743
+          ]
+        }
+      },
+      "paired-production": {
+        "n": 16,
+        "positive_pairs": 14,
+        "median_paired_percent": 0.8874881222471043,
+        "bootstrap_95_percent": [
+          0.5641658428641616,
+          1.6807424911814417
+        ],
+        "identical_responses": 16,
+        "0": {
+          "C1_median_decode_tps": 49.18894560016405,
+          "C1_median_ttft_ms": 449.0301339974394,
+          "C1_median_itl_ms": 20.329778456664464,
+          "C2_median_e2e_tps": 63.86615560025439,
+          "C2_per_stream_median_decode_tps": [
+            37.198268703325446,
+            45.306166692539215
+          ]
+        },
+        "1": {
+          "C1_median_decode_tps": 49.610211408037316,
+          "C1_median_ttft_ms": 449.2282449937193,
+          "C1_median_itl_ms": 20.157140495982496,
+          "C2_median_e2e_tps": 63.964449318734,
+          "C2_per_stream_median_decode_tps": [
+            37.25986465223899,
+            45.437326381974756
+          ]
+        },
+        "C2_exact_text_pairs": 8,
+        "graph_instrumentation": "paired launches base=11676 trial=11676",
+        "prompts": {
+          "LRU": [
+            49.657,
+            50.009
+          ],
+          "urn": [
+            48.784,
+            49.556
+          ]
+        }
+      },
+      "paired-fields": {
+        "n": 16,
+        "positive_pairs": 16,
+        "median_paired_percent": 1.9824962500935128,
+        "bootstrap_95_percent": [
+          1.6012239838331777,
+          2.809027719265411
+        ],
+        "identical_responses": 16,
+        "0": {
+          "C1_median_decode_tps": 49.999501098180374,
+          "C1_median_ttft_ms": 449.5992395095527,
+          "C1_median_itl_ms": 20.00047581102589,
+          "C2_median_e2e_tps": 63.52165609105629,
+          "C2_per_stream_median_decode_tps": [
+            36.96696620087694,
+            45.05270462922604
+          ]
+        },
+        "1": {
+          "C1_median_decode_tps": 50.73317929150799,
+          "C1_median_ttft_ms": 448.5363615094684,
+          "C1_median_itl_ms": 19.71096946861536,
+          "C2_median_e2e_tps": 64.41668731215987,
+          "C2_per_stream_median_decode_tps": [
+            37.56589708049049,
+            45.878125895273115
+          ]
+        },
+        "C2_exact_text_pairs": 8,
+        "graph_instrumentation": "paired launches base=11676 trial=11676",
+        "prompts": {
+          "LRU": [
+            50.381,
+            51.229
+          ],
+          "urn": [
+            49.303,
+            50.692
+          ]
+        }
+      },
+      "paired-fields-release": {
+        "n": 16,
+        "positive_pairs": 16,
+        "median_paired_percent": 2.24279867670637,
+        "bootstrap_95_percent": [
+          1.8307340230549585,
+          2.519558204516381
+        ],
+        "identical_responses": 16,
+        "0": {
+          "C1_median_decode_tps": 49.80811525024241,
+          "C1_median_ttft_ms": 451.0770510096336,
+          "C1_median_itl_ms": 20.077294283445674,
+          "C2_median_e2e_tps": 63.58803255342388,
+          "C2_per_stream_median_decode_tps": [
+            37.02681415293364,
+            45.122397829867644
+          ]
+        },
+        "1": {
+          "C1_median_decode_tps": 50.838160835034905,
+          "C1_median_ttft_ms": 450.29870652069803,
+          "C1_median_itl_ms": 19.670282149669994,
+          "C2_median_e2e_tps": 64.21755216018416,
+          "C2_per_stream_median_decode_tps": [
+            37.446633949051744,
+            45.7762843537142
+          ]
+        },
+        "C2_exact_text_pairs": 8,
+        "graph_instrumentation": "paired launches base=11676 trial=11676",
+        "prompts": {
+          "LRU": [
+            50.293,
+            51.24
+          ],
+          "urn": [
+            49.403,
+            50.537
+          ]
+        }
+      }
+    },
+    "C4_method": "Reference and release, 2 x 4 distinct coding prompts, staggered 50 ms, max 96 tokens. Raw records include per-stream TTFT/ITL/output.",
+    "labels": {
+      "paired": "early halfword prototype",
+      "paired-production": "first integrated halfword kernel, superseded",
+      "paired-fields": "two-block shuffle pilot",
+      "paired-fields-release": "final compiled kernel vs original production in one process",
+      "integrated": "superseded first release",
+      "integrated-final": "final normal release binary, no interposer"
+    }
+  },
+  "production_source": "C=1, top_k=6, hidden=5120, inter=2304, IQ1_S, aligned resident W1/W3 only. DS_GGUF_EXACT_REF=1 selects original ordered implementation. Mapped expert dot products use the original path.",
+  "superseded_first_release_rendered_text_identity": {
+    "native_baseline_vs_release_LRU": true,
+    "Maya_vs_release_LRU": false
+  },
+  "release_vs_base_exact_LRU": true,
+  "long_retrieval": {
+    "16k": {
+      "status": "completed",
+      "input_tokens": 16411,
+      "cached_tokens": 0,
+      "output_tokens": 59,
+      "ttft_ms": 7586.76,
+      "decode_s": 1.4178,
+      "decode_tps": 40.91,
+      "e2e_s": 9.0309,
+      "itl_p50_ms": 24.783,
+      "prefill_tps": 2163.11,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+      "reasoning_len": 0
+    },
+    "131k": {
+      "status": "completed",
+      "input_tokens": 131099,
+      "cached_tokens": 0,
+      "output_tokens": 57,
+      "ttft_ms": 52482.81,
+      "decode_s": 1.5579,
+      "decode_tps": 35.95,
+      "e2e_s": 54.0702,
+      "itl_p50_ms": 28.044,
+      "prefill_tps": 2497.94,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+      "reasoning_len": 0
+    }
+  },
+  "maya_long_retrieval": {
+    "16k": {
+      "status": "completed",
+      "input_tokens": 16411,
+      "cached_tokens": 0,
+      "output_tokens": 57,
+      "ttft_ms": 8956.78,
+      "decode_s": 1.26,
+      "decode_tps": 44.44,
+      "e2e_s": 10.2424,
+      "itl_p50_ms": 22.988,
+      "prefill_tps": 1832.24,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+      "reasoning_len": 0
+    },
+    "131k": {
+      "status": "completed",
+      "input_tokens": 131099,
+      "cached_tokens": 0,
+      "output_tokens": 56,
+      "ttft_ms": 57146.04,
+      "decode_s": 1.1757,
+      "decode_tps": 46.78,
+      "e2e_s": 58.3446,
+      "itl_p50_ms": 21.261,
+      "prefill_tps": 2294.1,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+      "reasoning_len": 0
+    }
+  },
+  "SASS_release_vs_timed": {
+    "matching_SASS_instructions": 1168,
+    "LUT_pointer_slot_relocations": 24,
+    "normalized_instructions_sha256": "2f56362a568a14e16626786c4943235d2f1127dcc63d9dd638ddb0457c954e72"
+  },
+  "compiled_ptx_sha256": {
+    "verify-whole.ptx": "c0ad24d1c548a1af0ba1f4d7846a224e92f88a8c581522947f3da2f4082cb7ef",
+    "gate-whole.ptx": "a12b7a1fc39b5582a4f9eb1d0ec33ce5dc896f660e86ed935a17039548cc5022",
+    "paired-whole.ptx": "b6442c0abc85194c0c2c73d890f3b01d3ff0ca66d07f670e408f1a89f5be2ff6"
+  },
+  "qualification": {
+    "teacher_forced_EAR": [
+      "fixed_router Decode mean EAR@10 0.999344 over 640 positions",
+      "free_router Decode mean EAR@10 0.992181 over 640 positions"
+    ],
+    "cuda_tests": [
+      "test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.03s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ],
+    "routed_replay": [
+      "resident decode_bit_equal=2985984 mapped_routes=0 grouped_compared=2985984 bit_equal=2985982 groups_by_token_count: 1=141 2=57 3=33 4=23 5=26 6=120",
+      "resident decode_bit_equal=2985984 mapped_routes=0 grouped_compared=2985984 bit_equal=2985982 groups_by_token_count: 1=141 2=57 3=33 4=23 5=26 6=120",
+      "mixed decode_bit_equal=2985984 mapped_routes=454 grouped_compared=2985984 bit_equal=2985982 groups_by_token_count: 1=141 2=57 3=33 4=23 5=26 6=120",
+      "mixed decode_bit_equal=2985984 mapped_routes=454 grouped_compared=2985984 bit_equal=2985982 groups_by_token_count: 1=141 2=57 3=33 4=23 5=26 6=120"
+    ],
+    "numerical_contract": "Width 5120, SwiGLU clamp 10, finite native IQ1_S scales, |activation| <= 192, both sums of absolute products <= 256, exact gate >= -31, correct operands/routes and specified approximate exp2 error. Proven model bound 0.066 FP32 / 0.316 after BF16, compared to the real reference. Whole-PTX static checks cover store ownership, epilogue, FMA chains/warp reductions. General proof of operand addressing is open.",
+    "sm86_resources": "58 registers, no stack or spills, no added KV or scratch allocation",
+    "tensorlean": [
+      "CompiledDots",
+      "Wrote fallback receipt results/cycle-20261204-170354.json and results/latest.md",
+      "Check",
+      "WholeProofs",
+      "_ZN48_GLOBAL__N__251ff01c_15_ds_gguf_gemm_cu_f5f1a48c19gguf_moe_w13_kernelILi4ELb0ELb1EEEvPKtPKiPK16DsGgufExpertPtrsPtmiiiif: 1430 instructions, width 5120, batch 1, resident, warps [0, 1, 2, 3], clamp=false",
+      "all selected threads returned and produced the expected output cells"
+    ],
+    "arithmetic_oracle": [
+      "8957952 checked, 8957952 inside wide bound, max absolute error 0.0525783634355"
+    ],
+    "cuda_witness": "Hardware replay checked cancellation with native FP32; finite overflow remains possible outside the bounded domain.",
+    "TensorLean_revision": "84150a0d0a1e95e6b8c41c82310a048af23abf0a",
+    "bounded_replay": [
+      "layers.0.ffn.experts.0.w1.weight 2b2c996a51764c65959c9ddc9dae122fc2fe48c43e46d9819d856865ba701803",
+      "layers.0.ffn.experts.0.w3.weight 7a7f5e3b9fefc508f24b884db677300d1343c238363e10cf7e186e50eaf1ebaf",
+      "max |x|=0.1875, max gate S=24.5179933, max up S=24.3887207",
+      "bounded decode cells=13824 max_abs_error=2.43765961419e-05 first_route_sha256=02a514131432ed84b84f7d92e75f09bbe109b14d1ad6286c59a907956469858f",
+      "bounded grouped cells=82944 max_abs_error=0.000971379298028 first_route_sha256=02a514131432ed84b84f7d92e75f09bbe109b14d1ad6286c59a907956469858f",
+      "bounded decode cells=13824 max_abs_error=2.43765961419e-05 first_route_sha256=02a514131432ed84b84f7d92e75f09bbe109b14d1ad6286c59a907956469858f",
+      "bounded grouped cells=82944 max_abs_error=0.000971379298028 first_route_sha256=02a514131432ed84b84f7d92e75f09bbe109b14d1ad6286c59a907956469858f",
+      "layers.0.ffn.experts.142.w1.weight 640425c400f16b3e0c2d6785859ae77fe67d302bf716920b9d70186b5218a7ea",
+      "layers.0.ffn.experts.142.w3.weight c5a2b7fb3aa7f0b8c436eef9a874f6aaded5476b3acb24980371a1429513adcd",
+      "max |x|=0.67578125, max gate S=15.2242375, max up S=12.7544322",
+      "bounded decode cells=13824 max_abs_error=0.0016641944638 first_route_sha256=481af377155c4daf7106600a4031e8f534ebbccfc90f1fff1e3f275630017dd1",
+      "bounded grouped cells=82944 max_abs_error=0.0016641944638 first_route_sha256=481af377155c4daf7106600a4031e8f534ebbccfc90f1fff1e3f275630017dd1",
+      "bounded decode cells=13824 max_abs_error=0.0016641944638 first_route_sha256=481af377155c4daf7106600a4031e8f534ebbccfc90f1fff1e3f275630017dd1",
+      "bounded grouped cells=82944 max_abs_error=0.0016641944638 first_route_sha256=481af377155c4daf7106600a4031e8f534ebbccfc90f1fff1e3f275630017dd1"
+    ],
+    "overflow_and_cancellation": [
+      "synthetic decode cancel_control cells=13824 reference=0x0000 observed=0x0000",
+      "synthetic decode cancel_overflow cells=13824 reference=0x0000 observed=0x7fff",
+      "synthetic decode residual_control cells=13824 reference=0x26c4 observed=0x26c4",
+      "synthetic decode cancel_normal cells=13824 reference=0x26c4 observed=0x0000",
+      "synthetic grouped cancel_control cells=82944 reference=0x0000 observed=0x0000",
+      "synthetic grouped cancel_overflow cells=82944 reference=0x0000 observed=0x7fff",
+      "synthetic grouped residual_control cells=82944 reference=0x26c4 observed=0x26c4",
+      "synthetic grouped cancel_normal cells=82944 reference=0x26c4 observed=0x26c4",
+      "synthetic decode cancel_control cells=13824 reference=0x0000 observed=0x0000",
+      "synthetic decode cancel_overflow cells=13824 reference=0x0000 observed=0x7fff",
+      "synthetic decode residual_control cells=13824 reference=0x26c4 observed=0x26c4",
+      "synthetic decode cancel_normal cells=13824 reference=0x26c4 observed=0x0000",
+      "synthetic grouped cancel_control cells=82944 reference=0x0000 observed=0x0000",
+      "synthetic grouped cancel_overflow cells=82944 reference=0x0000 observed=0x7fff",
+      "synthetic grouped residual_control cells=82944 reference=0x26c4 observed=0x26c4",
+      "synthetic grouped cancel_normal cells=82944 reference=0x26c4 observed=0x26c4",
+      "layers.0.ffn.experts.0.w1.weight 2b2c996a51764c65959c9ddc9dae122fc2fe48c43e46d9819d856865ba701803",
+      "layers.0.ffn.experts.0.w3.weight 7a7f5e3b9fefc508f24b884db677300d1343c238363e10cf7e186e50eaf1ebaf",
+      "w1 -9603/2097152 -9603/2097152 -9603/2097152",
+      "w3 -85617/4194304 110079/4194304 -85617/4194304",
+      "row 0 exact-arithmetic oracle -1.334233438486745230458834630642272185485406954919309031987870215357263E-20 rounds to BF16 0x9e7c",
+      "Mix-128G decode residual_control cells=6 reference=0x9e7c observed=0x9e7c",
+      "Mix-128G decode cancel_normal cells=6 reference=0x9e7c observed=0x0000",
+      "Mix-128G grouped residual_control cells=36 reference=0x9e7c observed=0x9e7c",
+      "Mix-128G grouped cancel_normal cells=36 reference=0x9e7c observed=0x9e7c",
+      "Mix-128G decode residual_control cells=6 reference=0x9e7c observed=0x9e7c",
+      "Mix-128G decode cancel_normal cells=6 reference=0x9e7c observed=0x0000",
+      "Mix-128G grouped residual_control cells=36 reference=0x9e7c observed=0x9e7c",
+      "Mix-128G grouped cancel_normal cells=36 reference=0x9e7c observed=0x9e7c"
+    ]
+  },
+  "not_measured": [
+    "DSpark, DFly2, Maya-S performance and full 512K/1M generation in this cycle."
+  ],
+  "device_state_at_handback": [
+    "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e, 1 MiB, 0 %",
+    "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017, 1 MiB, 0 %",
+    "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d, 17 MiB, 0 %",
+    "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8, 1 MiB, 0 %"
+  ],
+  "cuda_processes_at_handback": [],
+  "decision": "Keep paired IQ1_S field shuffles as the C=1 default on the qualified shape. Both 50-byte GGUF blocks retain their original addresses. All four halfwords are loaded before the first dependent shuffle in compiled SASS. Other formats, unaligned or mapped weights and the exact-reference switch use existing dot products.",
+  "production_expert_metrics": {
+    "ds_gguf_expert_routes_total{gpu=\"0\"}": 121920,
+    "ds_gguf_expert_routes_total{gpu=\"1\"}": 121920,
+    "ds_gguf_expert_routes_total{gpu=\"2\"}": 121920,
+    "ds_gguf_expert_routes_total{gpu=\"3\"}": 121920,
+    "ds_gguf_expert_vram_hits_total{gpu=\"0\"}": 121296,
+    "ds_gguf_expert_vram_hits_total{gpu=\"1\"}": 121030,
+    "ds_gguf_expert_vram_hits_total{gpu=\"2\"}": 121477,
+    "ds_gguf_expert_vram_hits_total{gpu=\"3\"}": 121444,
+    "ds_gguf_expert_promotions_total{gpu=\"0\"}": 134,
+    "ds_gguf_expert_promotions_total{gpu=\"1\"}": 146,
+    "ds_gguf_expert_promotions_total{gpu=\"2\"}": 136,
+    "ds_gguf_expert_promotions_total{gpu=\"3\"}": 135,
+    "ds_gguf_expert_upload_bytes_total{gpu=\"0\"}": 933949440,
+    "ds_gguf_expert_upload_bytes_total{gpu=\"1\"}": 1013299200,
+    "ds_gguf_expert_upload_bytes_total{gpu=\"2\"}": 978370560,
+    "ds_gguf_expert_upload_bytes_total{gpu=\"3\"}": 962242560
+  },
+  "scope": "Performance and measurements compare greedy undrafted Mix-128G on server60. The compiled checks do not constitute a general operand-selection proof. The full numerical contract is conditional on the documented input range.",
+  "reproduction_archive_sha256": "f7b08d1b27d789cb7ce5355d849b09a5cdfec70b36beb1a90a6cd0d3d8412cbf",
+  "source_sha256": "d0b9e26c83301ae305398d07ef8d879ebf3c9e2d29b2881d6531c1ccab9c8f3a"
+}

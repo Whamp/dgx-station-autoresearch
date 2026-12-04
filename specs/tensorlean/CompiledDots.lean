@@ -26,6 +26,11 @@ private def blockOrder (p : Program) (pcs : Array Nat) : Option Bool := do
     guard op.guard.isNone
     match op.instr with
     | .ffma m .f32 dst (.reg _) (.reg _) (.reg r) =>
+      -- A neighboring dot can issue inside this interval. It must not
+      -- overwrite an accumulator that this chain still needs.
+      if !pcs.contains pc then
+        env := upd env dst.idx none
+        continue
       guard (m == {rnd := some .rn, ftz := true : FMods})
       let v ← env r.idx
       env := upd env dst.idx (some (.mac (.quant index) (.input index) v))
@@ -45,12 +50,21 @@ private def blockOrder (p : Program) (pcs : Array Nat) : Option Bool := do
   guard (sum == blockDot true 0 0)
   return true
 
-private def orders (src : String) : Option (Nat × Nat) := do
+private def orders (src : String) (pairedStarts : List Nat := []) : Option (Nat × Nat) := do
   let k ← (parseEntry src).toOption
   let p := k.prog.extract 0 k.origSize
   let pcs := ((List.range p.size).filter (fun i => p[i]?.any (fun op => op.instr matches .ffma ..))).toArray
   guard (pcs.size % 9 == 0)
-  let blocks ← (List.range (pcs.size/9)).mapM fun b => blockOrder p (pcs.extract (9*b) (9*b+9))
+  -- nvcc can issue both eight-product chains before either scaled FMA.
+  -- Partition those 18 instructions as [0..7,16] and [8..15,17].
+  let blocks ← (List.range (pcs.size/9)).mapM fun b => do
+    let i := 9*b
+    let chain ← if pairedStarts.contains b then
+        pure ((pcs.extract i (i+8)).push (← pcs[i+16]?))
+      else if b > 0 && pairedStarts.contains (b-1) then
+        pure ((pcs.extract (i-1) (i+7)).push (← pcs[i+8]?))
+      else pure (pcs.extract i (i+9))
+    blockOrder p chain
   return (blocks.count false, blocks.count true)
 
 -- Check the five full-mask shuffle offsets used in row.reduceLanes, including
@@ -77,12 +91,16 @@ private def shuffles (src : String) : Option (List Nat) := do
   return offsets.reverse
 
 private def gate := include_str "gate-whole.ptx"
+private def paired := include_str "paired-whole.ptx"
 private def grouped := include_str "verify-whole.ptx"
 theorem compiled_decode_orders : orders gate = some (10,0) := by native_decide
+theorem compiled_paired_decode_orders : orders paired [0,2] = some (14,0) := by native_decide
 theorem compiled_grouped_orders : orders grouped = some (12,26) := by native_decide
 
 theorem decode_shuffle_offsets :
     shuffles gate = some ((List.replicate 6 [16,8,4,2,1]).flatten) := by native_decide
+theorem paired_decode_shuffle_offsets :
+    shuffles paired = some ((List.replicate 8 [16,8,4,2,1]).flatten) := by native_decide
 theorem grouped_shuffle_offsets :
     shuffles grouped = some ((List.replicate 38 [16,8,4,2,1]).flatten) := by native_decide
 

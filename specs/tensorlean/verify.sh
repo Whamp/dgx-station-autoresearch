@@ -39,7 +39,7 @@ if [[ -n ${1:-} ]]; then
     elif [[ ${2:-} == --routed ]]; then
       "${cycles[@]}" bash "$root/specs/tensorlean/routed/replay.sh" "$work"
     fi
-    (cd "$work" && sha256sum gate-whole.ptx verify-whole.ptx)
+    (cd "$work" && sha256sum gate-whole.ptx paired-whole.ptx verify-whole.ptx)
     exit
   fi
   if [[ $1 == --numerics ]]; then
@@ -49,12 +49,13 @@ if [[ -n ${1:-} ]]; then
     if [[ ${2:-} == --gpu ]]; then
       "${cycles[@]}" bash "$root/specs/tensorlean/replay_numerics.sh" "$work"
     fi
-    (cd "$work" && sha256sum gate-whole.ptx verify-whole.ptx)
+    (cd "$work" && sha256sum gate-whole.ptx paired-whole.ptx verify-whole.ptx)
     exit
   fi
   "${cycles[@]}" lean -DwarningAsError=true "$work/WholeProofs.lean"
   run=(lean -DwarningAsError=true --run "$work/WholeKernel.lean")
   "${cycles[@]}" "${run[@]}" "$work/gate-whole.ptx" 5120 1 resident all
+  "${cycles[@]}" "${run[@]}" "$work/paired-whole.ptx" 5120 1 resident all
   "${cycles[@]}" "${run[@]}" "$work/gate-whole.ptx" 256 1 mapped all
   "${cycles[@]}" "${run[@]}" "$work/verify-whole.ptx" 256 1 resident all
   "${cycles[@]}" "${run[@]}" "$work/verify-whole.ptx" 256 5 resident all
@@ -63,7 +64,7 @@ if [[ -n ${1:-} ]]; then
   # Each invocation starts with fresh memory and checks its own output cells.
   printf '%s\n' 0 1 2 3 > "$work/warps"
   "${cycles[@]}" xargs -a "$work/warps" -n 1 -P 4 "${run[@]}" "$work/verify-whole.ptx" 5120 6 resident
-  (cd "$work" && sha256sum gate-whole.ptx verify-whole.ptx)
+  (cd "$work" && sha256sum gate-whole.ptx paired-whole.ptx verify-whole.ptx)
   exit
 fi
 

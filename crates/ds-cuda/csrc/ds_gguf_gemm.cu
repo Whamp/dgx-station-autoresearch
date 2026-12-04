@@ -129,27 +129,29 @@ struct IqGrid {
     float scale;
 };
 
+__device__ __forceinline__ IqGrid iq1_s_grid(unsigned d, unsigned low, unsigned header, int lane) {
+    const unsigned index = low | (((header >> (3 * (lane & 3))) & 7) << 8);
+    return {index, header >> 15, half_bits_to_float(d) * (2 * ((header >> 12) & 7) + 1)};
+}
+
+__device__ __forceinline__ IqGrid iq1_s_grid_from_word(unsigned word, int lane) {
+    const unsigned d = __shfl_sync(0xffffffffu, word, 0);
+    const unsigned qs = __shfl_sync(0xffffffffu, word, 1 + (lane >> 1));
+    const unsigned header = __shfl_sync(0xffffffffu, word, 17 + (lane >> 2));
+    return iq1_s_grid(d, (qs >> (8 * (lane & 1))) & 255, header, lane);
+}
+
 template <DsGgufType Format, bool Aligned>
 __device__ __forceinline__ IqGrid decode_iq_grid(const uint8_t* block, int lane) {
     const int chunk = lane >> 2;
     const int group = lane & 3;
     if constexpr (Format == DS_GGUF_IQ1_S) {
-        unsigned d, index, header;
         if constexpr (Aligned) {
-            // Use one coalesced halfword load for the entire 50-byte IQ1_S block.
             const unsigned word = lane < 25 ? __ldg(reinterpret_cast<const uint16_t*>(block) + lane) : 0;
-            d = __shfl_sync(0xffffffffu, word, 0);
-            const unsigned qs = __shfl_sync(0xffffffffu, word, 1 + (lane >> 1));
-            header = __shfl_sync(0xffffffffu, word, 17 + chunk);
-            index = (qs >> (8 * (lane & 1))) & 255;
+            return iq1_s_grid_from_word(word, lane);
         } else {
-            header = load_le16(block + 34 + 2 * chunk);
-            d = load_le16(block);
-            index = block[2 + lane];
+            return iq1_s_grid(load_le16(block), block[2 + lane], load_le16(block + 34 + 2 * chunk), lane);
         }
-        index |= ((header >> (3 * group)) & 7) << 8;
-        return {index, header >> 15,
-                half_bits_to_float(d) * (2 * ((header >> 12) & 7) + 1)};
     } else if constexpr (Format == DS_GGUF_IQ1_M) {
         unsigned header, low, scale0, scale1, scale2, scale3;
         if constexpr (Aligned) {
@@ -2089,12 +2091,68 @@ __device__ __forceinline__ float typed_expert_dot(
     return sum[0];
 }
 
-template <DsGgufType Format, bool Reordered = false>
+// Pack the same lane's halfwords from two consecutive native IQ1_S blocks.
+// Three warp shuffles now distribute fields for both blocks.
+struct Iq1PairFields {
+    unsigned scale_bits;
+    unsigned codes;
+    unsigned headers;
+};
+
+__device__ __forceinline__ uint16_t iq1_s_word(const uint8_t* address) {
+    uint16_t word;
+    asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(word) : "l"(address));
+    return word;
+}
+
+__device__ __forceinline__ Iq1PairFields iq1_s_pair_fields(const uint8_t* address, int lane) {
+    const unsigned first = iq1_s_word(address);
+    const unsigned second = iq1_s_word(address + block_bytes<DS_GGUF_IQ1_S>);
+    const unsigned pair = first | (second << 16);
+    return {__shfl_sync(0xffffffffu, pair, 0),
+            __shfl_sync(0xffffffffu, pair, 1 + (lane >> 1)),
+            __shfl_sync(0xffffffffu, pair, 17 + (lane >> 2))};
+}
+
+__device__ __forceinline__ IqGrid iq1_s_pair_grid(Iq1PairFields fields, int lane, int half) {
+    const int shift = half * 16;
+    return iq1_s_grid((fields.scale_bits >> shift) & 0xffff,
+                      (fields.codes >> (shift + 8 * (lane & 1))) & 255,
+                      (fields.headers >> shift) & 0xffff, lane);
+}
+
+template <DsGgufType Format, bool Reordered = false, bool PairLoads = false>
 __device__ __forceinline__ void iq_gate_up_dot(
     const uint16_t* input, const uint8_t* gate_weights, const uint8_t* up_weights,
     int row, int k, int lane, float& gate, float& up) {
     const auto* gate_block = weight_row<Format>(gate_weights, row, k);
     const auto* up_block = weight_row<Format>(up_weights, row, k);
+    if constexpr (PairLoads) {
+        static_assert(Format == DS_GGUF_IQ1_S && !Reordered);
+        if (k == 5120) {
+            constexpr int bytes = block_bytes<Format>;
+            constexpr int values = block_values<Format>;
+            static_assert(5120 % (2 * values) == 0);
+            // Each block has 25 halfwords. Lanes 25..31 borrow a valid address;
+            // the field shuffles select only original lanes 0..24.
+            const int offset = 2 * min(lane, 24);
+#pragma unroll 1
+            for (int block = 0; block < 5120 / values; block += 2) {
+                const auto g = iq1_s_pair_fields(gate_block + block * bytes + offset, lane);
+                const auto u = iq1_s_pair_fields(up_block + block * bytes + offset, lane);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const auto x = __ldg(reinterpret_cast<const uint4*>(input + (block + j) * values) + lane);
+                    const auto read = [&](int i) { return unpack_iq_activation(x, i); };
+                    gate = accumulate_iq_grid<Format>(iq1_s_pair_grid(g, lane, j), read, gate);
+                    up = accumulate_iq_grid<Format>(iq1_s_pair_grid(u, lane, j), read, up);
+                }
+            }
+            gate = reduce_gguf_dot<Format>(gate);
+            up = reduce_gguf_dot<Format>(up);
+            return;
+        }
+    }
     for (int first = 0; first < k; first += block_values<Format>,
              gate_block += block_bytes<Format>, up_block += block_bytes<Format>) {
         const auto values = __ldg(reinterpret_cast<const uint4*>(input + first) + lane);
@@ -2106,7 +2164,7 @@ __device__ __forceinline__ void iq_gate_up_dot(
     up = reduce_gguf_dot<Format>(up);
 }
 
-template <int Format, bool Stage = false>
+template <int Format, bool Stage = false, bool PairLoads = false>
 __global__ void gguf_moe_w13_kernel(
     const uint16_t* input, const int32_t* topk_ids, const DsGgufExpertPtrs* experts,
     uint16_t* scratch, size_t routes, int top_k, int hidden, int inter, int n_experts, float limit) {
@@ -2147,7 +2205,8 @@ __global__ void gguf_moe_w13_kernel(
                                                   reinterpret_cast<uintptr_t>(expert.w3);
                     if (expert.is_vram && reinterpret_cast<uintptr_t>(token) % alignof(uint4) == 0 &&
                         weight_addresses % 2 == 0) {
-                        iq_gate_up_dot<type>(token, expert.w1, expert.w3, row, hidden, lane, gate[0], up[0]);
+                        iq_gate_up_dot<type, false, PairLoads>(
+                            token, expert.w1, expert.w3, row, hidden, lane, gate[0], up[0]);
                     } else {
                         // Separate passes sustain more PCIe throughput for mapped weights.
                         gate[0] = typed_expert_dot<type>(token, expert.w1, row, hidden, lane);
@@ -4417,6 +4476,13 @@ int ds_gguf_moe_routed_forward_typed(
             // IQ lanes can fetch their entire BF16 activation vector in a single
             // instruction, which outperformed CTA-wide FP32 staging on this rig.
             constexpr bool iq = Format >= DS_GGUF_IQ1_S && Format <= DS_GGUF_IQ3_S;
+            if constexpr (Format == DS_GGUF_IQ1_S) {
+                if (m == 1 && top_k == 6 && hidden == 5120 && inter == 2304 && !gguf_exact_reference()) {
+                    gguf_moe_w13_kernel<Format, false, true><<<grid, kThreads, 0, st>>>(
+                        input, topk_ids, experts, scratch, routes, top_k, hidden, inter, n_experts, swiglu_limit);
+                    return cudaGetLastError();
+                }
+            }
             if (!iq && hidden <= kMaxStagedK) {
                 gguf_moe_w13_kernel<Format, true><<<grid, kThreads, hidden * sizeof(float), st>>>(
                     input, topk_ids, experts, scratch, routes, top_k, hidden, inter, n_experts, swiglu_limit);
