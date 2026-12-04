@@ -19,18 +19,20 @@ the target to verify together.
 | Mix-128G workload | Project Maya | Four-3090 engine |
 | --- | ---: | ---: |
 | One request, short code, plain decode | 55.03 tok/s | 42.56 tok/s |
-| One request, DSpark, greedy short code / reasoning | 81.99 / 67.98 tok/s | 72.03 / 56.07 tok/s (K=5) |
+| One request, DSpark, greedy short code / reasoning | 81.99 / 67.98 tok/s | 73.81 / 57.02 tok/s (K=5) |
 | One request, DSpark, reasoning with default sampling | 67.87 tok/s | 44.18 tok/s |
-| Two / four greedy requests, DSpark, aggregate end to end | 63.95 / 65.90 tok/s | 63.05 / 75.11 tok/s (K=5) |
+| Two / four greedy requests, DSpark, aggregate end to end | 63.95 / 65.90 tok/s | 63.83 / 75.84 tok/s (K=5) |
 | Two sampled requests, distinct prompts, aggregate end to end | 54.59 tok/s | 56.81 tok/s |
 | Two sampled requests, repeated prompts, aggregate end to end | 66.42 tok/s | 54.99 tok/s |
-| One request, DSpark, 16K / 131K cold prefill to first output | 1,755 / 2,141 input tok/s | 2,056 / 2,333 input tok/s |
-| One request, DSpark, greedy decode after 16K / 131K | 44.24 / 52.39 tok/s | 41.75 / 43.18 tok/s |
+| One request, DSpark, 16K / 131K cold prefill to first output | 1,755 / 2,141 input tok/s | 2,064 / 2,401 input tok/s |
+| One request, DSpark, greedy decode after 16K / 131K | 44.24 / 52.39 tok/s | 42.16 / 43.49 tok/s |
 
-Cycle 22 matched the short workloads against an isolated live Maya server.
-The short greedy DSpark figures for this engine are medians across four server
-starts. The long-context and plain Maya baselines come from the December 3 run
-on the same rig. Only Maya reported cached input on the repeated sampled pairs.
+Cycle 23 repeated the greedy short-code, reasoning and counting workloads on
+this engine after interleaving the six routed experts' gate/up work. Short
+code is the median of three prompts. Cycle 22 measured Maya using the same
+client on an isolated local port and supplied the unseeded sampling comparisons.
+The long-context and plain Maya baselines come from the December 3 run on the
+same rig. Only Maya reported cached input on the repeated sampled pairs.
 
 Four simultaneous requests each retrieved a different ledger entry from a
 shared 1,048,572-token prompt with four output tokens allowed. The default

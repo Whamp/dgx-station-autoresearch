@@ -1,3 +1,58 @@
+# Cycle 23 · C=1 decode profiling on four RTX 3090s
+
+Interleaving work across six selected IQ1_S experts raised matched greedy C=1 decode from 72.52 to 73.81 tokens/s on short code and from 56.15 to 57.02 on reasoning. The high-effort seeded C=1 workload improved on two fresh starts in both greedy and sampled modes. C=2 remained close to its previous throughput. The engine still trails Project Maya at C=1.
+
+## Real serving on Mix-128G
+
+| Build | C=1 plain | C=1 greedy DSpark | C=1 sampled DSpark | C=2 greedy aggregate | C=2 sampled aggregate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cycle 22 baseline | 42.70 | 51.09 | 43.74 | 38.12 | 56.60 |
+| Two-block unroll | 41.51 | 49.37 | 42.29 | 37.12 | 54.74 |
+| Interleaved experts | 43.12 | 51.83 | 44.24 | 37.95 | 56.63 |
+| Interleaved experts, fresh start | 42.76 | 51.87 | 44.31 | 38.34 | 57.36 |
+| Cycle 22 baseline, fresh start | 42.61 | 51.16 | 43.63 | 38.07 | 56.57 |
+
+C=1 gives median decode tokens/s over three 128-token high-effort LRU-cache requests with seed 29. C=2 includes first-token latency and queueing, with two repetitions of the same pair of 128-token coding requests. Each build and drafter setting started its own server. C=2 used the normal four-slot scheduler. The [receipt](cycle23-qualification.json) includes each response's output hash, token usage, TTFT, per-stream decode rate, derived mean inter-token interval, cold/hot expert placement and allocated KV. The long-context results use cold input tokens divided by time to first output as the effective prefill rate. The earlier matched Maya workloads follow below.
+
+## Matched Maya workload
+
+| Build | Short code, C=1 | Reasoning + code, C=1 | Counting, C=2 aggregate | Counting, C=4 aggregate |
+| --- | ---: | ---: | ---: | ---: |
+| Cycle 22 baseline | 72.52 | 56.15 | 63.42 | 75.42 |
+| Interleaved experts | 73.81 | 57.02 | 63.83 | 75.84 |
+| Project Maya, preceding cycle | 81.99 | 67.98 | 63.95 | 65.90 |
+
+Both engine builds used greedy DSpark and normal deployment defaults. Maya's row comes from the previous isolated head-to-head on the same machine and prompts. The first two columns are decode tokens/s. Counting includes queue and prefill time. The C=2 reasoning pair and the counting pair are different workloads.
+
+All 22 CUDA tests passed. Over 640 teacher-forced decode positions, fixed-router EAR@10 was 0.999344 and free-router EAR@10 was 0.992181. All 34 seeded responses across two starts of the interleaved build matched the original in text and output length. At 16K and 131K, a fresh server retrieved ledger value 47 with zero cached tokens. The long-context run used the same 128-chunk prefill setting and inputs as the previous head-to-head.
+
+| Cold input tokens | TTFT (s) | Effective prefill (tok/s) | Decode (tok/s) | Output tokens |
+| ---: | ---: | ---: | ---: | ---: |
+| 16,411 | 7.95 | 2,064 | 42.16 | 59 |
+| 131,099 | 54.60 | 2,401 | 43.49 | 57 |
+
+## Measured bottlenecks
+
+| Cycle 22 baseline, traced | Decode wall (ms) | IQ1_S gate/up, summed across GPUs (ms) | Only peer copies active (ms) | All four GPUs idle (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Plain | 3011.95 | 700.86 | 2.17 | 42.53 |
+| Greedy DSpark | 2591.92 | 1276.62 | 4.16 | 107.51 |
+| Sampled DSpark | 3063.16 | 1540.85 | 5.09 | 142.16 |
+
+The gate/up projection ranked first in all three modes, at 22–23% of summed kernel time after rounding. GPU times can overlap. In the greedy and sampled verifier, 38.62 ms of host Engram receive time per request coincided with only 1.97 and 2.03 ms of fully idle GPU time. In plain decode the GPU flag wait ran alone for 11.41 ms across 127 token intervals.
+
+The six-expert Nsight Compute fixture uses the production gate/up kernel and synthetic IQ1_S blocks. All six experts resident averaged 94.72 µs on the shipped kernel. Moving one expert to mapped host memory raised this to 543.61 µs, with 6.44 MB of PCIe reads per profiled launch. Unrolling two weight blocks raised register usage from 48 to 52 and the all-resident mean to 97.12 µs. Interleaving experts across channel tiles measured 98.78 µs resident and 448.50 µs with one mapped expert. All variants had zero register spills and the same fixture output digest.
+
+In the real traces, gate/up launches longer than 300 µs accounted for 35–38% of gate/up time. Individual real launches were not tagged with their expert placement. The verifier joined concurrent stages after each wave. The median gap between the first and last stage to finish was 1.64 ms greedy and 1.55 ms sampled. When all four stages ran together, GPU 0 or 1 finished last in 94 of 98 greedy waves and 127 of 134 sampled waves. Work on other GPUs overlapped those gaps.
+
+I also replayed the exact router IDs from 640 saved teacher-forced continuation positions in five domains against this cycle's per-layer placement. The Mix-128G metadata confirms every expert within a given layer takes the same number of bytes. Reserving the eight lowest-ranked resident expert slots in each layer for least-recently-used replacement preserves the weight and KV budgets. In the offline replay, plain placement misses fell from 8,615 to 1,479 of 153,600 selections (5.61% to 0.96%). DSpark placement misses fell from 12,962 to 2,781 (8.44% to 1.81%). Uploading native weights on each such miss would move 15.5 and 29.0 MiB per teacher token respectively across the four GPUs. These are single-history target routes on a different workload. Speculative rows, concurrent requests, transfer completion and graph synchronization need a live test.
+
+I recommend testing an eight-slot, per-layer expert cache on the live four-GPU pipeline. Use the existing VRAM weight allocation, measure promotion bytes and exposed transfer time, and compare the same C=1 and C=2 prompts with static placement. GPUs 0 and 1 are the first places to inspect.
+
+The [replay archive](cycle23-profiling-workload.zip) contains the client, profiler commands, SQL analysis and isolated experiment patches. The [machine-readable receipt](cycle23-qualification.json) contains the raw measurements and checksums. All serving runs used native BF16 KV, with 13,421,772,800 bytes allocated for four slots of 1,048,576 tokens each including generation.
+
+---
+
 # Cycle 22 · Single- and two-request DSpark verification
 
 On four RTX 3090s with the Mix-128G checkpoint, greedy C=1 short-code decode rose from **52.12 to 72.03 tok/s** and reasoning from **32.46 to 56.07 tok/s**. Two concurrent counting requests rose from **52.68 to 63.05 aggregate tok/s**. These headline candidate figures are the medians of four matched server starts at K=5, including a run with the shipped default.

@@ -2115,7 +2115,15 @@ __global__ void gguf_moe_w13_kernel(
     const int lane = threadIdx.x & 31;
     extern __shared__ float activation[];
 
-    for (size_t route = blockIdx.y; route < routes; route += gridDim.y) {
+    unsigned first_route = blockIdx.y;
+    if constexpr (Format == DS_GGUF_IQ1_S && !Stage) {
+        // Issue channel tiles from different experts together so PCIe reads can
+        // overlap resident computation in a six-route decode.
+        if (routes == 6 && gridDim.y == 6) {
+            first_route = (first_route + (blockIdx.x / 8) % 6) % 6;
+        }
+    }
+    for (size_t route = first_route; route < routes; route += gridDim.y) {
         const int id = topk_ids[route];
         float gate[1] = {}, up[1] = {};
         if (id >= 0 && id < n_experts) {
