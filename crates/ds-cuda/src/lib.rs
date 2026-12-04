@@ -1048,6 +1048,17 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_gather_decode_compressed_rows(
+            source: *const u16,
+            slot: *const i32,
+            ids: *const i32,
+            packed: *mut u16,
+            local_ids: *mut i32,
+            ring: i32,
+            max_rows: i32,
+            rows: i32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_sparse_mla_attn_rope_dual_bf16(
             q_bf16: *const u16,
             win_kv_base: *const u16,

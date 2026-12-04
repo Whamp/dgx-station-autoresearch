@@ -719,6 +719,11 @@ int ds_sparse_mla_attn_rope_mxfp8(
     float softmax_scale,
     ds_stream_t stream);
 
+// Gather up to eight 128-window + 512-compressed decode or verification rows.
+int ds_gather_decode_compressed_rows(const uint16_t* source, const int32_t* slot,
+    const int32_t* ids, uint16_t* packed, int32_t* local_ids, int ring,
+    int max_rows, int rows, ds_stream_t stream);
+
 int ds_sparse_mla_attn_rope_dual_bf16(
     const uint16_t* q_bf16,
     const uint16_t* win_kv_base,

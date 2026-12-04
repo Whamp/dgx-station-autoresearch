@@ -2876,6 +2876,21 @@ static inline int launch_mla_fused_dispatch(
     return static_cast<int>(cudaGetLastError());
 }
 
+__global__ void gather_decode_compressed_rows(const uint16_t *source, const int *slot,
+    const int *ids, uint16_t *packed, int *local_ids, int ring, int max_rows) {
+    // Layout is the existing 128-token window followed by 512 compressed addresses.
+    const int t = blockIdx.x;
+    const int batch = blockIdx.y;
+    const int offset = batch * 640 + t;
+    const int id = ids[offset];
+    const int packed_row = batch * 512 + t - 128;
+    if (threadIdx.x == 0) local_ids[offset] = id < ring ? id : ring + packed_row;
+    if (id < ring) return;
+    const auto *row = source + (size_t(slot[batch]) * max_rows + id - ring) * 512;
+    auto *dest = packed + size_t(packed_row) * 512;
+    reinterpret_cast<uint4 *>(dest)[threadIdx.x] = reinterpret_cast<const uint4 *>(row)[threadIdx.x];
+}
+
 extern "C" {
 
 int ds_sparse_mla_attn_bf16(
@@ -2990,6 +3005,16 @@ int ds_sparse_mla_attn_rope_mxfp8(
             q_bf16, kv_bf16, nullptr, nullptr, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
             dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, 0, 0, topk, softmax_scale);
     }
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Keep the selected order and masks for each native decode or verification row.
+int ds_gather_decode_compressed_rows(const uint16_t* source, const int32_t* slot,
+    const int32_t* ids, uint16_t* packed, int32_t* local_ids, int ring,
+    int max_rows, int rows, ds_stream_t stream) {
+    if (rows <= 0 || rows > 8 || ring < 128 || max_rows <= 0) return cudaErrorInvalidValue;
+    gather_decode_compressed_rows<<<dim3(640, rows), 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        source, slot, ids, packed, local_ids, ring, max_rows);
     return static_cast<int>(cudaGetLastError());
 }
 

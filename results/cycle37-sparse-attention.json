@@ -1,0 +1,347 @@
+{
+  "cycle": 37,
+  "base": "275d57d",
+  "checkpoint": "Maya DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G; four physical RTX 3090s, four native BF16 1M slots; 128 prefill chunks, full FP32 accumulation",
+  "hypothesis": "Consecutive decoder layers reuse the same top-k. Gathering selected BF16 values once per index projection and stage saves repeated scattered PCIe reads without changing the evaluator.",
+  "control_and_treatment": {
+    "packed-control": {
+      "short_median_decode_tps": 50.9217135072652,
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 53275.17,
+        "decode_s": 1.4745,
+        "decode_tps": 37.98,
+        "e2e_s": 54.7765,
+        "itl_p50_ms": 26.6,
+        "prefill_tps": 2460.79,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "text_sha256": "899236f4926e6b16e42b65aebf3ce5795ef73dbb1d79fd0a4a11321e11a2a539",
+        "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "reasoning_len": 0
+      },
+      "repeated_131k_median_decode_tps": 40.15
+    },
+    "packed-trial": {
+      "short_median_decode_tps": 51.38361821879394,
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 53051.95,
+        "decode_s": 1.3411,
+        "decode_tps": 41.76,
+        "e2e_s": 54.4175,
+        "itl_p50_ms": 24.307,
+        "prefill_tps": 2471.14,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "text_sha256": "899236f4926e6b16e42b65aebf3ce5795ef73dbb1d79fd0a4a11321e11a2a539",
+        "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "reasoning_len": 0
+      },
+      "repeated_131k_median_decode_tps": 44.25
+    },
+    "packed-draft-control": {
+      "short_median_decode_tps": 58.86133002741459,
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 58902.02,
+        "decode_s": 1.171,
+        "decode_tps": 47.82,
+        "e2e_s": 60.1269,
+        "itl_p50_ms": 0.048,
+        "prefill_tps": 2225.71,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "text_sha256": "899236f4926e6b16e42b65aebf3ce5795ef73dbb1d79fd0a4a11321e11a2a539",
+        "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "reasoning_len": 0
+      },
+      "repeated_131k_median_decode_tps": 51.32
+    },
+    "packed-draft-trial": {
+      "short_median_decode_tps": 58.92671874858762,
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 55893.86,
+        "decode_s": 1.0941,
+        "decode_tps": 51.18,
+        "e2e_s": 57.0393,
+        "itl_p50_ms": 0.039,
+        "prefill_tps": 2345.5,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "text_sha256": "899236f4926e6b16e42b65aebf3ce5795ef73dbb1d79fd0a4a11321e11a2a539",
+        "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "reasoning_len": 0
+      },
+      "repeated_131k_median_decode_tps": 55.16
+    }
+  },
+  "parity": {
+    "control_and_treatment_plain": {
+      "responses_match": true,
+      "long_ratio": 1.1021170610211706,
+      "short_ratio": 1.0090708791930743,
+      "qualify": true
+    },
+    "control_and_treatment_dspark": {
+      "responses_match": true,
+      "long_ratio": 1.0748246297739672,
+      "short_ratio": 1.0011108943875813,
+      "qualify": true
+    },
+    "concurrency_28_complete_responses_matched": 28,
+    "cuda_multirow_outputs_compared": 2752512,
+    "cuda_multirow_mismatches": 0,
+    "tensorlean": "SelectedValues.lean checks descriptor address equivalence and evaluator extensionality. Separate CUDA replay covers 20 SM86 cases through 1M, with slot permutations and masked entries.",
+    "EAR10_fixed": {
+      "gate_minimum": 0.99,
+      "summary": {
+        "ear10_mean": 0.9993442513030303,
+        "ear10_median": 1.0,
+        "ear10_min": 0.9757993505083227,
+        "ear10_p5": 0.9952288814946945,
+        "full_vocab_ear_mean": 0.9992618624162727,
+        "kl_mean": 1.551279935121642e-05,
+        "max_abs_logit_diff": 0.860107421875,
+        "positions": 640,
+        "top1_agreement": 1.0,
+        "top5_agreement": 0.9993749999999999
+      }
+    },
+    "EAR10_free": {
+      "gate_minimum": 0.97,
+      "summary": {
+        "ear10_mean": 0.9921806675606973,
+        "ear10_median": 1.0,
+        "ear10_min": 0.8249035166195585,
+        "ear10_p5": 0.941339773410132,
+        "full_vocab_ear_mean": 0.9912101812825339,
+        "kl_mean": 0.002357895209497492,
+        "max_abs_logit_diff": 6.3513675928115845,
+        "positions": 640,
+        "top1_agreement": 0.990625,
+        "top5_agreement": 0.9887499999999975
+      }
+    }
+  },
+  "concurrency": {
+    "qout-on": {
+      "c1_coding": 50.338,
+      "c1_reasoning": 49.848,
+      "c1_itl_ms": 19.992,
+      "c1_ttft_ms": 1.166,
+      "c2": 89.243,
+      "c4": 132.571
+    },
+    "batch-real-concurrency": {
+      "c1_coding": 50.462,
+      "c1_reasoning": 49.799,
+      "c1_itl_ms": 20.017,
+      "c1_ttft_ms": 1.148,
+      "c2": 88.033,
+      "c4": 133.156
+    }
+  },
+  "matched_dspark": {
+    "fib96_median_tps": {
+      "release": 77.86,
+      "maya": 77.0
+    },
+    "code_reason_256": {
+      "release": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 513.09,
+        "decode_s": 4.1551,
+        "decode_tps": 61.37,
+        "e2e_s": 4.6683,
+        "itl_p50_ms": 0.042,
+        "prefill_tps": 107.19,
+        "text_head": "",
+        "reasoning_len": 1112
+      },
+      "maya": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 616.83,
+        "decode_s": 4.4691,
+        "decode_tps": 57.06,
+        "e2e_s": 5.0877,
+        "itl_p50_ms": 0.122,
+        "prefill_tps": 89.17,
+        "text_head": "",
+        "reasoning_len": 1171
+      }
+    },
+    "c2": {
+      "release": {
+        "concurrency": 2,
+        "wall_s": 2.835,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 67.72,
+        "per_stream_decode_tps": [
+          40.63,
+          47.49
+        ],
+        "min_stream_tps": 40.63,
+        "max_stream_tps": 47.49,
+        "sum_stream_decode_tps": 88.12,
+        "ttft_ms": [
+          369.57,
+          818.13
+        ]
+      },
+      "maya": {
+        "concurrency": 2,
+        "wall_s": 3.199,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 60.01,
+        "per_stream_decode_tps": [
+          34.79,
+          42.52
+        ],
+        "min_stream_tps": 34.79,
+        "max_stream_tps": 42.52,
+        "sum_stream_decode_tps": 77.31,
+        "ttft_ms": [
+          463.45,
+          960.02
+        ]
+      }
+    },
+    "c4": {
+      "release": {
+        "concurrency": 4,
+        "wall_s": 4.552,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 84.36,
+        "per_stream_decode_tps": [
+          24.16,
+          32.34,
+          28.66,
+          25.79
+        ],
+        "min_stream_tps": 24.16,
+        "max_stream_tps": 32.34,
+        "sum_stream_decode_tps": 110.95,
+        "ttft_ms": [
+          368.35,
+          1613.09,
+          1206.37,
+          799.81
+        ]
+      },
+      "maya": {
+        "concurrency": 4,
+        "wall_s": 6.095,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 63.0,
+        "per_stream_decode_tps": [
+          17.19,
+          18.52,
+          20.73,
+          23.72
+        ],
+        "min_stream_tps": 17.19,
+        "max_stream_tps": 23.72,
+        "sum_stream_decode_tps": 80.16,
+        "ttft_ms": [
+          466.69,
+          962.6,
+          1509.04,
+          2087.37
+        ]
+      }
+    }
+  },
+  "matched_cold_dspark": {
+    "16k": {
+      "status": "completed",
+      "input_tokens": 16411,
+      "cached_tokens": 0,
+      "output_tokens": 59,
+      "ttft_ms": 7863.52,
+      "decode_s": 1.2995,
+      "decode_tps": 44.63,
+      "e2e_s": 9.1633,
+      "itl_p50_ms": 0.048,
+      "prefill_tps": 2086.98,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+      "reasoning_len": 0
+    },
+    "131k": {
+      "status": "completed",
+      "input_tokens": 131099,
+      "cached_tokens": 0,
+      "output_tokens": 57,
+      "ttft_ms": 54393.18,
+      "decode_s": 1.0753,
+      "decode_tps": 52.08,
+      "e2e_s": 55.5208,
+      "itl_p50_ms": 0.035,
+      "prefill_tps": 2410.21,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+      "reasoning_len": 0
+    }
+  },
+  "tool_round_trip": [
+    {
+      "status": "completed",
+      "prompt_tokens": 8287,
+      "cached_tokens": 0,
+      "output_tokens": 61,
+      "reasoning_tokens": 15,
+      "ttft_ms": 7307.77,
+      "itl_ms": 14.88,
+      "e2e_s": 8.2004,
+      "decode_s": 0.892584,
+      "decode_tps": 67.22,
+      "e2e_tps": 7.44,
+      "reasoning_text": "I need to look up the audit code for \"violet coupler\".",
+      "assistant_text": "",
+      "tool_calls": [
+        {
+          "arguments": "{\"item\":\"violet coupler\"}",
+          "call_id": "call_1_e4edf056",
+          "id": "fc_a67f789d09a74517",
+          "name": "lookup_audit_code",
+          "status": "completed",
+          "type": "function_call"
+        }
+      ]
+    },
+    {
+      "status": "completed",
+      "prompt_tokens": 8098,
+      "cached_tokens": 7990,
+      "output_tokens": 16,
+      "reasoning_tokens": 13,
+      "ttft_ms": 920.44,
+      "itl_ms": 23.62,
+      "e2e_s": 1.2747,
+      "decode_s": 0.354233,
+      "decode_tps": 42.35,
+      "e2e_tps": 12.55,
+      "reasoning_text": "The audit code is 47. Reply with just the number.",
+      "assistant_text": "47",
+      "tool_calls": []
+    }
+  ],
+  "selection": "Enable the gathered values on native decode and verify rows 1\u20138. DS_GGUF_GATHER_VALUES=0 and the exact reference keep the original route. Four MiB of values per GPU plus 20 KiB of descriptors. Length-1M device tests measure kernel parity; model capacity is a separate test.",
+  "archive_sha256": "4d7f902882741c42c455d04d4316085f5c447add2899b110de96738ff029e720",
+  "tested_build_sha256": "c7f44db6090d8104051a9a7fdd958738ff2f9b57c8a68ebafa038ead985be4f2",
+  "default_build_sha256": "e93d4ea39775d8b0d629d94491cb90ea887aad6a463637fa501b8a2e2676f551"
+}

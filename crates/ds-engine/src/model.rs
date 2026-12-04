@@ -987,8 +987,14 @@ struct PrefillChunk<'a> {
     kv_views: &'a mut PrefillKvViews,
 }
 
+struct DecodeSelectedValues {
+    values: DeviceBuf<u16>,
+    indices: DeviceBuf<i32>,
+}
+
 struct GpuExecCtx {
     peer_rows: Option<peer_rows::PeerRows>,
+    selected_values: Option<DecodeSelectedValues>,
     live_transfer: Option<CudaStream>,
     scratch: ScratchBuffers,
     prefill_compressed_kv: DeviceBuf<u16>,
@@ -1062,6 +1068,7 @@ impl GpuExecCtx {
             };
         Ok(Self {
             peer_rows: None,
+            selected_values: None,
             live_transfer: gguf_bool_env("DS_GGUF_LIVE_EXPERTS")?
                 .unwrap_or(true)
                 .then(|| device.create_stream_with_priority(false))
@@ -5351,6 +5358,18 @@ impl RigModelRunner {
             }
             device.set_device(0)?;
         }
+        if gguf_bool_env("DS_GGUF_GATHER_VALUES")?.unwrap_or(true) && !exact_reference {
+            for (gpu, stage) in gpus.iter_mut().enumerate() {
+                device.set_device(gpu)?;
+                stage.selected_values = Some(DecodeSelectedValues {
+                    values: DeviceBuf::alloc(GGUF_DECODE_ROWS * ds41::INDEX_TOPK * ds41::HEAD_DIM)?,
+                    indices: DeviceBuf::alloc(
+                        GGUF_DECODE_ROWS * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+                    )?,
+                });
+            }
+            device.set_device(0)?;
+        }
         let split_attention_rows = gguf_bool_env("DS_GGUF_PEER_ROWS")?.unwrap_or(true)
             && !use_dspark
             && dfly2_weights.is_none()
@@ -6580,15 +6599,48 @@ impl LayerExecution<'_> {
             } else {
                 (std::ptr::null(), 0, ds41::SLIDING_WINDOW as i32)
             };
+            let original_ids = scratch.d_active_topk_idxs.as_ptr();
+            let (values, value_stride, attention_ids) = if let Some(selected) =
+                stage.and_then(|gpu| gpu.selected_values.as_ref())
+                && !self.prefill
+                && b <= GGUF_DECODE_ROWS
+                && !comp_ptr.is_null()
+            {
+                // The handoff brings the previous stage's index list. A local indexer
+                // replaces it. Between those points every layer reads the same value rows.
+                let (first, _) =
+                    ds_config::hw::PIPELINE_LAYER_RANGES[ds_config::hw::layer_gpu_index(lid)];
+                if lid == first || layer.indexer.is_some() {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_gather_decode_compressed_rows(
+                                comp_ptr,
+                                slots,
+                                original_ids,
+                                selected.values.as_ptr().cast_mut(),
+                                selected.indices.as_ptr().cast_mut(),
+                                window_ring_cap as i32,
+                                max_comp,
+                                b as i32,
+                                s,
+                            )
+                        },
+                        "gather selected compressed value rows",
+                    )?;
+                }
+                (selected.values.as_ptr(), 0, selected.indices.as_ptr())
+            } else {
+                (comp_ptr, max_comp, original_ids)
+            };
             check_cuda(
                 unsafe {
                     ffi::ds_sparse_mla_attn_rope_dual_bf16(
                         scratch.q.as_ptr(),
                         scratch.window_kv.as_ptr().add(win_layer_off),
-                        comp_ptr,
+                        values,
                         slots,
                         layer.attn_sink.as_ptr(),
-                        scratch.d_active_topk_idxs.as_ptr(),
+                        attention_ids,
                         rope_ptr,
                         positions,
                         scratch.attention_output().cast_mut(),
@@ -6597,7 +6649,7 @@ impl LayerExecution<'_> {
                         ds41::HEAD_DIM as i32,
                         ds41::QK_ROPE_HEAD_DIM as i32,
                         window_ring_cap as i32,
-                        max_comp,
+                        value_stride,
                         topk,
                         (ds41::HEAD_DIM as f32).sqrt().recip(),
                         s,
