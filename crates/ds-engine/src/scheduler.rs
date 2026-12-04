@@ -992,14 +992,19 @@ impl EngineHandle {
                                 let verify_pair = decode_indices.len() == 2
                                     && !has_prefill
                                     && r.gguf_verify_proposals().is_some_and(|proposals| {
-                                        decode_indices.iter().all(|&idx| {
-                                            let seq = &active[idx];
-                                            seq.req.temperature <= 1e-4
-                                                && slot_dspark_synced[seq.seq_slot]
-                                                && seq.req.max_output_tokens.saturating_sub(seq.generated) >= 2
-                                                && seq.pos > 0
-                                                && seq.pos + proposals + 1 < RIG_ACTUAL_MAX_CONTEXT_TOKENS
-                                        })
+                                        let history = [decode_indices[0], decode_indices[1]].map(|idx| {
+                                            let slot = active[idx].seq_slot;
+                                            (slot_dspark_steps[slot], slot_dspark_accepted[slot])
+                                        });
+                                        r.gguf_pair_verify_enabled(proposals, history)
+                                            && decode_indices.iter().all(|&idx| {
+                                                let seq = &active[idx];
+                                                seq.req.temperature <= 1e-4
+                                                    && slot_dspark_synced[seq.seq_slot]
+                                                    && seq.req.max_output_tokens.saturating_sub(seq.generated) >= 2
+                                                    && seq.pos > 0
+                                                    && seq.pos + proposals + 1 < RIG_ACTUAL_MAX_CONTEXT_TOKENS
+                                            })
                                     });
                                 if (2..=8).contains(&decode_indices.len()) && !verify_pair {
                                     let prefill_ready = active.len() - decode_indices.len();

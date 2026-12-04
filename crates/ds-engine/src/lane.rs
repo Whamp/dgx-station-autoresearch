@@ -107,6 +107,13 @@ pub fn seq_phase(prefill_idx: usize, promt_tokens: usize) -> SeqPhase {
     }
 }
 
+/// A greedy pair gets two trial rounds per request. Past that point, keep
+/// drafting when at least two thirds of its proposals have been accepted.
+pub(crate) fn pair_draft_pays(proposals: usize, history: [(usize, usize); 2]) -> bool {
+    let [(a_steps, a_hits), (b_steps, b_hits)] = history;
+    a_steps.min(b_steps) < 2 || 3 * (a_hits + b_hits) >= 2 * proposals * (a_steps + b_steps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +195,14 @@ mod tests {
     }
 
     #[test]
+    fn pair_draft_tracks_the_two_current_requests() {
+        assert!(super::pair_draft_pays(5, [(17, 2), (1, 0)]));
+        assert!(!super::pair_draft_pays(5, [(3, 10), (3, 9)]));
+        assert!(super::pair_draft_pays(5, [(3, 10), (3, 10)]));
+        assert!(super::pair_draft_pays(4, [(3, 8), (3, 8)]));
+    }
+
+    #[test]
     fn everystate_conform_scheduler_lane_trace() {
         use std::io::Write as _;
 
@@ -250,8 +265,16 @@ mod tests {
             r#"{{"action":"DecodeDsparkB2","params":[1,2],"state":{{"laneTurn":"{}","lastLane":"{}","dsparkViolation":false}}}}"#,
             turn_str(s.turn), lane_str(s.chosen),
         ));
+        // Both target-only rows also write their DSpark seed. After slot 2
+        // finishes, slot 1 can resume single-stream verification immediately.
+        s = step(s, ev(false, true));
+        assert_eq!(s.chosen, Lane::Decode);
+        lines.push(r#"{"action":"DecodePipelined","state":{"lastLane":"decode","dsparkViolation":false}}"#.into());
         lines
             .push(r#"{"action":"CompleteDecode","params":[2],"state":{"prefillStreak":0}}"#.into());
+        s = step(s, ev(false, true));
+        assert_eq!(s.chosen, Lane::Decode);
+        lines.push(r#"{"action":"DecodeDsparkB1","params":[1],"state":{"dsparkViolation":false}}"#.into());
         lines.push(r#"{"action":"Admit","params":[2],"state":{"prefillStreak":0}}"#.into());
         // Interleaved: PrefillChunk slot 2 -> yields turn to Decode
         s = step(s, ev(true, true));

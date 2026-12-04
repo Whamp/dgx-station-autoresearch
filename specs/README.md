@@ -7,7 +7,7 @@ covering the core concurrent GPU, scheduling, streaming-API, and CLI state machi
 ## Run the checks
 
 ```bash
-# Check 23 configurations, including 4 liveness checks, and 34 broken mutations.
+# Check 23 configurations, including 4 liveness checks, and 35 broken mutations.
 just verify-specs
 
 # Run Rust trace-conformance tests (`everystate conform` inside `cargo test`):
@@ -24,7 +24,7 @@ just test-conform
 | `GgufGpuExpertStage.tla` | `crates/ds-cuda/csrc/ds_gguf_gemm.cu` (GPU route selection and expert staging) | Both routed MMA kernels see the current packed weights and the scratch survives until down projection completes | `GgufGpuExpertStageBrokenCopy.cfg`, `GgufGpuExpertStageBrokenReuse.cfg` (exit 12) |
 | `GgufLiveExperts.tla` | GGUF decode promotion in `model/live_experts.rs` | Active descriptors reference completed copies. A decode finishes before its resident slot becomes spare. | `GgufLiveExpertsBrokenEarlyPublish.cfg` |
 | `GgufColdSlabs.tla` | `crates/ds-engine/src/model.rs` (packed cold expert banks) | Read after DMA completion and wait for all layer use before overwriting a bank. Checked with one and two banks | `GgufColdSlabsBrokenOverwrite.cfg` (exit 12) |
-| `SchedulerLane.tla` | `crates/ds-engine/src/lane.rs`, `crates/ds-engine/src/scheduler.rs`, `crates/ds-engine/src/kv_block.rs` | `KvAccountingExact`, `NoDecodeStarvation`, `DsparkSyncSoundness`, `CleanIdleSlots`, deadlock-freedom | `SchedulerLaneBroken.cfg` (exit 12: KV reservation leak on abort), `SchedulerLaneBrokenPairSeed.cfg` (paired verification with one stale draft seed) |
+| `SchedulerLane.tla` | `crates/ds-engine/src/lane.rs`, `crates/ds-engine/src/scheduler.rs`, `crates/ds-engine/src/kv_block.rs` | `KvAccountingExact`, `NoDecodeStarvation`, `DsparkSyncSoundness`, `CleanIdleSlots`, deadlock-freedom | `SchedulerLaneBroken.cfg` (exit 12: KV reservation leak on abort), `SchedulerLaneBrokenPairSeed.cfg` (paired verification with one stale draft seed), `SchedulerLaneBrokenPipelineSeed.cfg` (target-only pipeline omits a required draft KV update) |
 | `ResponsesSse.tla` | `crates/ds-server/src/sse_fsm.rs`, `crates/ds-server/src/lib.rs` (`stream_responses_sse`) | `SingleOpenItem`, `NoEmitAfterTerminal`, `AllItemsClosedOnTerminal`, `IndexAccounting`, exact wire `seqNum`, deadlock-freedom | `ResponsesSseBroken.cfg` (exit 12: legacy dual-open reasoning + message item bug) |
 | `StreamPrinter.tla` | `crates/ds-cli/src/ui.rs` (`printer_fsm`, `StreamPrinter`) | `NoFormatViolation`, `NoRailOpenDuringAnswerOrFinish`, `HiddenThinkingNeverOpensRail`, deadlock-freedom | `StreamPrinterBroken.cfg` (exit 12: legacy `think_started` blocking second thinking rail) |
 | `PromptLogits.tla` | Complete short text prompt snapshots in `model.rs` and `scheduler.rs` | Only identical tokens restore the saved distribution. Sampling uses the current draw. Drafted hits require seeded rings, and new copies require host headroom. | `PromptLogitsBrokenPrefix.cfg`, `PromptLogitsBrokenDraw.cfg`, `PromptLogitsBrokenSeed.cfg`, `PromptLogitsBrokenBudget.cfg` |

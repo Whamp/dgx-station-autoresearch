@@ -1700,6 +1700,7 @@ struct GgufPipeline {
     engram: GgufEngramWorker,
     prefetch_draft_engram: bool,
     pipeline_verify: bool,
+    pair_verify: Option<bool>,
     profile_batches: Option<Cell<[bool; GGUF_DECODE_ROWS]>>,
     profile_prefill: Cell<bool>,
     prefill: GgufPrefillLayout,
@@ -5409,6 +5410,9 @@ impl RigModelRunner {
         device.set_device(last_gpu)?;
         let final_norm = load_u16_vram(store, "norm.weight", &gpus[last_gpu].stream)?;
         let head = load_projection(store, "head", &gpus[last_gpu].stream)?;
+        // The paired-acceptance workload was qualified on the Mix-128G head.
+        let pair_verify = gguf_bool_env("DS_GGUF_PAIR_VERIFY")?
+            .or((head.dtype != DType::Q6_K).then_some(true));
         let head_shards = if !exact_reference
             && gguf_bool_env("DS_GGUF_SHARD_HEAD")?
                 .unwrap_or(head.dtype == DType::Q6_K && dfly2_weights.is_none())
@@ -5574,6 +5578,7 @@ impl RigModelRunner {
                 greedy_head_graphs: RefCell::new(std::array::from_fn(|_| GgufDecodeGraph::Cold)),
                 engram,
                 pipeline_verify,
+                pair_verify,
                 prefetch_draft_engram: std::env::var_os("DS_PREFETCH_DSPARK_ENGRAM").as_deref()
                     != Some(std::ffi::OsStr::new("0")),
                 profile_batches: (std::env::var_os("DS_PROFILE_STEP").as_deref()
@@ -13266,6 +13271,16 @@ impl RigModelRunner {
     pub(crate) fn gguf_verify_proposals(&self) -> Option<usize> {
         self.gguf_pipeline.as_ref().filter(|p| p.pipeline_verify)?;
         self.dspark.as_ref().map(|draft| draft.greedy_proposals)
+    }
+
+    pub(crate) fn gguf_pair_verify_enabled(
+        &self,
+        proposals: usize,
+        history: [(usize, usize); 2],
+    ) -> bool {
+        self.gguf_pipeline.as_ref().is_some_and(|p| {
+            p.pair_verify.unwrap_or_else(|| crate::lane::pair_draft_pays(proposals, history))
+        })
     }
 
     pub fn has_dspark(&self) -> bool {

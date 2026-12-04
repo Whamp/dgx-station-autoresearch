@@ -1,0 +1,530 @@
+{
+  "cycle": 46,
+  "checkpoint": "Mix-128G, DSpark, four RTX 3090s, native BF16/FP32, four million-token slots",
+  "measurements": {
+    "pair-policy-0-1": {
+      "coding": {
+        "c1_coding": 58.264,
+        "c1_reasoning": 70.197,
+        "c1_itl_ms": 15.762,
+        "c1_ttft_ms": 1.347,
+        "c2": 53.819,
+        "c4": 113.085
+      },
+      "exact_outputs_vs_first_of_28": 28,
+      "exact_outputs_vs_plain_of_28": 28,
+      "C2_counting": [
+        {
+          "concurrency": 2,
+          "wall_s": 3.629,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 52.91,
+          "per_stream_decode_tps": [
+            34.94,
+            29.5
+          ],
+          "min_stream_tps": 29.5,
+          "max_stream_tps": 34.94,
+          "sum_stream_decode_tps": 64.44,
+          "ttft_ms": [
+            908.61,
+            406.21
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.998,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 96.11,
+          "per_stream_decode_tps": [
+            48.83,
+            47.63
+          ],
+          "min_stream_tps": 47.63,
+          "max_stream_tps": 48.83,
+          "sum_stream_decode_tps": 96.46,
+          "ttft_ms": [
+            51.32,
+            1.95
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.96,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 97.94,
+          "per_stream_decode_tps": [
+            51.34,
+            50.24
+          ],
+          "min_stream_tps": 50.24,
+          "max_stream_tps": 51.34,
+          "sum_stream_decode_tps": 101.58,
+          "ttft_ms": [
+            1.96,
+            68.42
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.938,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 99.09,
+          "per_stream_decode_tps": [
+            51.94,
+            50.82
+          ],
+          "min_stream_tps": 50.82,
+          "max_stream_tps": 51.94,
+          "sum_stream_decode_tps": 102.76,
+          "ttft_ms": [
+            1.5,
+            67.23
+          ]
+        }
+      ],
+      "paired_verify": 1
+    },
+    "pair-policy-1-0": {
+      "coding": {
+        "c1_coding": 58.642,
+        "c1_reasoning": 70.823,
+        "c1_itl_ms": 15.784,
+        "c1_ttft_ms": 1.419,
+        "c2": 85.559,
+        "c4": 130.206
+      },
+      "exact_outputs_vs_first_of_28": 28,
+      "exact_outputs_vs_plain_of_28": 28,
+      "C2_counting": [
+        {
+          "concurrency": 2,
+          "wall_s": 3.357,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 57.2,
+          "per_stream_decode_tps": [
+            32.7,
+            37.47
+          ],
+          "min_stream_tps": 32.7,
+          "max_stream_tps": 37.47,
+          "sum_stream_decode_tps": 70.17,
+          "ttft_ms": [
+            375.93,
+            820.05
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 2.329,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 82.44,
+          "per_stream_decode_tps": [
+            42.07,
+            42.07
+          ],
+          "min_stream_tps": 42.07,
+          "max_stream_tps": 42.07,
+          "sum_stream_decode_tps": 84.14,
+          "ttft_ms": [
+            1.65,
+            69.92
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 2.266,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 84.72,
+          "per_stream_decode_tps": [
+            43.32,
+            43.22
+          ],
+          "min_stream_tps": 43.22,
+          "max_stream_tps": 43.32,
+          "sum_stream_decode_tps": 86.54,
+          "ttft_ms": [
+            1.47,
+            67.41
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 2.245,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 85.53,
+          "per_stream_decode_tps": [
+            43.69,
+            43.68
+          ],
+          "min_stream_tps": 43.68,
+          "max_stream_tps": 43.69,
+          "sum_stream_decode_tps": 87.37,
+          "ttft_ms": [
+            1.39,
+            68.73
+          ]
+        }
+      ],
+      "paired_verify": 0
+    },
+    "pair-policy-2-0": {
+      "coding": {
+        "c1_coding": 58.59,
+        "c1_reasoning": 70.758,
+        "c1_itl_ms": 15.784,
+        "c1_ttft_ms": 1.347,
+        "c2": 87.981,
+        "c4": 129.917
+      },
+      "exact_outputs_vs_first_of_28": 28,
+      "exact_outputs_vs_plain_of_28": 28,
+      "C2_counting": [
+        {
+          "concurrency": 2,
+          "wall_s": 3.344,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 57.41,
+          "per_stream_decode_tps": [
+            32.8,
+            37.59
+          ],
+          "min_stream_tps": 32.8,
+          "max_stream_tps": 37.59,
+          "sum_stream_decode_tps": 70.39,
+          "ttft_ms": [
+            372.81,
+            815.85
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 2.398,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 80.08,
+          "per_stream_decode_tps": [
+            40.51,
+            40.73
+          ],
+          "min_stream_tps": 40.51,
+          "max_stream_tps": 40.73,
+          "sum_stream_decode_tps": 81.24,
+          "ttft_ms": [
+            51.91,
+            1.1
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 2.273,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 84.47,
+          "per_stream_decode_tps": [
+            43.13,
+            43.07
+          ],
+          "min_stream_tps": 43.07,
+          "max_stream_tps": 43.13,
+          "sum_stream_decode_tps": 86.2,
+          "ttft_ms": [
+            1.4,
+            66.11
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 2.245,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 85.52,
+          "per_stream_decode_tps": [
+            43.71,
+            43.65
+          ],
+          "min_stream_tps": 43.65,
+          "max_stream_tps": 43.71,
+          "sum_stream_decode_tps": 87.36,
+          "ttft_ms": [
+            1.35,
+            67.73
+          ]
+        }
+      ],
+      "paired_verify": 0
+    },
+    "pair-policy-3-1": {
+      "coding": {
+        "c1_coding": 58.698,
+        "c1_reasoning": 70.951,
+        "c1_itl_ms": 15.743,
+        "c1_ttft_ms": 1.341,
+        "c2": 54.744,
+        "c4": 120.713
+      },
+      "exact_outputs_vs_first_of_28": 28,
+      "exact_outputs_vs_plain_of_28": 28,
+      "C2_counting": [
+        {
+          "concurrency": 2,
+          "wall_s": 2.871,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 66.88,
+          "per_stream_decode_tps": [
+            39.88,
+            46.39
+          ],
+          "min_stream_tps": 39.88,
+          "max_stream_tps": 46.39,
+          "sum_stream_decode_tps": 86.27,
+          "ttft_ms": [
+            376.59,
+            822.25
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.968,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 97.57,
+          "per_stream_decode_tps": [
+            51.12,
+            50.08
+          ],
+          "min_stream_tps": 50.08,
+          "max_stream_tps": 51.12,
+          "sum_stream_decode_tps": 101.2,
+          "ttft_ms": [
+            1.45,
+            69.9
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.945,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 98.7,
+          "per_stream_decode_tps": [
+            51.74,
+            50.57
+          ],
+          "min_stream_tps": 50.57,
+          "max_stream_tps": 51.74,
+          "sum_stream_decode_tps": 102.31,
+          "ttft_ms": [
+            1.37,
+            65.86
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.927,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 99.63,
+          "per_stream_decode_tps": [
+            52.19,
+            51.1
+          ],
+          "min_stream_tps": 51.1,
+          "max_stream_tps": 52.19,
+          "sum_stream_decode_tps": 103.29,
+          "ttft_ms": [
+            1.46,
+            67.07
+          ]
+        }
+      ],
+      "paired_verify": 1
+    },
+    "pair-auto-0": {
+      "coding": {
+        "c1_coding": 58.597,
+        "c1_reasoning": 70.768,
+        "c1_itl_ms": 15.767,
+        "c1_ttft_ms": 1.226,
+        "c2": 85.57,
+        "c4": 120.582
+      },
+      "vs_target_only_of_28": 28,
+      "vs_forced_pairs_of_28": 28,
+      "C2_counting": [
+        {
+          "concurrency": 2,
+          "wall_s": 2.87,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 66.9,
+          "per_stream_decode_tps": [
+            39.9,
+            46.33
+          ],
+          "min_stream_tps": 39.9,
+          "max_stream_tps": 46.33,
+          "sum_stream_decode_tps": 86.23,
+          "ttft_ms": [
+            375.44,
+            818.64
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.978,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 97.06,
+          "per_stream_decode_tps": [
+            50.82,
+            49.77
+          ],
+          "min_stream_tps": 49.77,
+          "max_stream_tps": 50.82,
+          "sum_stream_decode_tps": 100.59,
+          "ttft_ms": [
+            1.4,
+            68.44
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.952,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 98.39,
+          "per_stream_decode_tps": [
+            51.58,
+            50.45
+          ],
+          "min_stream_tps": 50.45,
+          "max_stream_tps": 51.58,
+          "sum_stream_decode_tps": 102.03,
+          "ttft_ms": [
+            1.46,
+            67.3
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.934,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 99.27,
+          "per_stream_decode_tps": [
+            52.03,
+            50.91
+          ],
+          "min_stream_tps": 50.91,
+          "max_stream_tps": 52.03,
+          "sum_stream_decode_tps": 102.94,
+          "ttft_ms": [
+            1.33,
+            66.77
+          ]
+        }
+      ]
+    },
+    "pair-auto-1": {
+      "coding": {
+        "c1_coding": 58.599,
+        "c1_reasoning": 70.787,
+        "c1_itl_ms": 15.793,
+        "c1_ttft_ms": 1.332,
+        "c2": 84.867,
+        "c4": 120.749
+      },
+      "vs_target_only_of_28": 28,
+      "vs_forced_pairs_of_28": 28,
+      "C2_counting": [
+        {
+          "concurrency": 2,
+          "wall_s": 2.882,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 66.62,
+          "per_stream_decode_tps": [
+            39.71,
+            46.07
+          ],
+          "min_stream_tps": 39.71,
+          "max_stream_tps": 46.07,
+          "sum_stream_decode_tps": 85.78,
+          "ttft_ms": [
+            374.55,
+            818.87
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.985,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 96.72,
+          "per_stream_decode_tps": [
+            50.66,
+            49.61
+          ],
+          "min_stream_tps": 49.61,
+          "max_stream_tps": 50.66,
+          "sum_stream_decode_tps": 100.27,
+          "ttft_ms": [
+            1.57,
+            69.01
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.962,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 97.84,
+          "per_stream_decode_tps": [
+            51.3,
+            50.17
+          ],
+          "min_stream_tps": 50.17,
+          "max_stream_tps": 51.3,
+          "sum_stream_decode_tps": 101.47,
+          "ttft_ms": [
+            1.71,
+            67.85
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 1.944,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 98.76,
+          "per_stream_decode_tps": [
+            51.78,
+            50.69
+          ],
+          "min_stream_tps": 50.69,
+          "max_stream_tps": 51.78,
+          "sum_stream_decode_tps": 102.47,
+          "ttft_ms": [
+            1.44,
+            68.77
+          ]
+        }
+      ]
+    }
+  },
+  "summary": {
+    "always": {
+      "c1_coding": 58.481,
+      "c1_reasoning": 70.574,
+      "c2": 54.2815,
+      "c4": 116.899,
+      "C2_counting_cold": 59.894999999999996,
+      "C2_counting_warm": 98.32
+    },
+    "target_only": {
+      "c1_coding": 58.616,
+      "c1_reasoning": 70.7905,
+      "c2": 86.77,
+      "c4": 130.0615,
+      "C2_counting_cold": 57.305,
+      "C2_counting_warm": 84.595
+    },
+    "adaptive": {
+      "c1_coding": 58.598,
+      "c1_reasoning": 70.7775,
+      "c2": 85.2185,
+      "c4": 120.6655,
+      "C2_counting_cold": 66.76,
+      "C2_counting_warm": 98.11500000000001
+    }
+  },
+  "decision": "Ship measured acceptance-based scheduling for greedy Mix-128G DSpark pairs. Give each request two trial steps. Continue paired draft verification when at least two thirds of the proposals across these two requests were accepted. Otherwise use the existing target-only microbatch, whose emitted rows still advance each previously valid draft seed. A single remaining request can resume DSpark immediately. The two adaptive runs reached 85.57 and 84.87 aggregate coding tok/s (forced paired mean 54.28), and repeated counting remained at a median ~98 tok/s instead of ~85 when always forcing target-only. Adaptive C1 coding and reasoning measured 58.60 and 70.78 tok/s on the paired-study prompts. All 28 complete response strings and lengths matched the forced and scalar target controls. This dispatch changes no model math, KV allocation or sampling rule. DS_GGUF_PAIR_VERIFY=1 and =0 force paired or target-only scheduling for ablation. Other checkpoint types retain the original pair selection by default.",
+  "archive_sha256": "5a749310ef3043064fcf06a5896f42b2de79cef9cecae578ddcc9eb3e96b04a1"
+}

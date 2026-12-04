@@ -18,6 +18,7 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
   MaxSlots,             \* Number of concurrent sequence slots (e.g. 3)
   KvTotal,              \* Total paged KV blocks available (e.g. 6)
+  WritePipelineSeed,    \* A pipelined target row advances the draft KV for every already-seeded slot
   RequireBothDraftSeeds, \* Paired verification requires current DSpark KV for both slots
   ReleaseReserveOnAbort \* TRUE in fixed code; FALSE reproduces reservation leak bug
 
@@ -142,6 +143,17 @@ DecodeDsparkB2(s1, s2) ==
   /\ dsparkViolation' = (dsparkViolation \/ ~dsparkSynced[s1] \/ ~dsparkSynced[s2])
   /\ UNCHANGED <<slotPhase, kvAlloc, kvReserved, kvFree, totalReserved, dsparkSynced>>
 
+\* The target-only GGUF microbatch writes a draft seed from each completed
+\* hidden row before sampling. A previously unseeded slot stays unseeded.
+DecodePipelined ==
+  /\ Cardinality(DecodeSlots) >= 2
+  /\ (PrefillSlots = {} \/ laneTurn = "decode")
+  /\ laneTurn' = "prefill"
+  /\ lastLane' = "decode"
+  /\ prefillStreak' = 0
+  /\ dsparkViolation' = (dsparkViolation \/ (~WritePipelineSeed /\ (\E s \in DecodeSlots : dsparkSynced[s])))
+  /\ UNCHANGED <<slotPhase, kvAlloc, kvReserved, kvFree, totalReserved, dsparkSynced>>
+
 \* Batched decode step across all decoding slots (`scheduler.rs:748`).
 \* Invalidates `dsparkSynced` on all decoding slots because batched verify does not advance MTP KV.
 DecodeBatched ==
@@ -183,6 +195,7 @@ Next ==
                        \/ (\E syn \in BOOLEAN : PrefillFinish(s, syn))
                        \/ DecodeDsparkB1(s) \/ CompleteDecode(s) \/ AbortSlot(s))
   \/ (\E s1, s2 \in Slots : DecodeDsparkB2(s1, s2))
+  \/ DecodePipelined
   \/ DecodeBatched
 
 Spec == Init /\ [][Next]_vars
