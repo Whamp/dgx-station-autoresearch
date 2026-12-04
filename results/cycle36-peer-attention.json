@@ -1,0 +1,67 @@
+{
+  "cycle": 36,
+  "base": "18a22e3",
+  "checkpoint": "Maya Mix-128G GGUF, four 1M BF16 slots, no drafter",
+  "protocol": "Five alternating pairs of 128-token coding and reasoning C1 completions, then three 96-token batches each at C2 and C4. Median steady decode for each scalar prompt; median aggregate end-to-end throughput for the batches. All measurements on 4x3090.",
+  "measurements": {
+    "qout-off": {
+      "c1_coding": 48.974,
+      "c1_reasoning": 48.476,
+      "c1_itl_ms": 20.556,
+      "c1_ttft_ms": 1.143,
+      "c2": 89.655,
+      "c4": 132.746
+    },
+    "qout-on": {
+      "c1_coding": 50.338,
+      "c1_reasoning": 49.848,
+      "c1_itl_ms": 19.992,
+      "c1_ttft_ms": 1.166,
+      "c2": 89.243,
+      "c4": 132.571
+    },
+    "peer-shared": {
+      "c1_coding": 47.763,
+      "c1_reasoning": 47.393,
+      "c1_itl_ms": 21.075,
+      "c1_ttft_ms": 1.152,
+      "c2": 89.253,
+      "c4": 133.4
+    },
+    "peer-off": {
+      "c1_coding": 49.034,
+      "c1_reasoning": 48.568,
+      "c1_itl_ms": 20.557,
+      "c1_ttft_ms": 1.187,
+      "c2": 89.89,
+      "c4": 133.381
+    },
+    "peer-on": {
+      "c1_coding": 50.514,
+      "c1_reasoning": 50.115,
+      "c1_itl_ms": 19.919,
+      "c1_ttft_ms": 1.167,
+      "c2": 86.558,
+      "c4": 127.948
+    }
+  },
+  "full_text_matches_of_28": {
+    "qout-off": 28,
+    "qout-on": 28,
+    "peer-shared": 28,
+    "peer-off": 28,
+    "peer-on": 28
+  },
+  "fixed_and_free_router_EAR10_640_positions_each": {
+    "fixed_router": 0.999344,
+    "free_router": 0.992181
+  },
+  "packed_attention_rows_bytes_per_peer": 235929600,
+  "total_devices": 4,
+  "gpu_replay": "1, 2, 4 devices preserved all 32768 BF16 output words. Standalone timings include graph handoff, projection and return.",
+  "protocol_and_code_quality": "just test passed; 23 TLA configurations and 33 mutations. Aislop, zero errors and the same 44 warnings as the baseline scan.",
+  "lean": "PeerRows.lean checks half ownership, row byte offsets and exact output bits for the same evaluator. The CUDA graph and physical peer transfer are covered by hardware replay.",
+  "decision": "Split query and output row projections only for native, undrafted scalar decoding. Disable with DS_GGUF_PEER_ROWS=0, or use exact-reference mode. Staggered C2/C4 microbatches use normal stage-local projections. The independent shared-expert placement lost C1 throughput and was removed. The ternary activation lookup matched all 13824 tested words but took over 5x the control time and was rejected.",
+  "archive_sha256": "aad6a2cd52965ae0e0814037115e0fb88c99fc8c20a2de3c0ba9448f04e2356c",
+  "release_binary_sha256": "76b0b867ea0f10a9c90292646455d6b4686c3198ed4011769523587069c72de5"
+}

@@ -988,6 +988,7 @@ struct PrefillChunk<'a> {
 }
 
 struct GpuExecCtx {
+    peer_rows: Option<peer_rows::PeerRows>,
     live_transfer: Option<CudaStream>,
     scratch: ScratchBuffers,
     prefill_compressed_kv: DeviceBuf<u16>,
@@ -1060,6 +1061,7 @@ impl GpuExecCtx {
                 0
             };
         Ok(Self {
+            peer_rows: None,
             live_transfer: gguf_bool_env("DS_GGUF_LIVE_EXPERTS")?
                 .unwrap_or(true)
                 .then(|| device.create_stream_with_priority(false))
@@ -3546,6 +3548,7 @@ fn unpack_mxfp4(raw: &[u8], packed: &mut [u8], scales: &mut [u8]) {
 }
 
 mod dfly2;
+mod peer_rows;
 mod live_experts;
 use live_experts::LiveExperts;
 
@@ -5348,6 +5351,17 @@ impl RigModelRunner {
             }
             device.set_device(0)?;
         }
+        let split_attention_rows = gguf_bool_env("DS_GGUF_PEER_ROWS")?.unwrap_or(true)
+            && !use_dspark
+            && dfly2_weights.is_none()
+            && !exact_reference
+            && !(activation_mode.decode && q8_projections.attention);
+        if split_attention_rows {
+            for (gpu, stage) in gpus.iter_mut().enumerate() {
+                stage.peer_rows = peer_rows::PeerRows::load(gpu, store, &device)?;
+            }
+            device.set_device(0)?;
+        }
         let embed = GgufEmbedding::load(store)?;
         device.set_device(last_gpu)?;
         let final_norm = load_u16_vram(store, "norm.weight", &gpus[last_gpu].stream)?;
@@ -6340,77 +6354,72 @@ impl LayerExecution<'_> {
         }
         ev_join_kv.record(aux_stream)?;
 
-        // 3. Normalize the query once for the attention and indexer projections.
-        if real_kv && layer.indexer.is_some() {
-            let idx = layer.indexer.as_ref().unwrap();
+        // Both projections consume the same normalized query, including the peer rows.
+        check_cuda(
+            unsafe {
+                ffi::ds_rmsnorm_strided_bf16(
+                    scratch.qr.as_ptr(),
+                    qr_kv_stride,
+                    layer.q_norm.as_ptr(),
+                    scratch.qr_norm.as_ptr().cast_mut(),
+                    b as i32,
+                    ds41::Q_LORA_RANK as i32,
+                    ds41::RMS_NORM_EPS,
+                    s,
+                )
+            },
+            "q_norm_strided",
+        )?;
+        let peer = stage
+            .and_then(|stage| stage.peer_rows.as_ref())
+            .filter(|_| {
+                b == 1
+                    && !self.prefill
+                    && microbatch.is_none()
+                    && !matches!(
+                        self.attention_matmul,
+                        GgufMatmul::Q8Mma | GgufMatmul::Q8Dp4a
+                    )
+            });
+        if let Some(peer) = peer {
+            unsafe {
+                peer.project(
+                    lid,
+                    peer_rows::AttentionProjection::Query,
+                    &layer.wq_b,
+                    scratch.qr_norm.as_ptr(),
+                    scratch.q.as_ptr().cast_mut(),
+                    stream,
+                )?;
+            }
+        } else {
             check_cuda(
                 unsafe {
-                    ffi::ds_rmsnorm_strided_bf16(
-                        scratch.qr.as_ptr(),
-                        qr_kv_stride,
-                        layer.q_norm.as_ptr(),
-                        scratch.qr_norm.as_ptr().cast_mut(),
+                    layer.wq_b.project_with_mode(
+                        scratch.qr_norm.as_ptr(),
+                        scratch.q.as_ptr().cast_mut(),
                         b as i32,
-                        ds41::Q_LORA_RANK as i32,
-                        ds41::RMS_NORM_EPS,
+                        staging,
+                        self.attention_matmul,
                         s,
                     )
                 },
-                "q_norm_strided",
+                "wq_b_post_qnorm",
             )?;
-            if b == 1 {
-                check_cuda(
-                    unsafe {
-                        layer.wq_b.project_with_mode(
-                            scratch.qr_norm.as_ptr(),
-                            scratch.q.as_ptr().cast_mut(),
-                            b as i32,
-                            staging,
-                            self.attention_matmul,
-                            s,
-                        )
-                    },
-                    "wq_b_post_qnorm",
-                )?;
-                check_cuda(
-                    unsafe {
-                        idx.wq_b.project_with_staging(
-                            scratch.qr_norm.as_ptr(),
-                            scratch.idx_q_bf16.as_ptr().cast_mut(),
-                            b as i32,
-                            staging,
-                            s,
-                        )
-                    },
-                    "indexer_wq_b",
-                )?;
-            } else {
-                check_cuda(
-                    unsafe {
-                        layer.wq_b.project_with_mode(
-                            scratch.qr_norm.as_ptr(),
-                            scratch.q.as_ptr().cast_mut(),
-                            b as i32,
-                            staging,
-                            self.attention_matmul,
-                            s,
-                        )
-                    },
-                    "wq_b_post_qnorm",
-                )?;
-                check_cuda(
-                    unsafe {
-                        idx.wq_b.project_with_staging(
-                            scratch.qr_norm.as_ptr(),
-                            scratch.idx_q_bf16.as_ptr().cast_mut(),
-                            b as i32,
-                            staging,
-                            s,
-                        )
-                    },
-                    "indexer_wq_b_prequant",
-                )?;
-            }
+        }
+        if let Some(idx) = layer.indexer.as_ref().filter(|_| real_kv) {
+            check_cuda(
+                unsafe {
+                    idx.wq_b.project_with_staging(
+                        scratch.qr_norm.as_ptr(),
+                        scratch.idx_q_bf16.as_ptr().cast_mut(),
+                        b as i32,
+                        staging,
+                        s,
+                    )
+                },
+                "indexer_wq_b",
+            )?;
             check_cuda(
                 unsafe {
                     ffi::ds_rope_bf16(
@@ -6514,23 +6523,6 @@ impl LayerExecution<'_> {
                 capture.record_indices(lid, scratch.d_active_topk_idxs.as_ptr(), positions, slots, b, stream)?;
             }
         } else {
-            check_cuda(
-                unsafe {
-                    layer.wq_b.project_normalized_with_mode(
-                        scratch.qr.as_ptr(),
-                        qr_kv_stride,
-                        layer.q_norm.as_ptr(),
-                        scratch.qr_norm.as_ptr().cast_mut(),
-                        scratch.q.as_ptr().cast_mut(),
-                        b as i32,
-                        ds41::RMS_NORM_EPS,
-                        staging,
-                        self.attention_matmul,
-                        s,
-                    )
-                },
-                "q_norm_wq_b",
-            )?;
             if real_kv && layer.compress_ratio == 0 {
                 check_cuda(
                     unsafe {
@@ -6696,19 +6688,32 @@ impl LayerExecution<'_> {
             },
             "grouped_wo_a",
         )?;
-        check_cuda(
+        if let Some(peer) = peer {
             unsafe {
-                layer.wo_b.project_with_mode(
+                peer.project(
+                    lid,
+                    peer_rows::AttentionProjection::Output,
+                    &layer.wo_b,
                     scratch.o_lora.as_ptr(),
                     scratch.sub_out.as_ptr().cast_mut(),
-                    b as i32,
-                    staging,
-                    self.attention_matmul,
-                    s,
-                )
-            },
-            "wo_b",
-        )?;
+                    stream,
+                )?;
+            }
+        } else {
+            check_cuda(
+                unsafe {
+                    layer.wo_b.project_with_mode(
+                        scratch.o_lora.as_ptr(),
+                        scratch.sub_out.as_ptr().cast_mut(),
+                        b as i32,
+                        staging,
+                        self.attention_matmul,
+                        s,
+                    )
+                },
+                "wo_b",
+            )?;
+        }
 
         // Wait for hc_attn_mixes (finished ~28us ago!) before hc_post_attn
         ev_join_attn.wait_on(stream)?;
