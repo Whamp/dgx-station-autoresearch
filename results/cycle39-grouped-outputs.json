@@ -1,0 +1,61 @@
+{
+  "matches": [
+    28,
+    28
+  ],
+  "ratios": {
+    "c1_coding": 0.9857757129442002,
+    "c1_reasoning": 0.9866432407610757,
+    "c2": 0.9933921927924927,
+    "c4": 0.9977484576935202
+  },
+  "profiles": {
+    "grouped-off-a": {
+      "c1_coding": 50.601,
+      "c1_reasoning": 50.101,
+      "c1_itl_ms": 19.906,
+      "c1_ttft_ms": 1.191,
+      "c2": 90.147,
+      "c4": 133.457
+    },
+    "grouped-on-a": {
+      "c1_coding": 49.888,
+      "c1_reasoning": 49.403,
+      "c1_itl_ms": 20.211,
+      "c1_ttft_ms": 1.131,
+      "c2": 89.503,
+      "c4": 133.134
+    },
+    "grouped-on-b": {
+      "c1_coding": 49.838,
+      "c1_reasoning": 49.433,
+      "c1_itl_ms": 20.191,
+      "c1_ttft_ms": 1.201,
+      "c2": 89.397,
+      "c4": 132.75
+    },
+    "grouped-off-b": {
+      "c1_coding": 50.564,
+      "c1_reasoning": 50.073,
+      "c1_itl_ms": 19.926,
+      "c1_ttft_ms": 1.2,
+      "c2": 89.943,
+      "c4": 133.027
+    }
+  },
+  "speed_and_parity_pass": false,
+  "accept": false,
+  "cycle": 39,
+  "base": "70cef08",
+  "checkpoint": "Mix-128G, no drafter, native BF16/FP32, four 1M slots, 128 prefill chunks and gathered sparse values",
+  "microseconds_for_two_projections": {
+    "one_gpu": 152.656,
+    "only_final_projection_split": 129.136,
+    "both_projections_split": 106.536
+  },
+  "full_bf16_output_words_checked_per_variant": 20480,
+  "extra_group_weights_bytes_per_gpu": 115343360,
+  "protocol": "Four private server launches in off/on/on/off order. Five alternating short coding and reasoning prompts per category, three C2 batches and three C4 batches per server. Rates are median C1 decode and aggregate E2E C2/C4.",
+  "decision": "Keep the prior release path.",
+  "archive_sha256": "9e0497ab7868e5a35ee4ab2c10c43a135b4f235c2877e0a43e996ab73faf6d61"
+}
