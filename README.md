@@ -247,9 +247,11 @@ The payload figures are derived before metadata, window state, and scratch.
 Exact 16-token prefix pages can share capacity across streams. Budget each GPU
 and pinned-host buffers separately. Neither GGUF set fits wholly in VRAM.
 Reserve KV, activation and staging scratch, runtime overhead, and safety
-headroom before assigning resident weights. The default four slots reserve
-12.50 GiB in pinned DDR4 for 1,048,576 tokens each. An explicit
-`--max-num-seqs 8` reserves 25.00 GiB. See
+headroom before assigning resident weights. The default four slots each hold
+1,048,576 tokens. Their 12.50 GiB BF16 payload uses 10.00 GiB of pinned
+DDR4 and 2.50 GiB of GPU index storage. Prefix transfers reuse 0.625 GiB
+of pinned host scratch. The host-only index setting keeps the entire
+12.50 GiB payload in DDR4. Eight slots reserve 25.00 GiB of payload. See
 [memory and expert residency](docs/knowledge/memory-and-expert-residency.md).
 
 ## Models: symlinks only

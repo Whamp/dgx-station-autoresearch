@@ -502,7 +502,7 @@ pub struct ScratchBuffers {
 #[derive(Clone, Copy)]
 enum ScratchPlacement {
     SingleDevice,
-    PipelineShared { window_rows: usize },
+    PipelineShared { window_rows: usize, device_index: bool },
     PipelineDevice { gpu: usize, prefill_rows: usize },
 }
 
@@ -1799,6 +1799,14 @@ impl ScratchBuffers {
             .map_or_else(|| self.index_k[source].as_ptr(), DeviceBuf::as_ptr)
     }
 
+    fn host_index_range(&self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        if self.device_index_keys.is_empty() {
+            range
+        } else {
+            0..range.len()
+        }
+    }
+
     fn prefix_compressed_ranges(
         &self,
         source: usize,
@@ -1858,7 +1866,7 @@ impl ScratchBuffers {
         // Completed prefix blocks leave the ring before the next scatter.
         let window_ring_cap = match placement {
             ScratchPlacement::PipelineDevice { .. } => ds41::SLIDING_WINDOW + rows,
-            ScratchPlacement::PipelineShared { window_rows } => ds41::SLIDING_WINDOW + window_rows,
+            ScratchPlacement::PipelineShared { window_rows, .. } => ds41::SLIDING_WINDOW + window_rows,
             ScratchPlacement::SingleDevice => WINDOW_RING_CAP,
         };
         let device_rows = if matches!(placement, ScratchPlacement::PipelineShared { .. }) {
@@ -1886,6 +1894,12 @@ impl ScratchBuffers {
             max_seq_len / 2,
             max_seq_len,
         ];
+        // Device-owned indices need host space for only one synchronous prefix transfer.
+        let host_index_slots = if matches!(placement, ScratchPlacement::PipelineShared { device_index: true, .. }) {
+            1
+        } else {
+            max_batch
+        };
         let mut compress_kv = Vec::new();
         let mut index_k = Vec::new();
         let mut comp_kv_state = Vec::new();
@@ -1895,7 +1909,7 @@ impl ScratchBuffers {
                 if shared {
                     compress_kv.push(PinnedHostBuf::alloc(max_batch * clen * ds41::HEAD_DIM)?);
                     index_k.push(PinnedHostBuf::alloc(
-                        max_batch * clen * ds41::INDEX_HEAD_DIM,
+                        host_index_slots * clen * ds41::INDEX_HEAD_DIM,
                     )?);
                 }
                 if src < 3 && !matches!(placement, ScratchPlacement::PipelineShared { .. }) {
@@ -5349,6 +5363,7 @@ impl RigModelRunner {
         let aux_stream = device.create_stream_with_priority(false)?;
         let swap_stream = device.create_stream_with_priority(false)?;
         let step_arena = PinnedArena::new(64 * 1024 * 1024)?;
+        let device_index = gguf_bool_env("DS_GGUF_DEVICE_INDEX_KEYS")?.unwrap_or(true);
         let mut scratch = ScratchBuffers::alloc_for_device(
             0,
             max_batch,
@@ -5356,16 +5371,17 @@ impl RigModelRunner {
             0,
             ScratchPlacement::PipelineShared {
                 window_rows: prefill.stage_rows,
+                device_index,
             },
         )?;
 
         // Reserve the canonical BF16 index on each compressor owner before placing experts.
-        if gguf_bool_env("DS_GGUF_DEVICE_INDEX_KEYS")?.unwrap_or(true) {
-            for (source, host) in scratch.index_k.iter().enumerate() {
+        if device_index {
+            for (source, &rows) in scratch.compress_max_lens.iter().enumerate() {
                 device.set_device(compressor_gpu(source))?;
                 scratch
                     .device_index_keys
-                    .push(DeviceBuf::alloc(host.len())?);
+                    .push(DeviceBuf::alloc(max_batch * rows * ds41::INDEX_HEAD_DIM)?);
             }
             device.set_device(0)?;
         }
@@ -5524,21 +5540,21 @@ impl RigModelRunner {
             1.0,
         )?;
 
-        let kv_bytes = scratch
+        let host_cache_bytes = scratch
             .compress_kv
             .iter()
             .chain(&scratch.index_k)
             .map(|cache| cache.len() * size_of::<u16>())
             .sum::<usize>();
+        let host_index_bytes = scratch.index_k.iter().map(|b| b.len() * size_of::<u16>()).sum::<usize>();
+        let device_index_bytes = scratch.device_index_keys.iter().map(|b| b.len() * size_of::<u16>()).sum::<usize>();
         info!(
             slots = max_batch,
             context_tokens = scratch.max_seq_len,
-            kv_bytes,
-            device_index_bytes = scratch
-                .device_index_keys
-                .iter()
-                .map(|keys| keys.len() * size_of::<u16>())
-                .sum::<usize>(),
+            kv_bytes = host_cache_bytes + device_index_bytes.saturating_sub(host_index_bytes),
+            host_cache_bytes,
+            host_index_bytes,
+            device_index_bytes,
             "Reserved native BF16 KV"
         );
         let win_bounce = Some(WinBlockBouncePool::alloc(layers.len())?);
@@ -13761,7 +13777,6 @@ impl RigModelRunner {
                         self.scratch.index_k[source]
                             .as_ptr()
                             .cast_mut()
-                            .add(range.start)
                             .cast(),
                         keys.as_ptr().add(range.start).cast(),
                         range.len() * size_of::<u16>(),
@@ -13809,7 +13824,7 @@ impl RigModelRunner {
             let (c_rows, i_rows) = self.scratch.prefix_compressed_ranges(src, seq_slot, len);
             approx_bytes += (c_rows.len() + i_rows.len()) * size_of::<u16>();
             compress_kv.push(self.scratch.compress_kv[src].as_slice()[c_rows].to_vec());
-            index_k.push(self.scratch.index_k[src].as_slice()[i_rows].to_vec());
+            index_k.push(self.scratch.index_k[src].as_slice()[self.scratch.host_index_range(i_rows)].to_vec());
         }
 
         let want_blocks = len / PREFIX_WIN_BLOCK;
@@ -14186,7 +14201,8 @@ impl RigModelRunner {
             self.scratch.compress_kv[src].as_mut_slice()[c_rows]
                 .copy_from_slice(&snap.compress_kv[src][..c_elems]);
             let index_start = i_rows.start;
-            self.scratch.index_k[src].as_mut_slice()[i_rows]
+            let host_rows = self.scratch.host_index_range(i_rows);
+            self.scratch.index_k[src].as_mut_slice()[host_rows]
                 .copy_from_slice(&snap.index_k[src][..i_elems]);
             if let Some(keys) = self.scratch.device_index_keys.get(src) {
                 let (_, stream) = Self::cache_gpu(
@@ -14200,7 +14216,7 @@ impl RigModelRunner {
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
                             keys.as_ptr().cast_mut().add(index_start).cast(),
-                            self.scratch.index_k[src].as_ptr().add(index_start).cast(),
+                            self.scratch.index_k[src].as_ptr().cast(),
                             i_elems * size_of::<u16>(),
                             stream,
                         )
