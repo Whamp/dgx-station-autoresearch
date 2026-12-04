@@ -1,0 +1,195 @@
+{
+  "schema_version": 3,
+  "timestamp": "20261204-125708",
+  "timestamp_unix": 1796389172,
+  "mode": "Command",
+  "engine_mode": "external",
+  "is_real_model": false,
+  "deadline_seconds": 300,
+  "elapsed_seconds": 144,
+  "benchmark_elapsed_seconds": null,
+  "timed_out": false,
+  "exit_code": 0,
+  "failure": null,
+  "context_length": "NOT VALIDATED",
+  "kv_capacity": "NOT MEASURED",
+  "kv_precision": "NOT VALIDATED",
+  "revision": {
+    "git_sha": "c07c860ea1b9fdefaaf51573c1dc0ec0720a79ec",
+    "git_short_sha": "c07c860ea1b9",
+    "git_dirty": true,
+    "model_symlink": "models/deepseek-4.1-flash-1017",
+    "model_snapshot": "Mix-128G"
+  },
+  "stages": {
+    "build": {
+      "status": "not_run",
+      "detail": null
+    },
+    "unit_tests": {
+      "status": "not_run",
+      "detail": null
+    },
+    "cuda_kernels": {
+      "status": "not_run",
+      "detail": "not run in --command wrapper"
+    },
+    "benchmark": {
+      "status": "pass",
+      "detail": null
+    }
+  },
+  "workload": {
+    "name": "command:verify.sh",
+    "requested_concurrencies": [],
+    "tested_concurrencies": [],
+    "max_output_tokens": null,
+    "temperature": null,
+    "top_p": null,
+    "reasoning_effort": null,
+    "shared_prefix_enabled": null,
+    "cache_state": "not_measured",
+    "stream": null,
+    "target_url": null
+  },
+  "hardware": {
+    "gpus": [
+      {
+        "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+        "free_gib": 23.609375,
+        "used_gib": 0.0009765625,
+        "total_gib": 24
+      },
+      {
+        "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+        "free_gib": 23.609375,
+        "used_gib": 0.0009765625,
+        "total_gib": 24
+      },
+      {
+        "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+        "free_gib": 23.59375,
+        "used_gib": 0.0166015625,
+        "total_gib": 24
+      },
+      {
+        "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+        "free_gib": 23.609375,
+        "used_gib": 0.0009765625,
+        "total_gib": 24
+      }
+    ],
+    "aggregate_vram_gib": {
+      "free": 94.421875,
+      "used": 0.01953125,
+      "total": 96
+    },
+    "gpu_state_source": "nvidia-smi (passive)"
+  },
+  "service_state": {
+    "project_maya_processes": [],
+    "live_services_modified": false,
+    "note": "The runner passively reads process names and GPU memory."
+  },
+  "validation": {
+    "native_precision": "NOT VALIDATED",
+    "native_precision_detail": "No real model execution completed in this cycle.",
+    "full_context": "NOT VALIDATED",
+    "native_context_length": null,
+    "tested_context_lengths": [],
+    "quality": "NOT VALIDATED",
+    "quality_detail": "No real model output quality validation completed in this cycle.",
+    "kv_capacity": {
+      "status": "NOT MEASURED",
+      "reserved_kv_bytes": null,
+      "usable_kv_tokens": null,
+      "prefix_cache_allowance": null,
+      "runtime_safety_headroom_bytes": null,
+      "note": "KV budget and token capacity not measured in this cycle."
+    },
+    "kernel_profiling": {
+      "status": "NOT MEASURED",
+      "fusion_coverage": null,
+      "registers": null,
+      "spills_local_mem": null,
+      "shared_mem_bytes": null,
+      "dominant_stalls": null,
+      "note": "SM86 compiler register/spill reports and hardware stall counters not collected."
+    }
+  },
+  "verification": {
+    "tool": "TensorLean",
+    "upstream": "https://github.com/TensorLean/TensorLean/tree/84150a0d0a1e95e6b8c41c82310a048af23abf0a",
+    "lean": "4.34.1",
+    "compiler": "nvcc 12.4.131, PTX 8.4, compute_86",
+    "method": "Frontend.parse, structured translation check, PtxSem.Semantics.execG, finite contracts checked with Lean native_decide",
+    "replay": "TENSORLEAN_ROOT=/path/to/TensorLean ./scripts/run_test_cycle.sh --command specs/tensorlean/verify.sh",
+    "inputs_sha256": {
+      "gate.ptx": "141ab26035bf7cd6d3ccce9e48d0f627b70fb97292fc1c032748dc835459eb2a",
+      "iq1code.ptx": "e0b1ddc1ef162791d087e941d7b2b754059fdc5fdb294e5e0d25f157b2afde11",
+      "iq1dot.ptx": "5b5c0d9d9f64248c54095d7cfef469153f74d4f2fe5164d1bc1842872a618918",
+      "iq1-table.txt": "724869fd3b3bf18bdd024aa022704a89ab2840ed7ac3d15006f392150aa7c93e",
+      "verify.ptx": "23fac2cf8a3af39043438ead030f30a4844f4645d4814918a77fbcca0e12c632",
+      "reduce.ptx": "8b0a90707f4c9a90a5b435e36ff1dc29f27daa5b8f807b2c68e0fca3d704466f"
+    },
+    "spec_sha256": "131d3af61a86bb5114b5613faac33441916845ad776d42a647a13c810a150c44",
+    "hypothesis": "The Cycle 23 profiled single-token gate/up path and the grouped verifier must preserve codebook values and token/expert routing on native Mix-128G shapes. Use the Cycle 25 engine build as baseline.",
+    "checks": [
+      {
+        "theorem": "iq1s_gate_route_permutation",
+        "coverage": "instruction slice with explicit live-ins",
+        "ptx_instructions": 13,
+        "cases": 3456,
+        "domain": "All 576 channel tiles x six starting route slots",
+        "result": "pass",
+        "rejected_mutation": "Rotate every four tiles instead of eight"
+      },
+      {
+        "theorem": "iq1s_codebook_index",
+        "coverage": "instruction slice with explicit live-ins",
+        "ptx_instructions": 6,
+        "cases": 16384,
+        "domain": "Four layout positions x both signs x 2048 code indices",
+        "result": "pass",
+        "rejected_mutation": "Keep two of the three upper index bits"
+      },
+      {
+        "theorem": "iq1s_table_and_dot",
+        "coverage": "instruction slice with explicit live-ins",
+        "ptx_instructions": 44,
+        "cases": 4096,
+        "domain": "Both signs x 2048 compiled lookup vectors, one asymmetric eight-value input, scale 4.5 and accumulator -0.5",
+        "result": "pass",
+        "rejected_mutation": "Remove the seventh dot-product contribution from the last FMA"
+      },
+      {
+        "theorem": "iq1s_verify_token_rows",
+        "coverage": "instruction slice with explicit live-ins",
+        "ptx_instructions": 59,
+        "cases": 24480,
+        "domain": "Permutations of five/six rows, active group lengths 2..M, six rotating slot offsets",
+        "result": "pass",
+        "rejected_mutation": "Clear the low bit of the second packed row"
+      },
+      {
+        "theorem": "routed_reduction",
+        "coverage": "complete entry",
+        "ptx_instructions": 218,
+        "cases": 1536,
+        "domain": "64 masks x both output initialization modes x tokens 0/5 x channels 0/127/128/2303/2304/5119",
+        "result": "pass",
+        "rejected_mutation": "Store the scale instead of the accumulated output"
+      }
+    ],
+    "full_iq1s_frontend": {
+      "gguf_moe_w13_kernel": "unsupported: cvta.global.u64",
+      "gguf_grouped_expert_kernel": "unsupported: cvta.global.u64"
+    },
+    "limits": "Single-thread PTX ideal arithmetic with exactly representable numerical fixtures. Warp collectives, arbitrary floating inputs, scheduler interleavings, final SASS execution and model performance are outside these contracts."
+  },
+  "coherence": null,
+  "single_stream": null,
+  "kernels": [],
+  "layer0_probe": [],
+  "responses_api": []
+}

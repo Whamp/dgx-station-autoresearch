@@ -60,3 +60,46 @@ Counts describe compiled instructions. Hardware profiling is required to
 measure dynamic local-memory traffic, achieved occupancy, scoreboard and
 barrier stalls, and overlap. Collect those counters only in an
 operator-approved GPU window.
+
+## Check the compiled expert kernels with TensorLean
+
+The replay compiles `ds_gguf_gemm.cu` to SM86 PTX with CUDA 12.4.131, extracts
+the production instructions and initialized IQ1 tables, and checks five finite
+contracts with TensorLean's PTX frontend and per-thread execution semantics.
+It runs on the CPU. The source selection follows the [Cycle 23 gate/up profile](../../results/cycle23-qualification.json).
+
+| Production path | Checked input domain and result |
+| --- | --- |
+| IQ1_S single-token gate/up | All 576 channel tiles and six grid Y positions select the expected expert slot. |
+| Aligned IQ1_S gate/up index | All 2,048 codes at four packed positions and both sign bits produce the correct 11-bit index after the warp shuffle. |
+| Aligned IQ1_S gate/up dot | All 4,096 emitted lookup vectors match the original ternary grid after the eight-term BF16-input dot and scaled FP32 accumulation. Each activation is a distinct power of four. The scale and starting accumulator are fixed. |
+| Grouped IQ1_S verification | For batches of five and six tokens, every row permutation, every group length from two to the batch size, and six slot-offset patterns recover the expected rows. |
+| Six-expert reduction | The complete kernel runs on all 64 validity masks, both output initialization modes, the first and last tokens of a six-token batch, and six boundary channels. It checks the weighted sum and invalid-route scratch clearing with disjoint buffers and unmapped invalid-route weights. |
+
+The four instruction slices use explicit register inputs. The selector fails if
+nvcc moves the anchors. Both whole IQ1_S entries currently hit an unsupported
+`cvta.global.u64` in the pinned frontend. The suite does not establish warp
+shuffle behavior, kernel-wide race freedom or correctness for arbitrary floats.
+TensorLean models these floating operations with exact arithmetic. The chosen
+values and intermediate sums are exactly representable in FP32. A parseable
+mutation for each contract must fail its numerical or routing check.
+
+Prepare a checkout of [TensorLean](https://github.com/TensorLean/TensorLean/tree/84150a0d0a1e95e6b8c41c82310a048af23abf0a)
+with Lean 4.34.1 and Lake available. From that checkout:
+
+```bash
+git checkout --detach 84150a0d0a1e95e6b8c41c82310a048af23abf0a
+cd lean
+lake exe cache get
+lake build Frontend.Kernel PtxSem.Semantics.ThreadStep
+```
+
+From this project's root:
+
+```bash
+TENSORLEAN_ROOT=/path/to/TensorLean ./scripts/run_test_cycle.sh --command specs/tensorlean/verify.sh
+```
+
+Lean checks the [local theorems](../../specs/tensorlean/Check.lean) with
+`native_decide`, which trusts Lean's native evaluator. The replay prints SHA-256
+digests for the checked PTX and table inputs after all obligations pass.

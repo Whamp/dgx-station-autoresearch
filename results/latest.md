@@ -1,3 +1,9 @@
+# Cycle 26 · TensorLean verification of compiled SM86 expert kernels
+
+TensorLean checked five finite contracts against CUDA 12.4.131 output in 144 seconds on the CPU. The IQ1_S dot matched the ternary codebook for all 4,096 lookup vectors on an exactly representable eight-element input. The suite also covered block-to-expert routing, codebook indices, token rows during grouped verification, and the complete six-expert reduction entry on boundary cases. All five deliberately broken variants translated and failed their contracts. [Verification receipt](cycle-20261204-125708.json) · [Coverage and replay](../docs/knowledge/sm86-kernels-and-audit.md#check-the-compiled-expert-kernels-with-tensorlean)
+
+Whole-entry verification of both IQ1_S kernels remains open. TensorLean stops at `cvta.global.u64`. This cycle measured correctness only. Cycle 25 below contains the most recent serving measurements.
+
 # Cycle 25 · Live GGUF expert placement on four RTX 3090s
 
 On Mix-128G, live expert placement increased single-request short-code decode from 43.66 to 47.71 tok/s plain and from 73.94 to 78.12 tok/s with greedy DSpark. Project Maya still leads C=1. The preceding same-rig study measured 54.74 tok/s plain and 88.80 tok/s with DSpark on short code. Its greedy reasoning speed depended on the thinking budget. Two unlimited-thinking runs delivered 67.52 and 63.19 tok/s. [Maya study and controls](cycle24-maya-study.json)
