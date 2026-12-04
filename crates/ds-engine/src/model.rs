@@ -2517,6 +2517,7 @@ pub struct DsparkState {
     pub main_proj: ProjectionWeight,       // [5120, 15360] Q8_0
     pub main_norm: DeviceBuf<u16>,         // [5120] BF16
     pub final_norm: DeviceBuf<u16>,        // [5120] BF16 (on DSPARK_GPU)
+    prompt_lookup: bool,
     pub markov_embed: DeviceBuf<u16>,      // [129280, 256] BF16 (on GGUF_HEAD_GPU)
     pub markov_head: DeviceBuf<u16>,       // [129280, 256] BF16 (on GGUF_HEAD_GPU)
     pub layers: Vec<DsparkLayerWeights>,   // 3 MTP layers
@@ -4593,6 +4594,9 @@ impl DsparkState {
             main_proj,
             main_norm,
             final_norm,
+            prompt_lookup: gguf_bool_env("DS_GGUF_EXACT_REF")? != Some(true)
+                && gguf_bool_env("DS_DSPARK_PROMPT_LOOKUP")?
+                    .unwrap_or(tensor_meta(store, "head.weight")?.dtype == DType::Q6_K),
             markov_embed,
             markov_head,
             layers,
@@ -12912,6 +12916,26 @@ impl RigModelRunner {
         top_p: f32,
         rng_state: &mut u64,
     ) -> Result<(Vec<u32>, [i64; 3], usize, [u64; 3])> {
+        self.forward_dspark_with_prompt_proposal(
+            seq_slot, pos, tok_cur, init_hist, max_emit, ignore_eos, temperature,
+            top_p, rng_state, None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn forward_dspark_with_prompt_proposal(
+        &mut self,
+        seq_slot: i32,
+        pos: usize,
+        tok_cur: u32,
+        init_hist: [i64; 3],
+        max_emit: usize,
+        ignore_eos: bool,
+        temperature: f32,
+        top_p: f32,
+        rng_state: &mut u64,
+        prompt_draft: Option<[u32; 5]>,
+    ) -> Result<(Vec<u32>, [i64; 3], usize, [u64; 3])> {
         ensure!(pos > 0 && pos + 6 < self.scratch.max_seq_len);
         self.flush_async_prefill()?;
         let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, 6);
@@ -12934,14 +12958,17 @@ impl RigModelRunner {
         if let Some(pipeline) = self
             .gguf_pipeline
             .as_ref()
-            .filter(|p| p.prefetch_draft_engram)
+            .filter(|p| p.prefetch_draft_engram && prompt_draft.is_none())
         {
             self.engram_epoch = self.engram_epoch.wrapping_add(1).max(1);
             pipeline
                 .engram
                 .submit(self.engram_epoch, &[tok_cur], &[init_hist], None)?;
         }
-        let draft = if dfly2 {
+        let draft = if let Some(tokens) = prompt_draft {
+            ensure!(!dfly2 && !stochastic, "prompt proposals require greedy DSpark");
+            Ok(tokens)
+        } else if dfly2 {
             self.dfly2_propose(seq_slot as usize, pos, tok_cur, temperature, top_p, rng_state)
         } else if stochastic {
             self.dspark_draft_5_prob(
@@ -12958,7 +12985,7 @@ impl RigModelRunner {
         if let Some(pipeline) = self
             .gguf_pipeline
             .as_ref()
-            .filter(|p| p.prefetch_draft_engram)
+            .filter(|p| p.prefetch_draft_engram && prompt_draft.is_none())
         {
             pipeline.engram.finish()?;
         }
@@ -13281,6 +13308,10 @@ impl RigModelRunner {
         self.gguf_pipeline.as_ref().is_some_and(|p| {
             p.pair_verify.unwrap_or_else(|| crate::lane::pair_draft_pays(proposals, history))
         })
+    }
+
+    pub(crate) fn dspark_uses_prompt_lookup(&self) -> bool {
+        self.dspark.as_ref().is_some_and(|d| d.prompt_lookup)
     }
 
     pub fn has_dspark(&self) -> bool {

@@ -1,0 +1,932 @@
+{
+  "cycle": 51,
+  "hypothesis": "The causal four-token suffix replay found just five accepted proposals in 448 tokens of ordinary short coding/reasoning output. Reproducing a selected source function with one edit has a different constraint: most answer tokens already occur contiguously in the active editor selection. Measure an exact, greedy, single-stream prompt lookup in that workload. Require an eight-token anchor, search at most the last 8192 prompt tokens, propose five existing tokens, and run the usual target verifier before every emission. Preserve sampled decoding, ordinary undrafted mode, neural fallback, KV and the exact-reference toggle. Compare C1/2/4, complete Python syntax trees and ordinary C1/C2/C4 controls with repeat starts on unchanged weights.",
+  "configuration": "Fresh private Mix-128G DSpark servers, four 1M slots, native precision. C=1 rates exclude TTFT, concurrent aggregates include it. Full text and usage are in the archive. Controls compare all 28 completed responses per startup.",
+  "results": {
+    "suffix": {
+      "suffix-0-0": {
+        "exit": 0,
+        "c1_coding": 58.817,
+        "c1_reasoning": 71.106,
+        "c1_itl_ms": 15.704,
+        "c1_ttft_ms": 1.336,
+        "c2": 85.797,
+        "c4": 120.973,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": null,
+        "long": null,
+        "confidence_window_rows": {},
+        "prompt_lookup_windows": 0,
+        "accepted_prompt_tokens": 0,
+        "repository_edits": [
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 6.630157545450758,
+            "decode_tps": [
+              75.49
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              0
+            ],
+            "ttft_ms": [
+              22829.31
+            ],
+            "mean_itl_ms": [
+              13.25
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 62.054796558482266,
+            "decode_tps": [
+              76.53
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              29640
+            ],
+            "ttft_ms": [
+              501.7
+            ],
+            "mean_itl_ms": [
+              13.07
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 2,
+            "aggregate_e2e_tps": 68.86885810330668,
+            "decode_tps": [
+              39.62,
+              44.03
+            ],
+            "input_tokens": [
+              29654,
+              29654
+            ],
+            "cached": [
+              29640,
+              29640
+            ],
+            "ttft_ms": [
+              524.42,
+              1110.23
+            ],
+            "mean_itl_ms": [
+              25.24,
+              22.71
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true
+            ]
+          },
+          {
+            "c": 4,
+            "aggregate_e2e_tps": 88.71718373473125,
+            "decode_tps": [
+              29.77,
+              28.53,
+              25.9,
+              26.36
+            ],
+            "input_tokens": [
+              29654,
+              29654,
+              29654,
+              29654
+            ],
+            "cached": [
+              29641,
+              29640,
+              29641,
+              29641
+            ],
+            "ttft_ms": [
+              1936.25,
+              1483.99,
+              550.54,
+              1049.25
+            ],
+            "mean_itl_ms": [
+              33.59,
+              35.04,
+              38.61,
+              37.94
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      },
+      "suffix-1-1": {
+        "exit": 0,
+        "c1_coding": 58.731,
+        "c1_reasoning": 71.057,
+        "c1_itl_ms": 15.713,
+        "c1_ttft_ms": 1.219,
+        "c2": 85.982,
+        "c4": 121.423,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": null,
+        "long": null,
+        "confidence_window_rows": {},
+        "prompt_lookup_windows": 50,
+        "accepted_prompt_tokens": 234,
+        "repository_edits": [
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 6.641749349637713,
+            "decode_tps": [
+              83.45
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              0
+            ],
+            "ttft_ms": [
+              22994.28
+            ],
+            "mean_itl_ms": [
+              11.98
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 68.15057924164795,
+            "decode_tps": [
+              85.49
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              29640
+            ],
+            "ttft_ms": [
+              488.65
+            ],
+            "mean_itl_ms": [
+              11.7
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 2,
+            "aggregate_e2e_tps": 69.84577379893274,
+            "decode_tps": [
+              39.8,
+              44.55
+            ],
+            "input_tokens": [
+              29654,
+              29654
+            ],
+            "cached": [
+              29640,
+              29640
+            ],
+            "ttft_ms": [
+              503.44,
+              1086.79
+            ],
+            "mean_itl_ms": [
+              25.13,
+              22.45
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true
+            ]
+          },
+          {
+            "c": 4,
+            "aggregate_e2e_tps": 87.43470801624734,
+            "decode_tps": [
+              26.51,
+              29.82,
+              28.55,
+              26.41
+            ],
+            "input_tokens": [
+              29654,
+              29654,
+              29654,
+              29654
+            ],
+            "cached": [
+              29640,
+              29641,
+              29641,
+              29640
+            ],
+            "ttft_ms": [
+              549.57,
+              2108.54,
+              1655.22,
+              1226.19
+            ],
+            "mean_itl_ms": [
+              37.72,
+              33.54,
+              35.02,
+              37.87
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      },
+      "suffix-2-1": {
+        "exit": 0,
+        "c1_coding": 58.586,
+        "c1_reasoning": 70.941,
+        "c1_itl_ms": 15.768,
+        "c1_ttft_ms": 1.457,
+        "c2": 85.961,
+        "c4": 121.144,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": null,
+        "long": null,
+        "confidence_window_rows": {},
+        "prompt_lookup_windows": 50,
+        "accepted_prompt_tokens": 234,
+        "repository_edits": [
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 6.719942135283686,
+            "decode_tps": [
+              83.26
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              0
+            ],
+            "ttft_ms": [
+              22685.77
+            ],
+            "mean_itl_ms": [
+              12.01
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 68.28799693630316,
+            "decode_tps": [
+              85.46
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              29640
+            ],
+            "ttft_ms": [
+              482.99
+            ],
+            "mean_itl_ms": [
+              11.7
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 2,
+            "aggregate_e2e_tps": 69.75259234193186,
+            "decode_tps": [
+              39.72,
+              44.45
+            ],
+            "input_tokens": [
+              29654,
+              29654
+            ],
+            "cached": [
+              29640,
+              29640
+            ],
+            "ttft_ms": [
+              500.45,
+              1084.57
+            ],
+            "mean_itl_ms": [
+              25.18,
+              22.5
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true
+            ]
+          },
+          {
+            "c": 4,
+            "aggregate_e2e_tps": 88.82590039383949,
+            "decode_tps": [
+              26.95,
+              30.63,
+              26.65,
+              28.8
+            ],
+            "input_tokens": [
+              29654,
+              29654,
+              29654,
+              29654
+            ],
+            "cached": [
+              29640,
+              29641,
+              29640,
+              29641
+            ],
+            "ttft_ms": [
+              1199.01,
+              2080.87,
+              531.61,
+              1629.03
+            ],
+            "mean_itl_ms": [
+              37.11,
+              32.65,
+              37.52,
+              34.72
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      },
+      "suffix-3-0": {
+        "exit": 0,
+        "c1_coding": 58.631,
+        "c1_reasoning": 70.986,
+        "c1_itl_ms": 15.788,
+        "c1_ttft_ms": 1.227,
+        "c2": 85.824,
+        "c4": 121.206,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": null,
+        "long": null,
+        "confidence_window_rows": {},
+        "prompt_lookup_windows": 0,
+        "accepted_prompt_tokens": 0,
+        "repository_edits": [
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 6.675442857449887,
+            "decode_tps": [
+              75.65
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              0
+            ],
+            "ttft_ms": [
+              22651.1
+            ],
+            "mean_itl_ms": [
+              13.22
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 62.155664183973826,
+            "decode_tps": [
+              76.34
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              29640
+            ],
+            "ttft_ms": [
+              491.97
+            ],
+            "mean_itl_ms": [
+              13.1
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 2,
+            "aggregate_e2e_tps": 69.37624929154691,
+            "decode_tps": [
+              39.73,
+              44.15
+            ],
+            "input_tokens": [
+              29654,
+              29654
+            ],
+            "cached": [
+              29640,
+              29640
+            ],
+            "ttft_ms": [
+              503.14,
+              1086.16
+            ],
+            "mean_itl_ms": [
+              25.17,
+              22.65
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true
+            ]
+          },
+          {
+            "c": 4,
+            "aggregate_e2e_tps": 87.64407307305626,
+            "decode_tps": [
+              26.52,
+              29.8,
+              28.55,
+              26.4
+            ],
+            "input_tokens": [
+              29654,
+              29654,
+              29654,
+              29654
+            ],
+            "cached": [
+              29640,
+              29641,
+              29641,
+              29640
+            ],
+            "ttft_ms": [
+              530.99,
+              2087.85,
+              1636.83,
+              1205.75
+            ],
+            "mean_itl_ms": [
+              37.71,
+              33.55,
+              35.03,
+              37.88
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "decision": "Enable prompt lookup for single-stream greedy Mix-128G DSpark. In off/on/on/off order, the warm 29,654-token repository edit ran at 76.53 / 85.49 / 85.46 / 76.34 decode tokens/s. The four cold-edit decode rates were 75.49 / 83.45 / 83.26 / 75.65; cold prefill dominated first-token time. All 32 returned Python functions have exactly the requested syntax tree. Both scalar edits on each startup were byte-identical across all four arms. Some C=4 replies added a Markdown fence, including the final disabled control. The separate 28 coding/reasoning controls matched the scalar target text and length on each startup. Every copied proposal passes through the native target verifier. Sampling, paired verification, plain and exact-reference modes retain their previous proposal paths. Maya-S defaults off until measured.",
+  "archive_sha256": "aeca634b95d0aab1639f1506b7180416551a7209ab8df44ec3be885a926562fe",
+  "causal_replay": {
+    "method": "Simulates five proposals, greedy termination on first mismatch, a minimum matching suffix and an 8192-token history. Searches the newest 64 matches and prefers the longest preceding context. Every proposed token occurs before the cursor. A miss advances by one ordinary target token; this gives opportunity counts only, without measuring GPU time. Teacher IDs are exact. Generated texts are decoded/retokenized and omit template control tokens; stream boundary tokenization can differ.",
+    "samples": {
+      "teacher_rust": {
+        "3": {
+          "calls": 126,
+          "proposals": 15,
+          "matched_steps": 3,
+          "accepted": 2,
+          "fully_accepted": 0,
+          "false_lookups": 2,
+          "output_tokens": 128
+        },
+        "4": {
+          "calls": 127,
+          "proposals": 5,
+          "matched_steps": 1,
+          "accepted": 1,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        },
+        "6": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        },
+        "8": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        }
+      },
+      "teacher_python": {
+        "3": {
+          "calls": 125,
+          "proposals": 20,
+          "matched_steps": 4,
+          "accepted": 3,
+          "fully_accepted": 0,
+          "false_lookups": 2,
+          "output_tokens": 128
+        },
+        "4": {
+          "calls": 126,
+          "proposals": 10,
+          "matched_steps": 2,
+          "accepted": 2,
+          "fully_accepted": 0,
+          "false_lookups": 1,
+          "output_tokens": 128
+        },
+        "6": {
+          "calls": 128,
+          "proposals": 5,
+          "matched_steps": 1,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 1,
+          "output_tokens": 128
+        },
+        "8": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        }
+      },
+      "teacher_math": {
+        "3": {
+          "calls": 128,
+          "proposals": 10,
+          "matched_steps": 2,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 2,
+          "output_tokens": 128
+        },
+        "4": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        },
+        "6": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        },
+        "8": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        }
+      },
+      "teacher_technical": {
+        "3": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        },
+        "4": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        },
+        "6": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        },
+        "8": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        }
+      },
+      "teacher_needle": {
+        "3": {
+          "calls": 125,
+          "proposals": 15,
+          "matched_steps": 3,
+          "accepted": 3,
+          "fully_accepted": 0,
+          "false_lookups": 1,
+          "output_tokens": 128
+        },
+        "4": {
+          "calls": 127,
+          "proposals": 10,
+          "matched_steps": 2,
+          "accepted": 1,
+          "fully_accepted": 0,
+          "false_lookups": 1,
+          "output_tokens": 128
+        },
+        "6": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        },
+        "8": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        }
+      },
+      "generated_LRU": {
+        "3": {
+          "calls": 119,
+          "proposals": 65,
+          "matched_steps": 13,
+          "accepted": 9,
+          "fully_accepted": 0,
+          "false_lookups": 7,
+          "output_tokens": 128
+        },
+        "4": {
+          "calls": 125,
+          "proposals": 35,
+          "matched_steps": 7,
+          "accepted": 3,
+          "fully_accepted": 0,
+          "false_lookups": 6,
+          "output_tokens": 128
+        },
+        "6": {
+          "calls": 127,
+          "proposals": 5,
+          "matched_steps": 1,
+          "accepted": 1,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        },
+        "8": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        }
+      },
+      "generated_probability": {
+        "3": {
+          "calls": 127,
+          "proposals": 30,
+          "matched_steps": 6,
+          "accepted": 1,
+          "fully_accepted": 0,
+          "false_lookups": 5,
+          "output_tokens": 128
+        },
+        "4": {
+          "calls": 128,
+          "proposals": 5,
+          "matched_steps": 1,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 1,
+          "output_tokens": 128
+        },
+        "6": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        },
+        "8": {
+          "calls": 128,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 128
+        }
+      },
+      "generated_Dijkstra": {
+        "3": {
+          "calls": 93,
+          "proposals": 10,
+          "matched_steps": 2,
+          "accepted": 3,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 96
+        },
+        "4": {
+          "calls": 95,
+          "proposals": 10,
+          "matched_steps": 2,
+          "accepted": 1,
+          "fully_accepted": 0,
+          "false_lookups": 1,
+          "output_tokens": 96
+        },
+        "6": {
+          "calls": 96,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 96
+        },
+        "8": {
+          "calls": 96,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 96
+        }
+      },
+      "generated_bucket": {
+        "3": {
+          "calls": 92,
+          "proposals": 20,
+          "matched_steps": 4,
+          "accepted": 4,
+          "fully_accepted": 0,
+          "false_lookups": 1,
+          "output_tokens": 96
+        },
+        "4": {
+          "calls": 95,
+          "proposals": 15,
+          "matched_steps": 3,
+          "accepted": 1,
+          "fully_accepted": 0,
+          "false_lookups": 2,
+          "output_tokens": 96
+        },
+        "6": {
+          "calls": 96,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 96
+        },
+        "8": {
+          "calls": 96,
+          "proposals": 0,
+          "matched_steps": 0,
+          "accepted": 0,
+          "fully_accepted": 0,
+          "false_lookups": 0,
+          "output_tokens": 96
+        }
+      }
+    }
+  },
+  "repository_edit_replay": [
+    {
+      "length": 165,
+      "calls": 45,
+      "lookups": 25,
+      "accepted": 120
+    },
+    {
+      "length": 160,
+      "calls": 41,
+      "lookups": 25,
+      "accepted": 120
+    },
+    {
+      "length": 165,
+      "calls": 45,
+      "lookups": 25,
+      "accepted": 120
+    },
+    {
+      "length": 160,
+      "calls": 41,
+      "lookups": 25,
+      "accepted": 120
+    },
+    {
+      "length": 160,
+      "calls": 41,
+      "lookups": 25,
+      "accepted": 120
+    },
+    {
+      "length": 160,
+      "calls": 41,
+      "lookups": 25,
+      "accepted": 120
+    },
+    {
+      "length": 165,
+      "calls": 45,
+      "lookups": 25,
+      "accepted": 120
+    },
+    {
+      "length": 165,
+      "calls": 45,
+      "lookups": 25,
+      "accepted": 120
+    }
+  ],
+  "live_maya_repository_edits": {
+    "plain": null,
+    "drafted": null
+  }
+}

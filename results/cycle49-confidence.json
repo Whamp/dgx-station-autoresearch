@@ -1,0 +1,985 @@
+{
+  "cycle": 49,
+  "hypothesis": "At 8b96560 test whether the trained BF16 DSpark confidence projection can reduce waste on single greedy Mix-128G requests. Maya gained most on reasoning when its confidence cutoffs were enabled, whereas our existing four-stage verifier can already stop issuing rows after a mismatch. Measure both repeated short code and high-reasoning requests, and cold 16K/131K, using identical greedy outputs, token counts, per-request TTFT, ITL and accepted proposals. Same binary off/on, matched workloads and a second startup in reversed order. Keep sampled decoding on its established full probability verifier. A low score may restrict future proposals but every emitted token must be predicted by the target. Require a real C1 gain before enabling.",
+  "configuration": "Fresh private Mix-128G DSpark servers, four 1M slots, native precision. C=1 rates exclude TTFT, concurrent aggregates include it. Full text and usage are in the archive. Controls compare all 28 completed responses per startup.",
+  "results": {
+    "confidence": {
+      "confidence-0-0": {
+        "exit": 0,
+        "c1_coding": 58.456,
+        "c1_reasoning": 70.651,
+        "c1_itl_ms": 15.814,
+        "c1_ttft_ms": 1.314,
+        "c2": 86.058,
+        "c4": 121.71,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": {
+          "url": "http://127.0.0.1:45647",
+          "model": "current",
+          "results": {
+            "warmup": {
+              "status": "completed",
+              "input_tokens": 7,
+              "cached_tokens": 0,
+              "output_tokens": 2,
+              "ttft_ms": 142.03,
+              "decode_s": 0.0,
+              "decode_tps": 0.0,
+              "e2e_s": 0.2,
+              "itl_p50_ms": null,
+              "prefill_tps": 49.28,
+              "text_head": "OK",
+              "reasoning_len": 0
+            },
+            "fib96_runs": [
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 370.07,
+                "decode_s": 1.2085,
+                "decode_tps": 78.61,
+                "e2e_s": 1.5788,
+                "itl_p50_ms": 0.03,
+                "prefill_tps": 91.87,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              },
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 369.41,
+                "decode_s": 1.1735,
+                "decode_tps": 80.96,
+                "e2e_s": 1.5431,
+                "itl_p50_ms": 0.035,
+                "prefill_tps": 92.04,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              },
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 372.39,
+                "decode_s": 1.2379,
+                "decode_tps": 76.74,
+                "e2e_s": 1.6105,
+                "itl_p50_ms": 0.027,
+                "prefill_tps": 91.3,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              }
+            ],
+            "fib96_median_tps": 78.61,
+            "code_reason_256": {
+              "status": "incomplete",
+              "input_tokens": 55,
+              "cached_tokens": 0,
+              "output_tokens": 256,
+              "ttft_ms": 525.59,
+              "decode_s": 4.1306,
+              "decode_tps": 61.73,
+              "e2e_s": 4.6564,
+              "itl_p50_ms": 0.042,
+              "prefill_tps": 104.64,
+              "text_head": "",
+              "reasoning_len": 1112
+            },
+            "c2": {
+              "concurrency": 2,
+              "wall_s": 2.84,
+              "total_output_tokens": 192,
+              "agg_e2e_tps": 67.61,
+              "per_stream_decode_tps": [
+                40.34,
+                46.82
+              ],
+              "min_stream_tps": 40.34,
+              "max_stream_tps": 46.82,
+              "sum_stream_decode_tps": 87.16,
+              "ttft_ms": [
+                370.89,
+                808.55
+              ]
+            },
+            "c4": {
+              "concurrency": 4,
+              "wall_s": 4.525,
+              "total_output_tokens": 384,
+              "agg_e2e_tps": 84.86,
+              "per_stream_decode_tps": [
+                24.33,
+                28.92,
+                32.77,
+                26.01
+              ],
+              "min_stream_tps": 24.33,
+              "max_stream_tps": 32.77,
+              "sum_stream_decode_tps": 112.03,
+              "ttft_ms": [
+                369.43,
+                1212.08,
+                1624.92,
+                805.75
+              ]
+            }
+          }
+        },
+        "long": {
+          "16k": {
+            "status": "completed",
+            "input_tokens": 16411,
+            "cached_tokens": 0,
+            "output_tokens": 59,
+            "ttft_ms": 8076.42,
+            "decode_s": 1.2824,
+            "decode_tps": 45.23,
+            "e2e_s": 9.3591,
+            "itl_p50_ms": 0.051,
+            "prefill_tps": 2031.97,
+            "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+            "reasoning_len": 0
+          },
+          "131k": {
+            "status": "completed",
+            "input_tokens": 131099,
+            "cached_tokens": 0,
+            "output_tokens": 57,
+            "ttft_ms": 55695.53,
+            "decode_s": 1.0526,
+            "decode_tps": 53.2,
+            "e2e_s": 56.7986,
+            "itl_p50_ms": 0.044,
+            "prefill_tps": 2353.85,
+            "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+            "reasoning_len": 0
+          }
+        },
+        "confidence_window_rows": {},
+        "prompt_lookup_windows": 0,
+        "accepted_prompt_tokens": 0,
+        "repository_edits": null
+      },
+      "confidence-1-1": {
+        "exit": 0,
+        "c1_coding": 55.988,
+        "c1_reasoning": 69.197,
+        "c1_itl_ms": 16.382,
+        "c1_ttft_ms": 1.25,
+        "c2": 85.39,
+        "c4": 121.333,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": {
+          "url": "http://127.0.0.1:42849",
+          "model": "current",
+          "results": {
+            "warmup": {
+              "status": "completed",
+              "input_tokens": 7,
+              "cached_tokens": 0,
+              "output_tokens": 2,
+              "ttft_ms": 142.3,
+              "decode_s": 0.0,
+              "decode_tps": 0.0,
+              "e2e_s": 0.2008,
+              "itl_p50_ms": null,
+              "prefill_tps": 49.19,
+              "text_head": "OK",
+              "reasoning_len": 0
+            },
+            "fib96_runs": [
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 370.39,
+                "decode_s": 1.2261,
+                "decode_tps": 77.48,
+                "e2e_s": 1.5967,
+                "itl_p50_ms": 0.035,
+                "prefill_tps": 91.8,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              },
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 367.28,
+                "decode_s": 1.1582,
+                "decode_tps": 82.02,
+                "e2e_s": 1.5257,
+                "itl_p50_ms": 0.025,
+                "prefill_tps": 92.57,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              },
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 370.2,
+                "decode_s": 1.1973,
+                "decode_tps": 79.34,
+                "e2e_s": 1.5678,
+                "itl_p50_ms": 0.036,
+                "prefill_tps": 91.84,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              }
+            ],
+            "fib96_median_tps": 79.34,
+            "code_reason_256": {
+              "status": "incomplete",
+              "input_tokens": 55,
+              "cached_tokens": 0,
+              "output_tokens": 256,
+              "ttft_ms": 526.79,
+              "decode_s": 4.2294,
+              "decode_tps": 60.29,
+              "e2e_s": 4.7564,
+              "itl_p50_ms": 0.044,
+              "prefill_tps": 104.41,
+              "text_head": "",
+              "reasoning_len": 1112
+            },
+            "c2": {
+              "concurrency": 2,
+              "wall_s": 2.865,
+              "total_output_tokens": 192,
+              "agg_e2e_tps": 67.01,
+              "per_stream_decode_tps": [
+                38.78,
+                45.77
+              ],
+              "min_stream_tps": 38.78,
+              "max_stream_tps": 45.77,
+              "sum_stream_decode_tps": 84.55,
+              "ttft_ms": [
+                368.65,
+                787.34
+              ]
+            },
+            "c4": {
+              "concurrency": 4,
+              "wall_s": 4.482,
+              "total_output_tokens": 384,
+              "agg_e2e_tps": 85.68,
+              "per_stream_decode_tps": [
+                29.06,
+                23.94,
+                26.14,
+                32.91
+              ],
+              "min_stream_tps": 23.94,
+              "max_stream_tps": 32.91,
+              "sum_stream_decode_tps": 112.05,
+              "ttft_ms": [
+                1184.91,
+                373.12,
+                782.7,
+                1593.9
+              ]
+            }
+          }
+        },
+        "long": {
+          "16k": {
+            "status": "completed",
+            "input_tokens": 16411,
+            "cached_tokens": 0,
+            "output_tokens": 59,
+            "ttft_ms": 8064.27,
+            "decode_s": 1.3057,
+            "decode_tps": 44.42,
+            "e2e_s": 9.3707,
+            "itl_p50_ms": 16.64,
+            "prefill_tps": 2035.03,
+            "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+            "reasoning_len": 0
+          },
+          "131k": {
+            "status": "completed",
+            "input_tokens": 131099,
+            "cached_tokens": 0,
+            "output_tokens": 57,
+            "ttft_ms": 57698.4,
+            "decode_s": 1.3779,
+            "decode_tps": 40.64,
+            "e2e_s": 59.0765,
+            "itl_p50_ms": 0.159,
+            "prefill_tps": 2272.14,
+            "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+            "reasoning_len": 0
+          }
+        },
+        "confidence_window_rows": {
+          "4": 95,
+          "2": 458,
+          "5": 47,
+          "3": 160,
+          "6": 72
+        },
+        "prompt_lookup_windows": 0,
+        "accepted_prompt_tokens": 0,
+        "repository_edits": null
+      },
+      "confidence-2-1": {
+        "exit": 0,
+        "c1_coding": 55.673,
+        "c1_reasoning": 68.993,
+        "c1_itl_ms": 16.443,
+        "c1_ttft_ms": 1.154,
+        "c2": 84.955,
+        "c4": 120.104,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": null,
+        "long": null,
+        "confidence_window_rows": {
+          "4": 72,
+          "2": 361,
+          "5": 34,
+          "3": 112,
+          "6": 29
+        },
+        "prompt_lookup_windows": 0,
+        "accepted_prompt_tokens": 0,
+        "repository_edits": null
+      },
+      "confidence-3-0": {
+        "exit": 0,
+        "c1_coding": 58.782,
+        "c1_reasoning": 71.033,
+        "c1_itl_ms": 15.745,
+        "c1_ttft_ms": 1.222,
+        "c2": 85.875,
+        "c4": 121.949,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": null,
+        "long": null,
+        "confidence_window_rows": {},
+        "prompt_lookup_windows": 0,
+        "accepted_prompt_tokens": 0,
+        "repository_edits": null
+      }
+    },
+    "quarter": {
+      "quarter-0-0": {
+        "exit": 0,
+        "c1_coding": 58.71,
+        "c1_reasoning": 71.031,
+        "c1_itl_ms": 15.771,
+        "c1_ttft_ms": 1.23,
+        "c2": 85.914,
+        "c4": 120.879,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": {
+          "url": "http://127.0.0.1:45217",
+          "model": "current",
+          "results": {
+            "warmup": {
+              "status": "completed",
+              "input_tokens": 7,
+              "cached_tokens": 0,
+              "output_tokens": 2,
+              "ttft_ms": 138.38,
+              "decode_s": 0.0,
+              "decode_tps": 0.0,
+              "e2e_s": 0.1966,
+              "itl_p50_ms": null,
+              "prefill_tps": 50.58,
+              "text_head": "OK",
+              "reasoning_len": 0
+            },
+            "fib96_runs": [
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 371.74,
+                "decode_s": 1.208,
+                "decode_tps": 78.64,
+                "e2e_s": 1.5799,
+                "itl_p50_ms": 0.026,
+                "prefill_tps": 91.46,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              },
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 371.84,
+                "decode_s": 1.1743,
+                "decode_tps": 80.9,
+                "e2e_s": 1.5462,
+                "itl_p50_ms": 0.025,
+                "prefill_tps": 91.44,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              },
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 375.21,
+                "decode_s": 1.248,
+                "decode_tps": 76.12,
+                "e2e_s": 1.6234,
+                "itl_p50_ms": 0.031,
+                "prefill_tps": 90.62,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              }
+            ],
+            "fib96_median_tps": 78.64,
+            "code_reason_256": {
+              "status": "incomplete",
+              "input_tokens": 55,
+              "cached_tokens": 0,
+              "output_tokens": 256,
+              "ttft_ms": 531.06,
+              "decode_s": 4.1497,
+              "decode_tps": 61.45,
+              "e2e_s": 4.6809,
+              "itl_p50_ms": 0.039,
+              "prefill_tps": 103.57,
+              "text_head": "",
+              "reasoning_len": 1112
+            },
+            "c2": {
+              "concurrency": 2,
+              "wall_s": 2.848,
+              "total_output_tokens": 192,
+              "agg_e2e_tps": 67.41,
+              "per_stream_decode_tps": [
+                40.26,
+                46.76
+              ],
+              "min_stream_tps": 40.26,
+              "max_stream_tps": 46.76,
+              "sum_stream_decode_tps": 87.02,
+              "ttft_ms": [
+                373.78,
+                814.2
+              ]
+            },
+            "c4": {
+              "concurrency": 4,
+              "wall_s": 4.531,
+              "total_output_tokens": 384,
+              "agg_e2e_tps": 84.75,
+              "per_stream_decode_tps": [
+                24.3,
+                32.82,
+                28.97,
+                26.0
+              ],
+              "min_stream_tps": 24.3,
+              "max_stream_tps": 32.82,
+              "sum_stream_decode_tps": 112.09,
+              "ttft_ms": [
+                372.46,
+                1635.61,
+                1223.26,
+                810.9
+              ]
+            }
+          }
+        },
+        "long": {
+          "16k": {
+            "status": "completed",
+            "input_tokens": 16411,
+            "cached_tokens": 0,
+            "output_tokens": 59,
+            "ttft_ms": 8052.36,
+            "decode_s": 1.2925,
+            "decode_tps": 44.87,
+            "e2e_s": 9.3451,
+            "itl_p50_ms": 0.051,
+            "prefill_tps": 2038.04,
+            "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+            "reasoning_len": 0
+          },
+          "131k": {
+            "status": "completed",
+            "input_tokens": 131099,
+            "cached_tokens": 0,
+            "output_tokens": 57,
+            "ttft_ms": 55825.9,
+            "decode_s": 1.0586,
+            "decode_tps": 52.9,
+            "e2e_s": 56.935,
+            "itl_p50_ms": 0.04,
+            "prefill_tps": 2348.35,
+            "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+            "reasoning_len": 0
+          }
+        },
+        "confidence_window_rows": {},
+        "prompt_lookup_windows": 0,
+        "accepted_prompt_tokens": 0,
+        "repository_edits": [
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 6.6645671358389915,
+            "decode_tps": [
+              76.05
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              0
+            ],
+            "ttft_ms": [
+              22716.24
+            ],
+            "mean_itl_ms": [
+              13.15
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 62.426102495719825,
+            "decode_tps": [
+              76.69
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              29640
+            ],
+            "ttft_ms": [
+              490.45
+            ],
+            "mean_itl_ms": [
+              13.04
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 2,
+            "aggregate_e2e_tps": 69.44967253550529,
+            "decode_tps": [
+              39.79,
+              44.23
+            ],
+            "input_tokens": [
+              29654,
+              29654
+            ],
+            "cached": [
+              29640,
+              29640
+            ],
+            "ttft_ms": [
+              505.61,
+              1088.0
+            ],
+            "mean_itl_ms": [
+              25.13,
+              22.61
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true
+            ]
+          },
+          {
+            "c": 4,
+            "aggregate_e2e_tps": 88.2245453282498,
+            "decode_tps": [
+              28.09,
+              26.9,
+              26.56,
+              30.91
+            ],
+            "input_tokens": [
+              29654,
+              29654,
+              29654,
+              29654
+            ],
+            "cached": [
+              29641,
+              29640,
+              29640,
+              29641
+            ],
+            "ttft_ms": [
+              1642.35,
+              1210.94,
+              532.55,
+              2070.6
+            ],
+            "mean_itl_ms": [
+              35.6,
+              37.17,
+              37.65,
+              32.35
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      },
+      "quarter-1-1": {
+        "exit": 0,
+        "c1_coding": 59.036,
+        "c1_reasoning": 70.164,
+        "c1_itl_ms": 15.755,
+        "c1_ttft_ms": 1.27,
+        "c2": 85.726,
+        "c4": 120.942,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": {
+          "url": "http://127.0.0.1:32991",
+          "model": "current",
+          "results": {
+            "warmup": {
+              "status": "completed",
+              "input_tokens": 7,
+              "cached_tokens": 0,
+              "output_tokens": 2,
+              "ttft_ms": 145.34,
+              "decode_s": 0.0,
+              "decode_tps": 0.0,
+              "e2e_s": 0.2035,
+              "itl_p50_ms": null,
+              "prefill_tps": 48.16,
+              "text_head": "OK",
+              "reasoning_len": 0
+            },
+            "fib96_runs": [
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 371.37,
+                "decode_s": 1.1941,
+                "decode_tps": 79.56,
+                "e2e_s": 1.5656,
+                "itl_p50_ms": 0.029,
+                "prefill_tps": 91.55,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              },
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 372.92,
+                "decode_s": 1.1615,
+                "decode_tps": 81.79,
+                "e2e_s": 1.5347,
+                "itl_p50_ms": 0.026,
+                "prefill_tps": 91.17,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              },
+              {
+                "status": "incomplete",
+                "input_tokens": 34,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "ttft_ms": 374.37,
+                "decode_s": 1.2314,
+                "decode_tps": 77.15,
+                "e2e_s": 1.606,
+                "itl_p50_ms": 0.028,
+                "prefill_tps": 90.82,
+                "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+                "reasoning_len": 0
+              }
+            ],
+            "fib96_median_tps": 79.56,
+            "code_reason_256": {
+              "status": "incomplete",
+              "input_tokens": 55,
+              "cached_tokens": 0,
+              "output_tokens": 256,
+              "ttft_ms": 530.79,
+              "decode_s": 4.1028,
+              "decode_tps": 62.15,
+              "e2e_s": 4.6338,
+              "itl_p50_ms": 0.047,
+              "prefill_tps": 103.62,
+              "text_head": "",
+              "reasoning_len": 1112
+            },
+            "c2": {
+              "concurrency": 2,
+              "wall_s": 2.86,
+              "total_output_tokens": 192,
+              "agg_e2e_tps": 67.12,
+              "per_stream_decode_tps": [
+                40.03,
+                46.52
+              ],
+              "min_stream_tps": 40.03,
+              "max_stream_tps": 46.52,
+              "sum_stream_decode_tps": 86.55,
+              "ttft_ms": [
+                373.11,
+                815.94
+              ]
+            },
+            "c4": {
+              "concurrency": 4,
+              "wall_s": 4.564,
+              "total_output_tokens": 384,
+              "agg_e2e_tps": 84.13,
+              "per_stream_decode_tps": [
+                24.12,
+                32.47,
+                28.7,
+                25.78
+              ],
+              "min_stream_tps": 24.12,
+              "max_stream_tps": 32.47,
+              "sum_stream_decode_tps": 111.07,
+              "ttft_ms": [
+                373.16,
+                1637.36,
+                1225.18,
+                813.59
+              ]
+            }
+          }
+        },
+        "long": {
+          "16k": {
+            "status": "completed",
+            "input_tokens": 16411,
+            "cached_tokens": 0,
+            "output_tokens": 59,
+            "ttft_ms": 8167.11,
+            "decode_s": 1.2603,
+            "decode_tps": 46.02,
+            "e2e_s": 9.4276,
+            "itl_p50_ms": 0.052,
+            "prefill_tps": 2009.4,
+            "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+            "reasoning_len": 0
+          },
+          "131k": {
+            "status": "completed",
+            "input_tokens": 131099,
+            "cached_tokens": 0,
+            "output_tokens": 57,
+            "ttft_ms": 55799.48,
+            "decode_s": 1.1227,
+            "decode_tps": 49.88,
+            "e2e_s": 56.9224,
+            "itl_p50_ms": 0.046,
+            "prefill_tps": 2349.47,
+            "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+            "reasoning_len": 0
+          }
+        },
+        "confidence_window_rows": {
+          "6": 222,
+          "4": 155,
+          "3": 207,
+          "2": 142,
+          "5": 73
+        },
+        "prompt_lookup_windows": 0,
+        "accepted_prompt_tokens": 0,
+        "repository_edits": [
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 6.759471663009614,
+            "decode_tps": [
+              76.2
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              0
+            ],
+            "ttft_ms": [
+              22357.04
+            ],
+            "mean_itl_ms": [
+              13.12
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 1,
+            "aggregate_e2e_tps": 62.4790677664768,
+            "decode_tps": [
+              76.76
+            ],
+            "input_tokens": [
+              29654
+            ],
+            "cached": [
+              29640
+            ],
+            "ttft_ms": [
+              490.23
+            ],
+            "mean_itl_ms": [
+              13.03
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true
+            ]
+          },
+          {
+            "c": 2,
+            "aggregate_e2e_tps": 68.97097663290681,
+            "decode_tps": [
+              45.06,
+              39.86
+            ],
+            "input_tokens": [
+              29654,
+              29654
+            ],
+            "cached": [
+              29640,
+              29640
+            ],
+            "ttft_ms": [
+              1075.52,
+              504.83
+            ],
+            "mean_itl_ms": [
+              22.19,
+              25.09
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true
+            ]
+          },
+          {
+            "c": 4,
+            "aggregate_e2e_tps": 87.76937129823341,
+            "decode_tps": [
+              26.57,
+              28.6,
+              29.78,
+              26.47
+            ],
+            "input_tokens": [
+              29654,
+              29654,
+              29654,
+              29654
+            ],
+            "cached": [
+              29640,
+              29641,
+              29641,
+              29640
+            ],
+            "ttft_ms": [
+              538.04,
+              1642.16,
+              2072.85,
+              1213.04
+            ],
+            "mean_itl_ms": [
+              37.63,
+              34.96,
+              33.58,
+              37.78
+            ],
+            "valid_syntax_and_only_requested_change": [
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      },
+      "quarter-2-1": {
+        "exit": 0,
+        "c1_coding": 59.035,
+        "c1_reasoning": 70.526,
+        "c1_itl_ms": 15.75,
+        "c1_ttft_ms": 1.13,
+        "c2": 86.104,
+        "c4": 121.545,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": null,
+        "long": null,
+        "confidence_window_rows": {
+          "6": 96,
+          "4": 108,
+          "3": 159,
+          "2": 113,
+          "5": 51
+        },
+        "prompt_lookup_windows": 0,
+        "accepted_prompt_tokens": 0,
+        "repository_edits": null
+      },
+      "quarter-3-0": {
+        "exit": 0,
+        "c1_coding": 58.67,
+        "c1_reasoning": 70.992,
+        "c1_itl_ms": 15.744,
+        "c1_ttft_ms": 1.214,
+        "c2": 85.845,
+        "c4": 121.155,
+        "identical_to_paired_control": 28,
+        "identical_to_scalar_target": 28,
+        "matched": null,
+        "long": null,
+        "confidence_window_rows": {},
+        "prompt_lookup_windows": 0,
+        "accepted_prompt_tokens": 0,
+        "repository_edits": null
+      }
+    }
+  },
+  "decision": "Keep the five-row DSpark proposal. The trained head returns accurate probabilities, but at 0.50 cutoff the 131K answer fell from 53.20 to 40.64 tokens/s. At 0.25 it fell from 52.90 to 49.88 for the same 57 tokens. The lower cutoff gave 59.04 versus 58.69 warm coding and 70.35 versus 71.01 reasoning. There was no repeatable gain across the priority workloads that paid for the additional device projection and shorter windows. Both experiments returned all 28 greedy controls identically on each measured startup.",
+  "archive_sha256": "598df2f4011b8118fea1c9c873854ff77e97a247b4901528d01803ee163b4c69",
+  "device_probability_oracle": {
+    "confidence-check-mix": "checked=15 max_abs_probability_error=6.19305802e-08 peer=2_to_3 rows=1_through_5",
+    "confidence-check-maya-s": "checked=15 max_abs_probability_error=6.19305802e-08 peer=2_to_3 rows=1_through_5"
+  },
+  "lean_exit": 0,
+  "additional_hypothesis": "At the 0.5 cumulative cutoff, more than half of the measured steps selected the minimum two-row verify. Coding slowed from 58.46 to 56.0 tok/s. The local four-stage pipeline can overlap later proposed rows before the first target prediction arrives, so test a 0.25 cumulative floor with the trained head, allowing 0..5 proposals and ordinary target decode on an empty window. Rerun greedy outputs, short C1 high-reasoning, near-context retrieval and identical control. Do not make either cutoff the default if it loses overall."
+}

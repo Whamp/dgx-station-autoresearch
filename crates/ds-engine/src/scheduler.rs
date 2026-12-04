@@ -226,6 +226,7 @@ struct ActiveSeq {
     pos: usize,
     generated: usize,
     last_token: u32,
+    recent_output: [u32; 8],
     rng_state: u64,
     queued_at: Instant,
     started_at: Instant,
@@ -234,6 +235,13 @@ struct ActiveSeq {
     prompt_stats_sent: bool,
     scripted_chunks: Option<VecDeque<String>>,
     encoded_images: Vec<crate::vision::EncodedImage>,
+}
+
+/// A complete five-token continuation after the newest matching eight-token prompt suffix.
+fn prompt_continuation(prompt: &[u32], recent: &[u32; 8]) -> Option<[u32; 5]> {
+    let tail = &prompt[prompt.len().saturating_sub(8192)..];
+    let found = tail.windows(13).rfind(|w| w[..8] == recent[..])?;
+    found[8..].try_into().ok()
 }
 
 struct EngineCore {
@@ -914,7 +922,11 @@ impl EngineHandle {
                                         let trace_cached = seq.cached_tokens;
                                         let trace_temp = seq.req.temperature;
                                         let mut seq_rng = seq.rng_state;
-                                        let res = r.forward_real_dspark_decode_b1(
+                                        let lookup = (r.dspark_uses_prompt_lookup()
+                                            && seq.req.temperature <= 1e-4 && seq.generated >= 8)
+                                            .then(|| prompt_continuation(&seq.req.prompt_tokens, &seq.recent_output))
+                                            .flatten();
+                                        let res = r.forward_dspark_with_prompt_proposal(
                                             slot_u as i32,
                                             seq.pos,
                                             seq.last_token,
@@ -924,6 +936,7 @@ impl EngineHandle {
                                             seq.req.temperature,
                                             seq.req.top_p,
                                             &mut seq_rng,
+                                            lookup,
                                         );
                                         active[d_idx].rng_state = seq_rng;
                                         match res {
@@ -932,7 +945,13 @@ impl EngineHandle {
                                                     crate::trace_dump::record_engine_step(
                                                         crate::trace_dump::StepTraceEvent {
                                                             dur_us: t0.elapsed().as_micros() as u64,
-                                                            kind: if r.has_dfly2() { "decode_dfly2_b1" } else { "decode_dspark_b1" },
+                                                            kind: if lookup.is_some() {
+                                                                "decode_lookup_b1"
+                                                            } else if r.has_dfly2() {
+                                                                "decode_dfly2_b1"
+                                                            } else {
+                                                                "decode_dspark_b1"
+                                                            },
                                                             active: active.len(),
                                                             waiting: waiting.len(),
                                                             decode_ready: 1,
@@ -954,11 +973,15 @@ impl EngineHandle {
                                                 }
                                                 active[d_idx].pos += emitted.len();
                                                 active[d_idx].engram_hist = new_hist;
-                                                slot_dspark_steps[slot_u] += 1;
-                                                slot_dspark_accepted[slot_u] += n_acc;
-                                                slot_dspark_us[slot_u][0] += step_us[0];
-                                                slot_dspark_us[slot_u][1] += step_us[1];
-                                                slot_dspark_us[slot_u][2] += step_us[2];
+                                                if lookup.is_some() {
+                                                    tracing::debug!(target: "ds_prompt_lookup", accepted = n_acc, emitted = emitted.len(), "verified prompt continuation");
+                                                } else {
+                                                    slot_dspark_steps[slot_u] += 1;
+                                                    slot_dspark_accepted[slot_u] += n_acc;
+                                                    slot_dspark_us[slot_u][0] += step_us[0];
+                                                    slot_dspark_us[slot_u][1] += step_us[1];
+                                                    slot_dspark_us[slot_u][2] += step_us[2];
+                                                }
                                                 emit_rig_tokens_and_retire(
                                                     &mut active,
                                                     d_idx,
@@ -1733,6 +1756,7 @@ fn admit_waiting_sequences(
             seq_slot,
             engram_hist: [pad_cid; 3],
             last_token: last_tok,
+            recent_output: [0; 8],
             rng_state: seq_rng,
             req: job.req,
             tx: job.tx,
@@ -2084,6 +2108,8 @@ fn emit_rig_tokens_and_retire(
     let mut generated_any = false;
     for &next_tok in emitted_tokens {
         seq.last_token = next_tok;
+        seq.recent_output.rotate_left(1);
+        seq.recent_output[7] = next_tok;
         seq.generated += 1;
         generated_any = true;
         let is_eos = !seq.req.ignore_eos && next_tok == ds41::EOS_TOKEN_ID;
@@ -2227,6 +2253,23 @@ fn emit_rig_tokens_and_retire(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn prompt_lookup_uses_the_latest_complete_continuation_in_the_search_range() {
+        let anchor = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut prompt = anchor.to_vec();
+        prompt.extend([10; 5]);
+        prompt.extend(anchor);
+        prompt.extend([20; 5]);
+        prompt.extend(anchor);
+        prompt.extend([30; 4]);
+
+        assert_eq!(prompt_continuation(&prompt, &anchor), Some([20; 5]));
+        assert_eq!(prompt_continuation(&anchor, &anchor), None);
+        assert_eq!(prompt_continuation(&prompt, &[9; 8]), None);
+        prompt.extend([0; 8192]);
+        assert_eq!(prompt_continuation(&prompt, &anchor), None);
+    }
 
     #[test]
     #[ignore = "requires an operator-approved four-GPU window and the Maya checkpoint"]
@@ -2446,6 +2489,7 @@ mod tests {
             pos: 0,
             generated: 0,
             last_token: 1,
+            recent_output: [0; 8],
             rng_state: 0,
             queued_at: Instant::now(),
             started_at: Instant::now(),
@@ -2545,7 +2589,8 @@ mod tests {
                 pos: 0,
                 generated: 0,
                 last_token: 10,
-            rng_state: 0,
+                recent_output: [0; 8],
+                rng_state: 0,
                 queued_at: Instant::now(),
                 started_at: Instant::now(),
                 first_token_at: None,
@@ -2577,7 +2622,8 @@ mod tests {
                 pos: 0,
                 generated: 0,
                 last_token: 20,
-            rng_state: 0,
+                recent_output: [0; 8],
+                rng_state: 0,
                 queued_at: Instant::now(),
                 started_at: Instant::now(),
                 first_token_at: None,
@@ -2815,6 +2861,7 @@ mod tests {
             pos: 15,
             generated: 0,
             last_token: 5,
+            recent_output: [0; 8],
             rng_state: 0,
             queued_at: Instant::now(),
             started_at: Instant::now(),

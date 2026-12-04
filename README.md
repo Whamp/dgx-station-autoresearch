@@ -301,6 +301,12 @@ both passed. Set `DS_GGUF_PIPELINE_VERIFY=0` and `DS_DSPARK_GREEDY_K=5` to
 compare the earlier dense verifier at five proposals. Exact-reference mode
 also selects the dense verifier.
 
+On Mix-128G, single-stream greedy DSpark can also propose five tokens from
+the prompt when the last eight generated tokens match earlier code. It searches
+the last 8,192 prompt tokens. The target verifies each proposal, including the
+first token after a changed line. Set `DS_DSPARK_PROMPT_LOOKUP=0` to measure
+ordinary DSpark. [Greedy verification proof](specs/tensorlean/PromptLookup.lean)
+
 DFly2 requires `./models/deepseek-4.1-flash-dfly2` to be a directory symlink
 containing `DeepSeek-V4.1-Flash-DFly2-MXFP4-Q8_0.gguf`. Its three layers
 run on GPUs 0, 2, and 3. It reads the target's existing KV and index picks,
