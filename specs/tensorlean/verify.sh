@@ -13,8 +13,8 @@ fi
 cycles=()
 case "$*" in
   "") ;;
-  --whole|--bounds|"--bounds --gpu"|--numerics|"--numerics --gpu") cycles=("$root/scripts/run_test_cycle.sh" --command) ;;
-  *) echo "usage: $0 [--whole | --bounds [--gpu] | --numerics [--gpu]]" >&2; exit 2 ;;
+  --whole|--bounds|"--bounds --gpu"|"--bounds --routed"|--numerics|"--numerics --gpu") cycles=("$root/scripts/run_test_cycle.sh" --command) ;;
+  *) echo "usage: $0 [--whole | --bounds [--gpu | --routed] | --numerics [--gpu]]" >&2; exit 2 ;;
 esac
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
@@ -36,6 +36,8 @@ if [[ -n ${1:-} ]]; then
     "${cycles[@]}" lean -DwarningAsError=true "$work/WholeProofs.lean"
     if [[ ${2:-} == --gpu ]]; then
       "${cycles[@]}" bash "$root/specs/tensorlean/replay_numerics.sh" "$work" bounded
+    elif [[ ${2:-} == --routed ]]; then
+      "${cycles[@]}" bash "$root/specs/tensorlean/routed/replay.sh" "$work"
     fi
     (cd "$work" && sha256sum gate-whole.ptx verify-whole.ptx)
     exit

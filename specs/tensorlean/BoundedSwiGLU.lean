@@ -299,4 +299,135 @@ theorem iq1_stored_bound (split : Bool) (x : Nat → ℝ) (gate up : Coeff → �
   have low := (abs_le.mp ((reference_abs_le x gate og).trans sg)).1
   exact ⟨fg,fu,bounded_store _ _ _ _ y low eg eu g u isa rfl rfl⟩
 
+
+-- The real SiLU derivative is bounded on the whole line, including gates
+-- close to zero where a relative projection-error bound is unusable.
+private theorem silu_dist (a b : ℝ) :
+    |a/(1+Real.exp (-a))-b/(1+Real.exp (-b))| ≤ 2*|a-b| := by
+  let f := fun t : ℝ => t/(1+Real.exp (-t))
+  let df := fun t : ℝ => ((1+Real.exp (-t)) + t*Real.exp (-t))/(1+Real.exp (-t))^2
+  have deriv (t : ℝ) : HasDerivAt f (df t) t := by
+    have e := (Real.hasDerivAt_exp (-t)).comp t (hasDerivAt_id t).neg
+    have h := (hasDerivAt_id t).div ((hasDerivAt_const t (1:ℝ)).add e)
+      (by dsimp; positivity)
+    change HasDerivAt f ((1 * (1+Real.exp (-t)) - t*(0+Real.exp (-t) * -1))/(1+Real.exp (-t))^2) t at h
+    convert h using 1
+    dsimp [df]; ring
+  have lim (t : ℝ) : |df t| ≤ 2 := by
+    let z := Real.exp (-t)
+    have hz : 0 < z := Real.exp_pos _
+    have term : |t| * z ≤ (1+z)^2 := by
+      rcases le_total 0 t with h|h
+      · rw [abs_of_nonneg h]
+        have est := mul_le_mul_of_nonneg_right (Real.add_one_le_exp t) hz.le
+        have inv : Real.exp t * z = 1 := by dsimp [z]; rw [← Real.exp_add]; simp
+        nlinarith only [est,inv,hz,sq_nonneg z]
+      · rw [abs_of_nonpos h]
+        have est := mul_le_mul_of_nonneg_right (Real.add_one_le_exp (-t)) hz.le
+        change (-t+1)*z ≤ z*z at est
+        nlinarith only [est,hz]
+    change |((1+z)+t*z)/(1+z)^2| ≤ 2
+    rw [abs_div,abs_of_pos (by positivity : 0 < (1+z)^2),div_le_iff₀ (by positivity)]
+    have tri := abs_add_le (1+z) (t*z)
+    rw [abs_of_pos (by positivity : 0 < 1+z), abs_mul, abs_of_pos hz] at tri
+    nlinarith only [tri,term,hz,sq_nonneg z]
+  have m := (convex_univ : Convex ℝ (Set.univ : Set ℝ)).norm_image_sub_le_of_norm_hasDerivWithin_le
+    (fun x _ => (deriv x).hasDerivWithinAt) (fun x _ => by simpa only [Real.norm_eq_abs] using lim x)
+    (Set.mem_univ b) (Set.mem_univ a)
+  simpa only [Real.norm_eq_abs] using m
+
+theorem target_dist (g u G U : ℝ) :
+    |target G U-target g u| ≤ 20*|G-g|+10*|U-u| := by
+  let s := fun t : ℝ => min 10 t/(1+Real.exp (-(min 10 t)))
+  have ds : |s G-s g| ≤ 2*|G-g| :=
+    (silu_dist _ _).trans (mul_le_mul_of_nonneg_left (min_dist G g 10) (by norm_num))
+  have mag : |s g| ≤ 10 := silu_size _ (min_le_left ..)
+  change |s G * clampUp U - s g * clampUp u| ≤ _
+  rw [show s G * clampUp U - s g * clampUp u =
+    (s G-s g)*clampUp U + s g*(clampUp U-clampUp u) by ring]
+  have m := abs_add_le ((s G-s g)*clampUp U) (s g*(clampUp U-clampUp u))
+  simp only [abs_mul] at m
+  linarith only [m,mul_le_mul ds (clip_size U) (abs_nonneg _) (by positivity),
+    mul_le_mul mag (clamp_dist U u) (abs_nonneg _) (by norm_num : (0:ℝ) ≤ 10)]
+
+-- In the entire clamped output range the BF16 spacing is at most 1/2.
+-- Half that spacing is tighter than a uniform relative rounding estimate.
+private theorem bf16_quarter (p : ℝ) (hp : |p| ≤ 101) :
+    |rounded .bf16 false p-p| ≤ 0.25 := by
+  let fmt := FTy.bf16.fmt
+  let v := roundBy fmt (some .rn) p
+  have logBound : Int.log 2 |p| ≤ 6 := by
+    rcases eq_or_ne p 0 with rfl|nz
+    · norm_num
+    · by_contra! bad
+      have h' := (Int.zpow_le_iff_le_log (b := 2) (by norm_num) (abs_pos.mpr nz)).mpr
+        (show (7:ℤ) ≤ Int.log 2 |p| by omega)
+      norm_num at h'; linarith
+  have grid : Spec.Numerics.ulp fmt.p fmt.emin p ≤ (2:ℝ)^(-1:ℤ) := by
+    unfold Spec.Numerics.ulp
+    apply zpow_le_zpow_right₀ (by norm_num)
+    change max (Int.log 2 |p|) (-126) - (8-1) ≤ -1
+    omega
+  have step : |v-p| ≤ 0.25 := (abs_roundTo_sub_le_half_ulp fmt.p fmt.emin p).trans (by
+    norm_num at grid; linarith only [grid])
+  have finite := (round_safe .bf16 (.inr rfl) false p (by linarith only [hp])).1
+  have hw : FP.fit .bf16 (mods false) (v : ExtReal ℝ) = some (rounded .bf16 false p : ExtReal ℝ) := finite
+  rcases fit_eq_coe_cases _ _ hw with ⟨zero,sm | ⟨ff,_⟩⟩ | exactVal | clamped
+  · have vz : v = 0 := roundBy_eq_zero fmt _ p (by
+      change |v| < _
+      exact sm.trans_le (by norm_num [fmt,FP.halfSubnormal,FTy.fmt,Spec.Numerics.FloatFormat.bf16,
+        Spec.Numerics.FloatFormat.p,Spec.Numerics.FloatFormat.emin]))
+    rw [zero,← vz]; exact step
+  · contradiction
+  · rwa [exactVal]
+  · rw [clamped]
+    exact (abs_clamp_sub_le (by
+      exact hp.trans (by norm_num [FTy.fmt,Spec.Numerics.FloatFormat.bf16,
+        Spec.Numerics.FloatFormat.maxFinite,Spec.Numerics.FloatFormat.emax]))).trans step
+
+-- Sufficient input inequalities for both summation orders. The signed gate
+-- can be small even when the sum of absolute products is large.
+theorem iq1_stored_bound_wide (split : Bool) (x : Nat → ℝ) (gate up : Coeff → ℝ)
+    (hx : ∀ i, |x i| ≤ 192) (hg : ∀ a, |gate a| ≤ a.cap) (hu : ∀ a, |up a| ≤ a.cap)
+    (og : gate .one = 1) (ou : up .one = 1)
+    (sg : absDot x gate ≤ 256) (su : absDot x up ≤ 256)
+    (lower : -31 ≤ referenceDot x gate) (y : ℝ) :
+    let g := flush (min 10 (flush ((row split).hw x gate)))
+    let u := flush (clampUp (flush ((row split).hw x up)))
+    let p := beforeStore g u y
+    let ref := target (referenceDot x gate) (referenceDot x up)
+    withinUlps .fp32 2 (Real.exp (rn (g*logCoeff)*Real.log 2)) y →
+    (row split).FiniteOps x gate ∧ (row split).FiniteOps x up ∧
+    FP.fit .f32 {ftz := true, approx := true} (y : ExtReal ℝ) = some (y : ExtReal ℝ) ∧
+    StoreFits g u y ∧ hwFit .bf16 (mods false) (p : ExtReal ℝ) = some (rounded .bf16 false p : ExtReal ℝ) ∧
+    |p-ref| ≤ 0.066 ∧ |rounded .bf16 false p-ref| ≤ 0.316 := by
+  intro g u p ref isa
+  have proj (c : Coeff → ℝ) (hc : ∀ a, |c a| ≤ a.cap) (one : c .one = 1) (s : absDot x c ≤ 256) :
+      (row split).FiniteOps x c ∧ |(row split).hw x c-referenceDot x c| ≤ 0.000513 := by
+    obtain ⟨finite,e⟩ := projection_bound split x c hx hc one
+    refine ⟨finite,e.trans ?_⟩
+    cases split <;> simp only [Bool.false_eq_true,ite_false,ite_true] <;> linarith only [s]
+  obtain ⟨fg,eg⟩ := proj gate hg og sg
+  obtain ⟨fu,eu⟩ := proj up hu ou su
+  let G := (row split).hw x gate
+  let U := (row split).hw x up
+  have lo : -32 ≤ G := by linarith only [(abs_le.mp eg).1,lower]
+  obtain ⟨ok,ops,bf,ep,_⟩ := bounded_store G U G U y lo (by norm_num) (by norm_num) g u isa rfl rfl
+  have dist := target_dist (referenceDot x gate) (referenceDot x up) G U
+  change |target G U-ref| ≤ _ at dist
+  change |G-referenceDot x gate| ≤ _ at eg
+  change |U-referenceDot x up| ≤ _ at eu
+  have de : |target G U-ref| ≤ 0.016 := by linarith only [dist,eg,eu]
+  refine ⟨fg,fu,ok,ops,bf,?_,?_⟩
+  · exact (abs_sub_le p (target G U) ref).trans (by linarith only [ep,de])
+  · have ts : |target G U| ≤ 100 := by
+      unfold target
+      rw [abs_mul]
+      exact (mul_le_mul (silu_size _ (min_le_left ..)) (clip_size U) (abs_nonneg _) (by norm_num)).trans (by norm_num)
+    have t := abs_add_le (p-target G U) (target G U)
+    rw [sub_add_cancel] at t
+    change |p-target G U| ≤ 0.05 at ep
+    have quarter := bf16_quarter p (by linarith only [t,ep,ts])
+    exact (abs_sub_le _ p ref).trans (by linarith only [quarter,ep,de,abs_sub_le p (target G U) ref])
+
 end Server60.Bounds

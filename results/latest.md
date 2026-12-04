@@ -1,3 +1,9 @@
+# Cycle 30 · Real routed IQ1_S accuracy and C=1 expert placement
+
+The wider TensorLean error bound covered all 2,985,984 channel inputs captured across six requests and every Mix-128G IQ1_S layer. The prior bound covered 58.6%. The rebuilt C=1 kernel reproduced every captured BF16 word with both GPU-resident and mixed host/GPU weights. The six-row verifier differed from C=1 in two cells. Both kernels stayed within 0.052579 of the independent reference. The proof allows 0.316 after BF16 storage under its stated input bounds. [Proof, scope and replay](../docs/knowledge/sm86-kernels-and-audit.md#routed-mix-128g-numerical-replay)
+
+Live placement served 98.45% of 81,648 expert reads from VRAM across six 64-token requests. In a graph microbenchmark, selecting staged weights for two or more host-backed experts cut the two-miss gate/up time from 530 to 453 µs. That selection increased the all-resident time from 132 to 144 µs. All six experts were resident on 91.2% of the measured layer calls. We kept the existing serving path. Cycle 25 contains the latest end-to-end speed comparison. [Cycle 30 receipt](cycle30-routed-numerics.json) · [Reproduction workload](cycle30-workload.zip)
+
 # Cycle 29 · Bounded error for native IQ1_S gate/up arithmetic
 
 TensorLean proves a forward absolute error bound for both FP32 accumulation orders. At width 5,120 and SwiGLU limit 10, assume every BF16 activation has magnitude at most 192 and each gate and up sum of absolute products is at most 32. The FP32 output is within 0.05 of the exact real reference, and the stored BF16 is within 0.45. The projection-only bounds also cover larger sums. The theorem assumes the kernel selected the correct operands and routes.

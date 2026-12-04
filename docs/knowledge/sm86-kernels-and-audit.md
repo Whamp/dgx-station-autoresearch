@@ -270,3 +270,47 @@ repository root with the corresponding Lean toolchain on `PATH`. The optional
 lake -d /path/to/TensorLean/lean build Frontend.Kernel PtxSem.Semantics.WarpStep Reconstruct.Numerics.FloatSemantics Reconstruct.Numerics.Approximate Mathlib.Analysis.Complex.ExponentialBounds
 TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --bounds --gpu
 ```
+
+## Routed Mix-128G numerical replay
+
+Cycle 30 extends the error guarantee to all 2,985,984 channel inputs captured
+from six short C=1 requests. The earlier range covered 1,749,572 (58.6%).
+Each request supplied one decode row from each of the 36 IQ1_S layers on the
+four GPUs. The corpus contains 400 distinct layer/expert pairs. Layers 8, 21,
+28 and 31 use IQ1_M and fall outside this theorem.
+
+For each 5,120-wide routed channel, let both sums of absolute products be at
+most **256**, let each BF16 activation have magnitude at most **192**, and let
+the exact signed gate dot product be at least **−31**. At clamp 10, TensorLean
+proves absolute error at most **0.066 before the store** and **0.316 after the
+BF16 store** for both native accumulation orders. The proof propagates dot
+errors through the clamped SwiGLU function and bounds BF16 rounding by half
+the local spacing. It retains the assumptions about correct operands and the
+hardware exponential stated above. The largest measured gate and up sums
+were 133.662 and 182.499. The lowest gate was −15.760.
+
+The hardware replay rebuilds both native entries from the current CUDA source.
+Single-token decode reproduced every captured BF16 word with all weights on
+the GPU and again with 454 of 1,296 routes backed by pinned host memory.
+The grouped replay assembles the six captured activations into a single verifier batch
+at each layer, keeps all six expert selections per token, and exercises group
+sizes one through six. A separate checker reads both matrices for each expert
+from the installed GGUF, forms signed and absolute sums with exact integers,
+and evaluates the final activation in binary64. The largest absolute error was
+**0.052579** for either execution mode. The two modes differed on two of
+2,985,984 BF16 words in each memory layout, by one representable step each.
+The verifier inputs came
+from six separate requests. Live speculative acceptance and model-level quality
+require their own measurements.
+
+With the earlier Lean dependencies prepared and Mix-128G selected, run the
+formal checks and hardware replay on the idle rig from the repository root.
+
+```bash
+TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --bounds --routed
+```
+
+[Proof](../../specs/tensorlean/BoundedSwiGLU.lean) ·
+[Independent checker](../../specs/tensorlean/routed/AuditRouted.cpp) ·
+[Recorded results](../../results/cycle30-routed-numerics.json) ·
+[Capture and timing workload](../../results/cycle30-workload.zip)

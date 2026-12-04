@@ -1,0 +1,337 @@
+{
+  "cycle": 30,
+  "base_revision": "225e2358f132f24f53cd7cf30fc7a1b8fad18fc6",
+  "hypothesis": "Cycle 30. Measure the coverage of the 5120-wide IQ1_S numerical contract for every eligible layer and every routed channel in live C=1 replies, across three distinct prompts. Compare actual gate/up outputs with checkpoint-decoded higher precision reference and identify the largest uncovered ranges. Test if tuning the CUDA thread-block order alone improves C=1 gate/up latency under current high expert residency, preserving output bits and four 1M slots. Baseline 225e235, Mix-128G, eight channel tiles per rotation, production kernel arithmetic.",
+  "rig": "server60, 4 x RTX 3090 (sm_86), all PCIe Gen4 x16, 128 GB host RAM",
+  "model": "installed DeepSeek-V4.1-Flash-1017 Mix-128G",
+  "tensorlean_revision": "84150a0d0a1e95e6b8c41c82310a048af23abf0a",
+  "lean": "4.34.1",
+  "cuda": "12.4.131",
+  "compiled_entries_sha256": {
+    "gate-whole.ptx": "9dbba80f20562a93bedc8bed2b5053ee9eeeebb0ea48b1de5665139483d95f6b",
+    "verify-whole.ptx": "0f7e877b2475a0df22630b3f7fe55d542ce60e51d15db8336e54a08adf7f10fd"
+  },
+  "assumptions": {
+    "width": 5120,
+    "clamp": 10,
+    "max_bf16_activation_magnitude": 192,
+    "max_gate_and_up_sums_of_absolute_products_each": 256,
+    "minimum_exact_signed_gate": -31,
+    "other": "finite native IQ1_S scales, correct activation/weights for the routed channel, and NVIDIA ex2.approx two-ULP specification"
+  },
+  "guarantee": {
+    "theorem": "Server60.Bounds.iq1_stored_bound_wide",
+    "FP32_absolute_error": 0.066,
+    "BF16_absolute_error": 0.316,
+    "reference": "real arithmetic with the checkpoint weights, ideal clamp and sigmoid, before conversion to BF16"
+  },
+  "capture": {
+    "invocation": "DS_DISABLE_DSPARK=1 target/release/ds exec --local --port 0 --engine rig",
+    "concurrency": 1,
+    "sets": "Two private process lifetimes, three distinct requests each. One decode activation and all six expert outputs per IQ1_S layer per request. Temperature 0 and 16 generated tokens. Every request reached the token limit.",
+    "input_tokens": [
+      52,
+      55,
+      60,
+      54,
+      51,
+      55
+    ],
+    "cached_prefix_tokens": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "captured_layers": 36,
+    "excluded_IQ1_M_layers": [
+      8,
+      21,
+      28,
+      31
+    ],
+    "channels_per_expert": 2304,
+    "frames_sha256": "013a50c091aa440b85a906001dbf610d8bc33aff9bb8e12fa7388ac01d3c9b4a"
+  },
+  "decode": {
+    "routes": 1296,
+    "layer_expert_pairs": 400,
+    "channels": 2985984,
+    "covered": 1749572,
+    "covered_wide": 2985984,
+    "material_mismatches": 0,
+    "max_x": 4.625,
+    "max_Sg": 133.661836906,
+    "max_Su": 182.498513388,
+    "max_error": 0.0525783634355,
+    "min_gate": -15.7598382013
+  },
+  "grouped": {
+    "routes": 1296,
+    "layer_expert_pairs": 400,
+    "channels": 2985984,
+    "covered": 1749572,
+    "covered_wide": 2985984,
+    "material_mismatches": 0,
+    "max_x": 4.625,
+    "max_Sg": 133.661836906,
+    "max_Su": 182.498513388,
+    "max_error": 0.0525783634355,
+    "min_gate": -15.7598382013
+  },
+  "grouped_replay": {
+    "rows": 6,
+    "location": "Two layouts on GPU 0 using the freshly compiled production entries. Resident keeps all selected weights on the device. Mixed places every third distinct selected expert in pinned mapped host memory.",
+    "route_group_histogram_by_number_of_tokens": {
+      "1": 141,
+      "2": 57,
+      "3": 33,
+      "4": 23,
+      "5": 26,
+      "6": 120
+    },
+    "cells_bit_equal_to_decode": 2985982,
+    "one_step_differences": [
+      "prompt=5 layer=27 expert=305 channel=492 decode=-6.1094760894775391e-07 grouped=-6.1467289924621582e-07 reference=-6.3780370454131805e-07",
+      "prompt=5 layer=33 expert=223 channel=931 decode=-0.00010967254638671875 grouped=-0.00011014938354492188 reference=-0.00010983703407033081"
+    ],
+    "mapped_route_slots_in_mixed_layout": 454,
+    "rebuilt_decode_bit_matches_to_live_by_layout": {
+      "resident": 2985984,
+      "mixed": 2985984
+    },
+    "grouped_outputs_bit_equal_between_memory_layouts": 2985984
+  },
+  "oracle": "Signed and absolute dot-products accumulated exactly with integers. Last SwiGLU evaluated in binary64. Material mismatch if absolute error exceeds 0.0008 + 0.004 * abs(reference). Wide theorem hypotheses checked per channel against the exact integer sums and signed gate.",
+  "mutation": "Overwriting the first captured output with BF16 100 makes the oracle exit nonzero with failed proved bound.",
+  "C1_residency": {
+    "requests": 6,
+    "output_tokens_per_request": 64,
+    "observations_per_layer_per_request": 63,
+    "layers": 36,
+    "layer_calls": 13608,
+    "layer_calls_by_host_expert_count": {
+      "0": 12411,
+      "1": 1134,
+      "2": 59,
+      "3": 4
+    },
+    "expert_reads": 81648,
+    "host_expert_reads": 1264,
+    "VRAM_hit_percent": 98.4519,
+    "all_resident_call_percent": 91.2037,
+    "conditions": "Separate capture of top-k IDs and descriptor is_vram for each decode graph replay, native live placement enabled. No drafter, temperature zero. The first output token follows prefill."
+  },
+  "gate_up_bench": {
+    "device": "GPU 0",
+    "fixture": "First coding request, layer 0. Actual six selected expert matrix pairs, input, native BF16 output. Microbench assigns route destinations 0..5 and controls physical residency. All 13,824 output words must match before timing.",
+    "timing": "CUDA events in microseconds per invocation. Candidate order shuffled by round, 17 retained rounds, 64 invocations per timing for arithmetic/layout sweeps or 48 for staging. Compare variants within a sweep.",
+    "direct_rotation_tiles": {
+      "0": {
+        "1": 135.904,
+        "2": 135.952,
+        "4": 135.936,
+        "8": 135.904,
+        "16": 135.92,
+        "32": 135.792
+      },
+      "1": {
+        "1": 259.968,
+        "2": 255.296,
+        "4": 255.117,
+        "8": 253.024,
+        "16": 250.24,
+        "32": 252.432
+      },
+      "2": {
+        "1": 545.12,
+        "2": 534.814,
+        "4": 528.944,
+        "8": 527.6479,
+        "16": 527.056,
+        "32": 524.208
+      }
+    },
+    "arithmetic_rewrites_order": [
+      "original",
+      "interleave MACs",
+      "fix dimensions",
+      "both",
+      "2 warps",
+      "8 warps"
+    ],
+    "arithmetic_times_keys_are_powers_of_two": {
+      "0": {
+        "1": 130.928,
+        "2": 131.552,
+        "4": 152.192,
+        "8": 130.496,
+        "16": 137.056,
+        "32": 134.24
+      },
+      "1": {
+        "1": 265.472,
+        "2": 317.28,
+        "4": 307.888,
+        "8": 311.504,
+        "16": 268.736,
+        "32": 266.24
+      },
+      "2": {
+        "1": 532.144,
+        "2": 700.304,
+        "4": 679.568,
+        "8": 682.48,
+        "16": 525.294,
+        "32": 523.664
+      }
+    },
+    "memory_rewrites_order": [
+      "original",
+      "split gate/up warps",
+      "split 8 warps",
+      "packed table",
+      "cache bypass",
+      "packed and bypass"
+    ],
+    "memory_rewrites": {
+      "0": {
+        "0": 124.208,
+        "1": 148.528,
+        "2": 147.216,
+        "3": 164.544,
+        "4": 120.544,
+        "5": 162.544
+      },
+      "1": {
+        "0": 242.304,
+        "1": 327.632,
+        "2": 280.72,
+        "3": 248.112,
+        "4": 337.104,
+        "5": 337.344
+      },
+      "2": {
+        "0": 498.913,
+        "1": 823.936,
+        "2": 752.112,
+        "3": 613.1335,
+        "4": 670.896,
+        "5": 718.864
+      }
+    },
+    "known_routes_order": [
+      "direct mapped",
+      "DMA then compute",
+      "overlap resident compute with DMA"
+    ],
+    "known_routes": {
+      "1": {
+        "0": 253.3547,
+        "1": 275.4133,
+        "2": 209.792
+      },
+      "2": {
+        "0": 532.0746,
+        "1": 450.924,
+        "2": 402.992
+      }
+    },
+    "gpu_routed_graph_order": [
+      "direct",
+      "32 gather blocks",
+      "128",
+      "256",
+      "512"
+    ],
+    "gpu_routed_graph": {
+      "0": {
+        "0": 109.7387,
+        "1": 146.9653,
+        "2": 148.2667,
+        "3": 148.6507,
+        "4": 149.4613
+      },
+      "1": {
+        "0": 254.1227,
+        "1": 243.776,
+        "2": 272.8747,
+        "3": 291.8827,
+        "4": 294.912
+      },
+      "2": {
+        "0": 529.7266,
+        "1": 419.264,
+        "2": 456.4907,
+        "3": 452.608,
+        "4": 458.304
+      }
+    },
+    "conditional_graph_order": [
+      "direct",
+      "stage when at least one miss",
+      "stage when at least two misses"
+    ],
+    "conditional_graph": {
+      "0": {
+        "0": 131.6053,
+        "1": 144.064,
+        "2": 143.9787
+      },
+      "1": {
+        "0": 254.336,
+        "1": 285.888,
+        "2": 261.7813
+      },
+      "2": {
+        "0": 529.6,
+        "1": 453.5254,
+        "2": 453.4613
+      }
+    },
+    "conditional_graph_fresh_build_repeat": {
+      "0": {
+        "0": 129.664,
+        "1": 142.208,
+        "2": 142.208
+      },
+      "1": {
+        "0": 265.728,
+        "1": 285.2267,
+        "2": 273.2373
+      },
+      "2": {
+        "0": 528.6613,
+        "1": 451.84,
+        "2": 451.648
+      }
+    }
+  },
+  "decision": "Keep the wider numerical contract and routed replay. Reject always-on and conditional staging as defaults. Two host-backed experts benefited, but all-resident calls dominate this trace and slowed under both graph variants.",
+  "scope": "The six captured requests do not cover all activations or routes, IQ1_M, or all production CUDA address and scheduling behavior. Verifier rows were assembled from independent real single-token requests.",
+  "end_to_end": {
+    "model_TPS_C1_C2_C4": "not measured in this cycle",
+    "ITL": "not measured in this cycle",
+    "TTFT": "not measured in this cycle",
+    "prefill_TPS": "not measured in this cycle",
+    "Maya_head_to_head": "not measured in this cycle",
+    "long_context_and_generation_quality": "not measured in this cycle",
+    "maximum_KV_capacity": "not measured in this cycle"
+  },
+  "reproduction": {
+    "command": "specs/tensorlean/verify.sh --bounds --routed",
+    "total_numeric_checks": 8957952,
+    "checks_in_wide_domain": 8957952,
+    "receipt": "cycle-20261204-161823.json",
+    "workload_sha256": "359fc934038c978f2bea435146fb15103f42faf3c05b312c27e688dcf047d581",
+    "formal_run_receipt": "cycle-20261204-161241.json",
+    "fresh_benchmark_rebuild_and_all_timing_cases_passed": true
+  },
+  "final_cycle_gpu_memory_gib": {
+    "free": 94.421875,
+    "used": 0.01953125,
+    "total": 96
+  }
+}
