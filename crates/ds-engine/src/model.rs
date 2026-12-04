@@ -531,8 +531,8 @@ const GGUF_COLD_SLAB_MIN_ROWS: usize = 1024;
 // Leave room for graph instances, index-key mirror, and runtime allocations after packing experts.
 const GGUF_EXPERT_RESERVE_BYTES: usize = 320 * 1024 * 1024;
 const GGUF_GRAPH_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
-// The reusable device KV and index-key views cover a 128K-token prefix.
-// Longer prefixes use the authoritative mapped pool.
+// Host-backed KV and index staging cover a 128K prefix. Remote device-backed
+// index consumers reserve a full single-slot view before expert placement.
 const GGUF_PREFILL_DEVICE_KV_CONTEXT: usize = 128 * 1024;
 // CUDA rounds the expert slab and descriptor allocations up from their payload sizes.
 const EXPERT_ALLOC_PADDING_BYTES: usize = 64 * 1024 * 1024;
@@ -610,6 +610,26 @@ impl GgufPrefillLayout {
         GGUF_PREFILL_DEVICE_KV_CONTEXT / min_ratio
     }
 
+    fn index_mirror_rows(self, gpu: usize, device_lens: Option<&[usize; 4]>) -> usize {
+        let host_view_rows = self.device_kv_rows(gpu);
+        let Some(lens) = device_lens else {
+            return host_view_rows;
+        };
+        if host_view_rows == 0 {
+            return 0;
+        }
+        // Local producers already own a full index. A remote consumer needs a
+        // full single-slot view so long bulk prefills avoid uncached PCIe reads.
+        ds41::INDEX_SOURCE_LAYER_IDS
+            .into_iter()
+            .filter(|&layer| ds_config::hw::layer_gpu_index(layer) == gpu)
+            .filter_map(kv_source_for_layer)
+            .filter(|&source| compressor_gpu(source) != gpu)
+            .map(|source| lens[source])
+            .max()
+            .unwrap_or(0)
+    }
+
     fn segment_rows(self, rows: usize) -> usize {
         if self.adaptive {
             (rows
@@ -648,7 +668,13 @@ fn window_snapshot_covers(prefix_len: usize, snapshot_len: usize, ring_len: usiz
 }
 
 const fn compressor_gpu(source: usize) -> usize {
-    ds_config::hw::layer_gpu_index([2, 8, 14, 20][source])
+    ds_config::hw::layer_gpu_index(ds41::KV_SOURCE_LAYER_IDS[source])
+}
+
+fn kv_source_for_layer(layer: usize) -> Option<usize> {
+    ds41::KV_SOURCE_LAYER_IDS
+        .iter()
+        .rposition(|&producer| producer <= layer)
 }
 
 /// A ready decode row retains its KV slot until its last stage completes.
@@ -4273,17 +4299,7 @@ fn load_layer_slabs(
     } else {
         1
     };
-    let kv_src_idx = if layer_id < 2 {
-        None
-    } else if layer_id < 8 {
-        Some(0)
-    } else if layer_id < 14 {
-        Some(1)
-    } else if layer_id < 20 {
-        Some(2)
-    } else {
-        Some(3)
-    };
+    let kv_src_idx = kv_source_for_layer(layer_id);
 
     on_phase("Loading dense checkpoint weights & FP8 scale layouts");
     let engram = if max_experts == ds41::N_ROUTED_EXPERTS
@@ -5316,6 +5332,22 @@ impl RigModelRunner {
         }
 
         on_phase("Loading native GGUF weights across the four GPUs");
+        if mirror_index_keys {
+            for (gpu, stage) in gpus.iter_mut().enumerate() {
+                let device_lens =
+                    (!scratch.device_index_keys.is_empty()).then_some(&scratch.compress_max_lens);
+                let rows = prefill.index_mirror_rows(gpu, device_lens);
+                if rows > 0 {
+                    device.set_device(gpu)?;
+                    let keys = DeviceBuf::alloc(rows * ds41::INDEX_HEAD_DIM)?;
+                    let mut zero_slots = DeviceBuf::alloc(GGUF_INDEXER_ROWS)?;
+                    zero_slots.zero_async(&stage.stream)?;
+                    stage.stream.sync()?;
+                    stage.prefill_index_keys = Some(PrefillIndexKeyMirror { keys, zero_slots });
+                }
+            }
+            device.set_device(0)?;
+        }
         let embed = GgufEmbedding::load(store)?;
         device.set_device(last_gpu)?;
         let final_norm = load_u16_vram(store, "norm.weight", &gpus[last_gpu].stream)?;
@@ -5395,19 +5427,6 @@ impl RigModelRunner {
             }
             Ok((layers, hbm_total, uva_total))
         })?;
-        if mirror_index_keys {
-            for (gpu, stage) in gpus.iter_mut().enumerate() {
-                let rows = prefill.device_kv_rows(gpu);
-                if rows > 0 {
-                    device.set_device(gpu)?;
-                    let keys = DeviceBuf::alloc(rows * ds41::INDEX_HEAD_DIM)?;
-                    let mut zero_slots = DeviceBuf::alloc(GGUF_INDEXER_ROWS)?;
-                    zero_slots.zero_async(&stage.stream)?;
-                    stage.stream.sync()?;
-                    stage.prefill_index_keys = Some(PrefillIndexKeyMirror { keys, zero_slots });
-                }
-            }
-        }
         store.drop_non_engram_page_cache();
         device.set_device(0)?;
         on_phase("Building dual YaRN RoPE tables in memory");
@@ -5755,10 +5774,7 @@ impl LayerExecution<'_> {
             .context("empty native GGUF prefill KV copy")? as usize;
         let compressed_rows = (last_position + 1) / ratio;
         let elems = compressed_rows * row_elems;
-        if last_position >= GGUF_PREFILL_DEVICE_KV_CONTEXT
-            || compressed_rows < min_compressed_rows
-            || elems > device.len()
-        {
+        if compressed_rows < min_compressed_rows || elems > device.len() {
             return Ok(None);
         }
         // SAFETY: Slot and positions were validated before submitting the
@@ -15482,6 +15498,31 @@ mod tests {
         let (_, _, b_1m_c2) =
             prefill_indexer_compact_plan(1_048_575, 512, 1, 1_048_576, 2, score_cap, cand_cap);
         assert_eq!(b_1m_c2, 512);
+    }
+
+    #[test]
+    fn bulk_index_mirrors_cover_remote_sources_through_the_last_position() {
+        let layout = GgufPrefillLayout {
+            stage_rows: 1024,
+            chunks: 16,
+            wave_chunks: 1,
+            adaptive: false,
+        };
+        let lens = [524_288, 524_288, 524_288, 1_048_576];
+        let gpus = [0, 1, 2, 3];
+        assert_eq!(
+            gpus.map(|gpu| layout.index_mirror_rows(gpu, Some(&lens))),
+            [0, 0, 0, 1_048_576]
+        );
+        assert_eq!(
+            gpus.map(|gpu| layout.index_mirror_rows(gpu, None)),
+            [65_536, 65_536, 131_072, 131_072]
+        );
+        let single_chunk = GgufPrefillLayout {
+            chunks: 1,
+            ..layout
+        };
+        assert_eq!(single_chunk.index_mirror_rows(3, Some(&lens)), 0);
     }
 
     #[test]

@@ -1,0 +1,91 @@
+{
+  "cycle": 35,
+  "base": "0521aa1",
+  "checkpoint": "Maya Mix-128G, native BF16/FP32, four 1048576-token slots",
+  "hypothesis": "GPU 3 consumes the index produced on GPU 2. The 128K bulk mirror forced long prefills into fine-grained peer reads. Reserve a 256 MiB single-slot view on GPU 3 before expert placement. The other three GPUs read the already-local compression indexes directly.",
+  "run": {
+    "previous_128k_device_mirror": {
+      "131072": {
+        "status": "completed",
+        "input_tokens": 131072,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 52707.91,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 52.7362,
+        "itl_p50_ms": null,
+        "prefill_tps": 2486.76,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "196602": {
+        "status": "did not complete within the bounded test cycle",
+        "receipt": "context-extensions/extend-196602.receipt.md"
+      }
+    },
+    "context-host": {
+      "131072": {
+        "status": "completed",
+        "input_tokens": 131072,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 51053.8,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 51.0884,
+        "itl_p50_ms": null,
+        "prefill_tps": 2567.33,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "196602": {
+        "status": "completed",
+        "input_tokens": 196602,
+        "cached_tokens": 131054,
+        "output_tokens": 2,
+        "ttft_ms": 70372.91,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 70.403,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      }
+    },
+    "context-full-mirror": {
+      "131072": {
+        "status": "completed",
+        "input_tokens": 131072,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 53523.27,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 53.5565,
+        "itl_p50_ms": null,
+        "prefill_tps": 2448.88,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "196602": {
+        "status": "completed",
+        "input_tokens": 196602,
+        "cached_tokens": 131054,
+        "output_tokens": 2,
+        "ttft_ms": 37736.61,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 37.7633,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      }
+    }
+  },
+  "release_binary_sha256": "3f91d3158b533abfa8b6657aa25595fa21fa31152739d09c77e255731c964682",
+  "unit_test": "bulk_index_mirrors_cover_remote_sources_through_the_last_position passed",
+  "archive_sha256": "168343e60b899deb491ecb756ebdcef2c3717baea18d3bf07319a68fe6f2aed2"
+}
