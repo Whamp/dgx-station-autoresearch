@@ -1,3 +1,11 @@
+# Cycle 33 · Exact attention selection on long-context decode
+
+On the same four RTX 3090s, changing only the attention selector improved repeated 131K decode from 38.62 to 39.77 tokens/s. Cold decode rose from 37.37 to 38.22 tokens/s. Short decode measured 50.19 and 50.13 tokens/s. Both builds returned 47 on all four ledger requests and generated 57 tokens each. Live Project Maya reached 46.62 tokens/s on the cold 131K workload.
+
+The new kernel scans scores in 2,048-position tiles. It retains the highest-scoring entries and preserves the original position order, including ties. The production kernel matched a CPU oracle for 21 cases through 1,048,576 scores. In the pinned TensorLean environment, Lean checked the packed count bounds, radix rank update and stable compaction arithmetic. The [release receipt](cycle33-attention-selection.json) and [workload](cycle33-workload.zip) include the comparison and replay.
+
+Nsight Systems also captured the private Maya backend on the same rig. In its 20-delta short trace, the dense matrix-vector kernels took 138.8 ms in total. Its routed gate/up and down kernels took 39.7 and 27.5 ms. At 131K, sparse attention rose from 13.2 to 57.1 ms. These are sums of kernel durations across streams. Maya's routed decode uses Q8_K activations. The native engine retains BF16 activations and FP32 accumulation.
+
 # Cycle 32 · Short prompt reuse and long-context attention
 
 A repeated 48-token coding request reached its first token in 1.28 ms versus 25.37 ms on live Project Maya. Both servers used Mix-128G, four slots and a 1,048,576-token context. The native engine saves the unsampled FP32 logits and the populated KV rows for complete undrafted text prompts of 16–64 tokens. A separate paired run measured 418.83 → 1.18 ms median on six repeats. All 15 paired responses matched the original engine, including changed prompts and different random seeds. The cold prompt took 440 → 436 ms.

@@ -1,5 +1,6 @@
 #include "ds_common.cuh"
 #include "ds_kernels.h"
+#include <cub/block/block_scan.cuh>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -4814,6 +4815,117 @@ int ds_build_window_topk_idxs(
     return ds_build_window_topk_idxs_ring(pos_ids, topk_idxs, n_tokens, window_size, window_size, stream);
 }
 
+// One block selects the exact top K for one decode or verification row.
+// The cutoff is an ordered FP32 key. Among ties the lowest positions win.
+__global__ void indexer_topk_decode_kernel(
+    const int32_t* pos_ids, const float* score_scratch, int32_t* topk_idxs,
+    int window_size, int ring_cap, int index_topk, int compress_ratio,
+    int max_comp_len, int score_stride) {
+    constexpr int threads = 512;
+    constexpr int items = 4;
+    constexpr unsigned count_mask = 0xffffu;
+    static_assert(threads * items <= count_mask);
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int pos = pos_ids[row];
+    const int len = min((pos + 1) / compress_ratio, max_comp_len);
+    int32_t* output = topk_idxs + size_t(row) * (window_size + index_topk);
+    for (int i = tid; i < window_size; i += threads) {
+        output[i] = i <= pos ? (pos - i) % ring_cap : -1;
+    }
+    output += window_size;
+    if (len <= index_topk) {
+        for (int i = tid; i < index_topk; i += threads) {
+            output[i] = i < len ? ring_cap + i : -1;
+        }
+        return;
+    }
+
+    using Scan = cub::BlockScan<unsigned, threads>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ unsigned histogram[256];
+    __shared__ unsigned cutoff_byte;
+    __shared__ unsigned above_bucket;
+    const float* scores = score_scratch + size_t(row) * score_stride;
+    unsigned cutoff = 0;
+    unsigned mask = 0;
+    unsigned rank = index_topk;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) histogram[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < len; i += threads) {
+            const unsigned key = indexer_score_to_key(__ldg(scores + i));
+            if ((key & mask) == cutoff) atomicAdd(histogram + ((key >> shift) & 255), 1u);
+        }
+        __syncthreads();
+        const unsigned count = tid < 256 ? histogram[255 - tid] : 0;
+        unsigned prior;
+        Scan(scan).ExclusiveSum(count, prior);
+        if (prior < rank && prior + count >= rank) {
+            cutoff_byte = unsigned(255 - tid) << shift;
+            above_bucket = prior;
+        }
+        __syncthreads();
+        cutoff |= cutoff_byte;
+        mask |= 255u << shift;
+        rank -= above_bucket;
+        __syncthreads();
+    }
+
+    // Each half of the scan word counts at most 2048 positions in this tile.
+    // Combining both counts in one scan gives every winning position its
+    // ascending output index even when a cutoff tie straddles tiles.
+    unsigned above_before = 0;
+    unsigned tied_before = 0;
+    for (int start = 0; start < len; start += threads * items) {
+        const int first = start + tid * items;
+        unsigned above_bits = 0, tied_bits = 0;
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            if (first + j < len) {
+                const unsigned key = indexer_score_to_key(__ldg(scores + first + j));
+                if (key > cutoff) above_bits |= 1u << j;
+                if (key == cutoff) tied_bits |= 1u << j;
+            }
+        }
+        const unsigned counts = __popc(above_bits) + (unsigned(__popc(tied_bits)) << 16);
+        unsigned prior, tile;
+        Scan(scan).ExclusiveSum(counts, prior, tile);
+        unsigned above = above_before + (prior & count_mask);
+        unsigned tied = tied_before + (prior >> 16);
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            const bool higher = (above_bits >> j) & 1u;
+            const bool equal = (tied_bits >> j) & 1u;
+            if (higher || (equal && tied < rank)) {
+                output[above + min(tied, rank)] = ring_cap + first + j;
+            }
+            above += higher;
+            tied += equal;
+        }
+        above_before += tile & count_mask;
+        tied_before += tile >> 16;
+        if (above_before + min(tied_before, rank) == unsigned(index_topk)) break;
+        __syncthreads();
+    }
+}
+
+static void launch_indexer_topk(
+    const int32_t* pos_ids, const float* scores, int32_t* topk, int rows,
+    int window, int ring, int k, int ratio, int capacity, int stride, cudaStream_t stream) {
+    static const bool reference = [] {
+        const char* value = getenv("DS_GGUF_EXACT_REF");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (rows <= 8 && !reference) {
+        indexer_topk_decode_kernel<<<rows, 512, 0, stream>>>(
+            pos_ids, scores, topk, window, ring, k, ratio, capacity, stride);
+    } else {
+        indexer_topk_radix8_kernel<<<rows, 256, 0, stream>>>(
+            pos_ids, scores, topk, window, ring, k, ratio, capacity, stride);
+    }
+}
+
 int ds_indexer_score_topk_candidates_ring_strided_bf16(
     const uint16_t* q_idx_bf16,
     const float* w_idx_f32,
@@ -4866,9 +4978,8 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
                     n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
             }
-            indexer_topk_radix8_kernel<<<n_tokens, 256, 0, st>>>(
-                pos_ids, score_scratch, topk_idxs, window_size, ring_cap, index_topk,
-                compress_ratio, max_comp_len, score_stride);
+            launch_indexer_topk(pos_ids, score_scratch, topk_idxs, n_tokens, window_size, ring_cap,
+                index_topk, compress_ratio, max_comp_len, score_stride, st);
             return static_cast<int>(cudaGetLastError());
         }
         indexer_score_topk_bf16_kernel<<<n_tokens, 256, 0, st>>>(
@@ -4901,9 +5012,8 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             pos_ids, score_scratch, cand_block_scores, cand_blocks,
             compress_ratio, max_comp_len, score_stride, max_cand_blocks, cand_block_stride,
             cand_topk_blocks, cand_block_size);
-        indexer_topk_radix8_kernel<<<n_tokens, 256, 0, st>>>(
-            pos_ids, score_scratch, topk_idxs, window_size, ring_cap, index_topk,
-            compress_ratio, max_comp_len, score_stride);
+        launch_indexer_topk(pos_ids, score_scratch, topk_idxs, n_tokens, window_size, ring_cap,
+                index_topk, compress_ratio, max_comp_len, score_stride, st);
     } else {
         if (n_tokens >= 2 && n_tokens <= 8 && score_stride >= max_comp_len) {
             // B=2..8 (incl. B=6 DSpark-5 verify) on L24..39: shared-SMEM up to 96k ctx (65.8us -> 11.2us,

@@ -361,3 +361,15 @@ The arithmetic bound retains the operand and input-range assumptions above.
 
 [Measurements and limits](../../results/cycle31-resident-decode.json) ·
 [Workload and Nsight profile](../../results/cycle31-workload.zip)
+
+### Exact attention index compaction
+
+For up to eight decode or verification rows the native indexer finds the exact ordered-FP32 cutoff with one 512-thread block per row. A prefix sum assigns each retained position its output index. Scores equal to the cutoff enter in source order until all places are filled. The two 16-bit counts in a prefix sum each cover at most 2,048 positions. Larger batches and the exact-reference switch use the original selector.
+
+Run the integer proof with the pinned TensorLean checkout and its Lean toolchain on PATH.
+
+```sh
+TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --topk
+```
+
+The proof covers count packing, radix rank and stable output positions. The hardware replay compares the compiled CUDA output with an independent CPU total-order selection, including ties, signed zero, infinities, NaN, incomplete tiles and a full 1,048,576-element row.

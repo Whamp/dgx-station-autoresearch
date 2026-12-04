@@ -1,0 +1,372 @@
+{
+  "cycle": 33,
+  "base": "c440fe2",
+  "release_binary_sha256": "28bdfb673991ec575730e768559a5990e65ddbe53a5e34416cce97c517c7ee28",
+  "checkpoint": "DeepSeek-V4.1-Flash-1017 Mix-128G",
+  "config": "4x1M native BF16; device index; same cache; DS_DRAFTER=none, DS_GGUF_PREFILL_CHUNKS=128",
+  "measured": {
+    "control": [
+      {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 53679.76,
+        "decode_s": 1.4983,
+        "decode_tps": 37.37,
+        "e2e_s": 55.2063,
+        "itl_p50_ms": 27.072,
+        "prefill_tps": 2442.24,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 131098,
+        "output_tokens": 57,
+        "ttft_ms": 296.84,
+        "decode_s": 1.4664,
+        "decode_tps": 38.19,
+        "e2e_s": 1.7906,
+        "itl_p50_ms": 26.622,
+        "prefill_tps": null,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 131098,
+        "output_tokens": 57,
+        "ttft_ms": 283.82,
+        "decode_s": 1.4501,
+        "decode_tps": 38.62,
+        "e2e_s": 1.7612,
+        "itl_p50_ms": 26.281,
+        "prefill_tps": null,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 131098,
+        "output_tokens": 57,
+        "ttft_ms": 346.6,
+        "decode_s": 1.4451,
+        "decode_tps": 38.75,
+        "e2e_s": 1.82,
+        "itl_p50_ms": 26.314,
+        "prefill_tps": null,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      }
+    ],
+    "release": [
+      {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 52902.17,
+        "decode_s": 1.4652,
+        "decode_tps": 38.22,
+        "e2e_s": 54.3946,
+        "itl_p50_ms": 26.496,
+        "prefill_tps": 2478.14,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 131098,
+        "output_tokens": 57,
+        "ttft_ms": 264.57,
+        "decode_s": 1.4304,
+        "decode_tps": 39.15,
+        "e2e_s": 1.7214,
+        "itl_p50_ms": 25.98,
+        "prefill_tps": null,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 131098,
+        "output_tokens": 57,
+        "ttft_ms": 317.25,
+        "decode_s": 1.4068,
+        "decode_tps": 39.81,
+        "e2e_s": 1.7506,
+        "itl_p50_ms": 25.535,
+        "prefill_tps": null,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 131098,
+        "output_tokens": 57,
+        "ttft_ms": 312.01,
+        "decode_s": 1.408,
+        "decode_tps": 39.77,
+        "e2e_s": 1.7466,
+        "itl_p50_ms": 25.55,
+        "prefill_tps": null,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      }
+    ]
+  },
+  "release_shader_cpu_replay": [
+    {
+      "length": 127,
+      "distribution": "normal",
+      "baseline_us": 2.944,
+      "release_us": 2.944
+    },
+    {
+      "length": 127,
+      "distribution": "37 integers plus special FP32 values",
+      "baseline_us": 2.944,
+      "release_us": 2.944
+    },
+    {
+      "length": 127,
+      "distribution": "all equal",
+      "baseline_us": 2.944,
+      "release_us": 2.944
+    },
+    {
+      "length": 1027,
+      "distribution": "normal",
+      "baseline_us": 7.168,
+      "release_us": 6.28
+    },
+    {
+      "length": 1027,
+      "distribution": "37 integers plus special FP32 values",
+      "baseline_us": 6.784,
+      "release_us": 6.4
+    },
+    {
+      "length": 1027,
+      "distribution": "all equal",
+      "baseline_us": 5.888,
+      "release_us": 6.272
+    },
+    {
+      "length": 8191,
+      "distribution": "normal",
+      "baseline_us": 23.424,
+      "release_us": 12.928
+    },
+    {
+      "length": 8191,
+      "distribution": "37 integers plus special FP32 values",
+      "baseline_us": 24.192,
+      "release_us": 13.312
+    },
+    {
+      "length": 8191,
+      "distribution": "all equal",
+      "baseline_us": 11.264,
+      "release_us": 10.24
+    },
+    {
+      "length": 65553,
+      "distribution": "normal",
+      "baseline_us": 225.408,
+      "release_us": 80.512
+    },
+    {
+      "length": 65553,
+      "distribution": "37 integers plus special FP32 values",
+      "baseline_us": 136.448,
+      "release_us": 59.776
+    },
+    {
+      "length": 65553,
+      "distribution": "all equal",
+      "baseline_us": 94.848,
+      "release_us": 48.128
+    },
+    {
+      "length": 131099,
+      "distribution": "normal",
+      "baseline_us": 435.312,
+      "release_us": 151.68
+    },
+    {
+      "length": 131099,
+      "distribution": "37 integers plus special FP32 values",
+      "baseline_us": 229.76,
+      "release_us": 102.016
+    },
+    {
+      "length": 131099,
+      "distribution": "all equal",
+      "baseline_us": 184.064,
+      "release_us": 90.108
+    },
+    {
+      "length": 524289,
+      "distribution": "normal",
+      "baseline_us": 1706.0,
+      "release_us": 584.192
+    },
+    {
+      "length": 524289,
+      "distribution": "37 integers plus special FP32 values",
+      "baseline_us": 799.744,
+      "release_us": 359.424
+    },
+    {
+      "length": 524289,
+      "distribution": "all equal",
+      "baseline_us": 722.944,
+      "release_us": 338.944
+    },
+    {
+      "length": 1048576,
+      "distribution": "normal",
+      "baseline_us": 3379.7122,
+      "release_us": 1157.12
+    },
+    {
+      "length": 1048576,
+      "distribution": "37 integers plus special FP32 values",
+      "baseline_us": 1542.656,
+      "release_us": 698.368
+    },
+    {
+      "length": 1048576,
+      "distribution": "all equal",
+      "baseline_us": 1427.52,
+      "release_us": 670.72
+    }
+  ],
+  "reproduction_archive_sha256": "5a87b5b107a15abbfb8ffc5fbeccdfa0490c16a2bc9fc4577f057a29eda76a98",
+  "proof": "TensorLean environment (pinned mathlib), StableCompaction.lean checks scan-word packing, rank inside a radix bucket, the tie rule, exact output cardinality and prefix bounds. The source oracle compares every selected ID for all 21 input cases. These checks do not establish CUDA binary equivalence for every possible score vector.",
+  "maya_profile": {
+    "short": {
+      "20_SSE_delta_wall_ms": 373.669254,
+      "kernel_count": 32014,
+      "gpu_union_ms": 340.430399,
+      "largest": [
+        [
+          "mv_kernel",
+          5078,
+          138.839112
+        ],
+        [
+          "gate_up_kernel",
+          800,
+          39.669089
+        ],
+        [
+          "down_kernel",
+          800,
+          27.549621
+        ],
+        [
+          "hc_split_kernel",
+          1599,
+          18.37643
+        ],
+        [
+          "finish_kernel",
+          3479,
+          15.666773
+        ],
+        [
+          "wait_seq_kernel",
+          800,
+          14.403554
+        ],
+        [
+          "sparse_attn_kernel",
+          800,
+          13.173467
+        ],
+        [
+          "mv_rows_kernel",
+          20,
+          12.454946
+        ],
+        [
+          "hc_mix_kernel",
+          1599,
+          10.675977
+        ],
+        [
+          "hc_pre_norm_kernel",
+          1619,
+          10.321929
+        ]
+      ]
+    },
+    "long": {
+      "20_SSE_delta_wall_ms": 438.452301,
+      "kernel_count": 32255,
+      "gpu_union_ms": 405.390036,
+      "largest": [
+        [
+          "mv_kernel",
+          5107,
+          140.028188
+        ],
+        [
+          "sparse_attn_kernel",
+          804,
+          57.083877
+        ],
+        [
+          "gate_up_kernel",
+          804,
+          39.909881
+        ],
+        [
+          "down_kernel",
+          803,
+          27.678521
+        ],
+        [
+          "hc_split_kernel",
+          1608,
+          18.503153
+        ],
+        [
+          "finish_kernel",
+          3497,
+          17.656384
+        ],
+        [
+          "wait_seq_kernel",
+          803,
+          14.672476
+        ],
+        [
+          "mv_rows_kernel",
+          20,
+          12.45101
+        ],
+        [
+          "hc_mix_kernel",
+          1608,
+          10.707467
+        ],
+        [
+          "hc_pre_norm_kernel",
+          1628,
+          10.370831
+        ]
+      ]
+    }
+  },
+  "decision": "Use the 512-thread stable compaction for batches up to eight. Identical sorted output in hardware replay; 131K warm median 38.62 to 39.77 tok/s, 50.19 vs 50.13 short. Larger batches and reference mode use the previous selector."
+}
