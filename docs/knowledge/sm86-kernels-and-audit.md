@@ -77,9 +77,9 @@ It runs on the CPU. The source selection follows the [Cycle 23 gate/up profile](
 | Six-expert reduction | The complete kernel runs on all 64 validity masks, both output initialization modes, the first and last tokens of a six-token batch, and six boundary channels. It checks the weighted sum and invalid-route scratch clearing with disjoint buffers and unmapped invalid-route weights. |
 
 The four instruction slices use explicit register inputs. The selector fails if
-nvcc moves the anchors. Both whole IQ1_S entries currently hit an unsupported
-`cvta.global.u64` in the pinned frontend. The suite does not establish warp
-shuffle behavior, kernel-wide race freedom or correctness for arbitrary floats.
+nvcc moves the anchors. Cycle 26 stopped at `cvta.global.u64` when reading
+the full entries with the unmodified frontend. Cycle 27 below handles that
+instruction and executes the warp shuffles.
 TensorLean models these floating operations with exact arithmetic. The chosen
 values and intermediate sums are exactly representable in FP32. A parseable
 mutation for each contract must fail its numerical or routing check.
@@ -91,7 +91,7 @@ with Lean 4.34.1 and Lake available. From that checkout:
 git checkout --detach 84150a0d0a1e95e6b8c41c82310a048af23abf0a
 cd lean
 lake exe cache get
-lake build Frontend.Kernel PtxSem.Semantics.ThreadStep
+lake build Frontend.Kernel PtxSem.Semantics.WarpStep
 ```
 
 From this project's root:
@@ -103,3 +103,55 @@ TENSORLEAN_ROOT=/path/to/TensorLean ./scripts/run_test_cycle.sh --command specs/
 Lean checks the [local theorems](../../specs/tensorlean/Check.lean) with
 `native_decide`, which trusts Lean's native evaluator. The replay prints SHA-256
 digests for the checked PTX and table inputs after all obligations pass.
+
+## Verify the whole IQ1_S kernel entries
+
+Run the whole-entry suite from this project's root after preparing the pinned
+TensorLean checkout above. The command compiles the production CUDA and checks
+the proofs and replays in separate cycles, each capped at 300 seconds.
+
+```bash
+TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --whole
+```
+
+The decode entry has 1,123 instructions and one global store. The grouped
+verification entry has 3,506 instructions and 13 global store sites. Both use a
+64 KiB initialized lookup table. The local frontend adapter recognizes
+`cvta.global.u64` immediately after a move of that table's symbol into the
+source register. It verifies symbol provenance, scope and the declared table.
+The address lemma establishes that generic and global accesses address the same
+cell above the parameter and shared-memory windows in TensorLean's memory model.
+The runner checks those window conditions for each launch.
+
+The Lean checker follows both edges of every data-dependent branch except where
+the compiled mask and predicate force a nonzero warp lane to branch. It proves
+that no path of any length in that graph reaches a store. Separately, it recovers
+the arithmetic that feeds each store and checks the round-to-nearest BF16
+conversion instruction. For any finite real values of the two incoming
+registers after optional clamping, the recovered expression evaluates to
+`up * gate / (1 + exp(gate * c * log(2)))` in the ideal semantics. Here
+`c` is nvcc's binary32 constant `0xbfb8aa3b`. A mutation that reverses a
+lane guard and one that shifts an output address by one BF16 cell are rejected
+in each entry. [Whole-entry proofs](../../specs/tensorlean/WholeProofs.lean) ·
+[Checker and arithmetic lemmas](../../specs/tensorlean/WholeKernel.lean)
+
+The numerical cases execute the instructions from parameter loads through
+return using TensorLean's thread and warp semantics. Each exercises the last
+four of the 2,304 output channels. At the model width of 5,120, the decode case
+checks four outputs and the six-token grouped case checks 24. The grouped
+case replays the four warps independently. Width-256 cases cover mapped decode,
+one- and five-token resident groups, and a six-token mapped group with the
+model's limit of 10. The synthetic activations put a nonzero value in the final
+quantization block. Each output is compared to an independently calculated
+value and destination. The inputs make every executed base-two exponential's
+argument integral, so the numerical oracle can use exact rational arithmetic.
+[Cycle 27 receipt](../../results/cycle27-whole-kernels.json)
+
+A full functional proof still needs to relate both compiled dot-product loops to
+the GGUF reference for arbitrary valid weights, activations and routing plans,
+establish termination and memory independence for all legal schedules, and
+bound the SM86 floating-point error. TensorLean's ideal execution preserves
+values across a format conversion. Its separate error-analysis layer models
+hardware rounding, flush-to-zero and approximate instructions. A successful
+ideal BF16 store does not certify the 16 bits written by an RTX 3090.
+[TensorLean floating-point semantics](https://github.com/TensorLean/TensorLean/blob/84150a0d0a1e95e6b8c41c82310a048af23abf0a/lean/PtxSem/Semantics/Float.lean)

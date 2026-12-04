@@ -10,12 +10,39 @@ if [[ $(git -C "$upstream" rev-parse HEAD) != "$revision" ]] ||
   exit 1
 fi
 
+cycles=()
+case "${1:-}" in
+  "") ;;
+  --whole) cycles=("$root/scripts/run_test_cycle.sh" --command) ;;
+  *) echo "usage: $0 [--whole]" >&2; exit 2 ;;
+esac
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 cd "$root"
-/usr/bin/nvcc -ptx -arch=compute_86 -O3 --use_fast_math -std=c++20 \
+"${cycles[@]}" /usr/bin/nvcc -ptx -arch=compute_86 -O3 --use_fast_math -std=c++20 \
   -Icrates/ds-cuda/csrc crates/ds-cuda/csrc/ds_gguf_gemm.cu -o "$work/native.ptx"
 python3 specs/tensorlean/extract.py "$work/native.ptx" "$work"
+if [[ ${1:-} == --whole ]]; then
+  cp specs/tensorlean/{WholeKernel,WholeProofs}.lean "$work/"
+  cd "$upstream/lean"
+  project_path=$(lake env printenv LEAN_PATH)
+  export LEAN_PATH="$work:$project_path"
+  "${cycles[@]}" lean --root="$work" -DwarningAsError=true -o "$work/WholeKernel.olean" "$work/WholeKernel.lean"
+  "${cycles[@]}" lean -DwarningAsError=true "$work/WholeProofs.lean"
+  run=(lean -DwarningAsError=true --run "$work/WholeKernel.lean")
+  "${cycles[@]}" "${run[@]}" "$work/gate-whole.ptx" 5120 1 resident all
+  "${cycles[@]}" "${run[@]}" "$work/gate-whole.ptx" 256 1 mapped all
+  "${cycles[@]}" "${run[@]}" "$work/verify-whole.ptx" 256 1 resident all
+  "${cycles[@]}" "${run[@]}" "$work/verify-whole.ptx" 256 5 resident all
+  "${cycles[@]}" "${run[@]}" "$work/verify-whole.ptx" 256 6 mapped all clamp
+  # Run each warp of the 5120-wide grouped CTA separately inside one cycle.
+  # Each invocation starts with fresh memory and checks its own output cells.
+  printf '%s\n' 0 1 2 3 > "$work/warps"
+  "${cycles[@]}" xargs -a "$work/warps" -n 1 -P 4 "${run[@]}" "$work/verify-whole.ptx" 5120 6 resident
+  (cd "$work" && sha256sum gate-whole.ptx verify-whole.ptx)
+  exit
+fi
+
 cp specs/tensorlean/Check.lean "$work/"
 cd "$upstream/lean"
 lake env lean -DwarningAsError=true "$work/Check.lean"

@@ -1,0 +1,177 @@
+{
+  "cycle": 27,
+  "baseline": "Cycle 26 verified four instruction slices and ran the separate reduction entry on a finite domain. The unmodified frontend rejected cvta.global.u64 in the decode and grouped IQ1_S entries.",
+  "hypothesis": "Against the Cycle 26 slice-only baseline, test whether TensorLean can lower both complete SM86 entries, then verify execution and output from the entry point through return. Preserve compiled branch structure, loads, stores and warp operations. Keep exact provenance for any frontend additions. Success on individual inputs does not constitute a proof over all legal launches.",
+  "base_revision": "46f9a6b0ad682ecd44fb084f2c0ef02fa8edcbe9",
+  "source_sha256": {
+    "crates/ds-cuda/csrc/ds_gguf_gemm.cu": "c3ee22275b0c47972acb02785bc8cab286d8b73b08da8c303df9209f91adab37",
+    "specs/tensorlean/extract.py": "7373167ed0c4a32c96963d6c9cbd00f156e3a08aab3c131c06dd254559bbfe52",
+    "specs/tensorlean/WholeKernel.lean": "ba2036bdef90acc9c195a0b3b8cf1bdd9b0ae3f13c47c295204c48c0f83a2417",
+    "specs/tensorlean/WholeProofs.lean": "8eaefc4964f5541b2d7ea9e1b5eec6267b95627963ab9e691a08f1082e0afdaa",
+    "specs/tensorlean/verify.sh": "e362cc60198823b718138590e37b2fda42900e77d4474225257cb1318d108f22"
+  },
+  "platform": {
+    "toolchain": "CUDA 12.4.131, PTX 8.4, sm_86, -O3 --use_fast_math, Lean 4.34.1",
+    "tensorlean_revision": "84150a0d0a1e95e6b8c41c82310a048af23abf0a",
+    "hardware": {
+      "gpus": [
+        {
+          "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+          "free_gib": 23.609375,
+          "used_gib": 0.0009765625,
+          "total_gib": 24
+        },
+        {
+          "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+          "free_gib": 23.609375,
+          "used_gib": 0.0009765625,
+          "total_gib": 24
+        },
+        {
+          "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+          "free_gib": 23.59375,
+          "used_gib": 0.0166015625,
+          "total_gib": 24
+        },
+        {
+          "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+          "free_gib": 23.609375,
+          "used_gib": 0.0009765625,
+          "total_gib": 24
+        }
+      ],
+      "aggregate_vram_gib": {
+        "free": 94.421875,
+        "used": 0.01953125,
+        "total": 96
+      },
+      "gpu_state_source": "nvidia-smi (passive)"
+    },
+    "service_state": {
+      "project_maya_processes": [],
+      "live_services_modified": false,
+      "note": "The runner passively reads process names and GPU memory."
+    },
+    "gpu_work": false
+  },
+  "command": "TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --whole",
+  "compiled_entries": {
+    "gate": {
+      "instructions": 1123,
+      "global_store_sites": 1,
+      "direct_table_address_conversions": 7,
+      "sha256": "9dbba80f20562a93bedc8bed2b5053ee9eeeebb0ea48b1de5665139483d95f6b"
+    },
+    "verify": {
+      "instructions": 3506,
+      "global_store_sites": 13,
+      "direct_table_address_conversions": 6,
+      "sha256": "0f7e877b2475a0df22630b3f7fe55d542ce60e51d15db8336e54a08adf7f10fd"
+    }
+  },
+  "assurance": {
+    "all_store_paths": "In each full entry graph, no nonleader path of any length following the checked lane guards reaches a store. All other conditional branches retain both successors.",
+    "all_store_values": "Every store source has a unique dominating round-to-nearest BF16 conversion fed by the six-operation gate/up expression. The expression is evaluated symbolically for any finite real incoming registers under TensorLean ideal operators.",
+    "address_adapter": "A direct, unguarded mov from iq1_dot_lut must precede each cvta.global.u64 in the same scope. The address lemma proves address-space identity under the checked launch memory windows.",
+    "mutations": "For each kernel a reversed lane predicate and a one-BF16-cell output shift still translate and are rejected.",
+    "native_decide": "Kernel-specific decisions use Lean native evaluation."
+  },
+  "numerical_replays": {
+    "model_shape": [
+      5120,
+      2304
+    ],
+    "tile": 575,
+    "output_rows": [
+      2300,
+      2301,
+      2302,
+      2303
+    ],
+    "threads_per_block": 128,
+    "top_k": 6,
+    "full_width_cases": "Single decode route 5, and six grouped routes [30,1,26,9,22,17]. Each checks all four warp leaders. The grouped 5120 case uses independent initial memory for each warp.",
+    "weights_and_activations": "Synthetic packed IQ1_S blocks, BF16 activations nonzero only in the last block, one initialized production lookup table, disjoint allocations. Tests exercise resident and mapped code paths on CPU.",
+    "oracle": "Check output count and expected destination for every selected row and route, and the value at each cell in the ideal semantics. Exact rational exponentiation is checked at each executed ex2 instruction.",
+    "serving_and_quality": "No checkpoint inference, performance, precision-on-hardware, generation quality, context or KV measurements."
+  },
+  "open": [
+    "Equivalence of arbitrary routed, quantized dot products and the full GGUF tensor specification",
+    "Termination and absence of races or memory faults for every legal grid, routing plan and schedule",
+    "Production floating-point error from SM86 accumulation, approximate exp2/reciprocal, flushing and BF16 rounding"
+  ],
+  "steps": [
+    {
+      "step": "Compile the production CUDA translation unit",
+      "cycle": "20261204-142041",
+      "elapsed_seconds": 97,
+      "cap_seconds": 300,
+      "exit_code": 0,
+      "timed_out": false
+    },
+    {
+      "step": "Compile the checker and check the address, path and arithmetic lemmas",
+      "cycle": "20261204-142223",
+      "elapsed_seconds": 4,
+      "cap_seconds": 300,
+      "exit_code": 0,
+      "timed_out": false
+    },
+    {
+      "step": "Check ten kernel-specific Lean theorems, including four mutation checks",
+      "cycle": "20261204-142227",
+      "elapsed_seconds": 37,
+      "cap_seconds": 300,
+      "exit_code": 0,
+      "timed_out": false
+    },
+    {
+      "step": "C=1 decode, width 5120, resident expert",
+      "cycle": "20261204-142304",
+      "elapsed_seconds": 35,
+      "cap_seconds": 300,
+      "exit_code": 0,
+      "timed_out": false
+    },
+    {
+      "step": "C=1 decode, width 256, mapped expert",
+      "cycle": "20261204-142339",
+      "elapsed_seconds": 8,
+      "cap_seconds": 300,
+      "exit_code": 0,
+      "timed_out": false
+    },
+    {
+      "step": "Grouped verification, width 256, one resident row",
+      "cycle": "20261204-142347",
+      "elapsed_seconds": 8,
+      "cap_seconds": 300,
+      "exit_code": 0,
+      "timed_out": false
+    },
+    {
+      "step": "Grouped verification, width 256, five resident rows",
+      "cycle": "20261204-142355",
+      "elapsed_seconds": 12,
+      "cap_seconds": 300,
+      "exit_code": 0,
+      "timed_out": false
+    },
+    {
+      "step": "Grouped verification, width 256, six mapped rows, clamp 10",
+      "cycle": "20261204-142407",
+      "elapsed_seconds": 14,
+      "cap_seconds": 300,
+      "exit_code": 0,
+      "timed_out": false
+    },
+    {
+      "step": "Grouped verification, width 5120, six resident rows, four independent warps",
+      "cycle": "20261204-142421",
+      "elapsed_seconds": 82,
+      "cap_seconds": 300,
+      "exit_code": 0,
+      "timed_out": false
+    }
+  ]
+}

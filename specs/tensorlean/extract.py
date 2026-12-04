@@ -37,6 +37,9 @@ def main(ptx: Path, dest: Path) -> None:
         for i in range(4096)
     ]
     (dest / "iq1-table.txt").write_text("\n".join(rows) + "\n")
+    lut = lines[
+        single(lines, r"\.global \.align 16 \.b8 iq1_dot_lut\[65536\] = \{[0-9, ]+\};")
+    ]
     symbols = {
         "gate": "19gguf_moe_w13_kernelILi4ELb0",
         "iq1dot": "19gguf_moe_w13_kernelILi4ELb0",
@@ -49,6 +52,10 @@ def main(ptx: Path, dest: Path) -> None:
         # Inline assembly can have nested braces. nvcc terminates an entry
         # with an unindented brace on its own line.
         body = lines[start : lines.index("}", start) + 1]
+        if name in {"gate", "verify"}:
+            (dest / f"{name}-whole.ptx").write_text(
+                "\n".join([*header, lut, *body]) + "\n"
+            )
         if name == "reduce":
             result = body
         else:

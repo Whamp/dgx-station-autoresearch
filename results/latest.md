@@ -1,8 +1,14 @@
+# Cycle 27 · Whole-entry TensorLean checks for IQ1_S decode and verification
+
+TensorLean translated the complete 1,123-instruction C=1 decode entry and the 3,506-instruction grouped verification entry. Lean checked the lane guards and the arithmetic feeding all 14 output store sites. Four deliberate changes to store guards or addresses failed their checks.
+
+Both kernels executed from entry through return at the model width of 5,120. The last output tile produced the expected four decode cells and 24 six-token verification cells under ideal arithmetic. These are synthetic inputs. Arbitrary-input dot-product equivalence, schedule-independent safety and hardware error bounds remain open. Cycle 25 contains the most recent serving measurements. [Receipt](cycle27-whole-kernels.json) · [Proof scope and replay](../docs/knowledge/sm86-kernels-and-audit.md#verify-the-whole-iq1_s-kernel-entries)
+
 # Cycle 26 · TensorLean verification of compiled SM86 expert kernels
 
 TensorLean checked five finite contracts against CUDA 12.4.131 output in 144 seconds on the CPU. The IQ1_S dot matched the ternary codebook for all 4,096 lookup vectors on an exactly representable eight-element input. The suite also covered block-to-expert routing, codebook indices, token rows during grouped verification, and the complete six-expert reduction entry on boundary cases. All five deliberately broken variants translated and failed their contracts. [Verification receipt](cycle-20261204-125708.json) · [Coverage and replay](../docs/knowledge/sm86-kernels-and-audit.md#check-the-compiled-expert-kernels-with-tensorlean)
 
-Whole-entry verification of both IQ1_S kernels remains open. TensorLean stops at `cvta.global.u64`. This cycle measured correctness only. Cycle 25 below contains the most recent serving measurements.
+At the end of Cycle 26, whole-entry verification of both IQ1_S kernels was open. The frontend stopped at `cvta.global.u64`. This cycle measured correctness only. Cycle 25 below contains the most recent serving measurements.
 
 # Cycle 25 · Live GGUF expert placement on four RTX 3090s
 
