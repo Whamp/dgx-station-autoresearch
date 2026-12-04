@@ -1,0 +1,104 @@
+{
+  "cycle": 34,
+  "base": "77017d0",
+  "checkpoint": "DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G",
+  "hardware": "4x RTX 3090 (PCIe Gen4 x16); full native BF16 KV, four 1048576-token slots",
+  "native_builds": {
+    "qout-bin": "177a01ea31c34b2acd276b4928dc737b97b51ff8faf7b9eb280d4254c997fdcf",
+    "draft-cache-bin": "cb54e2cc63e0948ccfeb5739f64784340322e8c8a091b3f8f0b99f6ef9404b9b"
+  },
+  "scope": "DSpark, 16 to 64 complete target prompt tokens; exact tokens, target FP32 logits, all 3 seeded draft rings, fresh draw per request. Four first-use plus four repeated independent C2 pairs, 96 output tokens per stream. Reference counts are medians across the four batches.",
+  "c1": {
+    "cache_disabled": {
+      "fresh_ttft_ms": 943.91,
+      "median_repeat_ttft_ms": 465.121,
+      "median_repeat_decode_tps": 57.657,
+      "cached_input_tokens": {
+        "cached_tokens": 0
+      },
+      "same_seed_replayed": true,
+      "different_seeds_diverged": true
+    },
+    "cache_enabled": {
+      "fresh_ttft_ms": 500.45,
+      "median_repeat_ttft_ms": 1.407,
+      "median_repeat_decode_tps": 57.651,
+      "cached_input_tokens": {
+        "cached_tokens": 48
+      },
+      "same_seed_replayed": true,
+      "different_seeds_diverged": true
+    },
+    "full_text_matches": 15,
+    "total_pairs": 15
+  },
+  "c2": {
+    "cache_disabled": {
+      "fresh": {
+        "batches": 4,
+        "median_aggregate_e2e_tps": 69.765,
+        "median_stream_decode_tps": [
+          43.395,
+          48.77
+        ],
+        "median_stream_ttft_ms": 581.6
+      },
+      "repeat": {
+        "batches": 4,
+        "median_aggregate_e2e_tps": 73.6,
+        "median_stream_decode_tps": [
+          44.28,
+          51.935
+        ],
+        "median_stream_ttft_ms": 568.895
+      }
+    },
+    "cache_enabled": {
+      "fresh": {
+        "batches": 4,
+        "median_aggregate_e2e_tps": 68.785,
+        "median_stream_decode_tps": [
+          43.62,
+          49.995
+        ],
+        "median_stream_ttft_ms": 584.54
+      },
+      "repeat": {
+        "batches": 4,
+        "median_aggregate_e2e_tps": 100.32,
+        "median_stream_decode_tps": [
+          51.75,
+          50.575
+        ],
+        "median_stream_ttft_ms": 24.89
+      }
+    },
+    "live_maya_private_port": {
+      "fresh": {
+        "batches": 4,
+        "median_aggregate_e2e_tps": 60.2,
+        "median_stream_decode_tps": [
+          44.19,
+          36.875
+        ],
+        "median_stream_ttft_ms": 763.935
+      },
+      "repeat": {
+        "batches": 4,
+        "median_aggregate_e2e_tps": 99.625,
+        "median_stream_decode_tps": [
+          54.235,
+          51.555
+        ],
+        "median_stream_ttft_ms": 59.485
+      }
+    }
+  },
+  "validation": {
+    "formal": "23 protocol configurations, four liveness checks, 33 rejected broken mutations, including accepting an unseeded draft snapshot.",
+    "workspace_test": "just test passed",
+    "release_sampling": "15/15 paired greedy and sampled outputs matched; changing the seed changed the sampled text."
+  },
+  "reproduction_archive_sha256": "ebb5a6d65b367cfc072cc3176d0079c90258b6a14805cbc55e0cbe99d171ad18",
+  "decision": "Enable DSpark completed short-prompt caching when the three draft rings match the exact target prompt. DFly2 uses its existing strict prefix path. Throughput at warm C2 is within 1% of Maya on this workload."
+}

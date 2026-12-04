@@ -1,24 +1,30 @@
 ----------------------------- MODULE PromptLogits -----------------------------
 EXTENDS Sequences
-CONSTANTS PrefixMatch, ReuseDraw
-\* Keys include two siblings and a strict extension. Each key identifies its
-\* complete KV state and its final distribution. Draw is the new request's draw.
+CONSTANTS PrefixMatch, ReuseDraw, IgnoreDraft
+\* A complete prompt identifies both the target distribution and its seeded draft rings.
 Keys == {<<1, 2>>, <<1, 3>>, <<1, 2, 3>>}
-VARIABLES saved, lastDraw, requested, draw, sampledFrom, sampledDraw
-vars == <<saved, lastDraw, requested, draw, sampledFrom, sampledDraw>>
+VARIABLES saved, lastDraw, requested, draw, sampledFrom, sampledDraw,
+          needsDraft, savedDraft, draftFrom
+vars == <<saved, lastDraw, requested, draw, sampledFrom, sampledDraw,
+          needsDraft, savedDraft, draftFrom>>
 Init == /\ saved = <<>> /\ lastDraw = 0 /\ requested = <<>>
         /\ draw = 0 /\ sampledFrom = <<>> /\ sampledDraw = 0
+        /\ needsDraft = FALSE /\ savedDraft = FALSE /\ draftFrom = <<>>
 
-Request(key, u) ==
-    LET hit == saved /= <<>> /\
+Request(key, u, draft) ==
+    LET hit == saved /= <<>> /\ (~draft \/ savedDraft \/ IgnoreDraft) /\
                (IF PrefixMatch THEN saved = SubSeq(key, 1, Len(saved)) ELSE saved = key)
-    IN /\ requested' = key /\ draw' = u
+    IN /\ requested' = key /\ draw' = u /\ needsDraft' = draft
        /\ sampledFrom' = IF hit THEN saved ELSE key
        /\ sampledDraw' = IF hit /\ ReuseDraw THEN lastDraw ELSE u
        /\ saved' = IF hit THEN saved ELSE key
+       /\ savedDraft' = IF hit THEN savedDraft ELSE draft
+       /\ draftFrom' = IF ~draft THEN <<>> ELSE
+                       IF hit THEN (IF savedDraft THEN saved ELSE <<>>) ELSE key
        /\ lastDraw' = u
-Next == \E key \in Keys, u \in {0, 1} : Request(key, u)
+Next == \E key \in Keys, u \in {0, 1}, draft \in BOOLEAN : Request(key, u, draft)
 Spec == Init /\ [][Next]_vars
 ExactDistribution == sampledFrom = requested
 FreshDraw == sampledDraw = draw
+SeededDraft == needsDraft => draftFrom = requested
 ==============================================================================

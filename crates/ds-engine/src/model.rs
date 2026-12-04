@@ -2721,8 +2721,10 @@ fn completed_prompt_logits<'a>(
     saved: &[u32],
     logits: Option<&'a [f32]>,
     requested: &[u32],
+    draft_required: bool,
+    draft_saved: bool,
 ) -> Option<&'a [f32]> {
-    logits.filter(|_| saved == requested)
+    logits.filter(|_| saved == requested && (!draft_required || draft_saved))
 }
 
 const MAX_PREFIX_SNAPSHOTS: usize = 64;
@@ -13417,7 +13419,6 @@ impl RigModelRunner {
     pub(crate) fn can_cache_prompt_logits(&self, len: usize) -> bool {
         (crate::kv_cache::KV_BLOCK_TOKENS..=64).contains(&len)
             && self.gguf_pipeline.is_some()
-            && !self.has_dspark()
             && !self.has_dfly2()
     }
 
@@ -13440,7 +13441,7 @@ impl RigModelRunner {
             .copy_prefix_to_host(&mut logits, &head.stream);
         self.device.set_device(0)?;
         copied?;
-        self.save_snapshot(slot, tokens, hist, false, Some(logits))
+        self.save_snapshot(slot, tokens, hist, self.has_dspark(), Some(logits))
     }
 
     pub(crate) fn sample_cached_prompt(
@@ -13451,9 +13452,12 @@ impl RigModelRunner {
         top_p: f32,
         rng: &mut u64,
     ) -> Result<Option<(u32, [i64; 3])>> {
-        let Some((_, hist, _)) = self.restore_snapshot(slot, tokens, true)? else {
+        let Some((_, hist, draft_restored)) = self.restore_snapshot(slot, tokens, true)? else {
             return Ok(None);
         };
+        if self.has_dspark() && !draft_restored {
+            return Ok(None);
+        }
         let pipeline = self
             .gguf_pipeline
             .as_ref()
@@ -13775,6 +13779,8 @@ impl RigModelRunner {
                     &snap.prefix_tokens,
                     snap.logits.as_deref(),
                     prompt_tokens,
+                    self.has_dspark(),
+                    snap.mtp_window_kv.is_some(),
                 )
                 .is_some()
                 {
@@ -15550,26 +15556,52 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("ds-prompt-logits-{}.jsonl", std::process::id()));
         let mut trace = std::fs::File::create(&path)?;
-        let mut state = |saved: &[u32], draw: u32, requested: &[u32], sampled_from: &[u32]| {
+        let mut state = |saved: &[u32],
+                         draw: u32,
+                         requested: &[u32],
+                         sampled_from: &[u32],
+                         needs_draft: bool,
+                         seeded: bool,
+                         draft_from: &[u32]| {
             writeln!(
                 trace,
-                r#"{{"state":{{"saved":{saved:?},"lastDraw":{draw},"requested":{requested:?},"draw":{draw},"sampledFrom":{sampled_from:?},"sampledDraw":{draw}}}}}"#
+                r#"{{"state":{{"saved":{saved:?},"lastDraw":{draw},"requested":{requested:?},"draw":{draw},"sampledFrom":{sampled_from:?},"sampledDraw":{draw},"needsDraft":{needs_draft},"savedDraft":{seeded},"draftFrom":{draft_from:?}}}}}"#
             )
         };
-        state(&[], 0, &[], &[])?;
+        state(&[], 0, &[], &[], false, false, &[])?;
         let mut saved: &[u32] = &[];
         let mut row: Option<&[f32]> = None;
+        let mut seeded = false;
         let a: &[u32] = &[1, 2];
         let b: &[u32] = &[1, 3];
         let longer: &[u32] = &[1, 2, 3];
-        for (key, draw) in [(a, 0), (a, 1), (longer, 0), (a, 0), (b, 1)] {
-            let hit = completed_prompt_logits(saved, row, key).is_some();
+        for (key, draw, needs_draft, expected_hit) in [
+            (a, 0, false, false),
+            (a, 1, false, true),
+            (a, 0, true, false),
+            (a, 1, true, true),
+            (longer, 0, true, false),
+            (a, 0, false, false),
+            (b, 1, true, false),
+        ] {
+            let hit = completed_prompt_logits(saved, row, key, needs_draft, seeded).is_some();
+            assert_eq!(hit, expected_hit);
             let sampled_from = if hit { saved } else { key };
             if !hit {
                 saved = key;
-                row = Some(&[0.25, 0.75]);
+                row = Some(&[1.0, -1.0]);
+                seeded = needs_draft;
             }
-            state(saved, draw, key, sampled_from)?;
+            let draft_from = if needs_draft { sampled_from } else { &[] };
+            state(
+                saved,
+                draw,
+                key,
+                sampled_from,
+                needs_draft,
+                seeded,
+                draft_from,
+            )?;
         }
         drop(trace);
         let output = std::process::Command::new("everystate")

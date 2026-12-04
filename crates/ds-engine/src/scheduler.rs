@@ -837,10 +837,12 @@ impl EngineHandle {
                                                 "final prefill chunk must return predicted token",
                                             );
                                             slot_dspark_synced[slot_u] = slot_dspark_synced[slot_u]
+                                                || (reused_logits && r.has_dspark())
                                                 || active[p_idx].cached_tokens == 0
                                                 || plen.saturating_sub(active[p_idx].cached_tokens)
                                                     >= ds41::SLIDING_WINDOW;
-                                            let save_tokens = (cache_prompt && !reused_logits)
+                                            let save_tokens = (cache_prompt && !reused_logits
+                                                && (!r.has_dspark() || slot_dspark_synced[slot_u]))
                                                 .then(|| active[p_idx].req.prompt_tokens.clone());
                                             emit_rig_tokens_and_retire(
                                                 &mut active,
