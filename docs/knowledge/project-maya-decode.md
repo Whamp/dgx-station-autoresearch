@@ -47,7 +47,9 @@ On a warm Maya server, four more requests used the original thinking budget, the
 
 ## Which changes to test in our engine
 
-1. **Move repeatedly used experts into VRAM during serving.** Compare the heat rule measured in Maya and the earlier eight-slot least-recently-used policy against static placement, keeping our four BF16 slots. Measure expert hit rate, promotion bytes, exposed transfer time and C=1/C=2 serving speed for both plain decode and DSpark.
+The engine already implements live promotion for its earlier MXFP4 execution path. It tracks expert use, copies weights asynchronously, and publishes new pointers after the copy completes. The four-3090 GGUF loader builds a separate table from the startup profile. Plain GGUF decode and DSpark verification return through GGUF-specific functions before reaching the MXFP4 swap calls. The existing protocol provides a starting point for adding live promotion to the GGUF path. [Engine dispatch and swap implementation](../../crates/ds-engine/src/model.rs) · [Hot-swap specification](../../specs/ExpertHotSwap.tla)
+
+1. **Port live expert promotion to the four-GPU GGUF path.** Compare the heat rule measured in Maya and the earlier eight-slot least-recently-used policy against static placement, keeping our four BF16 slots. Measure expert hit rate, promotion bytes, exposed transfer time and C=1/C=2 serving speed for both plain decode and DSpark.
 2. **Use the checkpoint’s confidence head to size the greedy verification window.** Start with the two 0.5 cutoffs and keep target verification. Log proposals verified and accepted, forward time, and greedy token parity. For sampled decoding, evaluate proposal truncation against the exact target distribution before enabling it. A rule that consults a sampled proposal when deciding its own eligibility can change that distribution.
 3. **Defer changing the GPU split.** This test gave mixed results, and a different split changes how many experts fit on each GPU.
 
