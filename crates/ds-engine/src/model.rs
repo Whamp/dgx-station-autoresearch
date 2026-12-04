@@ -4021,11 +4021,32 @@ impl GgufExperts {
                             i32::from(prefill.profile),
                         )
                     } else {
+                        let mut selected = table.as_ptr();
+                        if rows == 1
+                            && topk == 6
+                            && matches!(w2, DsGgufType::IQ3_XXS | DsGgufType::IQ3_S)
+                            && let Some(work) = prefill.as_ref().filter(|p| p.decode)
+                        {
+                            check_cuda(
+                                ffi::ds_gguf_iq3_decode_table(
+                                    ids,
+                                    selected,
+                                    work.staging.as_ptr().cast_mut().cast(),
+                                    work.staging.len() * size_of::<u16>(),
+                                    count,
+                                    w13 as i32,
+                                    w2 as i32,
+                                    &mut selected,
+                                    stream.raw(),
+                                ),
+                                "stage selected Maya-S expert matrices",
+                            )?;
+                        }
                         ffi::ds_gguf_moe_routed_forward_typed(
                             input,
                             ids,
                             weights,
-                            table.as_ptr(),
+                            selected,
                             act,
                             out,
                             m,

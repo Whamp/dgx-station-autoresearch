@@ -177,6 +177,10 @@ size_t ds_gguf_moe_route_plan_elems(int m, int top_k, int n_experts);
 // partials. The scratch is exclusive to this stream until completion. Null
 // scratch, M=1, or shapes outside the grouping limits use the direct kernels.
 // Compatible groups of four or more routes can use FP32-accumulating Tensor Cores.
+// Six routed 5120x2304 Maya-S experts; scratch is sequentially owned by this stage.
+int ds_gguf_iq3_decode_table(
+    const int32_t* ids, const DsGgufExpertPtrs* source, void* scratch, size_t bytes,
+    int count, int gate_type, int down_type, const DsGgufExpertPtrs** result, ds_stream_t stream);
 int ds_gguf_moe_routed_forward_typed(
     const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
     const DsGgufExpertPtrs* experts, uint16_t* inter_scratch, float* out_f32,

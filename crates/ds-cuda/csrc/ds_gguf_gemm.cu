@@ -35,6 +35,14 @@ bool gguf_exact_reference() {
     return enabled;
 }
 
+bool parallel_iq3_decode_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("DS_GGUF_IQ3_PARALLEL_DOWN");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return enabled && !gguf_exact_reference();
+}
+
 bool gguf_reordered_decode_enabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("DS_GGUF_REORDERED_DECODE");
@@ -2290,6 +2298,46 @@ __global__ void __launch_bounds__(kMoeDecodeThreads) gguf_moe_w2_decode_kernel(
     output[row] = sum;
 }
 
+// Give the first occurrence of each mapped route a slot in the reused prefill buffer.
+// The retained GGUF bytes and expert IDs are identical in both descriptor tables.
+__global__ void stage_iq3_decode_experts(
+    const int32_t* ids, const DsGgufExpertPtrs* source, DsGgufExpertPtrs* selected,
+    uint4* buffer, int count, int capacity, int gate_words, int down_words) {
+    __shared__ unsigned misses;
+    const int slot = blockIdx.y;
+    if (threadIdx.x < 32) {
+        const int i = threadIdx.x;
+        const int id = i < kMoeDecodeRoutes ? ids[i] : -1;
+        bool unique = id >= 0 && id < count;
+        for (int j = 0; j < i && unique; ++j) unique = ids[j] != id;
+        const bool mapped = unique && !source[id].is_vram;
+        const unsigned mask = __ballot_sync(0xffffffffu, mapped);
+        if (i == 0) misses = mask;
+    }
+    __syncthreads();
+    const int id = ids[slot];
+    if (id < 0 || id >= count) return;
+    for (int j = 0; j < slot; ++j) if (ids[j] == id) return;
+    auto expert = source[id];
+    const int ordinal = __popc(misses & ((1u << slot) - 1));
+    if (__popc(misses) >= 2 && (misses & (1u << slot)) && ordinal < capacity) {
+        auto* base = buffer + ordinal * (2 * gate_words + down_words);
+        const int projection = blockIdx.z;
+        const uint8_t* weights = projection == 0 ? expert.w1 : (projection == 1 ? expert.w2 : expert.w3);
+        auto* destination = base + (projection == 0 ? 0 : (projection == 1 ? gate_words : gate_words + down_words));
+        const auto* words = reinterpret_cast<const uint4*>(weights);
+        const int size = projection == 1 ? down_words : gate_words;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < size; i += blockDim.x * gridDim.x) {
+            destination[i] = words[i];
+        }
+        expert.w1 = reinterpret_cast<const uint8_t*>(base);
+        expert.w2 = reinterpret_cast<const uint8_t*>(base + gate_words);
+        expert.w3 = reinterpret_cast<const uint8_t*>(base + gate_words + down_words);
+        expert.is_vram = 1;
+    }
+    if (threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.z == 0) selected[id] = expert;
+}
+
 struct ExpertGroup {
     int expert;
     int start;
@@ -4368,6 +4416,35 @@ int ds_gguf_dfly2_moe(
     return static_cast<int>(cudaGetLastError());
 }
 
+int ds_gguf_iq3_decode_table(
+    const int32_t* ids, const DsGgufExpertPtrs* source, void* scratch, size_t bytes,
+    int count, int gate_type, int down_type, const DsGgufExpertPtrs** result, ds_stream_t stream) {
+    if (!result || !source) return cudaErrorInvalidValue;
+    *result = source;
+    static const bool enabled = [] {
+        const char* value = std::getenv("DS_GGUF_IQ3_STAGE_EXPERTS");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    if (!enabled || gguf_exact_reference()) return cudaSuccess;
+    if (!ids || !scratch || count < 1 || count > kMaxGroupedExperts ||
+        reinterpret_cast<uintptr_t>(scratch) % alignof(uint4)) return cudaErrorInvalidValue;
+    if ((gate_type != DS_GGUF_IQ2_XXS && gate_type != DS_GGUF_IQ2_S) ||
+        (down_type != DS_GGUF_IQ3_XXS && down_type != DS_GGUF_IQ3_S)) return cudaSuccess;
+    constexpr size_t blocks = 5120 * 2304 / 256;
+    const int gate = blocks * (gate_type == DS_GGUF_IQ2_S ? block_bytes<DS_GGUF_IQ2_S> : block_bytes<DS_GGUF_IQ2_XXS>) / sizeof(uint4);
+    const int down = blocks * (down_type == DS_GGUF_IQ3_S ? block_bytes<DS_GGUF_IQ3_S> : block_bytes<DS_GGUF_IQ3_XXS>) / sizeof(uint4);
+    const size_t header = (count * sizeof(DsGgufExpertPtrs) + 15) & ~size_t(15);
+    if (bytes <= header) return cudaSuccess;
+    const int capacity = min(size_t(kMoeDecodeRoutes), (bytes - header) / ((2 * gate + down) * sizeof(uint4)));
+    if (capacity < 2) return cudaSuccess;
+    auto* table = static_cast<DsGgufExpertPtrs*>(scratch);
+    auto* buffer = reinterpret_cast<uint4*>(static_cast<uint8_t*>(scratch) + header);
+    stage_iq3_decode_experts<<<dim3(48, kMoeDecodeRoutes, 3), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        ids, source, table, buffer, count, capacity, gate, down);
+    *result = table;
+    return cudaGetLastError();
+}
+
 int ds_gguf_moe_routed_forward_typed(
     const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
     const DsGgufExpertPtrs* experts, uint16_t* scratch, float* output,
@@ -4533,8 +4610,9 @@ int ds_gguf_moe_routed_forward_typed(
                     scratch, experts, route_plan, partials, routes, top_k, hidden, inter, 0.0f, try_half);
             }
         } else {
-            if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS) {
-                if (m == 1 && top_k == kMoeDecodeRoutes) {
+            constexpr bool iq3 = Format == DS_GGUF_IQ3_XXS || Format == DS_GGUF_IQ3_S;
+            if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS || iq3) {
+                if (m == 1 && top_k == kMoeDecodeRoutes && (!iq3 || parallel_iq3_decode_enabled())) {
                     const unsigned grid = (static_cast<unsigned>(hidden) + kMoeDecodeChannels - 1) /
                         kMoeDecodeChannels;
                     gguf_moe_w2_decode_kernel<Format><<<grid, kMoeDecodeThreads, 0, st>>>(

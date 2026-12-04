@@ -1,0 +1,419 @@
+{
+  "cycle": 40,
+  "base": "6165d43",
+  "model": "DeepSeek-V4.1-Flash-1017-GGUF/Maya-S, native GGUF IQ2_XXS/IQ2_S gate/up and IQ3_XXS/IQ3_S down. Four RTX 3090s, four 1,048,576-token slots, native BF16 activations and FP32 accumulation. Matched native configurations disable the sparse-value gather to isolate the routed change.",
+  "hypothesis": "Parallelize the six routed down dots and preserve their FP32 FMA reduction order. Copy native matrices for two or more mapped experts into the existing bounded scratch before relying on repeated random PCIe reads.",
+  "isolated_kernel": {
+    "microseconds": {
+      "IQ3_XXS-0": {
+        "1": 72.064,
+        "2": 74.624,
+        "0": 94.464
+      },
+      "IQ3_XXS-1": {
+        "1": 237.312,
+        "2": 249.856,
+        "0": 347.84
+      },
+      "IQ3_XXS-2": {
+        "1": 468.672,
+        "2": 417.344,
+        "0": 621.054
+      },
+      "IQ3_XXS-6": {
+        "1": 1646.144,
+        "2": 1104.064,
+        "0": 1847.104
+      },
+      "IQ3_S-0": {
+        "1": 121.728,
+        "2": 124.864,
+        "0": 132.928
+      },
+      "IQ3_S-1": {
+        "1": 277.696,
+        "2": 271.168,
+        "0": 417.024
+      },
+      "IQ3_S-2": {
+        "1": 546.688,
+        "2": 459.712,
+        "0": 748.608
+      },
+      "IQ3_S-6": {
+        "1": 2030.9119,
+        "2": 1231.424,
+        "0": 2240.7041
+      }
+    },
+    "parallel_divided_by_serial": {
+      "IQ3_XXS-0": 0.7628726287262872,
+      "IQ3_XXS-1": 0.6822447102115916,
+      "IQ3_XXS-2": 0.7546396931667778,
+      "IQ3_XXS-6": 0.8912026610304563,
+      "IQ3_S-0": 0.915743861338469,
+      "IQ3_S-1": 0.6658993247391038,
+      "IQ3_S-2": 0.7302727195007267,
+      "IQ3_S-6": 0.9063721979176099
+    },
+    "approximate_0_1_2_miss_weighted_ratio": {
+      "IQ3_S": 0.7496801695847519,
+      "IQ3_XXS": 0.7283815543485375
+    },
+    "model_trial": true
+  },
+  "isolated_FP32_words_checked_per_candidate": 163840,
+  "distinct_native_matrix_bytes_replayed": 358963200,
+  "native_serving": {
+    "budget": {
+      "warm_C1_LRU_tps": 17.450329250977678,
+      "warm_C1_mean_token_interval_ms": 57.30550911820193,
+      "first_C1_fib_median_decode_tps": 13.93,
+      "reasoning_decode_tps": 16.46,
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 39.442,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 4.87,
+        "per_stream_decode_tps": [
+          20.17,
+          20.24
+        ],
+        "min_stream_tps": 20.17,
+        "max_stream_tps": 20.24,
+        "sum_stream_decode_tps": 40.41,
+        "ttft_ms": [
+          848.92,
+          34745.09
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 9.365,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 41.0,
+        "per_stream_decode_tps": [
+          11.55,
+          14.42,
+          16.69,
+          12.8
+        ],
+        "min_stream_tps": 11.55,
+        "max_stream_tps": 16.69,
+        "sum_stream_decode_tps": 55.46,
+        "ttft_ms": [
+          876.34,
+          2707.94,
+          3670.23,
+          1779.61
+        ]
+      },
+      "cold_16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 92,
+        "ttft_ms": 16461.44,
+        "decode_s": 6.7643,
+        "decode_tps": 13.45,
+        "e2e_s": 23.2952,
+        "itl_p50_ms": 76.081,
+        "prefill_tps": 996.94,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+        "reasoning_len": 0
+      },
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 63,
+        "ttft_ms": 117475.47,
+        "decode_s": 4.7045,
+        "decode_tps": 13.18,
+        "e2e_s": 122.2537,
+        "itl_p50_ms": 77.54,
+        "prefill_tps": 1115.97,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+        "reasoning_len": 0
+      },
+      "minimum_host_available_kib": 6128500
+    },
+    "iq3": {
+      "warm_C1_LRU_tps": 18.3064517939696,
+      "warm_C1_mean_token_interval_ms": 54.625557374056086,
+      "first_C1_fib_median_decode_tps": 14.54,
+      "reasoning_decode_tps": 17.29,
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 7.008,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 27.4,
+        "per_stream_decode_tps": [
+          15.64,
+          18.1
+        ],
+        "min_stream_tps": 15.64,
+        "max_stream_tps": 18.1,
+        "sum_stream_decode_tps": 33.74,
+        "ttft_ms": [
+          851.98,
+          1743.86
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 23.554,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 16.3,
+        "per_stream_decode_tps": [
+          13.88,
+          18.42,
+          15.83,
+          22.88
+        ],
+        "min_stream_tps": 13.88,
+        "max_stream_tps": 22.88,
+        "sum_stream_decode_tps": 71.01,
+        "ttft_ms": [
+          870.67,
+          2713.79,
+          1798.81,
+          19399.42
+        ]
+      },
+      "cold_16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 92,
+        "ttft_ms": 16505.41,
+        "decode_s": 6.4783,
+        "decode_tps": 14.05,
+        "e2e_s": 23.0504,
+        "itl_p50_ms": 72.795,
+        "prefill_tps": 994.28,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+        "reasoning_len": 0
+      },
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 63,
+        "ttft_ms": 117252.45,
+        "decode_s": 4.5017,
+        "decode_tps": 13.77,
+        "e2e_s": 121.8246,
+        "itl_p50_ms": 73.82,
+        "prefill_tps": 1118.09,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+        "reasoning_len": 0
+      },
+      "minimum_host_available_kib": 6028688
+    },
+    "staged": {
+      "warm_C1_LRU_tps": 21.57130178132354,
+      "warm_C1_mean_token_interval_ms": 46.35788861013157,
+      "first_C1_fib_median_decode_tps": 18.39,
+      "reasoning_decode_tps": 20.63,
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 15.353,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 12.51,
+        "per_stream_decode_tps": [
+          24.0,
+          24.06
+        ],
+        "min_stream_tps": 24.0,
+        "max_stream_tps": 24.06,
+        "sum_stream_decode_tps": 48.06,
+        "ttft_ms": [
+          836.81,
+          11399.9
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 8.272,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 46.42,
+        "per_stream_decode_tps": [
+          20.26,
+          13.15,
+          17.08,
+          14.79
+        ],
+        "min_stream_tps": 13.15,
+        "max_stream_tps": 20.26,
+        "sum_stream_decode_tps": 65.28,
+        "ttft_ms": [
+          3583.16,
+          837.08,
+          2648.88,
+          1719.88
+        ]
+      },
+      "cold_16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 92,
+        "ttft_ms": 15951.04,
+        "decode_s": 5.2162,
+        "decode_tps": 17.45,
+        "e2e_s": 21.2218,
+        "itl_p50_ms": 58.319,
+        "prefill_tps": 1028.84,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+        "reasoning_len": 0
+      },
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 63,
+        "ttft_ms": 112031.12,
+        "decode_s": 3.6199,
+        "decode_tps": 17.13,
+        "e2e_s": 115.7095,
+        "itl_p50_ms": 60.102,
+        "prefill_tps": 1170.2,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+        "reasoning_len": 0
+      },
+      "minimum_host_available_kib": 6514656
+    }
+  },
+  "warm_repeats": {
+    "2": [
+      {
+        "concurrency": 2,
+        "wall_s": 4.057,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 47.32,
+        "per_stream_decode_tps": [
+          23.73,
+          23.79
+        ],
+        "min_stream_tps": 23.73,
+        "max_stream_tps": 23.79,
+        "sum_stream_decode_tps": 47.52,
+        "ttft_ms": [
+          51.72,
+          11.27
+        ]
+      },
+      {
+        "concurrency": 2,
+        "wall_s": 3.971,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 48.35,
+        "per_stream_decode_tps": [
+          24.27,
+          24.18
+        ],
+        "min_stream_tps": 24.18,
+        "max_stream_tps": 24.27,
+        "sum_stream_decode_tps": 48.45,
+        "ttft_ms": [
+          1.85,
+          40.23
+        ]
+      },
+      {
+        "concurrency": 2,
+        "wall_s": 3.918,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 49.0,
+        "per_stream_decode_tps": [
+          24.6,
+          24.51
+        ],
+        "min_stream_tps": 24.51,
+        "max_stream_tps": 24.6,
+        "sum_stream_decode_tps": 49.11,
+        "ttft_ms": [
+          1.91,
+          40.39
+        ]
+      }
+    ],
+    "4": [
+      {
+        "concurrency": 4,
+        "wall_s": 4.346,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 88.37,
+        "per_stream_decode_tps": [
+          22.73,
+          22.89,
+          22.64,
+          22.71
+        ],
+        "min_stream_tps": 22.64,
+        "max_stream_tps": 22.89,
+        "sum_stream_decode_tps": 90.97,
+        "ttft_ms": [
+          164.46,
+          2.53,
+          92.17,
+          42.52
+        ]
+      },
+      {
+        "concurrency": 4,
+        "wall_s": 5.843,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 65.72,
+        "per_stream_decode_tps": [
+          25.8,
+          24.16,
+          23.73,
+          24.1
+        ],
+        "min_stream_tps": 23.73,
+        "max_stream_tps": 25.8,
+        "sum_stream_decode_tps": 97.79,
+        "ttft_ms": [
+          2159.96,
+          90.95,
+          40.14,
+          1.38
+        ]
+      },
+      {
+        "concurrency": 4,
+        "wall_s": 4.164,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 92.21,
+        "per_stream_decode_tps": [
+          23.86,
+          23.6,
+          23.68,
+          23.68
+        ],
+        "min_stream_tps": 23.6,
+        "max_stream_tps": 23.86,
+        "sum_stream_decode_tps": 94.82,
+        "ttft_ms": [
+          2.48,
+          90.41,
+          151.32,
+          40.94
+        ]
+      }
+    ]
+  },
+  "complete_LRU_text_and_usage_matches_of_five": {
+    "iq3": 5,
+    "staged": 5
+  },
+  "lean": "RoutedDown.lean checks 12-warp ownership, unchanged ordered reduction for equal per-route dots including missing IDs, and contiguous workspace bounds. CUDA execution, byte copies and the actual model output were checked independently.",
+  "cold_concurrency_note": "Cold C2 and C4 throughput varied greatly between launches. These single samples are not robust estimates of concurrency improvement. The staged run also measured three repeats on each width. No claim of a matched Maya throughput win follows from this native ablation.",
+  "placement": "No new workspace allocation. Each stage reuses 64 MiB of prefill storage after dense work on the same stream. The number of unique mapped routes copied is bounded by actual allocated bytes. Remaining routes keep their original read path.",
+  "decision": "Enable the native parallel IQ3 down projection and conditional expert staging. Exact reference mode, or both IQ3 flags set to zero, select the original behavior.",
+  "workspace_and_protocol": "just test passed with 23 spec configurations and 34 rejected mutations.",
+  "release_binary_sha256": "b4fd200e53530f0983975efd5144c3f55f1509466dbd7095f1734ce23594ce27",
+  "workload_sha256": "576f15432e92619fd517be5dd3a8a1988f8ac976823ef5ca19b59289b37a1b92"
+}

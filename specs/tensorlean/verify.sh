@@ -13,6 +13,9 @@ fi
 if [[ "$*" == --selected-values ]]; then
   exec "$root/scripts/run_test_cycle.sh" --command lake -d "$upstream/lean" env lean -DwarningAsError=true "$root/specs/tensorlean/SelectedValues.lean"
 fi
+if [[ "$*" == --routed-down ]]; then
+  exec "$root/scripts/run_test_cycle.sh" --command lake -d "$upstream/lean" env lean -DwarningAsError=true "$root/specs/tensorlean/RoutedDown.lean"
+fi
 if [[ "$*" == --peer-rows ]]; then
   exec "$root/scripts/run_test_cycle.sh" --command lake -d "$upstream/lean" env lean -DwarningAsError=true "$root/specs/tensorlean/PeerRows.lean"
 fi
@@ -24,7 +27,7 @@ cycles=()
 case "$*" in
   "") ;;
   --whole|--bounds|"--bounds --gpu"|"--bounds --routed"|--numerics|"--numerics --gpu") cycles=("$root/scripts/run_test_cycle.sh" --command) ;;
-  *) echo "usage: $0 [--whole | --topk | --peer-rows | --selected-values | --bounds [--gpu | --routed] | --numerics [--gpu]]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--whole | --topk | --peer-rows | --routed-down | --selected-values | --bounds [--gpu | --routed] | --numerics [--gpu]]" >&2; exit 2 ;;
 esac
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT

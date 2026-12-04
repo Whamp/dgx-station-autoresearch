@@ -451,6 +451,18 @@ pub mod ffi {
         ) -> i32;
         /// Count `i32` elements in grouped expert route-plan scratch.
         pub fn ds_gguf_moe_route_plan_elems(m: i32, top_k: i32, n_experts: i32) -> usize;
+        /// Stage selected native Maya-S matrices in the existing decode-stage workspace.
+        pub fn ds_gguf_iq3_decode_table(
+            ids: *const i32,
+            source: *const DsGgufExpertPtrs,
+            scratch: *mut c_void,
+            bytes: usize,
+            count: i32,
+            gate_type: i32,
+            down_type: i32,
+            selected: *mut *const DsGgufExpertPtrs,
+            stream: DsStream,
+        ) -> i32;
         /// Queue uniform-format routed experts. Non-null plan and partials enable batch grouping.
         pub fn ds_gguf_moe_routed_forward_typed(
             input: *const u16,
