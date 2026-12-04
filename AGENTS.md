@@ -10,11 +10,17 @@ on this rig.
 
 ## Co-equal goals
 
-1. Beat Project Maya at C=1 on the same GGUFs with and without DSpark-5. Report
-   decode TPS and inter-token latency (ITL). Measure time to first token (TTFT)
-   and prefill throughput separately.
-2. Scale mixed prefill/decode well at C=4 and test up to C=8. Preserve Maya's
-   512K–1,048,576-token per-request KV capacity, including generation allowance.
+1. Far exceed live Project Maya at C=1 on the same `Mix-128G` GGUFs on this
+   4× Gen4 ×16 rig, both without a drafter (live Maya: `55.0 tok/s`) and with
+   speculative decoding (`DSpark` / `DFly2` / suffix drafting — live Maya:
+   `83.0 tok/s` short code, `68.4 tok/s` reasoning+code, `44.2 / 52.4 tok/s`
+   at 16K / 131K). Report decode TPS, inter-token latency (ITL), TTFT, and
+   prefill throughput separately (live Maya prefill: `1,755 / 2,141 tok/s` at
+   16K / 131K).
+2. Optimize concurrency for **C=1, C=2, and C=4** (dropping the C=8 target so
+   host RAM and device scratch go toward faster C=1/C=2/C=4 serving). Preserve
+   Maya's 512K–1,048,576-token per-request KV capacity (`4 × 1M` native BF16
+   slots = `12.50 GiB` compressed payload), including generation allowance.
    Exercise long shared repository prefixes, multi-turn reasoning, tool calls,
    and different suffixes. Report both per-stream and aggregate results.
 
@@ -26,7 +32,7 @@ on this rig.
   routed MoE prefill) and non-bit-identical FP32-reordered decode/verify kernels
   are approved when paired with an exact bit-identical reference toggle and
   gated on **fixed-router `EAR@10 >= 0.99`** (isolating numerical precision from
-  256-expert MoE router tie-breaking), **end-to-end `EAR@10 >= 0.97`**,
+  384-expert MoE router tie-breaking), **end-to-end `EAR@10 >= 0.97`**,
   long-context retrieval through 131K, and generation quality. Dynamic `q8_1`
   matmul activation quantization remains opt-in under the same `EAR@10` audit.
   Forbid additional weight quantization, lossy KV compression, approximate
@@ -75,12 +81,14 @@ selection in code.
   `/usr/bin/nvcc -gencode=arch=compute_86,code=sm_86`, headers in
   `/usr/include`, and `/usr/lib/x86_64-linux-gnu/libcublasLt.so.12`.
 
-**Live Project Maya owns all four GPUs.** Do not allocate GPU memory or stop,
-kill, restart, or reconfigure Project Maya (`maya-ds4`, `maya`, `maya-ik2`,
-`maya.py`, or `maya-switch`). Use passive `nvidia-smi` and process inspection.
-Only run `rig` or `probe` in a future operator-approved GPU window, after
-confirming enough headroom on each device. Keep CPU/mock checks and static
-compilation independent of the live service.
+**Project Maya coexistence & head-to-head benchmarking:** Check `nvidia-smi`
+and active Maya gateway traffic before running GPU work so you do not disrupt
+other agents if Maya is actively serving on port `8080`. When GPUs are idle,
+running clean head-to-head benchmarks against Project Maya on an isolated local
+port (e.g., `18099` with `--profile-readonly` and a temporary config, leaving
+port `8080` and saved configs untouched) is encouraged to verify real
+apples-to-apples speedups. Always stop temporary benchmark servers cleanly and
+leave all four GPUs idle at handback.
 
 ## Model paths
 
@@ -184,11 +192,9 @@ planning. Report actual residency and measured supported concurrency separately.
 
 ## Formal verification
 
-The protocol suite contains 13 TLA+ modules, 4 additional liveness configs, and
-20 broken mutations. Its coverage includes `RigEngine`, `GgufPrefillHandoff`, `SchedulerLane`,
-`ResponsesSse`, `StreamPrinter`, `PrefixCacheThinking`, `ChatCompletionsSse`,
-`HttpApiSurface`, `KvCachePool`, `ExpertHotSwap`, `DsmlParser`, `IdleWarmup`,
-and `VisionCache`. See [specs and code mapping](specs/README.md).
+The protocol suite runs 21 configurations across 16 TLA+ modules, including
+four liveness checks. It also checks 28 broken mutations. See the
+[specifications and code mapping](specs/README.md).
 
 Run `just test` after protocol, scheduler, KV, parser, or API changes. Extend the
 spec, broken mutation, and Rust `everystate conform` trace test when changing
@@ -197,21 +203,23 @@ parity, transfer behavior, and production-scale capacity have separate gates.
 
 ## Roadmap against Project Maya
 
-1. Bring up the exact Maya GGUF layout, native-format kernels, and the fixed
-   four-GPU pipeline. Validate output with the same checkpoint on both engines.
-2. Establish matched C=1, 131k prefill, and C=4 baseline runs. Beat Maya's
-   decode with and without DSpark-5. See the [baseline table](README.md#project-maya-baseline-vs-target-goals).
-3. Validate 512K and 1M retrieval, native KV capacity, and 16-token prefix reuse
-   on multiple tool turns. Measure mixed traffic at C=4 and up to C=8.
-4. Use resource and stall measurements to choose persistent/fused stages.
-   Measure PCIe contention and cold-expert and Engram residency costs.
+1. Reduce DSpark verification time on reasoning and improve proposal acceptance
+   at 16K/131K. Compare each change with plain decoding on the same prompts.
+2. Implement online dynamic GGUF expert hot-swapping (`95–98%+` VRAM hit rate),
+   keep the default four full-context slots, and optimize `M=1` and
+   `M=6` decode/verify kernels to beat live Project Maya (`55.0 tok/s` plain,
+   `83.0 / 68.4 / 52.4 tok/s` DSpark) on 4× Gen4 ×16.
+3. Add zero-cost prompt-suffix drafting and confidence-gated adaptive drafting,
+   and revisit `DFly2` at 16K–131K with long-context oracle verification and
+   dead-expert pruning.
+4. Extend the measured 512K and 1M shared-prefix lookups to four unrelated
+   histories in the native `4 × 1M` allocation (`12.50 GiB`). Exercise 16-token
+   prefix reuse on multi-turn reasoning and tool calls at `C=1`, `C=2`, and `C=4`.
 5. Keep scope exclusively on `DeepSeek-V4.1-Flash-1017` Project Maya GGUFs
    (`Mix-128G`, `Maya-S`). Do not add other model families unless requested.
 
-Cycle 11 measured 491.04 cold prefill tok/s at 4K and 475.33 at 16K with
-balanced native BF16 placement. The historical Maya reference is 1,821
-tok/s at 131K. See the [Cycle 11 receipt](results/latest.md) for the
-exact parity gate, concurrency results, and the rejected FP16 and DMA trials.
+See [results/latest.md](results/latest.md) for the current cycle receipt and
+matched live Project Maya head-to-head results on 4× Gen4 ×16.
 
 ## Workspace commands
 

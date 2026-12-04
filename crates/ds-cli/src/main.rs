@@ -123,7 +123,7 @@ enum Command {
         port: u16,
         #[arg(long, value_enum, default_value_t = EngineArg::Rig)]
         engine: EngineArg,
-        #[arg(long, default_value_t = ds_config::hw::MAX_CONCURRENT_SLOTS)]
+        #[arg(long, default_value_t = ds_config::hw::DEFAULT_CONCURRENT_SLOTS)]
         max_num_seqs: usize,
         /// Reload an already-running `ds serve` on this port (or start fresh if none is running).
         #[arg(long, default_value_t = false)]
@@ -146,7 +146,7 @@ enum Command {
         local: bool,
         #[arg(long, value_enum, default_value_t = EngineArg::Rig)]
         engine: EngineArg,
-        #[arg(long, default_value_t = ds_config::hw::MAX_CONCURRENT_SLOTS)]
+        #[arg(long, default_value_t = ds_config::hw::DEFAULT_CONCURRENT_SLOTS)]
         max_num_seqs: usize,
         /// Default `OPENAI_MODEL` advertised to the child process.
         #[arg(long, default_value = "current")]
@@ -169,7 +169,7 @@ enum Command {
         local: bool,
         #[arg(long, value_enum, default_value_t = EngineArg::Rig)]
         engine: EngineArg,
-        #[arg(long, default_value_t = ds_config::hw::MAX_CONCURRENT_SLOTS)]
+        #[arg(long, default_value_t = ds_config::hw::DEFAULT_CONCURRENT_SLOTS)]
         max_num_seqs: usize,
         /// Model ID served by `/v1/models` to select in `pi`.
         #[arg(long, default_value = "current")]
@@ -1481,7 +1481,7 @@ fn connect_or_boot(
     let engine = match EngineHandle::spawn_with_progress(
         mode,
         model_dir,
-        4,
+        ds_config::hw::DEFAULT_CONCURRENT_SLOTS,
         Some(tokenizer.clone()),
         |phase| startup.phase(phase),
     ) {

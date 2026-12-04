@@ -3,7 +3,7 @@
 //! Measures:
 //! 1. Ampere SM86 native GGUF GEMV and PCIe Gen4 transfers, plus a DeepSeek-V4.1 layer-0 probe.
 //! 2. `OpenAI` Responses API (`/v1/responses`) single-stream & concurrent agentic coding throughput
-//!    (default C=1, 4, 6, 8 with shared long system+repo prefix + DSML tool calls + `<think>`),
+//!    (default C=1, 2, 4 with shared long system+repo prefix + DSML tool calls + `<think>`),
 //!    separating TTFT, ITL, decode TPS, and end-to-end TPS without fabricating absent values.
 
 use std::fs;
@@ -29,7 +29,7 @@ mod rig_bench;
 use rig_bench::{KernelBenchResult, bench_sm86_kernels};
 
 const HARD_MAX_CYCLE_SECONDS: u64 = 300;
-const DEFAULT_CONCURRENCIES: [usize; 4] = [1, 4, 6, 8];
+const DEFAULT_CONCURRENCIES: [usize; 3] = [1, 2, 4];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ModeArg {
@@ -74,8 +74,8 @@ struct Args {
     results_dir: PathBuf,
     #[arg(long, default_value_t = 64)]
     max_output_tokens: usize,
-    /// Comma-separated Responses API concurrency levels (default: 1,4,6,8).
-    #[arg(long, default_value = "1,4,6,8")]
+    /// Comma-separated Responses API concurrency levels (default: 1,2,4).
+    #[arg(long, default_value = "1,2,4")]
     concurrencies: String,
     /// Only run SM86 GPU kernel and real Layer-0 probe benchmarks (skip HTTP Responses API sweep).
     #[arg(long, default_value_t = false)]
@@ -1177,7 +1177,7 @@ fn bench_real_layer0_probe(deadline: Instant) -> Result<Vec<LayerProbeResult>> {
     ensure!(Instant::now() < deadline, "Layer-0 probe deadline exceeded");
     let dir = ds_config::require_model_dir()?;
     let store = GgufWeightStore::open(&dir, 12)?;
-    let max_batch = ds_config::hw::MAX_CONCURRENT_SLOTS;
+    let max_batch = ds_config::hw::DEFAULT_CONCURRENT_SLOTS;
     let mut runner = RigModelRunner::load_single_layer_probe(&store, max_batch)?;
     let mut results = Vec::new();
     for batch_size in DEFAULT_CONCURRENCIES {
@@ -1669,7 +1669,7 @@ fn run_main() -> Result<u8> {
         Vec::new()
     };
 
-    // 3. Responses API sweep (C=1, 4, 6, 8 by default; or coherence-only)
+    // 3. Responses API sweep (C=1, 2, 4 by default; or coherence-only)
     let mut coherence: Option<CoherenceResult> = None;
     let mut longform_ruby_gol: Option<LongformRubyGolResult> = None;
     let mut responses_api = Vec::new();
@@ -1679,9 +1679,13 @@ fn run_main() -> Result<u8> {
 
     if !args.gpu_only {
         let max_c = if args.coherence_only {
-            4
+            ds_config::hw::DEFAULT_CONCURRENT_SLOTS
         } else {
-            requested_concurrencies.iter().copied().max().unwrap_or(8).max(8)
+            requested_concurrencies
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(ds_config::hw::DEFAULT_CONCURRENT_SLOTS)
         };
         let (url, server_shutdown) = if let Some(ext) = args.url.clone() {
             (ext, None)
@@ -2007,11 +2011,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_concurrencies_are_1_4_6_8_and_custom_parsing_works() {
+    fn default_concurrencies_are_1_2_4_and_custom_parsing_works() {
         let args = Args::parse_from(["ds-bench"]);
         assert_eq!(args.mode, ModeArg::Mock);
         let parsed = parse_concurrencies(&args.concurrencies).unwrap();
-        assert_eq!(parsed, vec![1, 4, 6, 8]);
+        assert_eq!(parsed, vec![1, 2, 4]);
 
         assert_eq!(
             parse_concurrencies("1, 4, 6, 8, 16").unwrap(),

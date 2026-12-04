@@ -7,7 +7,7 @@ covering the core concurrent GPU, scheduling, streaming-API, and CLI state machi
 ## Run the checks
 
 ```bash
-# Check 20 configurations, including 4 liveness checks, and 26 broken mutations:
+# Check 21 configurations, including 4 liveness checks, and 28 broken mutations.
 just verify-specs
 
 # Run Rust trace-conformance tests (`everystate conform` inside `cargo test`):

@@ -73,11 +73,9 @@ fn serve_help_lists_server60_engine_modes() {
         help.contains("[possible values: rig, probe, mock]"),
         "{help}"
     );
+    let slots = help.lines().find(|line| line.contains("--max-num-seqs"));
     assert!(
-        help.contains(&format!(
-            "[default: {}]",
-            ds_config::hw::MAX_CONCURRENT_SLOTS
-        )),
+        slots.is_some_and(|line| line.contains("[default: 4]")),
         "{help}"
     );
 }

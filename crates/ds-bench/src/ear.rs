@@ -499,8 +499,12 @@ pub(crate) fn run(
     let mut native_file = native_logits
         .map(|mode| NativeLogitFile::open(mode, &header))
         .transpose()?;
-    let mut runner =
-        RigModelRunner::load_full_with_engram(store, None, 8, |phase| eprintln!("{phase}"))?;
+    let mut runner = RigModelRunner::load_full_with_engram(
+        store,
+        None,
+        ds_config::hw::DEFAULT_CONCURRENT_SLOTS,
+        |phase| eprintln!("{phase}"),
+    )?;
     if let Some(file) = native_file.as_mut() {
         let positions = file.evaluate(&mut runner, &samples, scope, router.as_mut(), deadline)?;
         if matches!(file, NativeLogitFile::Write(_)) {

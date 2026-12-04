@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-/// Minimum alignment for slab backing storage (Grace Neoverse-V2 cache line / 64 KiB page friendly).
+/// Round arena backing allocations to 64 KiB increments.
 pub const SLAB_ALIGN: usize = 64 * 1024;
 
 /// A contiguous bump-allocated memory arena implementing [`std::alloc::Allocator`] on `&BumpArena`.
@@ -40,7 +40,7 @@ unsafe impl Send for BumpArena {}
 
 impl BumpArena {
     /// Allocate a new bump arena with at least `capacity` bytes, backed by anonymous `mmap`
-    /// on Grace Linux (64 KiB page-aligned, NUMA-local to node 0 via `MADV_WILLNEED`).
+    /// on Linux, with a heap fallback if the mapping fails.
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(SLAB_ALIGN).next_multiple_of(SLAB_ALIGN);
         // SAFETY: Anonymous private mmap with valid length.
@@ -67,7 +67,7 @@ impl BumpArena {
                 backed_by_mmap: false,
             };
         }
-        // Hint transparent huge pages on Grace 64k kernel for large arenas.
+        // Let Linux use transparent huge pages for the mapping.
         #[cfg(target_os = "linux")]
         unsafe {
             let _ = libc::madvise(ptr, cap, libc::MADV_HUGEPAGE);
@@ -138,7 +138,7 @@ impl BumpArena {
         Vec::with_capacity_in(cap, self)
     }
 
-    /// Create a zero-copy string builder backed by this arena.
+    /// Create a prompt builder that uses this arena while its contents fit.
     #[inline]
     pub fn new_string(&self, initial_cap: usize) -> ArenaString<'_> {
         ArenaString::with_capacity_in(initial_cap, self)
@@ -292,47 +292,67 @@ unsafe impl Allocator for &BumpArena {
     }
 }
 
-/// Arena-backed UTF-8 string builder (`Vec<u8, &'a BumpArena>`).
-///
-/// Allows formatting entire 100K+ token coding-agent prompts directly into a reusable
-/// per-request arena with zero global heap allocations.
+/// UTF-8 prompt builder. Small prompts use the reusable request arena and
+/// larger prompts grow on the heap for the lifetime of the request.
 pub struct ArenaString<'a> {
-    buf: Vec<u8, &'a BumpArena>,
+    storage: StringStorage<'a>,
+}
+
+enum StringStorage<'a> {
+    Arena(Vec<u8, &'a BumpArena>),
+    Heap(String),
 }
 
 impl<'a> ArenaString<'a> {
-    #[inline]
     pub fn with_capacity_in(cap: usize, arena: &'a BumpArena) -> Self {
-        Self {
-            buf: Vec::with_capacity_in(cap, arena),
+        let mut bytes = Vec::new_in(arena);
+        let storage = if bytes.try_reserve_exact(cap).is_ok() {
+            StringStorage::Arena(bytes)
+        } else {
+            StringStorage::Heap(String::with_capacity(cap))
+        };
+        Self { storage }
+    }
+
+    pub fn push_str(&mut self, s: &str) {
+        match &mut self.storage {
+            StringStorage::Heap(text) => text.push_str(s),
+            StringStorage::Arena(bytes) => {
+                // At the slab boundary the append may still fit without doubling capacity.
+                if bytes.try_reserve(s.len()).is_ok() || bytes.try_reserve_exact(s.len()).is_ok() {
+                    bytes.extend_from_slice(s.as_bytes());
+                } else {
+                    let mut text = String::with_capacity(bytes.len() + s.len());
+                    text.push_str(self.as_str());
+                    text.push_str(s);
+                    self.storage = StringStorage::Heap(text);
+                }
+            }
         }
     }
 
     #[inline]
-    pub fn push_str(&mut self, s: &str) {
-        self.buf.extend_from_slice(s.as_bytes());
-    }
-
-    #[inline]
     pub fn push(&mut self, c: char) {
-        let mut tmp = [0u8; 4];
-        self.buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+        self.push_str(c.encode_utf8(&mut [0u8; 4]));
     }
 
     #[inline]
     pub fn as_str(&self) -> &str {
-        // SAFETY: Only valid UTF-8 slices/chars are pushed.
-        unsafe { std::str::from_utf8_unchecked(&self.buf) }
+        match &self.storage {
+            // SAFETY: All writes to the arena vector append complete UTF-8 strings.
+            StringStorage::Arena(bytes) => unsafe { std::str::from_utf8_unchecked(bytes) },
+            StringStorage::Heap(text) => text.as_str(),
+        }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.buf.len()
+        self.as_str().len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.as_str().is_empty()
     }
 }
 
@@ -454,6 +474,27 @@ mod tests {
         let mut s = arena.new_string(64);
         write!(s, "<｜User｜>hello {}", 42).unwrap();
         assert_eq!(s.as_str(), "<｜User｜>hello 42");
+    }
+
+    #[test]
+    fn long_prompt_outgrows_the_arena_and_preserves_utf8() {
+        let pool = ArenaPool::new(SLAB_ALIGN, 1, 1);
+        let prefix = "界".repeat(SLAB_ALIGN / 3);
+        let arena = pool.checkout();
+        let mut prompt = arena.new_string(prefix.len());
+        prompt.push_str(&prefix);
+        prompt.push('🙂');
+        write!(prompt, " answer {}", 47).unwrap();
+        assert_eq!(prompt.as_str(), format!("{prefix}🙂 answer 47"));
+        drop(prompt);
+        drop(arena);
+
+        let arena = pool.checkout();
+        assert_eq!(arena.used_bytes(), 0);
+        let mut oversized = arena.new_string(SLAB_ALIGN + 1);
+        assert!(oversized.is_empty());
+        oversized.push_str(&prefix);
+        assert_eq!(oversized.len(), prefix.len());
     }
 
     #[test]

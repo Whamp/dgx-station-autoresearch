@@ -63,7 +63,9 @@ pub mod hw {
     pub const DEFAULT_CONTEXT_TOKENS: usize = 524_288;
     /// Full native per-request context capacity (1,048,576 tokens, matching Project Maya 1M configs).
     pub const MAX_CONTEXT_TOKENS: usize = 1_048_576;
-    /// Maximum active concurrent request slots (target: C=1 faster than Maya, C=4 strong, max C=8).
+    /// Four full-context slots reserve 12.5 GiB of native BF16 KV payload.
+    pub const DEFAULT_CONCURRENT_SLOTS: usize = 4;
+    /// Maximum active slots when explicitly requested.
     pub const MAX_CONCURRENT_SLOTS: usize = 8;
     /// Conservative hot-expert count for the static Mix-128G weight estimate.
     /// Live residency uses each device's remaining budget after reserving scratch.
@@ -717,6 +719,7 @@ mod tests {
         assert_eq!(RTX3090_UUIDS.len(), hw::NUM_GPUS);
         assert_eq!(hw::SM_MAJOR, 8);
         assert_eq!(hw::SM_MINOR, 6);
+        assert_eq!(hw::DEFAULT_CONCURRENT_SLOTS, 4);
         assert_eq!(hw::MAX_CONCURRENT_SLOTS, 8);
         assert_eq!(hw::PCIE_LANES, [16; 4]);
         assert_eq!(hw::DSPARK_STAGE_GPUS, [0, 1, 2]);

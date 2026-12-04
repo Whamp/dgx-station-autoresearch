@@ -29,8 +29,32 @@ to select the reference profile. Match the exact GGUF set, draft mode, target
 context, prompt and output tokens, sampling settings, cache state, and
 concurrency. Alternate baseline and candidate runs when the operator has
 approved GPU use. Keep 131k-context and calibration results separate.
-Exercise C=1, C=4, and up to C=8 with long shared repository prefixes and
+Exercise C=1, C=2, and C=4 with long shared repository prefixes and
 multi-turn tool exchanges. Include both mixed prefill/decode and cold prefill.
+
+The [Cycle 21 matched workload](../../results/cycle21-matched-workload.zip)
+contains the HTTP client and the exact text of both long prompts. Extract it
+from the repository root. Run against a freshly started comparison server
+for each engine and draft setting. Use its advertised model ID. The DSpark
+engine measurements use four slots, five greedy proposals, and
+`DS_GGUF_PREFILL_CHUNKS=128`. Each long request must report zero cached tokens.
+Run the client with the isolated engine listening on port 18098.
+
+```bash
+unzip -n results/cycle21-matched-workload.zip
+./scripts/run_test_cycle.sh --command python3 results/maya-head2head/bench_h2h.py \
+  --url http://127.0.0.1:18098 --model current --salt matched-v1 \
+  --out results/matched-repeat.json
+```
+
+For the capacity test, start with the archive extracted and the rig idle.
+Run `python3 results/cycle21-evidence/extend-context.py` from the repository
+root. It starts its own four-slot plain server, extends the same ledger in
+separately capped requests, saves each result under
+`results/cycle21-evidence/context-extensions/`, and stops the server. At the
+512K and 1M boundaries it repeats the lookup and submits four concurrent
+questions with different suffixes. Use a fresh output directory when
+preserving an earlier trial. The full series spans multiple 300-second cycles.
 
 Report TTFT, per-stream ITL and decode TPS, end-to-end TPS, and aggregate
 decode TPS. Compute aggregate decode TPS over the shared wall-clock decode

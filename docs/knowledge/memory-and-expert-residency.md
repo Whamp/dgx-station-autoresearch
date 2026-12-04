@@ -14,9 +14,14 @@ budgets. Report actual per-tier residency for every measured run.
 | Compressed MLA KV | 3.125 KiB per token | Native BF16 paged KV, with a measured device and pinned DDR4 split |
 | Runtime | Measure per device and on host | Reserve activations, scratch, staging buffers, cache metadata, runtime overhead, and safety headroom before weight placement |
 
+The HTTP server and local CLI format typical prompts in a reusable 4 MiB
+arena. When a prompt outgrows its arena, its UTF-8 buffer moves to the
+host heap for the rest of that request. Tokenization and the model's
+input-plus-generation limit then apply to the complete prompt.
+
 Inspect per-device headroom with passive `nvidia-smi`. A single aggregate can
-hide a full device. Maya currently owns VRAM on all four GPUs. Do not allocate
-GPU VRAM until an operator-approved window.
+hide a full device. Check Maya gateway traffic and device ownership before
+starting an isolated run in an approved idle window.
 
 ## Placement and bandwidth
 
@@ -47,7 +52,7 @@ Each 16-token page carries 50 KiB of native BF16 compressed MLA payload
 before metadata. Keep the 128-token local window and the compressed source
 layers and index state at native precision.
 
-| Tokens per request including generation | One slot | Four independent slots | Eight independent slots |
+| Tokens per request including generation | One slot | Four slots (default) | Eight slots (explicit) |
 | --- | ---: | ---: | ---: |
 | 524,288 | 1.5625 GiB | 6.25 GiB | 12.5 GiB |
 | 1,048,576 | 3.125 GiB | 12.5 GiB | 25 GiB |

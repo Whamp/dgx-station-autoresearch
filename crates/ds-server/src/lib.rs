@@ -136,7 +136,7 @@ pub(crate) fn prepare_generation(
         ));
     }
 
-    // Direct hardcoded DeepSeek-V4.1 formatting inside a pooled BumpArena (zero global heap churn!)
+    // Keep typical prompts in the reusable arena. Large prompts can grow on the host heap.
     let (mut prompt_tokens, thinking_enabled) = {
         let arena = state.arenas.checkout();
         let (prompt, thinking) = format_deepseek_v41_prompt(req, &arena);

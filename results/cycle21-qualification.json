@@ -1,0 +1,5466 @@
+{
+  "cycle": 21,
+  "base_revision": "9341b54b474ddf4b7d85cc26311933a2536577bb",
+  "model_symlink": "models/deepseek-4.1-flash-1017",
+  "resolved_checkpoint": "/mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G",
+  "workload": {
+    "archive": "cycle21-matched-workload.zip",
+    "sha256": "50b9419d5cabb8c4258875da9d68b28e0b835fdddd4797864351e477a3c5c7bb",
+    "salt": "matched-v1",
+    "temperature": 0,
+    "top_p": 1,
+    "endpoint": "/v1/responses",
+    "cold_long_fixtures": true,
+    "server_slots": 4,
+    "candidate_greedy_draft_tokens": 5,
+    "prefill_chunks": 128
+  },
+  "matched_http_runs": {
+    "maya_dspark": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 408.61,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.4952,
+        "itl_p50_ms": null,
+        "prefill_tps": 17.13,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 517.65,
+          "decode_s": 1.2711,
+          "decode_tps": 74.74,
+          "e2e_s": 1.7892,
+          "itl_p50_ms": 0.065,
+          "prefill_tps": 65.68,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 471.57,
+          "decode_s": 1.1441,
+          "decode_tps": 83.03,
+          "e2e_s": 1.6161,
+          "itl_p50_ms": 0.062,
+          "prefill_tps": 72.1,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 464.64,
+          "decode_s": 1.022,
+          "decode_tps": 92.95,
+          "e2e_s": 1.4872,
+          "itl_p50_ms": 0.056,
+          "prefill_tps": 73.17,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 83.03,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 614.27,
+        "decode_s": 3.7283,
+        "decode_tps": 68.4,
+        "e2e_s": 4.3428,
+        "itl_p50_ms": 0.046,
+        "prefill_tps": 89.54,
+        "text_head": "Here's a thread-safe LRU cache with TTL expiration, type hints, and a brief usage example.\n\n```python\nfrom __future__ im",
+        "reasoning_len": 584
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.024,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 63.49,
+        "per_stream_decode_tps": [
+          37.34,
+          46.41
+        ],
+        "min_stream_tps": 37.34,
+        "max_stream_tps": 46.41,
+        "sum_stream_decode_tps": 83.75,
+        "ttft_ms": [
+          462.17,
+          960.37
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 5.863,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 65.5,
+        "per_stream_decode_tps": [
+          17.87,
+          19.39,
+          21.81,
+          25.23
+        ],
+        "min_stream_tps": 17.87,
+        "max_stream_tps": 25.23,
+        "sum_stream_decode_tps": 84.3,
+        "ttft_ms": [
+          466.45,
+          958.93,
+          1500.86,
+          2093.82
+        ]
+      },
+      "long_16k_gen128": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 9350.5,
+        "decode_s": 1.2657,
+        "decode_tps": 44.24,
+        "e2e_s": 10.6178,
+        "itl_p50_ms": 0.637,
+        "prefill_tps": 1755.09,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "long_131k_gen128": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 61229.31,
+        "decode_s": 1.0688,
+        "decode_tps": 52.39,
+        "e2e_s": 62.3006,
+        "itl_p50_ms": 0.311,
+        "prefill_tps": 2141.12,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      }
+    },
+    "maya_plain": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 361.75,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.3906,
+        "itl_p50_ms": null,
+        "prefill_tps": 19.35,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 463.95,
+          "decode_s": 1.8976,
+          "decode_tps": 50.06,
+          "e2e_s": 2.362,
+          "itl_p50_ms": 19.949,
+          "prefill_tps": 73.28,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 369.56,
+          "decode_s": 1.7263,
+          "decode_tps": 55.03,
+          "e2e_s": 2.0969,
+          "itl_p50_ms": 18.158,
+          "prefill_tps": 92.0,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 362.25,
+          "decode_s": 1.681,
+          "decode_tps": 56.51,
+          "e2e_s": 2.0437,
+          "itl_p50_ms": 17.382,
+          "prefill_tps": 93.86,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed: fib(0",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 55.03,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 509.74,
+        "decode_s": 4.7812,
+        "decode_tps": 53.33,
+        "e2e_s": 5.2913,
+        "itl_p50_ms": 18.977,
+        "prefill_tps": 107.9,
+        "text_head": "Here's a thread-safe LRU cache with TTL expiration in Python, using type hints and a brief usage example.\n\n```python\nfro",
+        "reasoning_len": 596
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.474,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 55.27,
+        "per_stream_decode_tps": [
+          31.18,
+          35.57
+        ],
+        "min_stream_tps": 31.18,
+        "max_stream_tps": 35.57,
+        "sum_stream_decode_tps": 66.75,
+        "ttft_ms": [
+          410.81,
+          787.13
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 5.431,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 70.71,
+        "per_stream_decode_tps": [
+          19.12,
+          20.55,
+          22.29,
+          24.53
+        ],
+        "min_stream_tps": 19.12,
+        "max_stream_tps": 24.53,
+        "sum_stream_decode_tps": 86.49,
+        "ttft_ms": [
+          413.7,
+          785.42,
+          1165.52,
+          1553.58
+        ]
+      }
+    },
+    "previous_k5": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 206.92,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.3383,
+        "itl_p50_ms": null,
+        "prefill_tps": 33.83,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 387.62,
+          "decode_s": 1.9473,
+          "decode_tps": 48.79,
+          "e2e_s": 2.3351,
+          "itl_p50_ms": 0.034,
+          "prefill_tps": 87.71,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 367.95,
+          "decode_s": 1.9771,
+          "decode_tps": 48.05,
+          "e2e_s": 2.3452,
+          "itl_p50_ms": 0.03,
+          "prefill_tps": 92.4,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 367.94,
+          "decode_s": 2.0772,
+          "decode_tps": 45.73,
+          "e2e_s": 2.4454,
+          "itl_p50_ms": 0.029,
+          "prefill_tps": 92.41,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 48.05,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 516.83,
+        "decode_s": 10.5755,
+        "decode_tps": 24.11,
+        "e2e_s": 11.0925,
+        "itl_p50_ms": 0.046,
+        "prefill_tps": 106.42,
+        "text_head": "",
+        "reasoning_len": 1119
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.653,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 52.55,
+        "per_stream_decode_tps": [
+          30.03,
+          33.78
+        ],
+        "min_stream_tps": 30.03,
+        "max_stream_tps": 33.78,
+        "sum_stream_decode_tps": 63.81,
+        "ttft_ms": [
+          361.47,
+          824.41
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 5.085,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 75.51,
+        "per_stream_decode_tps": [
+          21.47,
+          24.85,
+          27.56,
+          22.75
+        ],
+        "min_stream_tps": 21.47,
+        "max_stream_tps": 27.56,
+        "sum_stream_decode_tps": 96.63,
+        "ttft_ms": [
+          363.43,
+          1227.65,
+          1636.51,
+          829.29
+        ]
+      },
+      "long_16k_gen128": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 7864.94,
+        "decode_s": 2.6913,
+        "decode_tps": 20.81,
+        "e2e_s": 10.5564,
+        "itl_p50_ms": 0.049,
+        "prefill_tps": 2086.6,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "long_131k_gen128": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 53998.35,
+        "decode_s": 3.2707,
+        "decode_tps": 17.12,
+        "e2e_s": 57.4126,
+        "itl_p50_ms": 0.049,
+        "prefill_tps": 2427.83,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the public cata",
+        "reasoning_len": 0
+      }
+    },
+    "previous_plain": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 158.66,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.1926,
+        "itl_p50_ms": null,
+        "prefill_tps": 44.12,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 345.18,
+          "decode_s": 2.2354,
+          "decode_tps": 42.5,
+          "e2e_s": 2.5808,
+          "itl_p50_ms": 23.404,
+          "prefill_tps": 98.5,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 340.69,
+          "decode_s": 2.217,
+          "decode_tps": 42.85,
+          "e2e_s": 2.5578,
+          "itl_p50_ms": 23.234,
+          "prefill_tps": 99.8,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 345.76,
+          "decode_s": 2.2202,
+          "decode_tps": 42.79,
+          "e2e_s": 2.5661,
+          "itl_p50_ms": 23.271,
+          "prefill_tps": 98.33,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 42.79,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 480.36,
+        "decode_s": 5.912,
+        "decode_tps": 43.13,
+        "e2e_s": 6.3925,
+        "itl_p50_ms": 23.162,
+        "prefill_tps": 114.5,
+        "text_head": "",
+        "reasoning_len": 1112
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.132,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 61.3,
+        "per_stream_decode_tps": [
+          34.56,
+          39.25
+        ],
+        "min_stream_tps": 34.56,
+        "max_stream_tps": 39.25,
+        "sum_stream_decode_tps": 73.81,
+        "ttft_ms": [
+          337.44,
+          695.47
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 4.356,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 88.16,
+        "per_stream_decode_tps": [
+          32.64,
+          24.36,
+          29.17,
+          26.47
+        ],
+        "min_stream_tps": 24.36,
+        "max_stream_tps": 32.64,
+        "sum_stream_decode_tps": 112.64,
+        "ttft_ms": [
+          1444.89,
+          334.39,
+          1066.89,
+          694.28
+        ]
+      },
+      "long_16k_gen128": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 59,
+        "ttft_ms": 7595.55,
+        "decode_s": 1.5052,
+        "decode_tps": 38.53,
+        "e2e_s": 9.129,
+        "itl_p50_ms": 26.372,
+        "prefill_tps": 2160.61,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "long_131k_gen128": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 52231.37,
+        "decode_s": 1.691,
+        "decode_tps": 33.12,
+        "e2e_s": 53.9547,
+        "itl_p50_ms": 30.499,
+        "prefill_tps": 2509.97,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      }
+    },
+    "candidate_k5": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 1413.98,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 1.5368,
+        "itl_p50_ms": null,
+        "prefill_tps": 4.95,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 389.65,
+          "decode_s": 1.7981,
+          "decode_tps": 52.83,
+          "e2e_s": 2.188,
+          "itl_p50_ms": 0.036,
+          "prefill_tps": 87.26,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 371.86,
+          "decode_s": 1.7773,
+          "decode_tps": 53.45,
+          "e2e_s": 2.1494,
+          "itl_p50_ms": 0.032,
+          "prefill_tps": 91.43,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 375.78,
+          "decode_s": 1.8724,
+          "decode_tps": 50.74,
+          "e2e_s": 2.2483,
+          "itl_p50_ms": 0.032,
+          "prefill_tps": 90.48,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed: fib(0",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 52.83,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 523.83,
+        "decode_s": 7.811,
+        "decode_tps": 32.65,
+        "e2e_s": 8.3351,
+        "itl_p50_ms": 0.045,
+        "prefill_tps": 105.0,
+        "text_head": "",
+        "reasoning_len": 1179
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.655,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 52.54,
+        "per_stream_decode_tps": [
+          30.0,
+          33.76
+        ],
+        "min_stream_tps": 30.0,
+        "max_stream_tps": 33.76,
+        "sum_stream_decode_tps": 63.76,
+        "ttft_ms": [
+          367.16,
+          824.47
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 12.16,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 31.58,
+        "per_stream_decode_tps": [
+          9.05,
+          20.74,
+          24.75,
+          22.57
+        ],
+        "min_stream_tps": 9.05,
+        "max_stream_tps": 24.75,
+        "sum_stream_decode_tps": 77.11,
+        "ttft_ms": [
+          1659.21,
+          371.19,
+          1245.82,
+          832.25
+        ]
+      },
+      "long_16k_gen128": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 7911.01,
+        "decode_s": 2.6,
+        "decode_tps": 21.54,
+        "e2e_s": 10.5112,
+        "itl_p50_ms": 0.045,
+        "prefill_tps": 2074.45,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "long_131k_gen128": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 80,
+        "ttft_ms": 54347.15,
+        "decode_s": 3.524,
+        "decode_tps": 22.42,
+        "e2e_s": 57.8714,
+        "itl_p50_ms": 0.045,
+        "prefill_tps": 2412.25,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      }
+    },
+    "candidate_plain": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 1820.86,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 2.0357,
+        "itl_p50_ms": null,
+        "prefill_tps": 3.84,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 347.61,
+          "decode_s": 2.2277,
+          "decode_tps": 42.65,
+          "e2e_s": 2.5755,
+          "itl_p50_ms": 23.352,
+          "prefill_tps": 97.81,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 346.26,
+          "decode_s": 2.2411,
+          "decode_tps": 42.39,
+          "e2e_s": 2.5876,
+          "itl_p50_ms": 23.44,
+          "prefill_tps": 98.19,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 352.59,
+          "decode_s": 2.2246,
+          "decode_tps": 42.7,
+          "e2e_s": 2.5774,
+          "itl_p50_ms": 23.338,
+          "prefill_tps": 96.43,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 42.65,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 490.2,
+        "decode_s": 5.9671,
+        "decode_tps": 42.73,
+        "e2e_s": 6.4575,
+        "itl_p50_ms": 23.345,
+        "prefill_tps": 112.2,
+        "text_head": "",
+        "reasoning_len": 1112
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.167,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 60.62,
+        "per_stream_decode_tps": [
+          34.2,
+          38.84
+        ],
+        "min_stream_tps": 34.2,
+        "max_stream_tps": 38.84,
+        "sum_stream_decode_tps": 73.04,
+        "ttft_ms": [
+          342.76,
+          704.55
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 4.377,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 87.73,
+        "per_stream_decode_tps": [
+          24.16,
+          33.03,
+          28.92,
+          26.24
+        ],
+        "min_stream_tps": 24.16,
+        "max_stream_tps": 33.03,
+        "sum_stream_decode_tps": 112.35,
+        "ttft_ms": [
+          341.63,
+          1474.77,
+          1090.17,
+          708.24
+        ]
+      },
+      "long_16k_gen128": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 59,
+        "ttft_ms": 7554.46,
+        "decode_s": 1.5224,
+        "decode_tps": 38.1,
+        "e2e_s": 9.1049,
+        "itl_p50_ms": 26.644,
+        "prefill_tps": 2172.36,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "long_131k_gen128": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 52198.03,
+        "decode_s": 1.6664,
+        "decode_tps": 33.61,
+        "e2e_s": 53.8968,
+        "itl_p50_ms": 30.037,
+        "prefill_tps": 2511.57,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      }
+    },
+    "repeat_k5": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 146.65,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.2671,
+        "itl_p50_ms": null,
+        "prefill_tps": 47.73,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 390.53,
+          "decode_s": 1.8168,
+          "decode_tps": 52.29,
+          "e2e_s": 2.2075,
+          "itl_p50_ms": 0.033,
+          "prefill_tps": 87.06,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 373.89,
+          "decode_s": 1.818,
+          "decode_tps": 52.25,
+          "e2e_s": 2.1921,
+          "itl_p50_ms": 0.031,
+          "prefill_tps": 90.94,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 380.79,
+          "decode_s": 1.9051,
+          "decode_tps": 49.87,
+          "e2e_s": 2.2861,
+          "itl_p50_ms": 0.032,
+          "prefill_tps": 89.29,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed: fib(0",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 52.25,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 529.8,
+        "decode_s": 7.8437,
+        "decode_tps": 32.51,
+        "e2e_s": 8.3737,
+        "itl_p50_ms": 0.044,
+        "prefill_tps": 103.81,
+        "text_head": "",
+        "reasoning_len": 1179
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.664,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 52.4,
+        "per_stream_decode_tps": [
+          29.96,
+          33.73
+        ],
+        "min_stream_tps": 29.96,
+        "max_stream_tps": 33.73,
+        "sum_stream_decode_tps": 63.69,
+        "ttft_ms": [
+          372.01,
+          831.26
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 5.13,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 74.86,
+        "per_stream_decode_tps": [
+          21.31,
+          27.46,
+          24.74,
+          22.57
+        ],
+        "min_stream_tps": 21.31,
+        "max_stream_tps": 27.46,
+        "sum_stream_decode_tps": 96.08,
+        "ttft_ms": [
+          370.9,
+          1668.87,
+          1252.63,
+          839.76
+        ]
+      }
+    },
+    "third_k5": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 147.76,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.2699,
+        "itl_p50_ms": null,
+        "prefill_tps": 47.37,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 387.14,
+          "decode_s": 1.8118,
+          "decode_tps": 52.43,
+          "e2e_s": 2.1991,
+          "itl_p50_ms": 0.029,
+          "prefill_tps": 87.82,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 375.43,
+          "decode_s": 1.8113,
+          "decode_tps": 52.45,
+          "e2e_s": 2.1869,
+          "itl_p50_ms": 0.028,
+          "prefill_tps": 90.56,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 379.04,
+          "decode_s": 1.9038,
+          "decode_tps": 49.9,
+          "e2e_s": 2.2831,
+          "itl_p50_ms": 0.029,
+          "prefill_tps": 89.7,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed: fib(0",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 52.43,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 531.26,
+        "decode_s": 7.8538,
+        "decode_tps": 32.47,
+        "e2e_s": 8.3852,
+        "itl_p50_ms": 0.046,
+        "prefill_tps": 103.53,
+        "text_head": "",
+        "reasoning_len": 1179
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.648,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 52.63,
+        "per_stream_decode_tps": [
+          29.96,
+          33.79
+        ],
+        "min_stream_tps": 29.96,
+        "max_stream_tps": 33.79,
+        "sum_stream_decode_tps": 63.75,
+        "ttft_ms": [
+          371.01,
+          834.19
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 5.137,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 74.76,
+        "per_stream_decode_tps": [
+          21.29,
+          27.4,
+          24.68,
+          22.53
+        ],
+        "min_stream_tps": 21.29,
+        "max_stream_tps": 27.4,
+        "sum_stream_decode_tps": 95.9,
+        "ttft_ms": [
+          371.35,
+          1668.93,
+          1250.58,
+          839.43
+        ]
+      }
+    },
+    "post-fix-plain": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 132.23,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.1625,
+        "itl_p50_ms": null,
+        "prefill_tps": 52.94,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 349.33,
+          "decode_s": 2.2324,
+          "decode_tps": 42.56,
+          "e2e_s": 2.582,
+          "itl_p50_ms": 23.362,
+          "prefill_tps": 97.33,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 345.05,
+          "decode_s": 2.2145,
+          "decode_tps": 42.9,
+          "e2e_s": 2.5597,
+          "itl_p50_ms": 23.224,
+          "prefill_tps": 98.54,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 351.4,
+          "decode_s": 2.2306,
+          "decode_tps": 42.59,
+          "e2e_s": 2.5821,
+          "itl_p50_ms": 23.357,
+          "prefill_tps": 96.76,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 42.59,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 491.26,
+        "decode_s": 5.9357,
+        "decode_tps": 42.96,
+        "e2e_s": 6.4274,
+        "itl_p50_ms": 23.211,
+        "prefill_tps": 111.96,
+        "text_head": "",
+        "reasoning_len": 1112
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.131,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 61.32,
+        "per_stream_decode_tps": [
+          34.48,
+          39.2
+        ],
+        "min_stream_tps": 34.48,
+        "max_stream_tps": 39.2,
+        "sum_stream_decode_tps": 73.68,
+        "ttft_ms": [
+          342.34,
+          704.4
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 4.38,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 87.67,
+        "per_stream_decode_tps": [
+          24.24,
+          32.69,
+          26.42,
+          29.16
+        ],
+        "min_stream_tps": 24.24,
+        "max_stream_tps": 32.69,
+        "sum_stream_decode_tps": 112.51,
+        "ttft_ms": [
+          341.05,
+          1472.86,
+          712.17,
+          1087.89
+        ]
+      }
+    },
+    "post-fix-k5": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 150.02,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.2707,
+        "itl_p50_ms": null,
+        "prefill_tps": 46.66,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 387.73,
+          "decode_s": 1.8092,
+          "decode_tps": 52.51,
+          "e2e_s": 2.1971,
+          "itl_p50_ms": 0.031,
+          "prefill_tps": 87.69,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 374.72,
+          "decode_s": 1.8227,
+          "decode_tps": 52.12,
+          "e2e_s": 2.1976,
+          "itl_p50_ms": 0.033,
+          "prefill_tps": 90.73,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 379.34,
+          "decode_s": 1.9014,
+          "decode_tps": 49.96,
+          "e2e_s": 2.2809,
+          "itl_p50_ms": 0.023,
+          "prefill_tps": 89.63,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed: fib(0",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 52.12,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 532.32,
+        "decode_s": 7.8566,
+        "decode_tps": 32.46,
+        "e2e_s": 8.3891,
+        "itl_p50_ms": 0.043,
+        "prefill_tps": 103.32,
+        "text_head": "",
+        "reasoning_len": 1179
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.645,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 52.68,
+        "per_stream_decode_tps": [
+          30.01,
+          33.83
+        ],
+        "min_stream_tps": 30.01,
+        "max_stream_tps": 33.83,
+        "sum_stream_decode_tps": 63.84,
+        "ttft_ms": [
+          371.16,
+          832.73
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 5.143,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 74.67,
+        "per_stream_decode_tps": [
+          27.39,
+          20.66,
+          24.67,
+          22.48
+        ],
+        "min_stream_tps": 20.66,
+        "max_stream_tps": 27.39,
+        "sum_stream_decode_tps": 95.2,
+        "ttft_ms": [
+          1674.04,
+          373.25,
+          1256.34,
+          836.91
+        ]
+      }
+    },
+    "post-fix-default": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 1597.94,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 1.7116,
+        "itl_p50_ms": null,
+        "prefill_tps": 4.38,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 375.74,
+          "decode_s": 1.9057,
+          "decode_tps": 49.85,
+          "e2e_s": 2.2817,
+          "itl_p50_ms": 0.036,
+          "prefill_tps": 90.49,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 374.83,
+          "decode_s": 1.8411,
+          "decode_tps": 51.6,
+          "e2e_s": 2.2161,
+          "itl_p50_ms": 0.029,
+          "prefill_tps": 90.71,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 380.08,
+          "decode_s": 2.0868,
+          "decode_tps": 45.53,
+          "e2e_s": 2.467,
+          "itl_p50_ms": 0.024,
+          "prefill_tps": 89.46,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed: fib(0",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 49.85,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 532.33,
+        "decode_s": 8.4579,
+        "decode_tps": 30.15,
+        "e2e_s": 8.9904,
+        "itl_p50_ms": 0.049,
+        "prefill_tps": 103.32,
+        "text_head": "",
+        "reasoning_len": 1155
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.679,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 52.19,
+        "per_stream_decode_tps": [
+          29.73,
+          33.51
+        ],
+        "min_stream_tps": 29.73,
+        "max_stream_tps": 33.51,
+        "sum_stream_decode_tps": 63.24,
+        "ttft_ms": [
+          370.45,
+          827.07
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 5.123,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 74.95,
+        "per_stream_decode_tps": [
+          27.51,
+          20.74,
+          22.56,
+          24.76
+        ],
+        "min_stream_tps": 20.74,
+        "max_stream_tps": 27.51,
+        "sum_stream_decode_tps": 95.57,
+        "ttft_ms": [
+          1668.83,
+          375.34,
+          833.1,
+          1249.93
+        ]
+      },
+      "long_16k_gen128": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 59,
+        "ttft_ms": 8006.94,
+        "decode_s": 2.6694,
+        "decode_tps": 21.73,
+        "e2e_s": 10.6765,
+        "itl_p50_ms": 0.052,
+        "prefill_tps": 2049.6,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "long_131k_gen128": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 56,
+        "ttft_ms": 55101.93,
+        "decode_s": 2.6118,
+        "decode_tps": 21.06,
+        "e2e_s": 57.7139,
+        "itl_p50_ms": 0.046,
+        "prefill_tps": 2379.21,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      }
+    }
+  },
+  "runtime": {
+    "matched-k5": {
+      "environment": [
+        "DS_DRAFTER=dspark",
+        "DS_DSPARK_GREEDY_K=5",
+        "DS_GGUF_PREFILL_CHUNKS=128",
+        "DS_GGUF_Q8_ACT=0",
+        "DS_PROFILE_STEP=0",
+        "RUST_LOG=ds_engine=info"
+      ],
+      "health": {
+        "engine_mode": "RigFull",
+        "flight": {
+          "batch": 0,
+          "host_ram_available_gib": 67.8,
+          "inflight_ms": 0,
+          "layer": null,
+          "phase": "idle",
+          "rig_vram_free_mib": 716.0,
+          "running": 0,
+          "step_seq": 0,
+          "subop": "none",
+          "waiting": 0
+        },
+        "max_num_seqs": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "status": "ok",
+        "trace_active": false,
+        "trace_dir": null
+      },
+      "kv": "Reserved native BF16 KV slots=4 context_tokens=1048576 kv_bytes=13421772800",
+      "backbone_placement": [
+        {
+          "gpu": 0,
+          "total_bytes": 25351356416,
+          "free_before": 22663725056,
+          "free_after": 314376192,
+          "resident_experts": 2886,
+          "mapped_experts": 954,
+          "mapped_bytes": 6645473280
+        },
+        {
+          "gpu": 1,
+          "total_bytes": 25351356416,
+          "free_before": 22672113664,
+          "free_after": 314376192,
+          "resident_experts": 2945,
+          "mapped_experts": 895,
+          "mapped_bytes": 6209464320
+        },
+        {
+          "gpu": 2,
+          "total_bytes": 25351356416,
+          "free_before": 22695182336,
+          "free_after": 243073024,
+          "resident_experts": 2918,
+          "mapped_experts": 922,
+          "mapped_bytes": 6642339840
+        },
+        {
+          "gpu": 3,
+          "total_bytes": 25351356416,
+          "free_before": 22093299712,
+          "free_after": 251461632,
+          "resident_experts": 3069,
+          "mapped_experts": 771,
+          "mapped_bytes": 5465272320
+        }
+      ],
+      "speculation": [
+        "request_id=resp_caf01acb10634ee88272c7bf53b486fc dspark_steps=1 dspark_accepted=1 avg_tok_per_step=\"2.00\" draft_ms=\"9.95\" verify_ms=\"112.90\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_7c75a7ef5090492a8a13bacd805b5b5b dspark_steps=19 dspark_accepted=77 avg_tok_per_step=\"5.05\" draft_ms=\"9.30\" verify_ms=\"85.33\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_d42baef5a8794ceeb5cf36093d64154f dspark_steps=19 dspark_accepted=77 avg_tok_per_step=\"5.05\" draft_ms=\"9.20\" verify_ms=\"84.32\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_ebd2700825d04e028d028fd48cd9936c dspark_steps=20 dspark_accepted=75 avg_tok_per_step=\"4.75\" draft_ms=\"9.15\" verify_ms=\"84.45\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_dc2e5098fb834fb1b2d2d1133276d325 dspark_steps=83 dspark_accepted=172 avg_tok_per_step=\"3.07\" draft_ms=\"9.11\" verify_ms=\"84.98\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_7fa51f3122744771a501f9ec548084d5 dspark_steps=1 dspark_accepted=5 avg_tok_per_step=\"6.00\" draft_ms=\"8.83\" verify_ms=\"86.02\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_11648eb57cd8431bb2b5dd011048a722 dspark_steps=1 dspark_accepted=5 avg_tok_per_step=\"6.00\" draft_ms=\"9.21\" verify_ms=\"88.22\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_cdf44f1c289a454c9d74c27ea0e4ee18 dspark_steps=1 dspark_accepted=1 avg_tok_per_step=\"2.00\" draft_ms=\"8.37\" verify_ms=\"83.32\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_90145793c0214a69bec115c5295a433c dspark_steps=23 dspark_accepted=34 avg_tok_per_step=\"2.48\" draft_ms=\"9.03\" verify_ms=\"104.01\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_2e200389706246ae94842e80f21ee049 dspark_steps=28 dspark_accepted=52 avg_tok_per_step=\"2.86\" draft_ms=\"9.07\" verify_ms=\"116.78\" seed_ms=\"0.00\" cached_tokens=0"
+      ]
+    },
+    "matched-ar1": {
+      "environment": [
+        "DS_DRAFTER=none",
+        "DS_GGUF_PREFILL_CHUNKS=128",
+        "DS_GGUF_Q8_ACT=0",
+        "DS_PROFILE_STEP=0",
+        "RUST_LOG=ds_engine=info"
+      ],
+      "health": {
+        "engine_mode": "RigFull",
+        "flight": {
+          "batch": 0,
+          "host_ram_available_gib": 75.4,
+          "inflight_ms": 0,
+          "layer": null,
+          "phase": "idle",
+          "rig_vram_free_mib": 770.0,
+          "running": 0,
+          "step_seq": 0,
+          "subop": "none",
+          "waiting": 0
+        },
+        "max_num_seqs": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "status": "ok",
+        "trace_active": false,
+        "trace_dir": null
+      },
+      "kv": "Reserved native BF16 KV slots=4 context_tokens=1048576 kv_bytes=13421772800",
+      "backbone_placement": [
+        {
+          "gpu": 0,
+          "total_bytes": 25351356416,
+          "free_before": 22856663040,
+          "free_after": 329056256,
+          "resident_experts": 3227,
+          "mapped_experts": 613,
+          "mapped_bytes": 4272445440
+        },
+        {
+          "gpu": 1,
+          "total_bytes": 25351356416,
+          "free_before": 22865051648,
+          "free_after": 322764800,
+          "resident_experts": 3241,
+          "mapped_experts": 599,
+          "mapped_bytes": 4156600320
+        },
+        {
+          "gpu": 2,
+          "total_bytes": 25351356416,
+          "free_before": 22886023168,
+          "free_after": 257753088,
+          "resident_experts": 3140,
+          "mapped_experts": 700,
+          "mapped_bytes": 5059307520
+        },
+        {
+          "gpu": 3,
+          "total_bytes": 25351356416,
+          "free_before": 22361735168,
+          "free_after": 259850240,
+          "resident_experts": 3107,
+          "mapped_experts": 733,
+          "mapped_bytes": 5195151360
+        }
+      ],
+      "speculation": []
+    },
+    "repeat-k5": {
+      "environment": [
+        "DS_DRAFTER=dspark",
+        "DS_DSPARK_GREEDY_K=5",
+        "DS_GGUF_PREFILL_CHUNKS=128",
+        "DS_GGUF_Q8_ACT=0",
+        "DS_PROFILE_STEP=0",
+        "RUST_LOG=ds_engine=info"
+      ],
+      "health": {
+        "engine_mode": "RigFull",
+        "flight": {
+          "batch": 0,
+          "host_ram_available_gib": 67.3,
+          "inflight_ms": 0,
+          "layer": null,
+          "phase": "idle",
+          "rig_vram_free_mib": null,
+          "running": 0,
+          "step_seq": 0,
+          "subop": "none",
+          "waiting": 0
+        },
+        "max_num_seqs": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "status": "ok",
+        "trace_active": false,
+        "trace_dir": null
+      },
+      "kv": "Reserved native BF16 KV slots=4 context_tokens=1048576 kv_bytes=13421772800",
+      "backbone_placement": [
+        {
+          "gpu": 0,
+          "total_bytes": 25351356416,
+          "free_before": 22661627904,
+          "free_after": 312279040,
+          "resident_experts": 2886,
+          "mapped_experts": 954,
+          "mapped_bytes": 6645473280
+        },
+        {
+          "gpu": 1,
+          "total_bytes": 25351356416,
+          "free_before": 22672113664,
+          "free_after": 312279040,
+          "resident_experts": 2945,
+          "mapped_experts": 895,
+          "mapped_bytes": 6209464320
+        },
+        {
+          "gpu": 2,
+          "total_bytes": 25351356416,
+          "free_before": 22695182336,
+          "free_after": 245170176,
+          "resident_experts": 2918,
+          "mapped_experts": 922,
+          "mapped_bytes": 6642339840
+        },
+        {
+          "gpu": 3,
+          "total_bytes": 25351356416,
+          "free_before": 22093299712,
+          "free_after": 251461632,
+          "resident_experts": 3069,
+          "mapped_experts": 771,
+          "mapped_bytes": 5465272320
+        }
+      ],
+      "speculation": [
+        "request_id=resp_e73a283a6215456b971c2fed0a5dc070 dspark_steps=1 dspark_accepted=1 avg_tok_per_step=\"2.00\" draft_ms=\"10.39\" verify_ms=\"110.00\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_8a6f38699b0f494082c571d3c8363089 dspark_steps=19 dspark_accepted=77 avg_tok_per_step=\"5.05\" draft_ms=\"9.50\" verify_ms=\"86.11\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_25e400dad37f4e9db91a44abbed7ef65 dspark_steps=19 dspark_accepted=77 avg_tok_per_step=\"5.05\" draft_ms=\"9.53\" verify_ms=\"86.14\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_cf924259688f499d84832f50aef83e94 dspark_steps=20 dspark_accepted=75 avg_tok_per_step=\"4.75\" draft_ms=\"9.32\" verify_ms=\"85.92\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_b633428cd9e248ec9ee3fae50d67c025 dspark_steps=83 dspark_accepted=172 avg_tok_per_step=\"3.07\" draft_ms=\"9.12\" verify_ms=\"85.38\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_7484560c674648eaa936e14b9cb97fb7 dspark_steps=1 dspark_accepted=5 avg_tok_per_step=\"6.00\" draft_ms=\"8.73\" verify_ms=\"86.55\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_cff6ffee64bb41cd9d963c7cf6c582e1 dspark_steps=1 dspark_accepted=5 avg_tok_per_step=\"6.00\" draft_ms=\"9.17\" verify_ms=\"88.52\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_3b3c1f302e354b04874fa99ffb6dba0b dspark_steps=1 dspark_accepted=5 avg_tok_per_step=\"6.00\" draft_ms=\"8.72\" verify_ms=\"89.56\" seed_ms=\"0.00\" cached_tokens=0"
+      ]
+    },
+    "post-fix-plain": {
+      "environment": [
+        "DS_DRAFTER=none",
+        "DS_GGUF_PREFILL_CHUNKS=128",
+        "DS_GGUF_Q8_ACT=0",
+        "DS_PROFILE_STEP=0",
+        "RUST_LOG=ds_engine=info"
+      ],
+      "health": {
+        "engine_mode": "RigFull",
+        "flight": {
+          "batch": 0,
+          "host_ram_available_gib": 75.6,
+          "inflight_ms": 0,
+          "layer": null,
+          "phase": "idle",
+          "rig_vram_free_mib": 770.0,
+          "running": 0,
+          "step_seq": 0,
+          "subop": "none",
+          "waiting": 0
+        },
+        "max_num_seqs": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "status": "ok",
+        "trace_active": false,
+        "trace_dir": null
+      },
+      "kv": "Reserved native BF16 KV slots=4 context_tokens=1048576 kv_bytes=13421772800",
+      "backbone_placement": [
+        {
+          "gpu": 0,
+          "total_bytes": 25351356416,
+          "free_before": 22856663040,
+          "free_after": 331153408,
+          "resident_experts": 3227,
+          "mapped_experts": 613,
+          "mapped_bytes": 4272445440
+        },
+        {
+          "gpu": 1,
+          "total_bytes": 25351356416,
+          "free_before": 22865051648,
+          "free_after": 326959104,
+          "resident_experts": 3241,
+          "mapped_experts": 599,
+          "mapped_bytes": 4156600320
+        },
+        {
+          "gpu": 2,
+          "total_bytes": 25351356416,
+          "free_before": 22886023168,
+          "free_after": 259850240,
+          "resident_experts": 3140,
+          "mapped_experts": 700,
+          "mapped_bytes": 5059307520
+        },
+        {
+          "gpu": 3,
+          "total_bytes": 25351356416,
+          "free_before": 22361735168,
+          "free_after": 261947392,
+          "resident_experts": 3107,
+          "mapped_experts": 733,
+          "mapped_bytes": 5195151360
+        }
+      ],
+      "speculation": []
+    },
+    "post-fix-k5": {
+      "environment": [
+        "DS_DRAFTER=dspark",
+        "DS_DSPARK_GREEDY_K=5",
+        "DS_GGUF_PREFILL_CHUNKS=128",
+        "DS_GGUF_Q8_ACT=0",
+        "DS_PROFILE_STEP=0",
+        "RUST_LOG=ds_engine=info"
+      ],
+      "health": {
+        "engine_mode": "RigFull",
+        "flight": {
+          "batch": 0,
+          "host_ram_available_gib": 67.4,
+          "inflight_ms": 0,
+          "layer": null,
+          "phase": "idle",
+          "rig_vram_free_mib": 716.0,
+          "running": 0,
+          "step_seq": 0,
+          "subop": "none",
+          "waiting": 0
+        },
+        "max_num_seqs": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "status": "ok",
+        "trace_active": false,
+        "trace_dir": null
+      },
+      "kv": "Reserved native BF16 KV slots=4 context_tokens=1048576 kv_bytes=13421772800",
+      "backbone_placement": [
+        {
+          "gpu": 0,
+          "total_bytes": 25351356416,
+          "free_before": 22665822208,
+          "free_after": 314376192,
+          "resident_experts": 2886,
+          "mapped_experts": 954,
+          "mapped_bytes": 6645473280
+        },
+        {
+          "gpu": 1,
+          "total_bytes": 25351356416,
+          "free_before": 22672113664,
+          "free_after": 312279040,
+          "resident_experts": 2945,
+          "mapped_experts": 895,
+          "mapped_bytes": 6209464320
+        },
+        {
+          "gpu": 2,
+          "total_bytes": 25351356416,
+          "free_before": 22695182336,
+          "free_after": 243073024,
+          "resident_experts": 2918,
+          "mapped_experts": 922,
+          "mapped_bytes": 6642339840
+        },
+        {
+          "gpu": 3,
+          "total_bytes": 25351356416,
+          "free_before": 22093299712,
+          "free_after": 245170176,
+          "resident_experts": 3069,
+          "mapped_experts": 771,
+          "mapped_bytes": 5465272320
+        }
+      ],
+      "speculation": [
+        "request_id=resp_0cc089baa6504ca4a37ec49f81d93fd7 dspark_steps=1 dspark_accepted=1 avg_tok_per_step=\"2.00\" draft_ms=\"11.10\" verify_ms=\"109.42\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_c1ab674938ac4e28a33677fbee8c3c13 dspark_steps=19 dspark_accepted=77 avg_tok_per_step=\"5.05\" draft_ms=\"9.45\" verify_ms=\"85.75\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_e90e54e93d61402e9c34fd718a3f98b0 dspark_steps=19 dspark_accepted=77 avg_tok_per_step=\"5.05\" draft_ms=\"9.53\" verify_ms=\"86.40\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_3cfcc243843e4f218694120dae694169 dspark_steps=20 dspark_accepted=75 avg_tok_per_step=\"4.75\" draft_ms=\"9.28\" verify_ms=\"85.77\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_e8f390afdea3482fa2f08785e73fcc9f dspark_steps=83 dspark_accepted=172 avg_tok_per_step=\"3.07\" draft_ms=\"9.14\" verify_ms=\"85.51\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_6aba3705ee2542bba615bc96c01f9e78 dspark_steps=1 dspark_accepted=5 avg_tok_per_step=\"6.00\" draft_ms=\"8.80\" verify_ms=\"86.84\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_a36cc266b80a458cbc26291e35fc04e3 dspark_steps=1 dspark_accepted=5 avg_tok_per_step=\"6.00\" draft_ms=\"8.99\" verify_ms=\"88.11\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_c0b01915c6fe4020b5f1482619a1e453 dspark_steps=1 dspark_accepted=1 avg_tok_per_step=\"2.00\" draft_ms=\"8.40\" verify_ms=\"83.77\" seed_ms=\"0.00\" cached_tokens=0"
+      ]
+    },
+    "post-fix-default": {
+      "environment": [
+        "DS_DRAFTER=dspark",
+        "DS_GGUF_PREFILL_CHUNKS=128",
+        "DS_GGUF_Q8_ACT=0",
+        "DS_PROFILE_STEP=0",
+        "RUST_LOG=ds_engine=info"
+      ],
+      "health": {
+        "engine_mode": "RigFull",
+        "flight": {
+          "batch": 0,
+          "host_ram_available_gib": 67.7,
+          "inflight_ms": 0,
+          "layer": null,
+          "phase": "idle",
+          "rig_vram_free_mib": 716.0,
+          "running": 0,
+          "step_seq": 0,
+          "subop": "none",
+          "waiting": 0
+        },
+        "max_num_seqs": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "status": "ok",
+        "trace_active": false,
+        "trace_dir": null
+      },
+      "kv": "Reserved native BF16 KV slots=4 context_tokens=1048576 kv_bytes=13421772800",
+      "backbone_placement": [
+        {
+          "gpu": 0,
+          "total_bytes": 25351356416,
+          "free_before": 22661627904,
+          "free_after": 312279040,
+          "resident_experts": 2886,
+          "mapped_experts": 954,
+          "mapped_bytes": 6645473280
+        },
+        {
+          "gpu": 1,
+          "total_bytes": 25351356416,
+          "free_before": 22674210816,
+          "free_after": 316473344,
+          "resident_experts": 2945,
+          "mapped_experts": 895,
+          "mapped_bytes": 6209464320
+        },
+        {
+          "gpu": 2,
+          "total_bytes": 25351356416,
+          "free_before": 22695182336,
+          "free_after": 243073024,
+          "resident_experts": 2918,
+          "mapped_experts": 922,
+          "mapped_bytes": 6642339840
+        },
+        {
+          "gpu": 3,
+          "total_bytes": 25351356416,
+          "free_before": 22091202560,
+          "free_after": 245170176,
+          "resident_experts": 3069,
+          "mapped_experts": 771,
+          "mapped_bytes": 5465272320
+        }
+      ],
+      "speculation": [
+        "request_id=resp_27e99b1e3ce044bb902dcc284e1f9de6 dspark_steps=1 dspark_accepted=1 avg_tok_per_step=\"2.00\" draft_ms=\"12.23\" verify_ms=\"101.31\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_008ddceaa2734a66be4ecf7a9ce2f952 dspark_steps=22 dspark_accepted=74 avg_tok_per_step=\"4.36\" draft_ms=\"9.12\" verify_ms=\"77.50\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_bb58d90675e84da08976f5abb7bbe438 dspark_steps=21 dspark_accepted=75 avg_tok_per_step=\"4.57\" draft_ms=\"9.18\" verify_ms=\"78.47\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_315f33fea62641069db6b1151911e846 dspark_steps=24 dspark_accepted=72 avg_tok_per_step=\"4.00\" draft_ms=\"9.17\" verify_ms=\"77.76\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_d1a3fd74eb024474b4411f9715e3ef18 dspark_steps=99 dspark_accepted=157 avg_tok_per_step=\"2.59\" draft_ms=\"9.06\" verify_ms=\"76.36\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_f2ca1cf5cb2d458395ed0c3700d7e856 dspark_steps=1 dspark_accepted=4 avg_tok_per_step=\"5.00\" draft_ms=\"8.75\" verify_ms=\"80.79\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_884ebeae6e994dd19e3fbb1e82a9a93c dspark_steps=1 dspark_accepted=4 avg_tok_per_step=\"5.00\" draft_ms=\"8.28\" verify_ms=\"81.96\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_4b0bdc329b4d4519a01720563834eb50 dspark_steps=1 dspark_accepted=1 avg_tok_per_step=\"2.00\" draft_ms=\"8.29\" verify_ms=\"74.52\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_e46a83b018b747a0abb1313a337527b2 dspark_steps=26 dspark_accepted=33 avg_tok_per_step=\"2.27\" draft_ms=\"8.95\" verify_ms=\"93.72\" seed_ms=\"0.00\" cached_tokens=0",
+        "request_id=resp_c401da44a7c842b0884f45c949a7032b dspark_steps=23 dspark_accepted=33 avg_tok_per_step=\"2.43\" draft_ms=\"8.93\" verify_ms=\"104.62\" seed_ms=\"0.00\" cached_tokens=0"
+      ]
+    }
+  },
+  "quality": {
+    "ear-prefill": {
+      "fixed": {
+        "ear10_mean": 0.9995535109568978,
+        "ear10_median": 1.0,
+        "ear10_min": 0.9681852770088653,
+        "ear10_p5": 0.9999638167423038,
+        "full_vocab_ear_mean": 0.999486880810438,
+        "kl_mean": 2.4491677943927416e-05,
+        "max_abs_logit_diff": 1.434988021850586,
+        "positions": 640,
+        "top1_agreement": 1.0,
+        "top5_agreement": 0.9965624999999992
+      },
+      "free": {
+        "ear10_mean": 0.9933383604641179,
+        "ear10_median": 1.0,
+        "ear10_min": 0.49296479827757184,
+        "ear10_p5": 0.9982905941996715,
+        "full_vocab_ear_mean": 0.9917256181444136,
+        "kl_mean": 0.007181716732162151,
+        "max_abs_logit_diff": 10.75550365447998,
+        "positions": 640,
+        "top1_agreement": 0.9953125,
+        "top5_agreement": 0.9631249999999965
+      }
+    },
+    "ear-decode": {
+      "fixed": {
+        "ear10_mean": 0.9993442513030303,
+        "ear10_median": 1.0,
+        "ear10_min": 0.9757993505083227,
+        "ear10_p5": 0.9952288814946945,
+        "full_vocab_ear_mean": 0.9992618624162727,
+        "kl_mean": 1.551279935121642e-05,
+        "max_abs_logit_diff": 0.860107421875,
+        "positions": 640,
+        "top1_agreement": 1.0,
+        "top5_agreement": 0.9993749999999999
+      },
+      "free": {
+        "ear10_mean": 0.9921806675606973,
+        "ear10_median": 1.0,
+        "ear10_min": 0.8249035166195585,
+        "ear10_p5": 0.941339773410132,
+        "full_vocab_ear_mean": 0.9912101812825339,
+        "kl_mean": 0.002357895209497492,
+        "max_abs_logit_diff": 6.3513675928115845,
+        "positions": 640,
+        "top1_agreement": 0.990625,
+        "top5_agreement": 0.9887499999999975
+      }
+    },
+    "ear-verify": {
+      "fixed": {
+        "ear10_mean": 0.9974463998649574,
+        "ear10_median": 0.9981007660537641,
+        "ear10_min": 0.9773266748511059,
+        "ear10_p5": 0.9921040052887508,
+        "full_vocab_ear_mean": 0.9972362161417945,
+        "kl_mean": 5.238142723613628e-05,
+        "max_abs_logit_diff": 4.134418368339539,
+        "positions": 640,
+        "top1_agreement": 0.996875,
+        "top5_agreement": 0.9953124999999998
+      },
+      "free": {
+        "ear10_mean": 0.9775343790915579,
+        "ear10_median": 0.9845715885184636,
+        "ear10_min": 0.8364911589953934,
+        "ear10_p5": 0.9281230470527817,
+        "full_vocab_ear_mean": 0.9749671909269013,
+        "kl_mean": 0.005281795701452463,
+        "max_abs_logit_diff": 8.15309488773346,
+        "positions": 640,
+        "top1_agreement": 0.971875,
+        "top5_agreement": 0.9534374999999997
+      }
+    },
+    "ear-verify-six": {
+      "fixed": {
+        "ear10_mean": 0.997489089068825,
+        "ear10_median": 0.9980865598550299,
+        "ear10_min": 0.9851779159702678,
+        "ear10_p5": 0.9921236880824185,
+        "full_vocab_ear_mean": 0.9972683469534667,
+        "kl_mean": 5.1175773330458214e-05,
+        "max_abs_logit_diff": 1.1487849950790405,
+        "positions": 640,
+        "top1_agreement": 0.99375,
+        "top5_agreement": 0.9953125000000002
+      },
+      "free": {
+        "ear10_mean": 0.9767112396584217,
+        "ear10_median": 0.9841731501981947,
+        "ear10_min": 0.7991779349587128,
+        "ear10_p5": 0.9260828383777244,
+        "full_vocab_ear_mean": 0.9742606023939221,
+        "kl_mean": 0.005333636879066706,
+        "max_abs_logit_diff": 12.396101951599121,
+        "positions": 640,
+        "top1_agreement": 0.9671875,
+        "top5_agreement": 0.9524999999999997
+      }
+    }
+  },
+  "preliminary_runs_different_salt": {
+    "step2a-k5": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 152.16,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.2701,
+        "itl_p50_ms": null,
+        "prefill_tps": 46.0,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 384.92,
+          "decode_s": 1.8054,
+          "decode_tps": 52.62,
+          "e2e_s": 2.1906,
+          "itl_p50_ms": 0.037,
+          "prefill_tps": 88.33,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 375.09,
+          "decode_s": 1.9038,
+          "decode_tps": 49.9,
+          "e2e_s": 2.2791,
+          "itl_p50_ms": 0.034,
+          "prefill_tps": 90.64,
+          "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 375.27,
+          "decode_s": 1.7971,
+          "decode_tps": 52.86,
+          "e2e_s": 2.1725,
+          "itl_p50_ms": 0.027,
+          "prefill_tps": 90.6,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 52.62,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 531.42,
+        "decode_s": 7.7146,
+        "decode_tps": 33.05,
+        "e2e_s": 8.2462,
+        "itl_p50_ms": 0.042,
+        "prefill_tps": 103.5,
+        "text_head": "",
+        "reasoning_len": 1128
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 3.814,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 50.34,
+        "per_stream_decode_tps": [
+          28.65,
+          32.11
+        ],
+        "min_stream_tps": 28.65,
+        "max_stream_tps": 32.11,
+        "sum_stream_decode_tps": 60.76,
+        "ttft_ms": [
+          385.33,
+          852.72
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 5.207,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 73.74,
+        "per_stream_decode_tps": [
+          21.11,
+          27.26,
+          24.48,
+          22.32
+        ],
+        "min_stream_tps": 21.11,
+        "max_stream_tps": 27.26,
+        "sum_stream_decode_tps": 95.17,
+        "ttft_ms": [
+          389.77,
+          1720.17,
+          1287.67,
+          865.41
+        ]
+      },
+      "long_16k_gen128": {
+        "status": "completed",
+        "input_tokens": 16410,
+        "cached_tokens": 0,
+        "output_tokens": 49,
+        "ttft_ms": 8168.0,
+        "decode_s": 1.8999,
+        "decode_tps": 25.27,
+        "e2e_s": 10.0681,
+        "itl_p50_ms": 0.035,
+        "prefill_tps": 2009.06,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      }
+    },
+    "step2b-q8-k5": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 149.5,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.311,
+        "itl_p50_ms": null,
+        "prefill_tps": 46.82,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 388.91,
+          "decode_s": 2.5917,
+          "decode_tps": 36.66,
+          "e2e_s": 2.9808,
+          "itl_p50_ms": 0.027,
+          "prefill_tps": 87.42,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 374.93,
+          "decode_s": 2.7025,
+          "decode_tps": 35.15,
+          "e2e_s": 3.0776,
+          "itl_p50_ms": 0.035,
+          "prefill_tps": 90.68,
+          "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 374.91,
+          "decode_s": 2.7561,
+          "decode_tps": 34.47,
+          "e2e_s": 3.1312,
+          "itl_p50_ms": 0.035,
+          "prefill_tps": 90.69,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 35.15,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 529.5,
+        "decode_s": 10.8923,
+        "decode_tps": 23.41,
+        "e2e_s": 11.422,
+        "itl_p50_ms": 0.044,
+        "prefill_tps": 103.87,
+        "text_head": "",
+        "reasoning_len": 1138
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 4.316,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 44.48,
+        "per_stream_decode_tps": [
+          25.16,
+          27.84
+        ],
+        "min_stream_tps": 25.16,
+        "max_stream_tps": 27.84,
+        "sum_stream_decode_tps": 53.0,
+        "ttft_ms": [
+          387.17,
+          899.5
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 5.711,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 67.24,
+        "per_stream_decode_tps": [
+          19.13,
+          24.16,
+          21.93,
+          20.17
+        ],
+        "min_stream_tps": 19.13,
+        "max_stream_tps": 24.16,
+        "sum_stream_decode_tps": 85.39,
+        "ttft_ms": [
+          390.91,
+          1777.28,
+          1335.38,
+          906.42
+        ]
+      },
+      "long_16k_gen128": {
+        "status": "completed",
+        "input_tokens": 16410,
+        "cached_tokens": 0,
+        "output_tokens": 49,
+        "ttft_ms": 8184.44,
+        "decode_s": 2.6221,
+        "decode_tps": 18.31,
+        "e2e_s": 10.8067,
+        "itl_p50_ms": 0.048,
+        "prefill_tps": 2005.02,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item’s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      }
+    },
+    "probe-seq1-k5": {
+      "warmup": {
+        "status": "completed",
+        "input_tokens": 7,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 147.1,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 0.271,
+        "itl_p50_ms": null,
+        "prefill_tps": 47.59,
+        "text_head": "OK",
+        "reasoning_len": 0
+      },
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 392.07,
+          "decode_s": 1.7918,
+          "decode_tps": 53.02,
+          "e2e_s": 2.1841,
+          "itl_p50_ms": 0.029,
+          "prefill_tps": 86.72,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 372.09,
+          "decode_s": 1.8827,
+          "decode_tps": 50.46,
+          "e2e_s": 2.2551,
+          "itl_p50_ms": 0.038,
+          "prefill_tps": 91.38,
+          "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 372.65,
+          "decode_s": 1.7928,
+          "decode_tps": 52.99,
+          "e2e_s": 2.1656,
+          "itl_p50_ms": 0.028,
+          "prefill_tps": 91.24,
+          "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+          "reasoning_len": 0
+        }
+      ],
+      "fib96_median_tps": 52.99,
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 528.49,
+        "decode_s": 7.7148,
+        "decode_tps": 33.05,
+        "e2e_s": 8.2436,
+        "itl_p50_ms": 0.046,
+        "prefill_tps": 104.07,
+        "text_head": "",
+        "reasoning_len": 1128
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 4.49,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 42.76,
+        "per_stream_decode_tps": [
+          52.84,
+          49.25
+        ],
+        "min_stream_tps": 49.25,
+        "max_stream_tps": 52.84,
+        "sum_stream_decode_tps": 102.09,
+        "ttft_ms": [
+          381.52,
+          2557.87
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 8.182,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 46.93,
+        "per_stream_decode_tps": [
+          61.83,
+          50.75,
+          60.8,
+          57.18
+        ],
+        "min_stream_tps": 50.75,
+        "max_stream_tps": 61.83,
+        "sum_stream_decode_tps": 230.56,
+        "ttft_ms": [
+          389.08,
+          6308.65,
+          2311.57,
+          4256.42
+        ]
+      }
+    }
+  },
+  "reference_byte_comparison": {
+    "verify": [
+      "e76cfad35eb95bab57b38d9cb68fdae4c23404fd9bd192832257a5001ed17aae  results/cycle21-evidence/exact-verify.dvLuCC/candidate.logits",
+      "0d9b0ca3c514433595f235b0492c20dd3ede22c9165f3519a4e69bbe22ac415d  results/cycle21-evidence/exact-verify.dvLuCC/candidate.routes"
+    ],
+    "verify-six": [
+      "81e60c525ccf2673064cd6ab77d7b0f1739b7996d7e022eda79ef7ae9c12d4ab  results/cycle21-evidence/exact-verify-six.BSvXtk/candidate.logits",
+      "4b3a6f226cfd4aff5b2359a6a52665d1d41558be6f007b0e354afef6cef5f55d  results/cycle21-evidence/exact-verify-six.BSvXtk/candidate.routes"
+    ]
+  },
+  "tool_quality": {
+    "boot": {
+      "boot_s": 68.60512454800482,
+      "health": {
+        "engine_mode": "RigFull",
+        "flight": {
+          "batch": 0,
+          "host_ram_available_gib": 67.1,
+          "inflight_ms": 0,
+          "layer": null,
+          "phase": "idle",
+          "rig_vram_free_mib": 716.0,
+          "running": 0,
+          "step_seq": 0,
+          "subop": "none",
+          "waiting": 0
+        },
+        "max_num_seqs": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "status": "ok",
+        "trace_active": false,
+        "trace_dir": null
+      },
+      "host_available_kib": 70333816,
+      "gpu_memory": "0, GPU-b7d91730-fe96-db79-403e-14436f8d5a4e, 23960, 218, 24576\n1, GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017, 23958, 220, 24576\n2, GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d, 24040, 138, 24576\n3, GPU-4ac7d064-93e5-eca1-73b7-1062935863e8, 24038, 140, 24576\n"
+    },
+    "tool-first-turn": {
+      "status": "completed",
+      "prompt_tokens": 8287,
+      "cached_tokens": 0,
+      "output_tokens": 61,
+      "reasoning_tokens": 15,
+      "ttft_ms": 6931.38,
+      "itl_ms": 23.16,
+      "e2e_s": 8.3207,
+      "decode_s": 1.38937,
+      "decode_tps": 43.19,
+      "e2e_tps": 7.33,
+      "reasoning_text": "I need to look up the audit code for \"violet coupler\".",
+      "assistant_text": "",
+      "tool_calls": [
+        {
+          "arguments": "{\"item\":\"violet coupler\"}",
+          "call_id": "call_1_1fd7d427",
+          "id": "fc_fba78139481c4581",
+          "name": "lookup_audit_code",
+          "status": "completed",
+          "type": "function_call"
+        }
+      ]
+    },
+    "tool-second-turn": {
+      "status": "completed",
+      "prompt_tokens": 8098,
+      "cached_tokens": 7990,
+      "output_tokens": 16,
+      "reasoning_tokens": 13,
+      "ttft_ms": 907.03,
+      "itl_ms": 26.44,
+      "e2e_s": 1.3037,
+      "decode_s": 0.39663,
+      "decode_tps": 37.82,
+      "e2e_tps": 12.27,
+      "reasoning_text": "The audit code is 47. Reply with just the number.",
+      "assistant_text": "47",
+      "tool_calls": []
+    },
+    "fibonacci-check": {
+      "fib(10)": 55
+    },
+    "warm-memory": {
+      "host_available_kib": 69957248,
+      "gpu_memory": "0, GPU-b7d91730-fe96-db79-403e-14436f8d5a4e, 23974, 204, 24576\n1, GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017, 23974, 204, 24576\n2, GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d, 24056, 122, 24576\n3, GPU-4ac7d064-93e5-eca1-73b7-1062935863e8, 24050, 128, 24576\n"
+    },
+    "shutdown": {
+      "server_exit": 0,
+      "minimum_host_available_kib": 69945800
+    }
+  },
+  "long_context": {
+    "cold": {
+      "status": "completed",
+      "input_tokens": 163842,
+      "cached_tokens": 0,
+      "output_tokens": 2,
+      "ttft_ms": 88387.82,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 88.4193,
+      "itl_p50_ms": null,
+      "prefill_tps": 1853.67,
+      "text_head": "47",
+      "reasoning_len": 0
+    },
+    "restored": {
+      "status": "completed",
+      "input_tokens": 163842,
+      "cached_tokens": 163841,
+      "output_tokens": 2,
+      "ttft_ms": 336.9,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 0.368,
+      "itl_p50_ms": null,
+      "prefill_tps": null,
+      "text_head": "47",
+      "reasoning_len": 0
+    },
+    "shutdown": {
+      "server_exit": 0,
+      "minimum_host_available_kib": 71553672
+    },
+    "initial_boundary_check": "The 1M exact repeat and four concurrent lookups all passed. The original driver then wrongly asserted that a requested output maximum of five must fail when four tokens remain. The API clamps output maxima, preserves all input and rejects oversized inputs. See over-limit in extended_requests for the separate HTTP 400 check.",
+    "initial_extension": {
+      "status": "completed",
+      "input_tokens": 196602,
+      "cached_tokens": 114880,
+      "output_tokens": 2,
+      "ttft_ms": 78284.16,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 78.3156,
+      "itl_p50_ms": null,
+      "prefill_tps": null,
+      "text_head": "47",
+      "reasoning_len": 0
+    },
+    "before_formatter_fix": {
+      "last_completed": {
+        "status": "completed",
+        "input_tokens": 327662,
+        "cached_tokens": 262114,
+        "output_tokens": 2,
+        "ttft_ms": 78709.23,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 78.7468,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "next_prompt_input_tokens": 393192,
+      "server_exit": -6,
+      "failed_allocation_bytes": 4324488,
+      "server_log_error": "memory allocation of 4324488 bytes failed"
+    },
+    "decode_metric_note": "Two-token retrievals can emit the full visible answer in one SSE delta. Where decode_s is zero the client cannot measure decode TPS.",
+    "extension_method": "Start from the archived 131072-token ledger. Repeat its last complete padding line (length-131072)/10 additional times. Use the unchanged question and five output tokens normally, six at input length 524282 and four at 1048572. Repeat and change the final item number for four concurrent clients at the two boundaries.",
+    "extended_requests": {
+      "boot": {
+        "engine_mode": "RigFull",
+        "flight": {
+          "batch": 0,
+          "host_ram_available_gib": 74.9,
+          "inflight_ms": 0,
+          "layer": null,
+          "phase": "idle",
+          "rig_vram_free_mib": 770.0,
+          "running": 0,
+          "step_seq": 0,
+          "subop": "none",
+          "waiting": 0
+        },
+        "max_num_seqs": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "status": "ok",
+        "trace_active": false,
+        "trace_dir": null
+      },
+      "extend-1004862": {
+        "status": "completed",
+        "input_tokens": 1004862,
+        "cached_tokens": 942764,
+        "output_tokens": 2,
+        "ttft_ms": 108104.34,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 108.1646,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-1048572": {
+        "status": "completed",
+        "input_tokens": 1048572,
+        "cached_tokens": 1004844,
+        "output_tokens": 2,
+        "ttft_ms": 81026.44,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 81.088,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-131072": {
+        "status": "completed",
+        "input_tokens": 131072,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 52856.72,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 52.8871,
+        "itl_p50_ms": null,
+        "prefill_tps": 2479.76,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-196602": {
+        "status": "completed",
+        "input_tokens": 196602,
+        "cached_tokens": 131054,
+        "output_tokens": 2,
+        "ttft_ms": 70058.97,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 70.0906,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-262132": {
+        "status": "completed",
+        "input_tokens": 262132,
+        "cached_tokens": 196584,
+        "output_tokens": 2,
+        "ttft_ms": 74083.81,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 74.1197,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-327662": {
+        "status": "completed",
+        "input_tokens": 327662,
+        "cached_tokens": 262114,
+        "output_tokens": 2,
+        "ttft_ms": 77018.38,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 77.0556,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-393192": {
+        "status": "completed",
+        "input_tokens": 393192,
+        "cached_tokens": 327644,
+        "output_tokens": 2,
+        "ttft_ms": 81884.22,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 81.9299,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-458722": {
+        "status": "completed",
+        "input_tokens": 458722,
+        "cached_tokens": 393174,
+        "output_tokens": 2,
+        "ttft_ms": 84906.32,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 84.9477,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-524252": {
+        "status": "completed",
+        "input_tokens": 524252,
+        "cached_tokens": 458704,
+        "output_tokens": 2,
+        "ttft_ms": 89397.23,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 89.4415,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-524282": {
+        "status": "completed",
+        "input_tokens": 524282,
+        "cached_tokens": 524234,
+        "output_tokens": 2,
+        "ttft_ms": 3117.82,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 3.1607,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-525892": {
+        "status": "completed",
+        "input_tokens": 525892,
+        "cached_tokens": 524264,
+        "output_tokens": 2,
+        "ttft_ms": 6916.51,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 6.9611,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-550602": {
+        "status": "completed",
+        "input_tokens": 550602,
+        "cached_tokens": 525874,
+        "output_tokens": 2,
+        "ttft_ms": 37387.85,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 37.4339,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-616132": {
+        "status": "completed",
+        "input_tokens": 616132,
+        "cached_tokens": 550584,
+        "output_tokens": 2,
+        "ttft_ms": 93068.96,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 93.1164,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-681662": {
+        "status": "completed",
+        "input_tokens": 681662,
+        "cached_tokens": 616114,
+        "output_tokens": 2,
+        "ttft_ms": 97244.05,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 97.2933,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-747192": {
+        "status": "completed",
+        "input_tokens": 747192,
+        "cached_tokens": 681644,
+        "output_tokens": 2,
+        "ttft_ms": 100796.17,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 100.8487,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-812722": {
+        "status": "completed",
+        "input_tokens": 812722,
+        "cached_tokens": 747174,
+        "output_tokens": 2,
+        "ttft_ms": 104583.52,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 104.6424,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-878252": {
+        "status": "completed",
+        "input_tokens": 878252,
+        "cached_tokens": 812704,
+        "output_tokens": 2,
+        "ttft_ms": 106653.03,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 106.7081,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "extend-942782": {
+        "status": "completed",
+        "input_tokens": 942782,
+        "cached_tokens": 878234,
+        "output_tokens": 2,
+        "ttft_ms": 109172.53,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 109.2369,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "over-limit": {
+        "input_tokens": 1048582,
+        "max_output_tokens": 1,
+        "http_status": 400,
+        "body": {
+          "error": {
+            "code": "context_length_exceeded",
+            "message": "prompt length (1048582) leaves no output capacity in the 1048576 token context window",
+            "param": "input",
+            "type": "invalid_request_error"
+          }
+        },
+        "health_after": {
+          "engine_mode": "RigFull",
+          "flight": {
+            "batch": 0,
+            "host_ram_available_gib": 74.8,
+            "inflight_ms": 0,
+            "layer": null,
+            "phase": "idle",
+            "rig_vram_free_mib": 754.0,
+            "running": 0,
+            "step_seq": 562,
+            "subop": "none",
+            "waiting": 0
+          },
+          "max_num_seqs": 4,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+          "status": "ok",
+          "trace_active": false,
+          "trace_dir": null
+        }
+      },
+      "repeat-1048572": {
+        "status": "completed",
+        "input_tokens": 1048572,
+        "cached_tokens": 1048571,
+        "output_tokens": 2,
+        "ttft_ms": 2682.7,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 2.7445,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "repeat-524282": {
+        "status": "completed",
+        "input_tokens": 524282,
+        "cached_tokens": 524281,
+        "output_tokens": 2,
+        "ttft_ms": 1437.67,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 1.4825,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "shared-1048572": [
+        {
+          "status": "completed",
+          "input_tokens": 1048572,
+          "cached_tokens": 1048562,
+          "output_tokens": 2,
+          "ttft_ms": 9687.68,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 9.7492,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 1048572,
+          "cached_tokens": 1048562,
+          "output_tokens": 2,
+          "ttft_ms": 12612.43,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 12.6837,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "50",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 1048572,
+          "cached_tokens": 1048562,
+          "output_tokens": 2,
+          "ttft_ms": 6693.0,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 6.7587,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "55",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 1048572,
+          "cached_tokens": 1048562,
+          "output_tokens": 2,
+          "ttft_ms": 15524.97,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 15.5865,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "59",
+          "reasoning_len": 0
+        }
+      ],
+      "shared-524282": [
+        {
+          "status": "completed",
+          "input_tokens": 524282,
+          "cached_tokens": 524281,
+          "output_tokens": 2,
+          "ttft_ms": 1352.91,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 1.5528,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 524282,
+          "cached_tokens": 524272,
+          "output_tokens": 2,
+          "ttft_ms": 3714.49,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 3.7146,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "50",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 524282,
+          "cached_tokens": 524272,
+          "output_tokens": 2,
+          "ttft_ms": 6644.8,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 6.6941,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "55",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 524282,
+          "cached_tokens": 524272,
+          "output_tokens": 2,
+          "ttft_ms": 5000.56,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 5.0498,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "59",
+          "reasoning_len": 0
+        }
+      ],
+      "shutdown": {
+        "server_exit": 0
+      }
+    }
+  },
+  "bounded_cycles": {
+    "context-extensions/extend-1004862": {
+      "timestamp": "20261204-003554",
+      "exit_code": 0,
+      "elapsed_seconds": 109,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-1048572": {
+      "timestamp": "20261204-003743",
+      "exit_code": 0,
+      "elapsed_seconds": 81,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-131072": {
+      "timestamp": "20261204-001551",
+      "exit_code": 0,
+      "elapsed_seconds": 53,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.228515625,
+            "used_gib": 23.3828125,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.1484375,
+            "used_gib": 23.462890625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.150390625,
+            "used_gib": 23.4609375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.751953125,
+          "used": 93.693359375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-196602": {
+      "timestamp": "20261204-001644",
+      "exit_code": 0,
+      "elapsed_seconds": 71,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.736328125,
+          "used": 93.708984375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-262132": {
+      "timestamp": "20261204-001755",
+      "exit_code": 0,
+      "elapsed_seconds": 74,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.736328125,
+          "used": 93.708984375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-327662": {
+      "timestamp": "20261204-001909",
+      "exit_code": 0,
+      "elapsed_seconds": 77,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.736328125,
+          "used": 93.708984375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-393192": {
+      "timestamp": "20261204-002027",
+      "exit_code": 0,
+      "elapsed_seconds": 82,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.736328125,
+          "used": 93.708984375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-458722": {
+      "timestamp": "20261204-002149",
+      "exit_code": 0,
+      "elapsed_seconds": 85,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.736328125,
+          "used": 93.708984375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-524252": {
+      "timestamp": "20261204-002314",
+      "exit_code": 0,
+      "elapsed_seconds": 90,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.736328125,
+          "used": 93.708984375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-524282": {
+      "timestamp": "20261204-002444",
+      "exit_code": 0,
+      "elapsed_seconds": 3,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.736328125,
+          "used": 93.708984375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-525892": {
+      "timestamp": "20261204-002456",
+      "exit_code": 0,
+      "elapsed_seconds": 7,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-550602": {
+      "timestamp": "20261204-002503",
+      "exit_code": 0,
+      "elapsed_seconds": 38,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-616132": {
+      "timestamp": "20261204-002541",
+      "exit_code": 0,
+      "elapsed_seconds": 93,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-681662": {
+      "timestamp": "20261204-002714",
+      "exit_code": 0,
+      "elapsed_seconds": 98,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-747192": {
+      "timestamp": "20261204-002852",
+      "exit_code": 0,
+      "elapsed_seconds": 101,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-812722": {
+      "timestamp": "20261204-003033",
+      "exit_code": 0,
+      "elapsed_seconds": 105,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-878252": {
+      "timestamp": "20261204-003218",
+      "exit_code": 0,
+      "elapsed_seconds": 107,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/extend-942782": {
+      "timestamp": "20261204-003405",
+      "exit_code": 0,
+      "elapsed_seconds": 109,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/repeat-1048572": {
+      "timestamp": "20261204-003904",
+      "exit_code": 1,
+      "elapsed_seconds": 24,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": "External --command (python3.15) failed with exit 1",
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.142578125,
+            "used_gib": 23.46875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.734375,
+          "used": 93.7109375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions/repeat-524282": {
+      "timestamp": "20261204-002447",
+      "exit_code": 0,
+      "elapsed_seconds": 9,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.736328125,
+          "used": 93.708984375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions-before-fix/extend-131072": {
+      "timestamp": "20261204-000718",
+      "exit_code": 0,
+      "elapsed_seconds": 54,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.22265625,
+            "used_gib": 23.388671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.1484375,
+            "used_gib": 23.462890625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.150390625,
+            "used_gib": 23.4609375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.74609375,
+          "used": 93.69921875,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions-before-fix/extend-196602": {
+      "timestamp": "20261204-000812",
+      "exit_code": 0,
+      "elapsed_seconds": 70,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.21875,
+            "used_gib": 23.392578125,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.73046875,
+          "used": 93.71484375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions-before-fix/extend-262132": {
+      "timestamp": "20261204-000922",
+      "exit_code": 0,
+      "elapsed_seconds": 76,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.21875,
+            "used_gib": 23.392578125,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.73046875,
+          "used": 93.71484375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions-before-fix/extend-327662": {
+      "timestamp": "20261204-001038",
+      "exit_code": 0,
+      "elapsed_seconds": 79,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.21875,
+            "used_gib": 23.392578125,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.73046875,
+          "used": 93.71484375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions-before-fix/extend-393192": {
+      "timestamp": "20261204-001157",
+      "exit_code": 1,
+      "elapsed_seconds": 1,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": "External --command (python3.15) failed with exit 1",
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.21875,
+            "used_gib": 23.392578125,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.73046875,
+          "used": 93.71484375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions-initial/extend-131072": {
+      "timestamp": "20261204-000325",
+      "exit_code": 0,
+      "elapsed_seconds": 53,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.22265625,
+            "used_gib": 23.388671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.224609375,
+            "used_gib": 23.38671875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.1484375,
+            "used_gib": 23.462890625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.150390625,
+            "used_gib": 23.4609375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.74609375,
+          "used": 93.69921875,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "context-extensions-initial/extend-196602": {
+      "timestamp": "20261204-000418",
+      "exit_code": 1,
+      "elapsed_seconds": 79,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": "External --command (python3.15) failed with exit 1",
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.21875,
+            "used_gib": 23.392578125,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.220703125,
+            "used_gib": 23.390625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.14453125,
+            "used_gib": 23.466796875,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.146484375,
+            "used_gib": 23.46484375,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.73046875,
+          "used": 93.71484375,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "cuda": {
+      "timestamp": "20261203-233933",
+      "exit_code": 0,
+      "elapsed_seconds": 14,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "cargo test --release -p ds-cuda -- --include-ignored --test-threads=1"
+    },
+    "ear-decode": {
+      "timestamp": "20261203-235032",
+      "exit_code": 0,
+      "elapsed_seconds": 133,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env DS_DRAFTER=none target/release/ds-bench --mode rig --ear10 decode --ear10-read-native-logits results/cycle18-evidence/reference-decode.logits --ear10-fixed-router results/cycle18-evidence/reference-decode.routes --ear10-free-router --results-dir results/cycle21-evidence/ear-decode"
+    },
+    "ear-prefill": {
+      "timestamp": "20261203-234633",
+      "exit_code": 0,
+      "elapsed_seconds": 109,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env DS_DRAFTER=none target/release/ds-bench --mode rig --ear10 prefill --ear10-read-native-logits results/cycle18-evidence/reference-prefill.logits --ear10-fixed-router results/cycle18-evidence/reference-prefill.routes --ear10-free-router --results-dir results/cycle21-evidence/ear-prefill"
+    },
+    "ear-verify-six": {
+      "timestamp": "20261203-233735",
+      "exit_code": 0,
+      "elapsed_seconds": 118,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env DS_DRAFTER=none target/release/ds-bench --mode rig --ear10 verify-six --ear10-read-native-logits results/cycle18-evidence/reference-verify-six.logits --ear10-fixed-router results/cycle18-evidence/reference-verify-six.routes --ear10-free-router --results-dir results/cycle21-evidence/ear-verify-six"
+    },
+    "ear-verify": {
+      "timestamp": "20261203-234238",
+      "exit_code": 0,
+      "elapsed_seconds": 118,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env DS_DRAFTER=none target/release/ds-bench --mode rig --ear10 verify --ear10-read-native-logits results/cycle18-evidence/reference-verify.logits --ear10-fixed-router results/cycle18-evidence/reference-verify.routes --ear10-free-router --results-dir results/cycle21-evidence/ear-verify"
+    },
+    "exact-verify-six": {
+      "timestamp": "20261203-235905",
+      "exit_code": 0,
+      "elapsed_seconds": 98,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "bash results/cycle21-evidence/check-exact.sh verify-six"
+    },
+    "exact-verify": {
+      "timestamp": "20261204-000043",
+      "exit_code": 0,
+      "elapsed_seconds": 95,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "bash results/cycle21-evidence/check-exact.sh verify"
+    },
+    "final-build": {
+      "timestamp": "20261203-233006",
+      "exit_code": 0,
+      "elapsed_seconds": 233,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "formal": {
+      "timestamp": "20261204-004724",
+      "exit_code": 0,
+      "elapsed_seconds": 2,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "./scripts/verify_specs.sh"
+    },
+    "formatter-build": {
+      "timestamp": "20261204-001351",
+      "exit_code": 0,
+      "elapsed_seconds": 34,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "formatter-tests": {
+      "timestamp": "20261204-001317",
+      "exit_code": 0,
+      "elapsed_seconds": 34,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      }
+    },
+    "long-retrieval": {
+      "timestamp": "20261203-235608",
+      "exit_code": 0,
+      "elapsed_seconds": 177,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env DS_DRAFTER=none DS_GGUF_PREFILL_CHUNKS=128 DS_CYCLE10_BINARY=target/release/ds python3 results/cycle21-evidence/long-retrieval.py"
+    },
+    "matched-ar1": {
+      "timestamp": "20261203-233947",
+      "exit_code": 0,
+      "elapsed_seconds": 171,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env DS_DRAFTER=none DS_PROFILE_STEP=0 DS_GGUF_PREFILL_CHUNKS=128 results/cycle21-evidence/run_h2h_trial.sh matched-ar1 --salt matched-v1"
+    },
+    "matched-k5": {
+      "timestamp": "20261203-233406",
+      "exit_code": 0,
+      "elapsed_seconds": 209,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env DS_DRAFTER=dspark DS_DSPARK_GREEDY_K=5 DS_PROFILE_STEP=0 DS_GGUF_PREFILL_CHUNKS=128 results/cycle21-evidence/run_h2h_trial.sh matched-k5 --salt matched-v1"
+    },
+    "placement": {
+      "timestamp": "20261203-235401",
+      "exit_code": 0,
+      "elapsed_seconds": 1,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "python3 results/cycle21-evidence/replay-placement.py"
+    },
+    "post-fix-default": {
+      "timestamp": "20261204-004412",
+      "exit_code": 0,
+      "elapsed_seconds": 192,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env -u DS_DSPARK_GREEDY_K DS_DRAFTER=dspark DS_PROFILE_STEP=0 DS_GGUF_PREFILL_CHUNKS=128 results/cycle21-evidence/run_h2h_trial.sh post-fix-default --salt matched-v1"
+    },
+    "post-fix-k5": {
+      "timestamp": "20261204-004207",
+      "exit_code": 0,
+      "elapsed_seconds": 125,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env -u DS_DSPARK_GREEDY_K DS_DRAFTER=dspark DS_DSPARK_GREEDY_K=5 DS_PROFILE_STEP=0 DS_GGUF_PREFILL_CHUNKS=128 results/cycle21-evidence/run_h2h_trial.sh post-fix-k5 --salt matched-v1 --skip-long"
+    },
+    "post-fix-plain": {
+      "timestamp": "20261204-004015",
+      "exit_code": 0,
+      "elapsed_seconds": 112,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env -u DS_DSPARK_GREEDY_K DS_DRAFTER=none DS_PROFILE_STEP=0 DS_GGUF_PREFILL_CHUNKS=128 results/cycle21-evidence/run_h2h_trial.sh post-fix-plain --salt matched-v1 --skip-long"
+    },
+    "repeat-k5": {
+      "timestamp": "20261203-234436",
+      "exit_code": 0,
+      "elapsed_seconds": 117,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env DS_DRAFTER=dspark DS_DSPARK_GREEDY_K=5 DS_PROFILE_STEP=0 DS_GGUF_PREFILL_CHUNKS=128 results/cycle21-evidence/run_h2h_trial.sh repeat-k5 --salt matched-v1 --skip-long"
+    },
+    "tests": {
+      "timestamp": "20261204-004726",
+      "exit_code": 0,
+      "elapsed_seconds": 44,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "cargo test --release --workspace --exclude ds-cuda -- --skip rig_ --test-threads=1"
+    },
+    "tool-quality": {
+      "timestamp": "20261203-234822",
+      "exit_code": 0,
+      "elapsed_seconds": 130,
+      "deadline_seconds": 300,
+      "timed_out": false,
+      "failure": null,
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 23.59375,
+            "used_gib": 0.0166015625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 23.609375,
+            "used_gib": 0.0009765625,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 94.421875,
+          "used": 0.01953125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "command": "env DS_DRAFTER=dspark DS_DSPARK_GREEDY_K=5 DS_CYCLE10_BINARY=target/release/ds python3 results/cycle21-evidence/tool-quality.py results/cycle21-evidence/tool-quality --repeat 1 --tool-round-trip"
+    }
+  },
+  "formatter_fix_artifact_hashes": {
+    "target/release/ds": "666adc09c88fd087254c26efc266f8841cbfd3c3c4843afb5d1f8264f1a487c2",
+    "target/release/ds-bench": "971ccb01300f9e031cbb9b2b8f4de4bfd821dc9017913b8ad6687bd248f6b24c",
+    "crates/ds-cuda/csrc/ds_gguf_gemm.cu": "14df9b62942ab21fcbe41ab6df3038001499ba8196c77f628f841730f540b177",
+    "crates/ds-arena/src/lib.rs": "c74927b8021ed08b6d4263684507527a76371247945bde3a903b2c099f09e23f"
+  },
+  "artifact_hashes": {
+    "target/release/ds": "8fa1cdce99ba2eb5ac4ef698eb9042335d321d583233ebbb788c0f30146a9b32",
+    "target/release/ds-bench": "8f3770dcde78ecad7895dce9f26762ea2ded01662a3fc10bd029e9bf6adfc3c9",
+    "crates/ds-cuda/csrc/ds_gguf_gemm.cu": "14df9b62942ab21fcbe41ab6df3038001499ba8196c77f628f841730f540b177"
+  },
+  "hypotheses_and_followups": [
+    "Base 9341b54, Mix-128G, four RTX 3090s. The four-slot K=5 candidate measured 52.62 short-code and 33.05 reasoning tok/s. A one-slot probe gave 52.99 and 33.05 while four incoming requests dropped from 73.74 to 46.93 aggregate end-to-end tok/s. Use four slots by default, with the existing eight-slot explicit ceiling. Expect to halve default pinned KV payload and preserve the per-request limit, with no assumed decode gain from slot count. Compare the rebuilt GPU kernels at four slots with live Maya's matched measurements. Preserve the original small-batch MMA arithmetic when selecting the exact reference and remove the remaining q8 trial dispatch. Gate numerical changes against the saved exact reference, and check long retrieval separately.",
+    "Expert placement follow-up: use the saved five-domain six-row router trace and replay the four-slot Mixed GGUF backbone layout. Compare static residency to a single per-layer refresh after each prompt, using only prompt routes. Record route hits, distinct expert-weight bytes touched per six-row step, and copy volume. The oracle uses continuation routes and is only a headroom estimate. A higher hit rate with more bytes moved than saved argues against this refresh policy.",
+    "At 131,072 tokens the device KV mirror falls back to mapped host reads. Test an approximately 160K inventory lookup cold and after exact prefix restore with four reserved slots. Record the returned number, input count, cached count, and TTFT in a single capped cycle. Prior matched 131K prefill took 54.35 s with DSpark, and the earlier plain 132,688-token test restored 131,068 tokens before reading its tail. This probes the mapped path at a longer length and does not extrapolate to 512K.",
+    "At 163,842 tokens the cold ledger took 88.4 s and the exact repeat 0.337 s. Test larger individual requests on one fresh plain server with four default slots. Keep the ledger near the beginning, extend its identical padding and retain the question at the end. Each receipt must show the exact full input length, the expected answer, and cached tokens within 128 of the previous length. Time each complete request separately with the 300-second runner, limiting subsequent additions by the previous measured uncached rate. Check an exact repeat near 512K and at input length 1,048,572 with four generation tokens allowed. This tests one growing prefix and says nothing about four independent fully populated slots.",
+    "At the 512K and 1M repeat points, send four ledger questions concurrently with different item numbers in the final suffix. They should reuse the same long prefix and return four distinct values. Record each stream's actual token count, reused prefix length, first-output time and answer. This probes shared-prefix capacity and correctness under a four-client burst, separately from the independent unique-token payload reservation.\nThe first extension returned 47 at 196,602 tokens and reused 114,880. The archived text contains a partial line 16K tokens before its end. Inserting at the first padding line moves that partial line, so the client expected a longer common prefix than it sent. Insert after the last complete padding line for the chained trial and retain the initial result.",
+    "A normal 393,192-token ledger exceeded the small prompt formatter's 4 MiB arena during Vec growth. The server exited with allocation failure while the rig still had ample DDR4. Let ArenaString use normal heap storage when a reservation cannot fit its pooled slab, preserving every UTF-8 byte. Keep admission bounds and the fixed arena sizes unchanged. Verify pool reuse and initial or later overflow with Unicode, all tokenizer/template tests, and rerun the same large HTTP requests. The only expected additional cost is for strings that exceed the arena.",
+    "After the formatter fix, repeat short HTTP workloads on the final executables and measure the out-of-the-box four-proposal DSpark setting against K=5. Native GGUF arithmetic is unaffected by moving oversized strings to the heap. Record the configured proposal count alongside each measurement; measure the default before changing any draft policy.\nAt the 1M boundary, verify that an otherwise identical request reserving one extra output token receives the normal context-limit error, with the owned server healthy afterward. This distinguishes successful full-context admission from silent truncation.\nThe four 1M-context lookups passed. The supplemental test incorrectly expected rejection of an oversized output allowance. The existing Responses/Chat API clamps the requested maximum to the available space, preserves all input, and explicitly rejects a prompt when none of the window remains. Preserve that contract and check a 1,048,582-token input separately on the final binary.\n"
+  ],
+  "maya_speculation_log": [
+    "maya ds4 serve: request 1: prompt 7 tokens = 0 reused + 7 read in 369 ms (19.0 tok/s), 2 generated in 85 ms (23.53 tok/s, 0 conversations running; drafts 1 of 3 kept, DSpark 1 of 3)",
+    "maya ds4 serve: request 2: prompt 34 tokens = 0 reused + 34 read in 512 ms (66.4 tok/s), 96 generated in 1270 ms (75.61 tok/s, 0 conversations running; drafts 73 of 78 kept, DSpark 73 of 78)",
+    "maya ds4 serve: request 3: prompt 34 tokens = 0 reused + 34 read in 461 ms (73.8 tok/s), 96 generated in 1143 ms (83.99 tok/s, 0 conversations running; drafts 73 of 81 kept, DSpark 73 of 81)",
+    "maya ds4 serve: request 4: prompt 34 tokens = 0 reused + 34 read in 460 ms (73.9 tok/s), 96 generated in 1021 ms (93.98 tok/s, 0 conversations running; drafts 75 of 76 kept, DSpark 75 of 76)",
+    "maya ds4 serve: request 5: prompt 55 tokens = 0 reused + 55 read in 609 ms (90.3 tok/s), 256 generated in 3726 ms (68.70 tok/s, 0 conversations running; drafts 170 of 213 kept, DSpark 140 of 169)",
+    "maya ds4 serve: request 6: prompt 34 tokens = 0 reused + 34 read in 458 ms (74.3 tok/s), 96 generated in 2544 ms (37.74 tok/s, 1 conversations running; drafts 78 of 78 kept, DSpark 78 of 78)",
+    "maya ds4 serve: request 7: prompt 34 tokens = 0 reused + 34 read in 955 ms (35.6 tok/s), 96 generated in 2046 ms (46.93 tok/s, 0 conversations running; drafts 78 of 78 kept, DSpark 78 of 78)",
+    "maya ds4 serve: request 8: prompt 35 tokens = 0 reused + 35 read in 458 ms (76.4 tok/s), 96 generated in 5315 ms (18.06 tok/s, 3 conversations running; drafts 10 of 10 kept, DSpark 10 of 10)",
+    "maya ds4 serve: request 9: prompt 35 tokens = 0 reused + 35 read in 951 ms (36.8 tok/s), 96 generated in 4899 ms (19.60 tok/s, 2 conversations running; drafts 10 of 10 kept, DSpark 10 of 10)",
+    "maya ds4 serve: request 10: prompt 35 tokens = 0 reused + 35 read in 1036 ms (33.8 tok/s), 96 generated in 4357 ms (22.03 tok/s, 1 conversations running; drafts 10 of 10 kept, DSpark 10 of 10)",
+    "maya ds4 serve: request 11: prompt 35 tokens = 0 reused + 35 read in 1627 ms (21.5 tok/s), 96 generated in 3765 ms (25.50 tok/s, 0 conversations running; drafts 11 of 11 kept, DSpark 11 of 11)",
+    "maya ds4 serve: request 12: prompt 16411 tokens = 0 reused + 16411 read in 9320 ms (1760.9 tok/s), 57 generated in 1265 ms (45.07 tok/s, 0 conversations running; drafts 28 of 44 kept, DSpark 25 of 32)",
+    "maya ds4 serve: request 13: prompt 131099 tokens = 0 reused + 131099 read in 61014 ms (2148.7 tok/s), 57 generated in 1068 ms (53.35 tok/s, 0 conversations running; drafts 30 of 39 kept, DSpark 30 of 39)"
+  ],
+  "maya_profile": "maya-ds4-abl-512-p4.json (temporary readonly config, DeepSeek-V4.1-Flash-1017 Mix-128G). Plain added --dspark none.",
+  "maya_baseline_source": "Saved December 3 live isolated four-GPU Maya runs. The four links were PCIe Gen4 x16. Same HTTP driver, prompts, sampling and output limits as the new candidate measurements.",
+  "formal_verification": {
+    "configurations_passed": 21,
+    "broken_mutations_detected": 28,
+    "liveness_configurations": 4
+  },
+  "cuda_tests": {
+    "passed": 22,
+    "failed": 0,
+    "include_ignored_real_weight": 2
+  },
+  "non_cuda_workspace_tests": {
+    "passed": 142,
+    "failed": 0,
+    "ignored": 2,
+    "filtered_rig_tests": 5
+  },
+  "shipped_hashes": {
+    "target/release/ds": "666adc09c88fd087254c26efc266f8841cbfd3c3c4843afb5d1f8264f1a487c2",
+    "target/release/ds-bench": "971ccb01300f9e031cbb9b2b8f4de4bfd821dc9017913b8ad6687bd248f6b24c",
+    "crates/ds-cuda/csrc/ds_gguf_gemm.cu": "14df9b62942ab21fcbe41ab6df3038001499ba8196c77f628f841730f540b177",
+    "crates/ds-arena/src/lib.rs": "dcd0aca8b459b11c7acb18d89fb1497559fbb7e8708b9f0911137f64d8561f13"
+  },
+  "compiler_resources": {
+    "gguf_kernel_entries": 1211,
+    "spill_store_bytes": 0,
+    "spill_load_bytes": 0,
+    "target": "sm_86"
+  },
+  "offline_expert_placement": {
+    "method": "Replay of saved fixed-router verify-six continuations at the actual startup residency count and byte budget of each layer. Cold bytes sum distinct nonresident experts per six-row group. Prompt placement performs one refresh after each prompt. Oracle uses the continuation. Physical DMA bytes and serving speed were not measured.",
+    "by_domain": {
+      "rust": {
+        "static": {
+          "hits": 27702,
+          "routes": 30720,
+          "cold_weight_bytes": 10893864960,
+          "promotion_bytes": 0
+        },
+        "prompt": {
+          "hits": 29465,
+          "routes": 30720,
+          "cold_weight_bytes": 6566492160,
+          "promotion_bytes": 2118113280
+        },
+        "oracle": {
+          "hits": 30720,
+          "routes": 30720,
+          "cold_weight_bytes": 0,
+          "promotion_bytes": 3582351360
+        }
+      },
+      "python": {
+        "static": {
+          "hits": 29720,
+          "routes": 30720,
+          "cold_weight_bytes": 5383526400,
+          "promotion_bytes": 0
+        },
+        "prompt": {
+          "hits": 30042,
+          "routes": 30720,
+          "cold_weight_bytes": 3950346240,
+          "promotion_bytes": 1645885440
+        },
+        "oracle": {
+          "hits": 30720,
+          "routes": 30720,
+          "cold_weight_bytes": 0,
+          "promotion_bytes": 2625269760
+        }
+      },
+      "math": {
+        "static": {
+          "hits": 25259,
+          "routes": 30720,
+          "cold_weight_bytes": 16924170240,
+          "promotion_bytes": 0
+        },
+        "prompt": {
+          "hits": 28844,
+          "routes": 30720,
+          "cold_weight_bytes": 7732684800,
+          "promotion_bytes": 2345287680
+        },
+        "oracle": {
+          "hits": 30720,
+          "routes": 30720,
+          "cold_weight_bytes": 0,
+          "promotion_bytes": 3248363520
+        }
+      },
+      "technical": {
+        "static": {
+          "hits": 28884,
+          "routes": 30720,
+          "cold_weight_bytes": 8045107200,
+          "promotion_bytes": 0
+        },
+        "prompt": {
+          "hits": 29982,
+          "routes": 30720,
+          "cold_weight_bytes": 4249128960,
+          "promotion_bytes": 2315612160
+        },
+        "oracle": {
+          "hits": 30720,
+          "routes": 30720,
+          "cold_weight_bytes": 0,
+          "promotion_bytes": 2617989120
+        }
+      },
+      "needle": {
+        "static": {
+          "hits": 29091,
+          "routes": 30720,
+          "cold_weight_bytes": 7909816320,
+          "promotion_bytes": 0
+        },
+        "prompt": {
+          "hits": 29393,
+          "routes": 30720,
+          "cold_weight_bytes": 7286077440,
+          "promotion_bytes": 9023846400
+        },
+        "oracle": {
+          "hits": 30720,
+          "routes": 30720,
+          "cold_weight_bytes": 0,
+          "promotion_bytes": 2999439360
+        }
+      }
+    }
+  },
+  "handback": {
+    "gpus": [
+      {
+        "index": 0,
+        "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+        "used_MiB": 1,
+        "utilization_percent": 0
+      },
+      {
+        "index": 1,
+        "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+        "used_MiB": 1,
+        "utilization_percent": 0
+      },
+      {
+        "index": 2,
+        "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+        "used_MiB": 17,
+        "utilization_percent": 0
+      },
+      {
+        "index": 3,
+        "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+        "used_MiB": 1,
+        "utilization_percent": 0
+      }
+    ],
+    "gpu_processes": []
+  },
+  "quality_scan": {
+    "cargo_clippy_exit": 0,
+    "aislop": {
+      "errors": 0,
+      "warnings": 5,
+      "fixable": 0,
+      "files": 70,
+      "elapsed": "121.1s"
+    },
+    "whole_workspace_rustfmt": "pre-existing differences",
+    "cargo_audit_available": false
+  }
+}

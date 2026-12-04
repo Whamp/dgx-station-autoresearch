@@ -1,28 +1,35 @@
 # server60-autoresearch
 
-Rust inference for DeepSeek-V4.1-Flash-1017 Project Maya GGUFs on `server60`.
-The target is lower single-stream decode latency than Project Maya and strong
-throughput at C=4 through C=8, with the same checkpoint and full per-request
-KV capacity. The port targets fused and persistent Ampere kernels and a
-pipeline across four RTX 3090s.
+Rust inference for DeepSeek-V4.1-Flash-1017 Project Maya GGUFs on Will's four
+RTX 3090s (`gargantua`, formerly `server60`). The target is lower single-stream
+decode latency than Maya and higher throughput at two and four concurrent
+requests, with the same checkpoint and full per-request KV capacity.
 
-**Live Project Maya safety:** When `maya-ds4` is running on `server60`, keep it
-untouched and run CPU/mock checks only. Run `--engine rig` or `--engine probe`
-only during an operator-approved GPU window when all four RTX 3090s are idle.
+Check GPU ownership and Maya gateway traffic before using the rig. Run comparison
+servers on an isolated loopback port during idle windows. Use a temporary,
+read-only Maya profile and stop the comparison server after each run.
 
 ## Project Maya baseline vs target goals
 
-Maya figures are local reference measurements. Cycle 8 used Mix-128G on all
-four RTX 3090s. Maya's calibration and 131K results use separate workloads.
+The live baseline uses the same Mix-128G GGUFs on four PCIe Gen4 ×16 links.
+C is the number of concurrent requests. With drafting disabled, the target
+model generates one token per decode step. DSpark proposes several tokens for
+the target to verify together.
 
-| Measure | Project Maya baseline | Cycle 8 ds serve |
-| --- | --- | --- |
-| Mix-128G C=1, draft disabled | ~37.9 tok/s | **36.10 tok/s** at Fibonacci 96, 27.52 ms median SSE ITL |
-| Mix-128G C=1, DSpark | ~48.1 tok/s at 131K · ~63.4 tok/s on calibration | **36.51 tok/s** at Fibonacci 96 with K=4 |
-| Mix-128G cold prefill | 1,821 tok/s at 131K | **379.15 tok/s at 4K · 373.80 tok/s at 16K**. Both returned 47 cold and restored |
-| Maya-S C=1 | ~35.4 tok/s without draft · ~42.4 tok/s with DSpark-5 | **Not measured** |
-| AR=1 concurrent decode | C=4 profile capacity | **102.05 tok/s steady, 68.87 aggregate at C=4** · **115.88 tok/s steady, 69.55 aggregate at C=8** |
-| KV and context | 512K or 1M × 4 slots | **25.00 GiB** native BF16 payload reserved for **8 × 1,048,576 tokens**, with exact 16-token prefix pages and retrieval tested through 16K |
+| Mix-128G workload | Project Maya | Cycle 21 on the rig |
+| --- | ---: | ---: |
+| One request, short code, plain decode | 55.03 tok/s | 42.65 tok/s |
+| One request, DSpark, short code / reasoning plus code | 83.03 / 68.40 tok/s | 52.43 / 32.51 tok/s (K=5) |
+| One request, DSpark, 16K / 131K cold prefill to first output | 1,755 / 2,141 input tok/s | 2,074 / 2,412 input tok/s |
+| One request, DSpark, decode after 16K / 131K | 44.24 / 52.39 tok/s | 21.54 / 22.42 tok/s |
+| Two / four requests, plain decode, aggregate end to end | 55.27 / 70.71 tok/s | 60.62 / 87.73 tok/s |
+
+Four simultaneous requests each retrieved a different ledger entry from a
+shared 1,048,572-token prompt with four output tokens allowed. The default
+four slots reserve 12.50 GiB of native BF16 KV payload. See the
+[cycle receipt](results/latest.md) for prefix reuse, latency, run-to-run
+variation and test scope. Earlier cycles below used different workloads
+or hardware states.
 
 ### Cycle 9B drafter comparison
 
@@ -208,8 +215,9 @@ The payload figures are derived before metadata, window state, and scratch.
 Exact 16-token prefix pages can share capacity across streams. Budget each GPU
 and pinned-host buffers separately. Neither GGUF set fits wholly in VRAM.
 Reserve KV, activation and staging scratch, runtime overhead, and safety
-headroom before assigning resident weights. The balanced placement reserves
-8 × 1,048,576-token native BF16 KV slots (25.00 GiB in pinned DDR4). See
+headroom before assigning resident weights. The default four slots reserve
+12.50 GiB in pinned DDR4 for 1,048,576 tokens each. An explicit
+`--max-num-seqs 8` reserves 25.00 GiB. See
 [memory and expert residency](docs/knowledge/memory-and-expert-residency.md).
 
 ## Models: symlinks only
@@ -307,8 +315,8 @@ the stopping reason when the request reaches its allowance.
 
 ## Verification and benchmarks
 
-The [formal suite](specs/README.md) checks 20 configurations across 15
-protocol modules, including 4 liveness checks, and 26 broken mutations. `just test-conform` checks
+The [formal suite](specs/README.md) checks 21 configurations across 16
+protocol modules, including 4 liveness checks, and 28 broken mutations. `just test-conform` checks
 Rust traces against the specs. Run all test and benchmark cycles through
 `./scripts/run_test_cycle.sh`, capped at 300 seconds. Use `just bench [url]`
 or `just bench-pi [url]` to exercise an already running `ds serve`. Other
