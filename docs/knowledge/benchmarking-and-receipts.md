@@ -47,6 +47,20 @@ unzip -n results/cycle21-matched-workload.zip
   --out results/matched-repeat.json
 ```
 
+For a matched greedy DSpark comparison use `DS_DRAFTER=dspark` and
+`DS_DSPARK_GREEDY_K=5`. Set `DS_GGUF_PIPELINE_VERIFY=0` on a separate
+server start to measure the earlier target verifier with the same weights and
+slots. `DS_GGUF_EXACT_REF=1` selects the reference kernels and verifier.
+Report the requested temperature. Omitting it from a Responses request selects
+temperature 1.0. Compare sampled runs at the same temperature, top-p, seed,
+and output limit. Maya's Responses endpoint rejects `seed`. For a live Maya
+comparison use the unseeded client on both engines and record cached tokens.
+
+Extract `results/cycle22-sampling-workload.zip` from the repository root. Run
+`sampling.py URL OUTPUT MODEL --unseeded` in the cycle wrapper for sampled C=1.
+Use `sampled-pair.py URL OUTPUT MODEL --distinct` for three different C=2
+coding workloads. Both clients are under `results/cycle22-evidence/`.
+
 For the capacity test, start with the archive extracted and the rig idle.
 Run `python3 results/cycle21-evidence/extend-context.py` from the repository
 root. It starts its own four-slot plain server, extends the same ledger in

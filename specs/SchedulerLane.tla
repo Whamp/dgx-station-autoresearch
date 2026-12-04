@@ -18,6 +18,7 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
   MaxSlots,             \* Number of concurrent sequence slots (e.g. 3)
   KvTotal,              \* Total paged KV blocks available (e.g. 6)
+  RequireBothDraftSeeds, \* Paired verification requires current DSpark KV for both slots
   ReleaseReserveOnAbort \* TRUE in fixed code; FALSE reproduces reservation leak bug
 
 ASSUME MaxSlots >= 2 /\ KvTotal >= 4
@@ -40,7 +41,7 @@ VARIABLES
   laneTurn,       \* "prefill" | "decode" (mirrors `lane::Turn`)
   lastLane,       \* "prefill" | "decode" | "batched" (mirrors `lane::Lane`)
   prefillStreak,  \* consecutive prefill iterations while >=1 slot was waiting to decode
-  dsparkViolation \* TRUE if DSpark ever ran on unsynced or multi-stream state
+  dsparkViolation \* TRUE if DSpark ever ran on a slot without a current draft seed
 
 vars == <<
   slotPhase, kvAlloc, kvReserved, kvFree, totalReserved,
@@ -133,8 +134,8 @@ DecodeDsparkB1(s) ==
 DecodeDsparkB2(s1, s2) ==
   /\ s1 /= s2
   /\ DecodeSlots = {s1, s2}
-  /\ dsparkSynced[s1] /\ dsparkSynced[s2]
-  /\ (PrefillSlots = {} \/ laneTurn = "decode")
+  /\ dsparkSynced[s1] /\ (~RequireBothDraftSeeds \/ dsparkSynced[s2])
+  /\ PrefillSlots = {}
   /\ laneTurn' = "prefill"
   /\ lastLane' = "decode"
   /\ prefillStreak' = 0

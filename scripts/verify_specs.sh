@@ -100,6 +100,7 @@ check_expected_fail "GgufGpuExpertStageBrokenCopy" specs/GgufGpuExpertStageBroke
 check_expected_fail "GgufGpuExpertStageBrokenReuse" specs/GgufGpuExpertStageBrokenReuse.cfg specs/GgufGpuExpertStage.tla 12 invariant
 check_expected_fail "GgufColdSlabsBrokenOverwrite" specs/GgufColdSlabsBrokenOverwrite.cfg specs/GgufColdSlabs.tla 12 invariant
 check_expected_fail "SchedulerLaneBroken"            specs/SchedulerLaneBroken.cfg            specs/SchedulerLane.tla       12 invariant
+check_expected_fail "SchedulerLaneBrokenPairSeed"    specs/SchedulerLaneBrokenPairSeed.cfg    specs/SchedulerLane.tla       12 invariant
 check_expected_fail "ResponsesSseBroken"             specs/ResponsesSseBroken.cfg             specs/ResponsesSse.tla        12 invariant
 check_expected_fail "StreamPrinterBroken"            specs/StreamPrinterBroken.cfg            specs/StreamPrinter.tla       12 invariant
 check_expected_fail "PrefixCacheThinkingBrokenSnap"  specs/PrefixCacheThinkingBrokenSnap.cfg  specs/PrefixCacheThinking.tla 12 invariant
@@ -117,4 +118,4 @@ check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirty
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
 
-echo "=== All 21 spec configurations (including 4 liveness checks) + 28 mutation checks verified ==="
+echo "=== All 21 spec configurations (including 4 liveness checks) + 29 mutation checks verified ==="

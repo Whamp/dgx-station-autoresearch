@@ -23,7 +23,7 @@
 pub enum Lane {
     /// One chunked prefill for the sequence furthest into its prompt.
     Prefill,
-    /// One decode step (DSpark-5 fast path for a single stream, else batched decode).
+    /// Advance ready streams using single-stream, paired speculative, or batched decode.
     Decode,
     /// Neither lane has work: fall through to the batched mixed `forward_real_step`.
     Batched,
@@ -237,6 +237,22 @@ mod tests {
             turn_str(s.turn),
             lane_str(s.chosen),
         ));
+        // Both slots have valid draft seeds after the second prompt finishes.
+        s = step(s, ev(true, true));
+        assert_eq!(s.chosen, Lane::Prefill);
+        lines.push(format!(
+            r#"{{"action":"PrefillFinish","params":[2,true],"state":{{"laneTurn":"{}","lastLane":"{}"}}}}"#,
+            turn_str(s.turn), lane_str(s.chosen),
+        ));
+        s = step(s, ev(false, true));
+        assert_eq!(s.chosen, Lane::Decode);
+        lines.push(format!(
+            r#"{{"action":"DecodeDsparkB2","params":[1,2],"state":{{"laneTurn":"{}","lastLane":"{}","dsparkViolation":false}}}}"#,
+            turn_str(s.turn), lane_str(s.chosen),
+        ));
+        lines
+            .push(r#"{"action":"CompleteDecode","params":[2],"state":{"prefillStreak":0}}"#.into());
+        lines.push(r#"{"action":"Admit","params":[2],"state":{"prefillStreak":0}}"#.into());
         // Interleaved: PrefillChunk slot 2 -> yields turn to Decode
         s = step(s, ev(true, true));
         assert_eq!(s.chosen, Lane::Prefill);

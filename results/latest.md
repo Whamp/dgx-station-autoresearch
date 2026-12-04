@@ -1,79 +1,97 @@
-# Cycle 21 · Four RTX 3090s, Mix-128G
+# Cycle 22 · Single- and two-request DSpark verification
 
-Four simultaneous requests with drafting disabled delivered **87.73 aggregate output tokens/s**, against **70.71** on Project Maya. The preceding engine already delivered 88.16 on that workload. This cycle improved single-stream DSpark from **48.05 to 52.43 tokens/s** on short code and from **24.11 to 32.51** on reasoning plus code. Maya still leads both single-stream comparisons.
+On four RTX 3090s with the Mix-128G checkpoint, greedy C=1 short-code decode rose from **52.12 to 72.03 tok/s** and reasoning from **32.46 to 56.07 tok/s**. Two concurrent counting requests rose from **52.68 to 63.05 aggregate tok/s**. These headline candidate figures are the medians of four matched server starts at K=5, including a run with the shipped default.
 
-## Matched serving results
+## Greedy serving
 
-C=1 measures decode after the first output delta. C=2 and C=4 measure total output tokens divided by elapsed wall time for the entire group, including prefill and queueing. The candidate DSpark figures are medians across three independent server starts. Each short-code result is itself the median of three 96-token generations. Other engine and Maya rows come from one sweep per setting.
+C=1 counts generated tokens after the first streamed delta. C=2 and C=4 count all output tokens over the cohort wall time, including prefill and queueing. Each short-code figure is the median of three 96-token Fibonacci prompts. The high-effort reasoning request has a 256-token limit. Each concurrent request generates 96 tokens.
 
-| Engine and draft mode | C=1 short code | C=1 reasoning plus code | C=2 counting | C=4 counting |
+| Engine | C=1 short code | C=1 reasoning | C=2 aggregate | C=4 aggregate |
 | --- | ---: | ---: | ---: | ---: |
-| Previous engine, plain | 42.79 | 43.13 | 61.30 | 88.16 |
-| Cycle 21, plain | 42.65 | 42.73 | 60.62 | **87.73** |
-| Project Maya, plain | 55.03 | 53.33 | 55.27 | 70.71 |
-| Previous engine, DSpark | 48.05 | 24.11 | 52.55 | 75.51 |
-| Cycle 21, DSpark K=5 | **52.43** | **32.51** | 52.54 | 74.76 |
-| Project Maya, DSpark | 83.03 | 68.40 | 63.49 | 65.50 |
+| Cycle 21 final, K=5 | 52.12 | 32.46 | 52.68 | 74.67 |
+| Cycle 22, K=5 | 71.79 | 55.85 | 63.12 | 74.60 |
+| Cycle 22, K=5 repeat | 72.17 | 56.24 | 62.93 | 74.81 |
+| Cycle 22, K=5 split sampler | 72.54 | 56.23 | 63.16 | 75.41 |
+| Shipped default, no K override | 71.89 | 55.91 | 62.98 | 75.52 |
+| Default rig launch, no inference overrides | 72.57 | 56.35 | 63.49 | 75.69 |
+| Cycle 22, K=4 | 69.35 | 56.73 | 61.40 | 75.61 |
+| Live Project Maya | 81.99 | 67.98 | 63.95 | 65.90 |
 
-The three C=4 DSpark runs delivered **31.58, 74.86, and 74.76** aggregate tokens/s. One stream in the first run dropped to 9.05 tokens/s. Each follow-up ran four streams at 21.29–27.46 tokens/s. The source of the slow run remains unresolved. Plain C=4 delivered 24.16–33.03 tokens/s per stream with first tokens at 342–1,475 ms. At C=2, the plain streams delivered 34.20 and 38.84 tokens/s. DSpark delivered 30.00 and 33.76 in the first C=2 run.
+On the first K=5 sweep, short-code TTFT was 375 ms and reasoning TTFT was 531 ms. The corresponding mean decode intervals were 13.93 ms and 17.91 ms per token. Median SSE gaps were 0.032 ms and 0.044 ms because DSpark emits accepted tokens in bursts. At C=2 the individual streams delivered 37.38 and 42.67 tok/s. At C=4 they ranged from 21.26 to 27.27. The JSON includes each stream's first-token latency and the corresponding Maya measurements. On the shipped default, the reasoning request accepted 170 of 425 proposals in 85 speculative steps (40%). Drafting averaged 9.92 ms and target verification 43.73 ms per step. On the first short-code prompt, 77 of 95 proposals were accepted (81%).
 
-The first sweep's median short-code time to first output was 348 ms plain and 376 ms with DSpark. Mean time per decoded token, calculated from the median throughput in the table, was 23.45 ms plain and 19.07 ms with DSpark. Median gaps between text deltas were about 23.35 ms plain and 0.032 ms with DSpark, which emits accepted tokens in bursts. The reasoning workload requested 256 tokens with high reasoning effort and reached its output limit. The full Fibonacci and tool tests below check completed output separately.
+## Sampled C=1
 
-The rebuilt formatter repeated the plain sweep at 42.59 / 42.96 tokens/s for the two C=1 workloads and 61.32 / 87.67 aggregate tokens/s at C=2/C=4. With five proposals the corresponding figures were 52.12 / 32.46 and 52.68 / 74.67. The server's default four-proposal DSpark setting delivered 49.85 / 30.15 and 52.19 / 74.95. At 16K and 131K its decode speeds were 21.73 and 21.06 tokens/s. Five proposals helped short single-stream decoding. The default stays at four given the mixed long and concurrent results.
+The default Responses request omits temperature and top-p. Both default to 1.0. The second setting requests temperature 0.7 and top-p 0.9. Each number is the median of three 128-token high-effort reasoning runs. Seeded trials used 29, 73, and 29. Maya rejects a Responses seed, so the direct cross-engine comparison uses unseeded requests. These are decode measurements on a separate LRU-cache prompt. The earlier verifier used Cycle 21's dense six-row stochastic path.
 
-## Cold long prompts
+| Engine | API defaults, tok/s | Temperature 0.7, top-p 0.9, tok/s |
+| --- | ---: | ---: |
+| Earlier dense verifier | 31.05 | 30.52 |
+| Pipelined whole-block verifier, seeded | 37.88 | 39.68 |
+| Cycle 22 split verifier, seeded | 43.64 | 44.31 |
+| Cycle 22 split verifier, unseeded | 44.18 | 41.87 |
+| Live Project Maya, unseeded | 67.87 | 68.22 |
 
-Each matched request had zero cached input tokens. Prefill here means input tokens divided by time to first output, including HTTP and first-token overhead. Each long prompt requested up to 128 generated tokens and asked for the ledger value and an explanation. Every result began with the correct value, 47.
+The two pipelined samplers produced identical complete output content in all six seeded comparisons. All sampled requests reached the requested 128-token cap. Repeated C=1 Maya prompts reused up to 47 of 48 input tokens. The candidate reported zero cached input tokens. Timing excludes the first output token.
 
-| Engine | 16,411 input tokens/s | First output (s) | Decode tokens/s | 131,099 input tokens/s | First output (s) | Decode tokens/s |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cycle 21, plain | 2,172 | 7.55 | 38.10 | 2,512 | 52.20 | 33.61 |
-| Previous engine, DSpark | 2,087 | 7.86 | 20.81 | 2,428 | 54.00 | 17.12 |
-| Cycle 21, DSpark K=5 | 2,074 | 7.91 | 21.54 | 2,412 | 54.35 | 22.42 |
-| Project Maya, DSpark | 1,755 | 9.35 | 44.24 | 2,141 | 61.23 | 52.39 |
+## Two sampled reasoning requests
 
-Maya and the candidate each produced 57 tokens at 16K. At 131K, Maya produced 57 tokens and the candidate produced 80. The candidate accepted 34 proposals across 23 verification steps at 16K and 52 across 28 steps at 131K. Verification averaged 104 and 117 ms per step respectively. On the short code prompts it averaged 84–85 ms and delivered 4.75–5.05 output tokens per step. Drafting slowed this engine on both long prompts and on the reasoning workload.
+Each pair requests a concurrent queue and a memoization decorator at the API sampling defaults. The median aggregate includes prefill, queueing and generation over three pairs. Per-stream decode rates exclude the first output token. The engine uses ordinary concurrent decoding for these sampled requests.
 
-Maya's server log provides a lead for the next experiment. On the 256-token reasoning prompt it kept 170 proposed tokens and generated the response in 3.73 s. The candidate kept 172 and spent 7.81 s decoding. Its 83 speculative steps averaged 85 ms verifying and 9 ms drafting. The similar accepted counts point to the cost of each verification step as a priority. Acceptance rate alone cannot account for the time gap.
+| Engine | Aggregate tok/s | Individual stream tok/s | Median TTFT (ms) | Cached input tokens per stream |
+| --- | ---: | ---: | ---: | ---: |
+| Four-3090 engine | 54.99 | 31.20–34.95 | 731 | 0–0 |
+| Live Project Maya | 66.42 | 28.67–35.89 | 84 | 0–45 |
 
-## Capacity and residency
+On the first pair, both engines reported zero cached tokens and delivered 54.99 and 48.67 aggregate tok/s respectively. In the next comparison, a fresh server handled three different pairs of coding prompts. Each stream generated 128 tokens at the API defaults. The candidate used its normal rig inference defaults.
 
-The default server allocated **13,421,772,800 bytes** of pinned native BF16 compressed MLA KV for four independent slots. Each slot allows **1,048,576 tokens including generation**. That is a 12.50 GiB payload with 4,194,304 unique token positions across the four slots. The allocator uses 16-token pages. Host prefix snapshots have a separate 16 GiB and 64-entry ceiling. Partial-prefix history covers the first 1,024 blocks of 128 tokens plus the trailing window. An exact saved prefix can extend beyond that history. Explicit eight-slot serving remains available.
+| Distinct prompt pairs | Aggregate tok/s | Individual stream tok/s | Median TTFT (ms) | Cached input tokens per stream |
+| --- | ---: | ---: | ---: | ---: |
+| Four-3090 engine | 56.81 | 31.31–36.23 | 726 | 0–0 |
+| Live Project Maya | 54.59 | 28.15–38.71 | 837 | 0–0 |
 
-On a separate cold 163,842-token ledger request with drafting disabled, the engine returned exactly `47` in 88.39 seconds to first output. Its repeat reused 163,841 tokens and returned `47` in 337 ms to first output. This exercises prefill beyond the 131,072-token GPU KV mirror. A subsequent 393,192-token request exposed an allocation failure in the 4 MiB prompt-formatting arena before tokenization. The corrected formatter tries an exact-size arena reservation and can continue on the host heap. The shorter throughput sweeps preceded the formatter fix.
+## Prefill memory trade-off
 
-On the repaired server, a series of independently capped requests extended a shared ledger to the full context boundary. Four clients then submitted distinct final questions at each boundary. All eight answers were correct. They returned two tokens each.
+A 256-row prefill stage with four chunks put more experts on the GPUs. On a single run it delivered 73.16 tok/s on short code and 64.81 aggregate tok/s at C=2. Cold 16K decode reached 49.13 tok/s, but time to first output rose from 7.98 to 22.13 seconds. The engine keeps the 1,024-row default.
 
-| Input tokens per request | Generation allowance | Exact-repeat cached tokens | Exact-repeat TTFT | C=4 cached tokens per request | C=4 TTFT range |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 524,282 | 6 | 524,281 | 1.44 s | 524,272–524,281 | 1.35–6.64 s |
-| 1,048,572 | 4 | 1,048,571 | 2.68 s | 1,048,562 | 6.69–15.52 s |
+## Cold context
 
-The largest prompt was 5.50 MiB before formatting. The four-request answers were 47, 50, 55 and 59. The input stayed intact at both boundaries. These runs qualify growing and reused prefixes. Cold 1M prefill, four unrelated fully populated 1M histories, and long-form reasoning at 1M remain unmeasured. A separate 1,048,582-token input received HTTP 400 `context_length_exceeded`, and the four-slot server remained healthy. The original boundary driver incorrectly expected the API to reject a requested output maximum greater than the four remaining tokens. The API caps that maximum, which accounts for the failed supplemental assertion in the original repeat receipt.
+All long requests had zero cached tokens and retrieved ledger value 47. Prefill is input tokens divided by time to first output. The same client measured all engines.
 
-In the DSpark tool run, warm free device memory was 204, 204, 122, and 128 MiB in UUID order. Minimum host memory available was 66.70 GiB. The startup placement kept 2,886, 2,945, 2,918, and 3,069 of 3,840 backbone experts per GPU resident in the corresponding GPU's VRAM. Host-mapped expert storage, device totals, reservation strings and server health are in the JSON receipt.
+| Engine | 16K prefill tok/s | TTFT (s) | Decode tok/s | Output tokens | 131K prefill tok/s | TTFT (s) | Decode tok/s | Output tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cycle 21, K=5 | 2,074 | 7.91 | 21.54 | 57 | 2,412 | 54.35 | 22.42 | 80 |
+| Cycle 22, K=5 | 2,056 | 7.98 | 41.75 | 59 | 2,333 | 56.19 | 43.18 | 57 |
+| Cycle 22, K=4 | 2,096 | 7.83 | 41.35 | 59 | 2,417 | 54.24 | 39.17 | 57 |
+| Project Maya, December 3 | 1,755 | 9.35 | 44.24 | 57 | 2,141 | 61.23 | 52.39 | 57 |
 
-## Accuracy and implementation
+Four slots still reserve **13,421,772,800 bytes** of native BF16 compressed KV, or **1,048,576 tokens per request including generation**. The host prefix cache retains its separate 16 GiB budget and 16-token pages. This cycle exercised cold 16,411- and 131,099-token retrieval and multi-turn prefix reuse. [Cycle 21](cycle21-qualification.json) measured shared-prefix lookups at the 512K and 1M boundaries. Four unrelated fully populated 1M histories remain unmeasured.
 
-| Logit comparison against the saved exact reference | Positions | Fixed-router mean EAR@10 | Free-router mean EAR@10 |
+## Verifier and accuracy
+
+Known target inputs move through the four GPU stages in causal order. A greedy single-stream verifier joins work already launched at the first mismatch, EOS or output limit, then discards the rest of that speculative block. An eligible greedy pair verifies both streams during the same pass. Other concurrent work uses the independent decode scheduler. The head GPU saves the draft features for one batched KV update before the next draft. For positive-temperature C=1 requests, the native rejection sampler tests the first two proposals when three FP32 target rows are available. If both pass, it discards the unused bonus, keeps the two accepted tokens, and tests the three remaining proposals using their original acceptance uniforms and tail uniform. Within each matched workload the checkpoint, KV layout, target weight precision and sampling parameters were held fixed.
+
+| Teacher-forced target comparison | Positions | Fixed-router mean EAR@10 | Free-router mean EAR@10 |
 | --- | ---: | ---: | ---: |
-| Prefill | 640 | 0.999554 | 0.993338 |
-| Decode, one row | 640 | 0.999344 | 0.992181 |
-| Verify, five rows | 640 | 0.997446 | 0.977534 |
-| Verify, six rows | 640 | 0.997489 | 0.976711 |
+| verify | 640 | 0.997493 | 0.978204 |
+| verify-six | 640 | 0.997585 | 0.978092 |
 
-All four passed the 0.99 fixed-router and 0.97 free-router gates. Verification scores decreased from the preceding cycle's 0.992672 and 0.992233 free-router means. With `DS_GGUF_EXACT_REF=1`, fresh five- and six-row logits and router traces were byte-for-byte identical to the four saved Cycle 18 files.
+The thresholds are 0.99 with fixed routes and 0.97 with the router free. The teacher audit reads the same saved FP32 rows as the sampled verifier. The six-row exact-mode target logits and router trace were byte-identical to the saved reference.
 
-- **Kernels.** Reuse IQ1 table loads across verification rows, pack token indices for fused expert projections, increase route work available to small batches, and stage eligible Q4_K/Q5_K blocks for four through eight rows. Set `DS_GGUF_SMALL_BATCH_K_MMA=0` to select the preceding K-quant dispatch or `DS_GGUF_EXACT_REF=1` for the complete reference mode. The experimental Q8 activation path slowed short-code decode to about 35 tokens/s and increased verification time to about 126 ms. It was discarded. The measured runs used `DS_GGUF_Q8_ACT=0`. The sm_86 compiler reported zero register spills in all 1,211 GGUF kernel entries.
-- **Serving quality.** Generated Python Fibonacci passed at 0, 1, 2, 10, and 20. A two-turn tool exchange called the requested function with the correct inventory item, consumed its result and returned 47. The second turn reused 7,990 of 8,098 input tokens.
-- **Validation.** 22 CUDA tests passed, including both real-weight tests. 142 tests passed in the final non-CUDA workspace run (two ignored and five rig-only tests filtered). The commands, skipped test scope and receipt identifiers are in the JSON. All 21 formal configurations passed and the checker detected all 28 broken mutations. Maya-S performance was not rerun this cycle.
-- **Tooling.** Cargo Clippy completed on the changed Rust crates. The change scan reported five existing file or function size warnings. The workspace has pre-existing rustfmt differences and the installed scan lacks cargo-audit.
-- **Placement experiment.** Replaying five saved router traces using each prompt to rank experts raised the modeled continuation hit rate from 91.57% to 96.18%. Across 153,600 expert selections this reduced distinct cold weights touched per six-row step from 45.78 to 27.74 GiB in total, at the cost of 16.25 GiB of promotions. On the retrieval sample alone, promotions cost 8.40 GiB and avoided only 0.58 GiB. The production engine keeps its startup placement. Transfer volume and online speed for this proposed policy remain unmeasured.
+Generated Fibonacci passed the executable checks. A two-turn tool call requested the correct inventory item, consumed its result and returned 47, reusing 7,990 of 8,098 input tokens. The complete 49-token counting and 257-token reasoning outputs matched across paired and serial requests. The receipt includes hashes for each response. The formal suite checked all 21 configurations and caught 29 mutations, including a pair that tries to verify with a stale draft seed.
 
-All four GPUs were idle at handback. Device memory in use was 1, 1, 17 and 1 MiB, with no compute processes.
+## Reproduction and scope
 
-## Reproduce
+The [greedy workload](cycle21-matched-workload.zip) uses the `matched-v1` prompts on a freshly started rig server with four slots, `DS_DRAFTER=dspark`, `DS_GGUF_PREFILL_CHUNKS=128`, and `DS_GGUF_Q8_ACT=0`. The shipped native verifier defaults to five greedy proposals. Set `DS_DSPARK_GREEDY_K=4` to reproduce the four-proposal comparison. Set `DS_GGUF_PIPELINE_VERIFY=0` for the preceding dense verifier or `DS_GGUF_EXACT_REF=1` for the reference kernels and execution path. Extract the [sampled and paired clients](cycle22-sampling-workload.zip) at the repository root and pass the isolated server URL and a fresh output JSON path. The sampled client takes the model ID as an optional third argument.
 
-These results use Mix-128G on `gargantua` with four PCIe Gen4 ×16 links. Maya's reference rows are the saved December 3 isolated live runs on the same rig. This cycle reran the candidate using the same prompt bytes, `matched-v1` salt, greedy sampling, output limits and Responses SSE client. Set `DS_GGUF_PREFILL_CHUNKS=128` and use `DS_DRAFTER=none` for plain or `DS_DRAFTER=dspark DS_DSPARK_GREEDY_K=5` for drafting. Every measured request set ran through the 300-second cycle wrapper. The JSON identifies the base revision and measured binaries. The wrapper marks external commands generically; real-weight evidence includes the server's RigFull health, model placement, usage and output.
+The fresh Maya runs used an isolated read-only Mix-128G profile on port 18099. The long Maya rows use the December 3 measurements on this same rig. Plain decode on the final build delivered 42.56 tok/s on short code and 42.82 on reasoning, versus Maya's December 3 measurements of 55.03 and 53.33. Plain C=2 and C=4 measured 61.21 and 87.84 aggregate tok/s. The [machine-readable receipt](cycle22-qualification.json) includes raw serving measurements, device snapshots, artifact hashes, and bounded-cycle outcomes. The release workspace suite passed 142 tests and the CUDA suite passed 22.
 
-[Machine-readable measurements and receipts](cycle21-qualification.json) · [Exact HTTP driver and prompt fixtures](cycle21-matched-workload.zip) · [Reproduction commands](../docs/knowledge/benchmarking-and-receipts.md)
+## Maya-S
+
+The larger Maya-S checkpoint loaded with four full-context slots using the normal rig defaults. A previous load with the 128-chunk prefill setting exceeded its 205-second startup budget. Host available memory reached a minimum of 12.9 GiB. The following matched greedy runs use the same client. Maya’s December 3 Maya-S baseline used its own saved serving profile.
+
+| Maya-S engine | C=1 short code | C=1 reasoning | C=2 aggregate | C=4 aggregate |
+| --- | ---: | ---: | ---: | ---: |
+| Cycle 22 | 24.48 | 20.83 | 5.03 | 34.77 |
+| Project Maya, December 3 | 15.30 | 10.89 | 16.63 | 29.36 |
+
+The first sweep's C=2 result includes a 35.75 s wait for the second request's first token. Both streams then decoded at approximately 39 tok/s. A fresh four-slot server repeated the same pair three times and delivered 31.60, 32.48, 32.46 aggregate tok/s. The pairs' first-token latencies in seconds were 0.92 / 1.94, 0.88 / 1.89, 0.88 / 1.89. The 35.75-second delay did not recur. Its cause remains unverified. Numerical EAR and long-context retrieval in this cycle used Mix-128G. The Maya-S sweep measured short serving and allocation.

@@ -16,13 +16,21 @@ C is the number of concurrent requests. With drafting disabled, the target
 model generates one token per decode step. DSpark proposes several tokens for
 the target to verify together.
 
-| Mix-128G workload | Project Maya | Cycle 21 on the rig |
+| Mix-128G workload | Project Maya | Four-3090 engine |
 | --- | ---: | ---: |
-| One request, short code, plain decode | 55.03 tok/s | 42.65 tok/s |
-| One request, DSpark, short code / reasoning plus code | 83.03 / 68.40 tok/s | 52.43 / 32.51 tok/s (K=5) |
-| One request, DSpark, 16K / 131K cold prefill to first output | 1,755 / 2,141 input tok/s | 2,074 / 2,412 input tok/s |
-| One request, DSpark, decode after 16K / 131K | 44.24 / 52.39 tok/s | 21.54 / 22.42 tok/s |
-| Two / four requests, plain decode, aggregate end to end | 55.27 / 70.71 tok/s | 60.62 / 87.73 tok/s |
+| One request, short code, plain decode | 55.03 tok/s | 42.56 tok/s |
+| One request, DSpark, greedy short code / reasoning | 81.99 / 67.98 tok/s | 72.03 / 56.07 tok/s (K=5) |
+| One request, DSpark, reasoning with default sampling | 67.87 tok/s | 44.18 tok/s |
+| Two / four greedy requests, DSpark, aggregate end to end | 63.95 / 65.90 tok/s | 63.05 / 75.11 tok/s (K=5) |
+| Two sampled requests, distinct prompts, aggregate end to end | 54.59 tok/s | 56.81 tok/s |
+| Two sampled requests, repeated prompts, aggregate end to end | 66.42 tok/s | 54.99 tok/s |
+| One request, DSpark, 16K / 131K cold prefill to first output | 1,755 / 2,141 input tok/s | 2,056 / 2,333 input tok/s |
+| One request, DSpark, greedy decode after 16K / 131K | 44.24 / 52.39 tok/s | 41.75 / 43.18 tok/s |
+
+Cycle 22 matched the short workloads against an isolated live Maya server.
+The short greedy DSpark figures for this engine are medians across four server
+starts. The long-context and plain Maya baselines come from the December 3 run
+on the same rig. Only Maya reported cached input on the repeated sampled pairs.
 
 Four simultaneous requests each retrieved a different ledger entry from a
 shared 1,048,572-token prompt with four output tokens allowed. The default
@@ -260,6 +268,15 @@ DFly2. `DS_DRAFTER=none` selects
 autoregressive decoding. Set `DS_DRAFTER=dfly2` to select DFly2 in an
 approved GPU window.
 
+The native DSpark verifier defaults to five greedy proposals and pipelines
+consecutive target rows across the four GPUs. Set `DS_DSPARK_GREEDY_K=4` for
+four proposals. Verification can stop a greedy block at its first rejection
+and process two greedy streams together. Sampled single-stream requests use
+the native rejection sampler on two proposals, then the remaining three if
+both passed. Set `DS_GGUF_PIPELINE_VERIFY=0` and `DS_DSPARK_GREEDY_K=5` to
+compare the earlier dense verifier at five proposals. Exact-reference mode
+also selects the dense verifier.
+
 DFly2 requires `./models/deepseek-4.1-flash-dfly2` to be a directory symlink
 containing `DeepSeek-V4.1-Flash-DFly2-MXFP4-Q8_0.gguf`. Its three layers
 run on GPUs 0, 2, and 3. It reads the target's existing KV and index picks,
@@ -316,7 +333,7 @@ the stopping reason when the request reaches its allowance.
 ## Verification and benchmarks
 
 The [formal suite](specs/README.md) checks 21 configurations across 16
-protocol modules, including 4 liveness checks, and 28 broken mutations. `just test-conform` checks
+protocol modules, including 4 liveness checks, and 29 broken mutations. `just test-conform` checks
 Rust traces against the specs. Run all test and benchmark cycles through
 `./scripts/run_test_cycle.sh`, capped at 300 seconds. Use `just bench [url]`
 or `just bench-pi [url]` to exercise an already running `ds serve`. Other

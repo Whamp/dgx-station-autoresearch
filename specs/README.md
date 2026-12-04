@@ -7,7 +7,7 @@ covering the core concurrent GPU, scheduling, streaming-API, and CLI state machi
 ## Run the checks
 
 ```bash
-# Check 21 configurations, including 4 liveness checks, and 28 broken mutations.
+# Check 21 configurations, including 4 liveness checks, and 29 broken mutations.
 just verify-specs
 
 # Run Rust trace-conformance tests (`everystate conform` inside `cargo test`):
@@ -23,7 +23,7 @@ just test-conform
 | `GgufPrefillKv.tla` | `crates/ds-engine/src/model.rs` (compressed BF16 KV and index-key copies) | Mapped data is published before copying and each device view is read before reuse | `GgufPrefillKvBrokenPublish.cfg`, `GgufPrefillKvBrokenOverwrite.cfg` (exit 12) |
 | `GgufGpuExpertStage.tla` | `crates/ds-cuda/csrc/ds_gguf_gemm.cu` (GPU route selection and expert staging) | Both routed MMA kernels see the current packed weights and the scratch survives until down projection completes | `GgufGpuExpertStageBrokenCopy.cfg`, `GgufGpuExpertStageBrokenReuse.cfg` (exit 12) |
 | `GgufColdSlabs.tla` | `crates/ds-engine/src/model.rs` (packed cold expert banks) | Read after DMA completion and wait for all layer use before overwriting a bank. Checked with one and two banks | `GgufColdSlabsBrokenOverwrite.cfg` (exit 12) |
-| `SchedulerLane.tla` | `crates/ds-engine/src/lane.rs`, `crates/ds-engine/src/scheduler.rs`, `crates/ds-engine/src/kv_block.rs` | `KvAccountingExact`, `NoDecodeStarvation`, `DsparkSyncSoundness`, `CleanIdleSlots`, deadlock-freedom | `SchedulerLaneBroken.cfg` (exit 12: KV reservation leak on abort) |
+| `SchedulerLane.tla` | `crates/ds-engine/src/lane.rs`, `crates/ds-engine/src/scheduler.rs`, `crates/ds-engine/src/kv_block.rs` | `KvAccountingExact`, `NoDecodeStarvation`, `DsparkSyncSoundness`, `CleanIdleSlots`, deadlock-freedom | `SchedulerLaneBroken.cfg` (exit 12: KV reservation leak on abort), `SchedulerLaneBrokenPairSeed.cfg` (paired verification with one stale draft seed) |
 | `ResponsesSse.tla` | `crates/ds-server/src/sse_fsm.rs`, `crates/ds-server/src/lib.rs` (`stream_responses_sse`) | `SingleOpenItem`, `NoEmitAfterTerminal`, `AllItemsClosedOnTerminal`, `IndexAccounting`, exact wire `seqNum`, deadlock-freedom | `ResponsesSseBroken.cfg` (exit 12: legacy dual-open reasoning + message item bug) |
 | `StreamPrinter.tla` | `crates/ds-cli/src/ui.rs` (`printer_fsm`, `StreamPrinter`) | `NoFormatViolation`, `NoRailOpenDuringAnswerOrFinish`, `HiddenThinkingNeverOpensRail`, deadlock-freedom | `StreamPrinterBroken.cfg` (exit 12: legacy `think_started` blocking second thinking rail) |
 | `PrefixCacheThinking.tla` | `crates/ds-frontend/src/template.rs` (`format_deepseek_v41_prompt`), `crates/ds-engine/src/scheduler.rs` (`save_prefix_snapshot`), `crates/ds-engine/src/model.rs` (`restore_prefix_snapshot`) | `CachedPrefixExactMatch`, `EvenAlignedPartialRestore`, `NeverMissPriorPromptOnNextTurn`, `ToolContinuationHitsPostDecode`, `PreThinkSnapStopsBeforeThink`, deadlock-freedom | `PrefixCacheThinkingBrokenSnap.cfg` (exit 12: caching `<think>` at `plen` instead of `plen - 1`), `PrefixCacheThinkingBrokenEvict.cfg` (exit 12: overwriting pre-`<think>` snapshot with post-decode snapshot loses odd-boundary hit on Turn 3) |

@@ -660,6 +660,11 @@ pub(crate) struct GgufDecodeRow {
     pub(crate) rng_state: u64,
 }
 
+enum GgufMicrobatchPass {
+    Decode,
+    Verify,
+}
+
 struct GgufMicrobatch {
     rows: Vec<GgufDecodeRow>,
     next_engram: Vec<u16>,
@@ -1643,6 +1648,7 @@ struct GgufPipeline {
     greedy_head_graphs: RefCell<[GgufDecodeGraph; GGUF_DECODE_ROWS]>,
     engram: GgufEngramWorker,
     prefetch_draft_engram: bool,
+    pipeline_verify: bool,
     profile_batches: Option<Cell<[bool; GGUF_DECODE_ROWS]>>,
     profile_prefill: Cell<bool>,
     prefill: GgufPrefillLayout,
@@ -4364,6 +4370,7 @@ impl DsparkState {
         device: &RigCluster,
         stages: &[GpuExecCtx; ds_config::hw::NUM_GPUS],
         stage_rows: usize,
+        greedy_proposals: usize,
     ) -> Result<Self> {
         // Reuse the mapped host embedding table on GPU 0 and the backbone LM head
         // on GPU 3 (GGUF_HEAD_GPU) instead of duplicating 873 MiB of weights in VRAM.
@@ -4470,13 +4477,7 @@ impl DsparkState {
             d_reject_count: PinnedHostBuf::alloc(6)?,
             draft_stage_graphs: std::array::from_fn(|_| None),
             draft_graph: None,
-            greedy_proposals: if std::env::var_os("DS_DSPARK_GREEDY_K").as_deref()
-                == Some(std::ffi::OsStr::new("5"))
-            {
-                5
-            } else {
-                4
-            },
+            greedy_proposals,
             draft_prob_graph: None,
             draft_prob_graph_k3: None,
             draft_prob_graph_k2: None,
@@ -5143,6 +5144,8 @@ impl RigModelRunner {
         let activation_mode = GgufActivationMode::from_env()?;
         let q8_projections = GgufQ8Projections::from_env()?;
         let exact_reference = gguf_bool_env("DS_GGUF_EXACT_REF")? == Some(true);
+        let pipeline_verify =
+            gguf_bool_env("DS_GGUF_PIPELINE_VERIFY")?.unwrap_or(true) && !exact_reference;
         let bf16_dense_min_rows = if exact_reference {
             None
         } else {
@@ -5187,10 +5190,22 @@ impl RigModelRunner {
         // Reserve draft dense weights after scratch and KV, before the joint
         // per-GPU backbone + DSpark expert knapsack budget.
         let mut dspark = if use_dspark {
+            let greedy_proposals = match std::env::var_os("DS_DSPARK_GREEDY_K") {
+                Some(value) if value == "5" => 5,
+                None if pipeline_verify => 5,
+                _ => 4,
+            };
             on_phase("Loading native GGUF DSpark layers on GPUs 0, 1, and 2");
             Some(
-                DsparkState::load(store, max_batch, &device, &gpus, prefill.stage_rows)
-                    .context("load native GGUF DSpark")?,
+                DsparkState::load(
+                    store,
+                    max_batch,
+                    &device,
+                    &gpus,
+                    prefill.stage_rows,
+                    greedy_proposals,
+                )
+                .context("load native GGUF DSpark")?,
             )
         } else {
             None
@@ -5335,6 +5350,7 @@ impl RigModelRunner {
                 })),
                 greedy_head_graphs: RefCell::new(std::array::from_fn(|_| GgufDecodeGraph::Cold)),
                 engram,
+                pipeline_verify,
                 prefetch_draft_engram: std::env::var_os("DS_PREFETCH_DSPARK_ENGRAM").as_deref()
                     != Some(std::ffi::OsStr::new("0")),
                 profile_batches: (std::env::var_os("DS_PROFILE_STEP").as_deref()
@@ -6814,9 +6830,13 @@ impl LayerExecution<'_> {
         }
         if let Some(experts) = &layer.gguf_experts {
             if let Some(audit) = self.router_audit {
+                let positions = microbatch.map_or_else(
+                    || &input_scratch.d_pos_ids.as_slice()[row_offset..row_offset + b],
+                    |input| &input.positions.as_slice()[..b],
+                );
                 audit.transfer_routes(
                     lid,
-                    &input_scratch.d_pos_ids.as_slice()[row_offset..row_offset + b],
+                    positions,
                     &scratch.moe_indices,
                     &scratch.moe_weights,
                     stream,
@@ -7540,31 +7560,111 @@ impl RigModelRunner {
         rows: Vec<GgufDecodeRow>,
         mut complete: impl FnMut(&mut [GgufDecodeRow], &[u32]) -> bool,
     ) -> Result<()> {
+        self.run_gguf_microbatches(rows, GgufMicrobatchPass::Decode, |_, rows, output| {
+            Ok(complete(rows, output))
+        })
+    }
+
+    /// All proposed inputs are known. Each stage consumes them in causal order while
+    /// earlier stages advance subsequent tokens. The head emits one logit row at a time.
+    fn verify_gguf_microbatches(
+        &mut self,
+        tokens: &[u32],
+        positions: &[i32],
+        slots: &[i32],
+        histories: &[[i64; 3]],
+        mut on_prediction: impl FnMut(&Self, usize, u32) -> Result<bool>,
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            tokens.len() == positions.len()
+                && tokens.len() == histories.len()
+                && tokens.len() == slots.len(),
+            "mismatched verification row inputs"
+        );
+        let rows = (0..tokens.len())
+            .map(|i| {
+                Ok(GgufDecodeRow {
+                    token: tokens[i],
+                    position: positions[i],
+                    slot: usize::try_from(slots[i]).context("invalid GGUF verification slot")?,
+                    history: histories[i],
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    rng_state: 0,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut predictions = Vec::with_capacity(tokens.len());
+        self.run_gguf_microbatches(rows, GgufMicrobatchPass::Verify, |runner, _, output| {
+            let index = predictions.len();
+            let prediction = output[0];
+            predictions.push(prediction);
+            on_prediction(runner, index, prediction)
+        })?;
+        Ok(predictions)
+    }
+
+    fn run_gguf_microbatches(
+        &mut self,
+        rows: Vec<GgufDecodeRow>,
+        pass: GgufMicrobatchPass,
+        mut complete: impl FnMut(&Self, &mut [GgufDecodeRow], &[u32]) -> Result<bool>,
+    ) -> Result<()> {
         self.flush_async_prefill()?;
         let count = rows.len();
+        let verify = matches!(pass, GgufMicrobatchPass::Verify);
+        let max_count = if verify {
+            2 * (ds41::DSPARK_BLOCK_SIZE + 1)
+        } else {
+            GGUF_DECODE_ROWS
+        };
         ensure!(
-            (2..=GGUF_DECODE_ROWS).contains(&count),
+            (2..=max_count).contains(&count),
             "invalid GGUF microbatch count"
         );
-        let mut used_slots = [false; MAX_RUNNER_TOKENS];
+        let mut last_position = [None::<i32>; MAX_RUNNER_TOKENS];
         for row in &rows {
-            ensure!(
-                row.slot < self.scratch.max_batch && !used_slots[row.slot],
-                "GGUF decode microbatches require disjoint reserved KV slots"
-            );
+            ensure!(row.slot < self.scratch.max_batch, "unreserved GGUF KV slot");
+            if let Some(previous) = last_position[row.slot] {
+                ensure!(
+                    verify && previous.checked_add(1) == Some(row.position),
+                    "repeated GGUF slot requires consecutive verification positions"
+                );
+            }
             ensure!(
                 (row.token as usize) < ds41::VOCAB_SIZE
                     && (0..self.scratch.max_seq_len as i32).contains(&row.position),
                 "GGUF decode microbatch token or position is out of bounds"
             );
-            used_slots[row.slot] = true;
+            last_position[row.slot] = Some(row.position);
+        }
+        let verify_draft = self.dspark.as_ref().filter(|_| verify);
+        let feature_width = ds41::NUM_MTP_LAYERS * ds41::HIDDEN_SIZE;
+        if let Some(draft) = verify_draft {
+            ensure!(
+                (count + 1) * feature_width <= draft.main_hidden.len()
+                    && count < self.scratch.d_pos_ids.len()
+                    && count < self.scratch.d_seq_slots.len(),
+                "insufficient DSpark verification seed scratch"
+            );
+            // Row zero stays live for the final stage. Seed metadata uses the same
+            // one-based row offset as the saved feature vectors.
+            for (i, row) in rows.iter().enumerate() {
+                self.scratch.d_pos_ids.as_mut_slice()[i + 1] = row.position;
+                self.scratch.d_seq_slots.as_mut_slice()[i + 1] = i32::try_from(row.slot)?;
+            }
         }
         let pipeline = self
             .gguf_pipeline
             .as_ref()
             .context("native GGUF pipeline missing")?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, count);
-        let num_groups = count.min(pipeline.gpus.len());
+        let _flight = (!verify)
+            .then(|| FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, count));
+        let num_groups = if verify {
+            count
+        } else {
+            count.min(pipeline.gpus.len())
+        };
         let mut rows = rows.into_iter();
         let mut ready = (0..num_groups)
             .map(|group| GgufMicrobatch {
@@ -7581,6 +7681,7 @@ impl RigModelRunner {
         let mut epoch = self.engram_epoch;
         let result = (|| -> Result<()> {
             let mut draining = false;
+            let mut seed_rows = 0;
             loop {
                 stages[0] = ready.pop_front();
                 if stages.iter().all(Option::is_none) {
@@ -7626,17 +7727,18 @@ impl RigModelRunner {
                             };
                             stage.microbatch.write_inputs(&batch.rows, embeddings);
                         }
-                        let graph =
+                        let graph = pipeline.router_audit.is_none().then(|| {
                             RefMut::map(pipeline.microbatch_graphs.borrow_mut(), |graphs| {
                                 &mut graphs[gpu][rows - 1]
-                            });
+                            })
+                        });
                         self.launch_gguf_stage(
                             gpu,
                             rows,
                             None,
                             None,
                             Some(&stage.microbatch),
-                            Some(graph),
+                            graph,
                             false,
                         )?;
                     }
@@ -7651,7 +7753,27 @@ impl RigModelRunner {
                     self.device.set_device(last_gpu)?;
                     let rows = batch.rows.len();
                     let stage = &pipeline.gpus[last_gpu];
-                    if self.dspark.is_some() {
+                    if let Some(draft) = verify_draft {
+                        seed_rows += 1;
+                        // SAFETY: The shape check reserves rows 1..=count. The final
+                        // stage writes row zero and copies it on this same stream
+                        // before it can process another proposal.
+                        unsafe {
+                            let features = draft.main_hidden.as_ptr();
+                            check_cuda(
+                                ffi::ds_cuda_memcpy_d2d(
+                                    features
+                                        .wrapping_add(seed_rows * feature_width)
+                                        .cast_mut()
+                                        .cast(),
+                                    features.cast(),
+                                    feature_width * size_of::<u16>(),
+                                    stage.stream.raw(),
+                                ),
+                                "save DSpark verification features",
+                            )?;
+                        }
+                    } else if self.dspark.is_some() {
                         self.record_dspark_seed_rows(
                             0,
                             rows,
@@ -7683,11 +7805,11 @@ impl RigModelRunner {
                     for (row, rng) in batch.rows.iter_mut().zip(rng_states) {
                         row.rng_state = rng;
                     }
-                    let keep_running = complete(&mut batch.rows, &output);
+                    let keep_running = complete(self, &mut batch.rows, &output)?;
                     draining |= !keep_running;
                     if draining {
                         ready.clear();
-                    } else {
+                    } else if !verify {
                         ready.push_back(batch);
                     }
                 }
@@ -7697,6 +7819,11 @@ impl RigModelRunner {
                         self.device.set_device(gpu)?;
                         pipeline.gpus[gpu].stream.sync()?;
                     }
+                }
+                // After a mismatch, already-launched stages have now joined. No later
+                // proposal can commit, and the next pass overwrites its speculative KV.
+                if verify && draining {
+                    break;
                 }
                 for gpu in 1..stages.len() {
                     if let Some(batch) = &stages[gpu - 1] {
@@ -7716,6 +7843,19 @@ impl RigModelRunner {
                     }
                 }
                 stages.rotate_right(1);
+            }
+            if seed_rows > 0 {
+                self.device.set_device(last_gpu)?;
+                let stage = &pipeline.gpus[last_gpu];
+                self.record_dspark_seed_rows(
+                    1,
+                    seed_rows,
+                    self.scratch.d_pos_ids.as_ptr(),
+                    self.scratch.d_seq_slots.as_ptr(),
+                    Some(&stage.dequant_bf16_scratch),
+                    &stage.stream,
+                )?;
+                stage.stream.sync()?;
             }
             Ok(())
         })();
@@ -7980,6 +8120,7 @@ impl RigModelRunner {
         }
         // Teacher logits need every hidden row in the batch. A rolling
         // prefill retains only the final segment's hidden rows.
+        let pipeline_verify = pipeline.pipeline_verify;
         let prefill_width = pipeline.prefill.segment_rows(pipeline.prefill.stage_rows);
         let hasher = self
             .engram_hasher
@@ -8004,6 +8145,37 @@ impl RigModelRunner {
                 (first + decode_width).min(tokens.len())
             };
             let positions: Vec<_> = (first..end).map(|pos| pos as i32).collect();
+            if pipeline_verify
+                && !prefill
+                && (2..=ds41::DSPARK_BLOCK_SIZE + 1).contains(&positions.len())
+            {
+                self.forward_gguf_verify_logits(
+                    &tokens[first..end],
+                    &positions,
+                    &[0; GGUF_DECODE_ROWS][..positions.len()],
+                    &histories[first..end],
+                    |_, _, _| Ok(true),
+                )?;
+                let pipeline = self
+                    .gguf_pipeline
+                    .as_ref()
+                    .context("missing teacher pipeline")?;
+                let stage = &pipeline.gpus[GGUF_HEAD_GPU];
+                let output = &mut logits[..(positions.len() + 1) * ds41::VOCAB_SIZE];
+                self.device.set_device(GGUF_HEAD_GPU)?;
+                let copied = stage
+                    .scratch
+                    .logits
+                    .copy_prefix_to_host(output, &stage.stream);
+                self.device.set_device(0)?;
+                copied?;
+                for pos in first.max(first_scored)..end {
+                    let offset = (pos - first + 1) * ds41::VOCAB_SIZE;
+                    visit(pos, &output[offset..offset + ds41::VOCAB_SIZE])?;
+                }
+                first = end;
+                continue;
+            }
             self.forward_gguf_rows(
                 &tokens[first..end],
                 &positions,
@@ -8974,6 +9146,119 @@ impl RigModelRunner {
             .map_or(&self.stream, |pipeline| &pipeline.gpus[GGUF_HEAD_GPU].stream)
     }
 
+    /// Row zero holds the current head output. Preserve the six complete FP32
+    /// distributions in rows 1..=6 for the sampler and the teacher-logit audit.
+    fn forward_gguf_verify_logits(
+        &mut self,
+        tokens: &[u32],
+        positions: &[i32],
+        slots: &[i32],
+        histories: &[[i64; 3]],
+        mut after_row: impl FnMut(&Self, &GpuExecCtx, usize) -> Result<bool>,
+    ) -> Result<()> {
+        let vocab = ds41::VOCAB_SIZE;
+        self.verify_gguf_microbatches(tokens, positions, slots, histories, |runner, index, _| {
+            let pipeline = runner
+                .gguf_pipeline
+                .as_ref()
+                .context("missing verification pipeline")?;
+            let stage = &pipeline.gpus[GGUF_HEAD_GPU];
+            let logits = &stage.scratch.logits;
+            ensure!(
+                (index + 2) * vocab <= logits.len(),
+                "GGUF verification logits exceed scratch"
+            );
+            let source = logits.as_ptr();
+            let dest = source.wrapping_add((index + 1) * vocab).cast_mut();
+            // SAFETY: Source and destination are disjoint reserved rows. Both head
+            // writes and the subsequent rejection kernel use this same stream.
+            check_cuda(
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2d(
+                        dest.cast(),
+                        source.cast(),
+                        vocab * size_of::<f32>(),
+                        stage.stream.raw(),
+                    )
+                },
+                "save stochastic GGUF verification logits",
+            )?;
+            after_row(runner, stage, index + 1)
+        })?;
+        Ok(())
+    }
+
+    /// Apply the native rejection sampler to consecutive target and draft distributions.
+    fn sample_gguf_verified_rows(
+        &self,
+        stage: &GpuExecCtx,
+        first_target: usize,
+        draft_range: std::ops::Range<usize>,
+        params_offset: usize,
+    ) -> Result<(usize, [u32; 6])> {
+        let (draft_logits, proposals, params, tokens, count) = if let Some(draft) = &self.dfly2 {
+            (
+                &draft.logits,
+                draft.proposals(),
+                &draft.reject_params,
+                &draft.reject_tokens,
+                &draft.reject_count,
+            )
+        } else {
+            let draft = self.dspark.as_ref().context("DSpark weights missing")?;
+            (
+                &draft.draft_logits,
+                draft.d_out_ids.as_ptr().wrapping_add(1),
+                &draft.d_reject_params,
+                &draft.d_reject_tokens,
+                &draft.d_reject_count,
+            )
+        };
+        let vocab = ds41::VOCAB_SIZE;
+        let k = draft_range.len();
+        ensure!(
+            k > 0
+                && draft_range.end <= ds41::DSPARK_BLOCK_SIZE
+                && (first_target + k + 1) * vocab <= stage.scratch.logits.len()
+                && params_offset + 8 <= params.len(),
+            "invalid GGUF rejection-sampling rows"
+        );
+        // SAFETY: These rows were produced in order on the head stream. The native
+        // sampler is the only writer of the mapped result until the stream joins.
+        check_cuda(
+            unsafe {
+                ffi::ds_dspark_reject_sample_k_f32(
+                    stage
+                        .scratch
+                        .logits
+                        .as_ptr()
+                        .wrapping_add(first_target * vocab),
+                    draft_logits
+                        .as_ptr()
+                        .wrapping_add(draft_range.start * vocab),
+                    proposals.wrapping_add(draft_range.start),
+                    params.as_ptr().wrapping_add(params_offset),
+                    tokens.as_ptr().cast_mut(),
+                    count.as_ptr().cast_mut(),
+                    i32::try_from(k)?,
+                    ds41::VOCAB_SIZE as i32,
+                    stage.stream.raw(),
+                )
+            },
+            "speculative target rejection sampling",
+        )?;
+        stage.stream.sync()?;
+        let count = usize::try_from(count.as_slice()[0])?;
+        ensure!(
+            (1..=k + 1).contains(&count),
+            "invalid speculative rejection count {count}"
+        );
+        let mut output = [0; 6];
+        output[..count].copy_from_slice(&tokens.as_slice()[..count]);
+        self.validate_output_tokens("speculative target rejection sampling", &output[..count])?;
+        Ok((count, output))
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn verify_gguf_speculation(
         &mut self,
@@ -8985,83 +9270,92 @@ impl RigModelRunner {
         top_p: f32,
         rng_state: &mut u64,
     ) -> Result<(usize, [u32; 6])> {
-        self.forward_gguf_rows(
-            tokens,
-            positions,
-            slots,
-            histories,
-            None,
-            None,
-            GgufForwardPass::Decode,
-        )?;
+        let pipelined = self.dfly2.is_none() && self.gguf_verify_proposals().is_some();
+        let params = if let Some(draft) = &mut self.dfly2 {
+            draft.reject_params.as_mut_slice()
+        } else {
+            self.dspark
+                .as_mut()
+                .context("DSpark weights missing")?
+                .d_reject_params
+                .as_mut_slice()
+        };
+        params[0] = temperature;
+        params[1] = top_p;
+        for value in &mut params[2..8] {
+            *value = next_uniform_f32(rng_state);
+        }
+        if pipelined {
+            // Each proposal keeps its original acceptance uniform. The separate
+            // tail uniform is consumed only for the residual or final bonus returned.
+            params.copy_within(0..8, 8);
+            params.copy_within(4..7, 10);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let mut prefix = None;
+        if pipelined {
+            self.forward_gguf_verify_logits(
+                tokens,
+                positions,
+                slots,
+                histories,
+                |runner, stage, rows| {
+                    if rows == 3 {
+                        let first = runner.sample_gguf_verified_rows(stage, 1, 0..2, 0)?;
+                        let both_accepted = first.0 == 3;
+                        prefix = Some(first);
+                        return Ok(both_accepted);
+                    }
+                    Ok(true)
+                },
+            )?;
+            if let Some(result) = prefix
+                && result.0 < 3
+            {
+                return Ok(result);
+            }
+        } else {
+            self.forward_gguf_rows(
+                tokens,
+                positions,
+                slots,
+                histories,
+                None,
+                None,
+                GgufForwardPass::Decode,
+            )?;
+        }
         let pipeline = self
             .gguf_pipeline
             .as_ref()
             .context("speculative decode pipeline missing")?;
         let stage = &pipeline.gpus[GGUF_HEAD_GPU];
-        let (draft_logits, proposals, params, tokens, count) = if let Some(draft) = &mut self.dfly2 {
-            (
-                &draft.logits, draft.proposals(), &mut draft.reject_params,
-                &mut draft.reject_tokens, &mut draft.reject_count,
-            )
-        } else {
-            let draft = self.dspark.as_mut().context("DSpark weights missing")?;
-            (
-                &draft.draft_logits, draft.d_out_ids.as_ptr().wrapping_add(1),
-                &mut draft.d_reject_params, &mut draft.d_reject_tokens, &mut draft.d_reject_count,
-            )
-        };
-        let params = &mut params.as_mut_slice()[..8];
-        params[0] = temperature;
-        params[1] = top_p;
-        for value in &mut params[2..] {
-            *value = next_uniform_f32(rng_state);
-        }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-
         self.device.set_device(GGUF_HEAD_GPU)?;
-        let result = (|| -> Result<()> {
-            let stream = stage.stream.raw();
-            // SAFETY: The target forward pass completed all six rows and the
-            // peer-accessible draft buffers are complete and live through the sync.
-            unsafe {
-                check_cuda(
+        let result = (|| {
+            if let Some((_, mut accepted)) = prefix {
+                // Discard the two-proposal sampler's unused bonus. Target row 3
+                // verifies proposal index 2. Rows 3..=6 contain its whole suffix.
+                let (count, tail) = self.sample_gguf_verified_rows(stage, 3, 2..5, 8)?;
+                accepted[2..2 + count].copy_from_slice(&tail[..count]);
+                return Ok((2 + count, accepted));
+            }
+            // SAFETY: The dense forward pass produced six contiguous hidden rows.
+            check_cuda(
+                unsafe {
                     pipeline.head.project_f32(
                         stage.scratch.h_norm.as_ptr(),
                         stage.scratch.logits.as_ptr().cast_mut(),
                         6,
-                        stream,
-                    ),
-                    "speculative target LM head",
-                )?;
-                check_cuda(
-                    ffi::ds_dspark_reject_sample_f32(
-                        stage.scratch.logits.as_ptr(),
-                        draft_logits.as_ptr(),
-                        proposals,
-                        params.as_ptr(),
-                        tokens.as_mut_ptr(),
-                        count.as_mut_ptr(),
-                        ds41::VOCAB_SIZE as i32,
-                        stream,
-                    ),
-                    "speculative target rejection sampling",
-                )?;
-            }
-            stage.stream.sync()
+                        stage.stream.raw(),
+                    )
+                },
+                "speculative target LM head",
+            )?;
+            self.sample_gguf_verified_rows(stage, 0, 0..5, 0)
         })();
         self.device.set_device(0)?;
-        result?;
-
-        let count = count.as_slice()[0] as usize;
-        let mut output = [0; 6];
-        ensure!(
-            (1..=output.len()).contains(&count),
-            "invalid speculative rejection count {count}"
-        );
-        output[..count].copy_from_slice(&tokens.as_slice()[..count]);
-        self.validate_output_tokens("speculative target rejection sampling", &output[..count])?;
-        Ok((count, output))
+        result
     }
 
     /// Execute ONE fused B=6 stochastic verify + on-GPU exact DSpark-5 rejection-sampling step in
@@ -12396,17 +12690,30 @@ impl RigModelRunner {
                 }
             }
         } else {
-            // Run B=6 verify graph (populates exact [6, vocab] F32 target logits in `self.scratch.logits`
-            // + seeds DSpark KV on aux_stream).
-            let target_preds = self.forward_real_step(
-                &verify_tids[..verify_rows],
-                &verify_pos[..verify_rows],
-                &verify_slots[..verify_rows],
-                &hists[..verify_rows],
-                &[0.0; 6][..verify_rows],
-                &[1.0; 6][..verify_rows],
-                rng_state,
-            )?;
+            let target_preds = if !dfly2 && self.gguf_verify_proposals().is_some() {
+                self.verify_gguf_microbatches(
+                    &verify_tids[..verify_rows],
+                    &verify_pos[..verify_rows],
+                    &verify_slots[..verify_rows],
+                    &hists[..verify_rows],
+                    |_, index, prediction| {
+                        Ok(index + 1 < verify_rows
+                            && index + 1 < max_emit
+                            && (ignore_eos || prediction != ds41::EOS_TOKEN_ID)
+                            && prediction == draft[index])
+                    },
+                )?
+            } else {
+                self.forward_real_step(
+                    &verify_tids[..verify_rows],
+                    &verify_pos[..verify_rows],
+                    &verify_slots[..verify_rows],
+                    &hists[..verify_rows],
+                    &[0.0; 6][..verify_rows],
+                    &[1.0; 6][..verify_rows],
+                    rng_state,
+                )?
+            };
             for (k, &pred) in target_preds.iter().enumerate() {
                 emitted.push(pred);
                 let is_eos = !ignore_eos && pred == ds41::EOS_TOKEN_ID;
@@ -12429,7 +12736,8 @@ impl RigModelRunner {
         ))
     }
 
-    /// Batched multi-stream exact `DSpark` speculative decode for `B in 2..=6`:
+    /// Verify two greedy GGUF streams in a single pipeline pass with the configured
+    /// proposal count. The dense batch path uses these shapes for two to six streams.
     ///   - `B = 2`: `k = 5` drafts/seq (`12` verify tokens in `real_graphs[&12]`)
     ///   - `B = 3`: `k = 4` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
     ///   - `B = 4`: `k = 3` drafts/seq (`16` verify tokens in `real_graphs[&16]`)
@@ -12441,9 +12749,15 @@ impl RigModelRunner {
         items: &mut [DsparkBatchItem],
     ) -> Result<Vec<(Vec<u32>, [i64; 3], usize, [u64; 3])>> {
         let nb = items.len();
-        ensure!((2..=6).contains(&nb), "dspark batch size {nb} must be in 2..=6");
+        ensure!(
+            (2..=6).contains(&nb),
+            "dspark batch size {nb} must be in 2..=6"
+        );
+        let pair_wave = self
+            .gguf_verify_proposals()
+            .filter(|_| nb == 2 && items.iter().all(|it| it.temperature <= 1e-4));
         let k_drafts: usize = match nb {
-            2 => 5,
+            2 => pair_wave.unwrap_or(5),
             3 => 4,
             4 => 3,
             5 => 2,
@@ -12452,7 +12766,7 @@ impl RigModelRunner {
         };
         let stride = k_drafts + 1;
         let total_toks = nb * stride;
-        ensure!(total_toks <= self.scratch.max_batch);
+        ensure!(pair_wave.is_some() || total_toks <= self.scratch.max_batch);
         self.flush_async_prefill()?;
         let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_toks);
         _flight.set_subop(FlightSubop::DsparkDraft);
@@ -12517,18 +12831,25 @@ impl RigModelRunner {
             }
             after_hists.push(seq_after);
         }
-        let zero_temps = vec![0.0f32; total_toks];
-        let one_top_ps = vec![1.0f32; total_toks];
-        let mut dummy_rng = 0u64;
-        let target_preds = self.forward_real_step(
-            &verify_tids,
-            &verify_pos,
-            &verify_slots,
-            &hists,
-            &zero_temps,
-            &one_top_ps,
-            &mut dummy_rng,
-        )?;
+        let target_preds = if pair_wave.is_some() {
+            self.verify_gguf_microbatches(
+                &verify_tids,
+                &verify_pos,
+                &verify_slots,
+                &hists,
+                |_, _, _| Ok(true),
+            )?
+        } else {
+            self.forward_real_step(
+                &verify_tids,
+                &verify_pos,
+                &verify_slots,
+                &hists,
+                &vec![0.0; total_toks],
+                &vec![1.0; total_toks],
+                &mut 0,
+            )?
+        };
 
         // Batch all stochastic rejection-sampling launches with ONE single CPU-GPU sync (was nb syncs!).
         let any_stochastic = items.iter().any(|it| it.temperature > 1e-4);
@@ -12620,6 +12941,12 @@ impl RigModelRunner {
             r.3[1] = verify_us;
         }
         Ok(results)
+    }
+
+    /// Return the `DSpark` proposal count when greedy GGUF verification can be pipelined.
+    pub(crate) fn gguf_verify_proposals(&self) -> Option<usize> {
+        self.gguf_pipeline.as_ref().filter(|p| p.pipeline_verify)?;
+        self.dspark.as_ref().map(|draft| draft.greedy_proposals)
     }
 
     pub fn has_dspark(&self) -> bool {
