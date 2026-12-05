@@ -1,0 +1,1165 @@
+{
+  "cycle": 47,
+  "base": "6a10896",
+  "code_diff": "Single-miss candidate built from the base sources plus only the two changes in single-miss.patch. Both matched native arms use native BF16/FP32, the same Maya-S GGUF, 16 prefill chunks and four independent one-million-token slots.",
+  "kernel": {
+    "mayas-IQ3_S-0": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ3_S,0,0,13824,5120",
+        "valid,IQ3_S,0,1,13824,5120",
+        "valid,IQ3_S,0,2,13824,5120",
+        "valid,IQ3_S,0,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 327.339,
+        "stage_two": 334.848,
+        "stage_one": 336.469,
+        "peer": 320.853
+      }
+    },
+    "mayas-IQ3_S-1": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ3_S,1,0,13824,5120",
+        "valid,IQ3_S,1,1,13824,5120",
+        "valid,IQ3_S,1,2,13824,5120",
+        "valid,IQ3_S,1,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 866.56,
+        "stage_two": 868.437,
+        "stage_one": 673.024,
+        "peer": 909.995
+      }
+    },
+    "mayas-IQ3_S-2": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ3_S,2,0,13824,5120",
+        "valid,IQ3_S,2,1,13824,5120",
+        "valid,IQ3_S,2,2,13824,5120",
+        "valid,IQ3_S,2,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 1587.627,
+        "stage_two": 1150.635,
+        "stage_one": 1150.549,
+        "peer": 1813.333
+      }
+    },
+    "mayas-IQ3_S-4": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ3_S,4,0,13824,5120",
+        "valid,IQ3_S,4,1,13824,5120",
+        "valid,IQ3_S,4,2,13824,5120",
+        "valid,IQ3_S,4,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 3341.824,
+        "stage_two": 2113.365,
+        "stage_one": 2113.195,
+        "peer": 3675.562
+      }
+    },
+    "mayas-IQ3_S-6": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ3_S,6,0,13824,5120",
+        "valid,IQ3_S,6,1,13824,5120",
+        "valid,IQ3_S,6,2,13824,5120",
+        "valid,IQ3_S,6,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 5222.485,
+        "stage_two": 3273.899,
+        "stage_one": 3273.899,
+        "peer": 5466.454
+      }
+    },
+    "mayas-IQ3_XXS-0": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ3_XXS,0,0,13824,5120",
+        "valid,IQ3_XXS,0,1,13824,5120",
+        "valid,IQ3_XXS,0,2,13824,5120",
+        "valid,IQ3_XXS,0,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 329.728,
+        "stage_two": 333.909,
+        "stage_one": 333.909,
+        "peer": 321.365
+      }
+    },
+    "mayas-IQ3_XXS-1": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ3_XXS,1,0,13824,5120",
+        "valid,IQ3_XXS,1,1,13824,5120",
+        "valid,IQ3_XXS,1,2,13824,5120",
+        "valid,IQ3_XXS,1,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 697.941,
+        "stage_two": 701.269,
+        "stage_one": 603.307,
+        "peer": 819.115
+      }
+    },
+    "mayas-IQ3_XXS-2": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ3_XXS,2,0,13824,5120",
+        "valid,IQ3_XXS,2,1,13824,5120",
+        "valid,IQ3_XXS,2,2,13824,5120",
+        "valid,IQ3_XXS,2,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 1394.005,
+        "stage_two": 993.963,
+        "stage_one": 993.877,
+        "peer": 1599.573
+      }
+    },
+    "mayas-IQ3_XXS-4": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ3_XXS,4,0,13824,5120",
+        "valid,IQ3_XXS,4,1,13824,5120",
+        "valid,IQ3_XXS,4,2,13824,5120",
+        "valid,IQ3_XXS,4,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 2915.328,
+        "stage_two": 1801.472,
+        "stage_one": 1801.387,
+        "peer": 3210.837
+      }
+    },
+    "mayas-IQ3_XXS-6": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ3_XXS,6,0,13824,5120",
+        "valid,IQ3_XXS,6,1,13824,5120",
+        "valid,IQ3_XXS,6,2,13824,5120",
+        "valid,IQ3_XXS,6,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 4535.466,
+        "stage_two": 2608.043,
+        "stage_one": 2607.957,
+        "peer": 4798.293
+      }
+    },
+    "mix-IQ1_S-0": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ1_S,0,0,13824,5120",
+        "valid,IQ1_S,0,1,13824,5120",
+        "valid,IQ1_S,0,2,13824,5120",
+        "valid,IQ1_S,0,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 213.419,
+        "stage_two": 217.6,
+        "stage_one": 217.429,
+        "peer": 212.565
+      }
+    },
+    "mix-IQ1_S-1": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ1_S,1,0,13824,5120",
+        "valid,IQ1_S,1,1,13824,5120",
+        "valid,IQ1_S,1,2,13824,5120",
+        "valid,IQ1_S,1,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 391.083,
+        "stage_two": 393.728,
+        "stage_one": 404.139,
+        "peer": 458.411
+      }
+    },
+    "mix-IQ1_S-2": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ1_S,2,0,13824,5120",
+        "valid,IQ1_S,2,1,13824,5120",
+        "valid,IQ1_S,2,2,13824,5120",
+        "valid,IQ1_S,2,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 776.704,
+        "stage_two": 661.845,
+        "stage_one": 661.845,
+        "peer": 892.245
+      }
+    },
+    "mix-IQ1_S-4": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ1_S,4,0,13824,5120",
+        "valid,IQ1_S,4,1,13824,5120",
+        "valid,IQ1_S,4,2,13824,5120",
+        "valid,IQ1_S,4,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 1622.784,
+        "stage_two": 1189.205,
+        "stage_one": 1189.205,
+        "peer": 1797.803
+      }
+    },
+    "mix-IQ1_S-6": {
+      "exit": 0,
+      "checks": [
+        "valid,IQ1_S,6,0,13824,5120",
+        "valid,IQ1_S,6,1,13824,5120",
+        "valid,IQ1_S,6,2,13824,5120",
+        "valid,IQ1_S,6,3,13824,5120"
+      ],
+      "microseconds": {
+        "mapped": 2533.888,
+        "stage_two": 1714.005,
+        "stage_one": 1714.176,
+        "peer": 2659.413
+      }
+    }
+  },
+  "whole_model": {
+    "maya-s-shipping": {
+      "short_warm_c1_median": {
+        "decode_tps": 21.617891228831006,
+        "ttft_ms": 1.6881194896996021,
+        "itl_ms": 46.257981212624514
+      },
+      "short_raw": [
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 0
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 14239.767181978095,
+          "itl_ms": 48.41280966932064,
+          "decode_tps": 20.655690236332294,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.5342370024882257,
+          "itl_ms": 46.30712290568549,
+          "decode_tps": 21.594949918109084,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.8118149891961366,
+          "itl_ms": 46.23358325201351,
+          "decode_tps": 21.62929908653466,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.5644239902030677,
+          "itl_ms": 46.254303826772656,
+          "decode_tps": 21.61960979339582,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.9036589947063476,
+          "itl_ms": 46.26165859847637,
+          "decode_tps": 21.61617266426619,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        }
+      ],
+      "matched": {
+        "url": "http://127.0.0.1:36677",
+        "model": "current",
+        "results": {
+          "warmup": {
+            "status": "completed",
+            "input_tokens": 7,
+            "cached_tokens": 0,
+            "output_tokens": 2,
+            "ttft_ms": 269.04,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 0.311,
+            "itl_p50_ms": null,
+            "prefill_tps": 26.02,
+            "text_head": "OK",
+            "reasoning_len": 0
+          },
+          "fib96_runs": [
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 854.56,
+              "decode_s": 5.2546,
+              "decode_tps": 18.08,
+              "e2e_s": 6.1094,
+              "itl_p50_ms": 55.099,
+              "prefill_tps": 39.79,
+              "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 83,
+              "ttft_ms": 856.34,
+              "decode_s": 4.4522,
+              "decode_tps": 18.42,
+              "e2e_s": 5.3457,
+              "itl_p50_ms": 55.968,
+              "prefill_tps": 39.7,
+              "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 860.0,
+              "decode_s": 5.0893,
+              "decode_tps": 18.67,
+              "e2e_s": 5.9501,
+              "itl_p50_ms": 53.75,
+              "prefill_tps": 39.53,
+              "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+              "reasoning_len": 0
+            }
+          ],
+          "fib96_median_tps": 18.42,
+          "code_reason_256": {
+            "status": "incomplete",
+            "input_tokens": 55,
+            "cached_tokens": 0,
+            "output_tokens": 256,
+            "ttft_ms": 1250.68,
+            "decode_s": 12.2499,
+            "decode_tps": 20.82,
+            "e2e_s": 13.5008,
+            "itl_p50_ms": 47.906,
+            "prefill_tps": 43.98,
+            "text_head": "",
+            "reasoning_len": 1089
+          },
+          "c2": {
+            "concurrency": 2,
+            "wall_s": 6.235,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 30.8,
+            "per_stream_decode_tps": [
+              17.85,
+              21.09
+            ],
+            "min_stream_tps": 17.85,
+            "max_stream_tps": 21.09,
+            "sum_stream_decode_tps": 38.94,
+            "ttft_ms": [
+              838.65,
+              1714.01
+            ]
+          },
+          "c4": {
+            "concurrency": 4,
+            "wall_s": 8.264,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 46.47,
+            "per_stream_decode_tps": [
+              20.26,
+              13.15,
+              14.86,
+              17.07
+            ],
+            "min_stream_tps": 13.15,
+            "max_stream_tps": 20.26,
+            "sum_stream_decode_tps": 65.34,
+            "ttft_ms": [
+              3573.71,
+              833.28,
+              1741.04,
+              2638.69
+            ]
+          }
+        }
+      },
+      "warm_batches": {
+        "2": [
+          {
+            "concurrency": 2,
+            "wall_s": 30.291,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 6.34,
+            "per_stream_decode_tps": [
+              26.2,
+              25.92
+            ],
+            "min_stream_tps": 25.92,
+            "max_stream_tps": 26.2,
+            "sum_stream_decode_tps": 52.12,
+            "ttft_ms": [
+              11.27,
+              26622.7
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 3.966,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 48.42,
+            "per_stream_decode_tps": [
+              24.3,
+              24.22
+            ],
+            "min_stream_tps": 24.22,
+            "max_stream_tps": 24.3,
+            "sum_stream_decode_tps": 48.52,
+            "ttft_ms": [
+              1.93,
+              41.05
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 3.902,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 49.2,
+            "per_stream_decode_tps": [
+              24.69,
+              24.6
+            ],
+            "min_stream_tps": 24.6,
+            "max_stream_tps": 24.69,
+            "sum_stream_decode_tps": 49.29,
+            "ttft_ms": [
+              1.66,
+              39.99
+            ]
+          }
+        ],
+        "4": [
+          {
+            "concurrency": 4,
+            "wall_s": 4.347,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 88.34,
+            "per_stream_decode_tps": [
+              22.88,
+              22.68,
+              22.63,
+              22.69
+            ],
+            "min_stream_tps": 22.63,
+            "max_stream_tps": 22.88,
+            "sum_stream_decode_tps": 90.88,
+            "ttft_ms": [
+              2.0,
+              157.05,
+              91.55,
+              40.76
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 34.316,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 11.19,
+            "per_stream_decode_tps": [
+              24.84,
+              24.69,
+              24.71,
+              28.29
+            ],
+            "min_stream_tps": 24.69,
+            "max_stream_tps": 28.29,
+            "sum_stream_decode_tps": 102.53,
+            "ttft_ms": [
+              2.33,
+              91.62,
+              41.57,
+              30956.11
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 4.167,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 92.16,
+            "per_stream_decode_tps": [
+              23.86,
+              23.68,
+              23.62,
+              23.67
+            ],
+            "min_stream_tps": 23.62,
+            "max_stream_tps": 23.86,
+            "sum_stream_decode_tps": 94.83,
+            "ttft_ms": [
+              2.75,
+              152.89,
+              90.67,
+              41.31
+            ]
+          }
+        ]
+      },
+      "cold_16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 92,
+        "ttft_ms": 15950.75,
+        "decode_s": 5.0281,
+        "decode_tps": 18.1,
+        "e2e_s": 21.0311,
+        "itl_p50_ms": 56.143,
+        "prefill_tps": 1028.85,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+        "reasoning_len": 0
+      },
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 63,
+        "ttft_ms": 114830.02,
+        "decode_s": 3.4971,
+        "decode_tps": 17.73,
+        "e2e_s": 118.3833,
+        "itl_p50_ms": 58.271,
+        "prefill_tps": 1141.68,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+        "reasoning_len": 0
+      },
+      "boot": {
+        "seconds": 157.8985414459894,
+        "stages": 4,
+        "prefill_chunks": 16
+      },
+      "minimum_host_available_kib": 7262792,
+      "tool": {
+        "status": "completed",
+        "prompt_tokens": 8104,
+        "cached_tokens": 7990,
+        "output_tokens": 3,
+        "reasoning_tokens": 0,
+        "ttft_ms": 2071.1,
+        "itl_ms": 17.76,
+        "e2e_s": 2.1066,
+        "decode_s": 0.03552,
+        "decode_tps": 56.31,
+        "e2e_tps": 1.42,
+        "reasoning_text": "",
+        "assistant_text": "47",
+        "tool_calls": []
+      },
+      "native_capacity": {},
+      "shutdown": 0
+    },
+    "maya-s-single": {
+      "short_warm_c1_median": {
+        "decode_tps": 22.7656573549512,
+        "ttft_ms": 1.3278435071697459,
+        "itl_ms": 43.92581325201739
+      },
+      "short_raw": [
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 0
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 21652.23430201877,
+          "itl_ms": 210.59638825194784,
+          "decode_tps": 4.748419516120314,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.2870060163550079,
+          "itl_ms": 43.964038740047876,
+          "decode_tps": 22.745862952055777,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.3686809979844838,
+          "itl_ms": 43.920703299204256,
+          "decode_tps": 22.768305716500624,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.1956719972658902,
+          "itl_ms": 43.930923204830535,
+          "decode_tps": 22.763008993401773,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.4527919993270189,
+          "itl_ms": 43.91687625985204,
+          "decode_tps": 22.77028981030194,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        }
+      ],
+      "matched": {
+        "url": "http://127.0.0.1:39255",
+        "model": "current",
+        "results": {
+          "warmup": {
+            "status": "completed",
+            "input_tokens": 7,
+            "cached_tokens": 0,
+            "output_tokens": 2,
+            "ttft_ms": 272.93,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 0.3111,
+            "itl_p50_ms": null,
+            "prefill_tps": 25.65,
+            "text_head": "OK",
+            "reasoning_len": 0
+          },
+          "fib96_runs": [
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 880.27,
+              "decode_s": 5.076,
+              "decode_tps": 18.72,
+              "e2e_s": 5.9566,
+              "itl_p50_ms": 53.348,
+              "prefill_tps": 38.62,
+              "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 83,
+              "ttft_ms": 881.99,
+              "decode_s": 4.3082,
+              "decode_tps": 19.03,
+              "e2e_s": 5.2245,
+              "itl_p50_ms": 53.858,
+              "prefill_tps": 38.55,
+              "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 886.18,
+              "decode_s": 4.906,
+              "decode_tps": 19.36,
+              "e2e_s": 5.7924,
+              "itl_p50_ms": 51.895,
+              "prefill_tps": 38.37,
+              "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+              "reasoning_len": 0
+            }
+          ],
+          "fib96_median_tps": 19.03,
+          "code_reason_256": {
+            "status": "incomplete",
+            "input_tokens": 55,
+            "cached_tokens": 0,
+            "output_tokens": 256,
+            "ttft_ms": 1287.33,
+            "decode_s": 11.6774,
+            "decode_tps": 21.84,
+            "e2e_s": 12.9649,
+            "itl_p50_ms": 45.502,
+            "prefill_tps": 42.72,
+            "text_head": "",
+            "reasoning_len": 1089
+          },
+          "c2": {
+            "concurrency": 2,
+            "wall_s": 34.049,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 5.64,
+            "per_stream_decode_tps": [
+              25.78,
+              25.86
+            ],
+            "min_stream_tps": 25.78,
+            "max_stream_tps": 25.86,
+            "sum_stream_decode_tps": 51.64,
+            "ttft_ms": [
+              859.38,
+              30370.91
+            ]
+          },
+          "c4": {
+            "concurrency": 4,
+            "wall_s": 8.196,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 46.85,
+            "per_stream_decode_tps": [
+              13.36,
+              20.97,
+              17.59,
+              15.11
+            ],
+            "min_stream_tps": 13.36,
+            "max_stream_tps": 20.97,
+            "sum_stream_decode_tps": 67.03,
+            "ttft_ms": [
+              881.79,
+              3665.28,
+              2735.56,
+              1782.91
+            ]
+          }
+        }
+      },
+      "warm_batches": {
+        "2": [
+          {
+            "concurrency": 2,
+            "wall_s": 3.86,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 49.74,
+            "per_stream_decode_tps": [
+              25.02,
+              24.92
+            ],
+            "min_stream_tps": 24.92,
+            "max_stream_tps": 25.02,
+            "sum_stream_decode_tps": 49.94,
+            "ttft_ms": [
+              11.7,
+              46.23
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 3.745,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 51.26,
+            "per_stream_decode_tps": [
+              25.72,
+              25.62
+            ],
+            "min_stream_tps": 25.62,
+            "max_stream_tps": 25.72,
+            "sum_stream_decode_tps": 51.34,
+            "ttft_ms": [
+              1.96,
+              36.65
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 3.685,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 52.1,
+            "per_stream_decode_tps": [
+              26.14,
+              26.04
+            ],
+            "min_stream_tps": 26.04,
+            "max_stream_tps": 26.14,
+            "sum_stream_decode_tps": 52.18,
+            "ttft_ms": [
+              1.67,
+              35.4
+            ]
+          }
+        ],
+        "4": [
+          {
+            "concurrency": 4,
+            "wall_s": 4.189,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 91.67,
+            "per_stream_decode_tps": [
+              23.72,
+              23.5,
+              23.53,
+              23.46
+            ],
+            "min_stream_tps": 23.46,
+            "max_stream_tps": 23.72,
+            "sum_stream_decode_tps": 94.21,
+            "ttft_ms": [
+              3.01,
+              145.19,
+              37.84,
+              84.48
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 4.062,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 94.54,
+            "per_stream_decode_tps": [
+              24.49,
+              24.17,
+              24.28,
+              24.24
+            ],
+            "min_stream_tps": 24.17,
+            "max_stream_tps": 24.49,
+            "sum_stream_decode_tps": 97.18,
+            "ttft_ms": [
+              2.25,
+              83.13,
+              37.89,
+              140.32
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 4.003,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 95.93,
+            "per_stream_decode_tps": [
+              24.61,
+              24.8,
+              24.59,
+              24.52
+            ],
+            "min_stream_tps": 24.52,
+            "max_stream_tps": 24.8,
+            "sum_stream_decode_tps": 98.52,
+            "ttft_ms": [
+              141.25,
+              2.37,
+              36.87,
+              79.87
+            ]
+          }
+        ]
+      },
+      "cold_16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 92,
+        "ttft_ms": 15936.15,
+        "decode_s": 4.8454,
+        "decode_tps": 18.78,
+        "e2e_s": 20.8316,
+        "itl_p50_ms": 54.228,
+        "prefill_tps": 1029.8,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+        "reasoning_len": 0
+      },
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 63,
+        "ttft_ms": 114322.56,
+        "decode_s": 3.3756,
+        "decode_tps": 18.37,
+        "e2e_s": 117.7515,
+        "itl_p50_ms": 55.871,
+        "prefill_tps": 1146.75,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+        "reasoning_len": 0
+      },
+      "boot": {
+        "seconds": 165.81419177999487,
+        "stages": 4,
+        "prefill_chunks": 16
+      },
+      "minimum_host_available_kib": 6096096,
+      "tool": {
+        "status": "completed",
+        "prompt_tokens": 8104,
+        "cached_tokens": 7990,
+        "output_tokens": 3,
+        "reasoning_tokens": 0,
+        "ttft_ms": 2107.54,
+        "itl_ms": 16.01,
+        "e2e_s": 2.1396,
+        "decode_s": 0.032027,
+        "decode_tps": 62.45,
+        "e2e_tps": 1.4,
+        "reasoning_text": "",
+        "assistant_text": "47",
+        "tool_calls": []
+      },
+      "native_capacity": {
+        "capacity-1048572": {
+          "status": "completed",
+          "input_tokens": 1048572,
+          "cached_tokens": 917444,
+          "output_tokens": 2,
+          "ttft_ms": 168571.6,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 168.6187,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "capacity-131072": {
+          "status": "completed",
+          "input_tokens": 131072,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 112436.11,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 112.4736,
+          "itl_p50_ms": null,
+          "prefill_tps": 1165.75,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "capacity-262132": {
+          "status": "completed",
+          "input_tokens": 262132,
+          "cached_tokens": 131054,
+          "output_tokens": 2,
+          "ttft_ms": 140878.59,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 140.9167,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "capacity-393192": {
+          "status": "completed",
+          "input_tokens": 393192,
+          "cached_tokens": 262114,
+          "output_tokens": 2,
+          "ttft_ms": 147625.37,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 147.6693,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "capacity-524282": {
+          "status": "completed",
+          "input_tokens": 524282,
+          "cached_tokens": 393174,
+          "output_tokens": 2,
+          "ttft_ms": 154549.43,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 154.5896,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "capacity-655342": {
+          "status": "completed",
+          "input_tokens": 655342,
+          "cached_tokens": 524264,
+          "output_tokens": 2,
+          "ttft_ms": 159835.46,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 159.8767,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "capacity-786402": {
+          "status": "completed",
+          "input_tokens": 786402,
+          "cached_tokens": 655324,
+          "output_tokens": 2,
+          "ttft_ms": 163915.91,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 163.9576,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "capacity-917462": {
+          "status": "completed",
+          "input_tokens": 917462,
+          "cached_tokens": 786384,
+          "output_tokens": 2,
+          "ttft_ms": 170976.96,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 171.0247,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        }
+      },
+      "shutdown": 0
+    }
+  },
+  "whole_model_status": {
+    "audit": 137,
+    "MayaS_draft_native": 1
+  },
+  "ear10": {
+    "fixed": {
+      "ear10_mean": 0.9994290741352145,
+      "ear10_median": 1.0,
+      "ear10_min": 0.9911441536784791,
+      "ear10_p5": 0.9952438561825614,
+      "full_vocab_ear_mean": 0.9993715530390513,
+      "kl_mean": 1.1394207001775094e-05,
+      "max_abs_logit_diff": 5.721582889556885,
+      "positions": 640,
+      "top1_agreement": 0.996875,
+      "top5_agreement": 0.9987499999999997
+    },
+    "free": {
+      "ear10_mean": 0.9947577500927778,
+      "ear10_median": 1.0,
+      "ear10_min": 0.9105579747917762,
+      "ear10_p5": 0.9598435480720731,
+      "full_vocab_ear_mean": 0.994166805327648,
+      "kl_mean": 0.00101143513528535,
+      "max_abs_logit_diff": 6.760871410369873,
+      "positions": 640,
+      "top1_agreement": 0.9890625,
+      "top5_agreement": 0.991249999999998
+    }
+  },
+  "decision": "Keep one-miss staging for Maya-S scalar IQ3 routing. Warm C1 coding 21.62 to 22.77 tok/s, Fibonacci 18.42 to 19.03, reasoning 20.82 to 21.84, cold-prompt 16K decode 18.10 to 18.78 and 131K decode 17.73 to 18.37. The first short request ran slower after loading (4.75 vs 20.66). One C2 client waited 30.37 s at first use; repeated C2/C4 reached 49.74\u201352.10 and 91.67\u201395.93 aggregate. Larger first-token outliers occurred in both arms. The isolated CUDA check was bit-identical, and measured fixed/free EAR@10 on all 640 positions were 0.999429/0.994758. Both local numeric gates passed before the audit command hit its cleanup timeout. Keep the original exact-reference mode.",
+  "archive_sha256": "57c6d0b9fc01aed82e6b3b7861fccd7b81153168cdde0e56a9fd1e22eab3845e"
+}
