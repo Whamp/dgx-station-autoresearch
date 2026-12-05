@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Score a run folder with the hidden tests.
 
-Usage: score.py RUN_DIR [--json OUT]
+Usage: score.py RUN_DIR [--json OUT] [--python PYTHON]
+PYTHON defaults to RUN_DIR/.venv/bin/python, which prepare.py makes.
 Each task folder is copied to a scratch folder, the hidden tests are added,
 and pytest runs there, so the agent's own folder is not changed.
 """
@@ -53,7 +54,8 @@ def score(run, python=None):
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    res = score(sys.argv[1])
+    py = sys.argv[sys.argv.index("--python") + 1] if "--python" in sys.argv else None
+    res = score(sys.argv[1], py)
     p = sum(r["passed"] for r in res.values())
     t = sum(r["total"] for r in res.values())
     for name, r in res.items():
