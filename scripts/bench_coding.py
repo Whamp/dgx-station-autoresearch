@@ -2,7 +2,7 @@
 """Multi-turn agentic coding benchmark (C=1, C=2 and C=4) via POST /v1/responses.
 
 Measures single-stream, two-way and four-way throughput on a realistic 3-turn
-coding-agent conversation with a shared ~4k-token repository context, tool
+coding-agent conversation with a shared repository context, tool
 declarations, reasoning, and warm prefix-cache reuse.
 
 Usage:
@@ -61,7 +61,7 @@ TOOLS = [
 
 
 def build_shared_repo_context(salt: str) -> str:
-    """Build a realistic ~4k-token shared Rust/CUDA repository system prompt."""
+    """Build the shared Rust repository prompt for the three-turn workload."""
     sections = [
         f"You are a senior Rust + CUDA systems engineer working on workspace session {salt}.",
         "Preserve native precision, zero per-token heap churn, and explicit safety invariants.",
@@ -461,7 +461,7 @@ def main() -> int:
         )
 
     print(
-        f"=== Multi-turn Coding Benchmark (3 turns × ~4k shared repo prefix) ===\n"
+        f"=== Multi-turn Coding Benchmark (3 turns with a shared Rust repository prompt) ===\n"
         f"  endpoint={base_url}  engine={engine_mode}  model={model_name}\n"
         f"  temp={temp}  top_p={top_p}  effort={args.effort}  max_tokens/turn={args.max_tokens}",
         flush=True,
