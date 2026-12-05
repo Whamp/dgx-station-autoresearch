@@ -365,11 +365,15 @@ the stopping reason when the request reaches its allowance.
 ## Verification and benchmarks
 
 The [formal suite](specs/README.md) checks 23 configurations across 18
-protocol modules, including 4 liveness checks, and 34 broken mutations. `just test-conform` checks
+protocol modules, including 4 liveness checks, and 35 broken mutations. `just test-conform` checks
 Rust traces against the specs. Run all test and benchmark cycles through
 `./scripts/run_test_cycle.sh`, capped at 300 seconds. Use `just bench [url]`
 or `just bench-pi [url]` to exercise an already running `ds serve`. Other
-recipes are listed by `just --list`.
+recipes are listed by `just --list`. The three-turn coding benchmark runs at
+C=1, C=2 and C=4. For a matched single-width comparison, run
+`./scripts/run_test_cycle.sh --command python3 scripts/bench_coding.py --url URL --model ID --concurrency 2 --salt matched --greedy`
+once on each fresh server. Receipts include the prompt salt, API model, per-turn
+cache use, latency and per-stream and aggregate throughput.
 
 Check revision, checkpoint, and workload before citing
 `results/cycle-<YYYYMMDD-HHMMSS>.json` or `results/latest.md`. See the

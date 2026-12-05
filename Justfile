@@ -19,7 +19,7 @@ test-conform: verify-specs
 test: verify-specs
     ./scripts/run_test_cycle.sh --command cargo test --release --workspace --exclude ds-cuda -- --skip rig_
 
-# Measure max C=1 & C=4 TPS on a 3-turn shared-prefix coding task against live ds serve (<=300s).
+# Measure C=1, C=2 and C=4 throughput on a 3-turn shared-prefix coding task against live ds serve (<=300s).
 bench url="http://127.0.0.1:8002":
     ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/bench_coding.py --url {{url}}
 

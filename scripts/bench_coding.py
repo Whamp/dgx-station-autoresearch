@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Multi-turn agentic coding benchmark (C=1 and C=4) via POST /v1/responses.
+"""Multi-turn agentic coding benchmark (C=1, C=2 and C=4) via POST /v1/responses.
 
-Measures single-stream and 4-way concurrent throughput on a realistic 3-turn
+Measures single-stream, two-way and four-way throughput on a realistic 3-turn
 coding-agent conversation with a shared ~4k-token repository context, tool
 declarations, reasoning, and warm prefix-cache reuse.
 
@@ -18,7 +18,6 @@ import concurrent.futures
 import datetime as dt
 import http.client
 import json
-import os
 import statistics
 import sys
 import time
@@ -107,8 +106,8 @@ def fetch_metrics(base_url: str) -> dict[str, float]:
                     out[base_k] = float(v)
                 except ValueError:
                     pass
-    except Exception:
-        pass
+    except (OSError, http.client.HTTPException) as error:
+        print(f"Metrics unavailable at {base_url}: {error}", file=sys.stderr)
     return out
 
 
@@ -217,6 +216,7 @@ def run_coding_session(
     top_p: float,
     effort: str,
     max_tokens: int,
+    model: str = "current",
 ) -> dict[str, Any]:
     """Run one realistic 3-turn coding session (audit -> implement -> test) with history & tool round-trip."""
     history: list[dict[str, Any]] = []
@@ -233,7 +233,7 @@ def run_coding_session(
         ),
     })
     t1 = stream_responses_turn(base_url, {
-        "model": "current",
+        "model": model,
         "instructions": shared_sys,
         "tools": TOOLS,
         "reasoning": {"effort": effort},
@@ -274,7 +274,7 @@ def run_coding_session(
         ),
     })
     t2 = stream_responses_turn(base_url, {
-        "model": "current",
+        "model": model,
         "instructions": shared_sys,
         "tools": TOOLS,
         "reasoning": {"effort": effort},
@@ -314,7 +314,7 @@ def run_coding_session(
         ),
     })
     t3 = stream_responses_turn(base_url, {
-        "model": "current",
+        "model": model,
         "instructions": shared_sys,
         "tools": TOOLS,
         "reasoning": {"effort": effort},
@@ -356,16 +356,17 @@ def run_concurrency_stage(
     top_p: float,
     effort: str,
     max_tokens: int,
+    model: str = "current",
 ) -> dict[str, Any]:
     shared_sys = build_shared_repo_context(salt)
     m_before = fetch_metrics(base_url)
     t0 = time.perf_counter()
     if concurrency == 1:
-        sessions = [run_coding_session(base_url, shared_sys, 0, temperature, top_p, effort, max_tokens)]
+        sessions = [run_coding_session(base_url, shared_sys, 0, temperature, top_p, effort, max_tokens, model)]
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
             futs = [
-                ex.submit(run_coding_session, base_url, shared_sys, i, temperature, top_p, effort, max_tokens)
+                ex.submit(run_coding_session, base_url, shared_sys, i, temperature, top_p, effort, max_tokens, model)
                 for i in range(concurrency)
             ]
             sessions = [f.result() for f in futs]
@@ -388,10 +389,15 @@ def run_concurrency_stage(
     agg_e2e_tps = tot_out / wall_s
     agg_decode_tps_est = sum(per_stream_decode)
 
-    drafts_delta = m_after.get("vllm:spec_decode_num_drafts_total", 0.0) - m_before.get("vllm:spec_decode_num_drafts_total", 0.0)
-    draft_tok_delta = m_after.get("vllm:spec_decode_num_draft_tokens_total", 0.0) - m_before.get("vllm:spec_decode_num_draft_tokens_total", 0.0)
-    acc_tok_delta = m_after.get("vllm:spec_decode_num_accepted_tokens_total", 0.0) - m_before.get("vllm:spec_decode_num_accepted_tokens_total", 0.0)
-    avg_spec_acc = (acc_tok_delta / drafts_delta) if drafts_delta > 0 else None
+    def counter_delta(name: str) -> int | None:
+        if name in m_before and name in m_after:
+            return int(m_after[name] - m_before[name])
+        return None
+
+    drafts_delta = counter_delta("vllm:spec_decode_num_drafts_total")
+    draft_tok_delta = counter_delta("vllm:spec_decode_num_draft_tokens_total")
+    acc_tok_delta = counter_delta("vllm:spec_decode_num_accepted_tokens_total")
+    avg_spec_acc = acc_tok_delta / drafts_delta if drafts_delta and acc_tok_delta is not None else None
 
     return {
         "concurrency": concurrency,
@@ -408,22 +414,25 @@ def run_concurrency_stage(
         "warm_ttft_mean_ms": round(statistics.mean(t["ttft_ms"] for t in warm_turns), 1) if warm_turns else 0.0,
         "ttft_p50_ms": round(statistics.median(ttfts), 1) if ttfts else 0.0,
         "itl_mean_ms": round(statistics.mean(itls), 2) if itls else 0.0,
-        "dspark_drafts": int(drafts_delta),
-        "dspark_draft_tokens": int(draft_tok_delta),
-        "dspark_accepted_tokens": int(acc_tok_delta),
+        "dspark_drafts": drafts_delta,
+        "dspark_draft_tokens": draft_tok_delta,
+        "dspark_accepted_tokens": acc_tok_delta,
         "dspark_avg_accepted_per_step": round(avg_spec_acc, 2) if avg_spec_acc is not None else None,
         "sessions": sessions,
     }
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Multi-turn coding benchmark (C=1 and C=4)")
+    ap = argparse.ArgumentParser(description="Multi-turn coding benchmark (C=1, C=2 and C=4)")
     ap.add_argument("--url", default="http://127.0.0.1:8002", help="Base URL of running ds serve")
     ap.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature (default: 1.0 per model card)")
     ap.add_argument("--top-p", type=float, default=1.0, help="Nucleus top_p (default: 1.0 per model card)")
     ap.add_argument("--effort", default="low", help="Reasoning effort (default: low for crisp 3-turn coding timing)")
     ap.add_argument("--max-tokens", type=int, default=384, help="Max output tokens per turn (default: 384)")
     ap.add_argument("--greedy", action="store_true", help="Shortcut for --temperature 0.0 --top-p 1.0")
+    ap.add_argument("--model", default="current", help="Model identifier for the Responses API")
+    ap.add_argument("--salt", help="Use the same repository prompt when comparing fresh servers")
+    ap.add_argument("--concurrency", type=int, choices=(1, 2, 4), help="Run only this width in the cycle")
     args = ap.parse_args()
 
     base_url = args.url.rstrip("/")
@@ -432,7 +441,7 @@ def main() -> int:
 
     try:
         health = fetch_json(f"{base_url}/health")
-    except Exception as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         print(f"ERROR: server at {base_url}/health is not reachable: {e}", file=sys.stderr)
         print("Start the server first (e.g. `ds serve -p 8002`).", file=sys.stderr)
         return 1
@@ -454,12 +463,14 @@ def main() -> int:
         flush=True,
     )
 
-    salt = uuid.uuid4().hex[:8]
-    print("\n[1/2] Running C=1 single-stream multi-turn coding session...", flush=True)
-    c1 = run_concurrency_stage(base_url, 1, f"{salt}-c1", temp, top_p, args.effort, args.max_tokens)
-
-    print("[2/2] Running C=4 concurrent multi-turn coding sessions...", flush=True)
-    c4 = run_concurrency_stage(base_url, 4, f"{salt}-c4", temp, top_p, args.effort, args.max_tokens)
+    salt = args.salt if args.salt is not None else uuid.uuid4().hex[:8]
+    widths = (args.concurrency,) if args.concurrency else (1, 2, 4)
+    stages = {}
+    for width in widths:
+        print(f"Running C={width} multi-turn coding benchmark...", flush=True)
+        stages[f"c{width}"] = run_concurrency_stage(
+            base_url, width, f"{salt}-c{width}", temp, top_p, args.effort, args.max_tokens, args.model
+        )
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     receipt_path = ROOT / "results" / f"bench-coding-{stamp}.json"
@@ -475,16 +486,17 @@ def main() -> int:
             "reasoning_effort": args.effort,
             "max_output_tokens_per_turn": args.max_tokens,
             "turns_per_session": 3,
+            "request_model": args.model,
+            "salt": salt,
         },
         "health_before": health,
-        "c1": c1,
-        "c4": c4,
+        **stages,
     }
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
 
     print("\n=== Summary ===")
     print(f"{'CONC':<5} {'MAX TURN':>10} {'STREAM TPS':>11} {'AGG DECODE':>11} {'AGG E2E':>9} {'COLD TTFT':>10} {'WARM TTFT':>10} {'ITL':>7} {'CACHE%':>7} {'SPEC ACC':>9}")
-    for r in (c1, c4):
+    for r in stages.values():
         spec = f"{r['dspark_avg_accepted_per_step']:.2f}" if r["dspark_avg_accepted_per_step"] is not None else "—"
         print(
             f"C={r['concurrency']:<3} {r['max_turn_decode_tps']:>8.1f}/s "
