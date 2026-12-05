@@ -10,27 +10,30 @@ if [[ $(git -C "$upstream" rev-parse HEAD) != "$revision" ]] ||
   exit 1
 fi
 
-if [[ "$*" == --selected-values ]]; then
-  exec "$root/scripts/run_test_cycle.sh" --command lake -d "$upstream/lean" env lean -DwarningAsError=true "$root/specs/tensorlean/SelectedValues.lean"
-fi
-if [[ "$*" == --routed-down ]]; then
-  exec "$root/scripts/run_test_cycle.sh" --command lake -d "$upstream/lean" env lean -DwarningAsError=true "$root/specs/tensorlean/RoutedDown.lean"
-fi
-if [[ "$*" == --head-shards ]]; then
-  exec "$root/scripts/run_test_cycle.sh" --command lake -d "$upstream/lean" env lean -DwarningAsError=true "$root/specs/tensorlean/HeadShards.lean"
-fi
-if [[ "$*" == --peer-rows ]]; then
-  exec "$root/scripts/run_test_cycle.sh" --command lake -d "$upstream/lean" env lean -DwarningAsError=true "$root/specs/tensorlean/PeerRows.lean"
-fi
-if [[ "$*" == --topk ]]; then
-  exec "$root/scripts/run_test_cycle.sh" --command lake -d "$upstream/lean" env lean -DwarningAsError=true "$root/specs/tensorlean/StableCompaction.lean"
+# These proofs depend only on the pinned Lean environment and the checked-in
+# model of each operation. They can run without allocating a GPU.
+serving_proofs=()
+case "$*" in
+  --selected-values) serving_proofs=(SelectedValues) ;;
+  --routed-down) serving_proofs=(RoutedDown) ;;
+  --head-shards) serving_proofs=(HeadShards) ;;
+  --peer-rows) serving_proofs=(PeerRows) ;;
+  --topk) serving_proofs=(StableCompaction) ;;
+  --serving) serving_proofs=(SelectedValues RoutedDown HeadShards PeerRows StableCompaction IndexStaging PromptLookup) ;;
+esac
+if (( ${#serving_proofs[@]} )); then
+  for proof in "${serving_proofs[@]}"; do
+    "$root/scripts/run_test_cycle.sh" --command lake -d "$upstream/lean" env lean \
+      -DwarningAsError=true "$root/specs/tensorlean/$proof.lean"
+  done
+  exit 0
 fi
 
 cycles=()
 case "$*" in
   "") ;;
   --whole|--bounds|"--bounds --gpu"|"--bounds --routed"|--numerics|"--numerics --gpu") cycles=("$root/scripts/run_test_cycle.sh" --command) ;;
-  *) echo "usage: $0 [--whole | --topk | --peer-rows | --head-shards | --routed-down | --selected-values | --bounds [--gpu | --routed] | --numerics [--gpu]]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--whole | --serving | --topk | --peer-rows | --head-shards | --routed-down | --selected-values | --bounds [--gpu | --routed] | --numerics [--gpu]]" >&2; exit 2 ;;
 esac
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT

@@ -381,3 +381,16 @@ Maya-S uses IQ3_XXS down weights in 32 layers and IQ3_S in eight. Single-token d
 Set both `DS_GGUF_IQ3_PARALLEL_DOWN=0` and `DS_GGUF_IQ3_STAGE_EXPERTS=0` to run the previous Maya-S path. `DS_GGUF_EXACT_REF=1` also selects the original kernels. Mix-128G has no IQ3 down weights. These changes require no additional KV or weight allocation.
 
 Run `specs/tensorlean/verify.sh --routed-down` with the pinned TensorLean checkout. Lean checks the warp-to-route mapping, FP32 operation order for an identical per-route dot, and the workspace bounds. The [hardware workload](../../results/cycle40-workload.zip) compares the routed dot outputs and the actual GGUF byte copies. It includes invalid IDs, a repeated ID and a workspace too small to copy all six selected experts. On the four-3090 rig, the repeated coding request improved from 17.45 to 21.57 tokens/s. Cold 131K retrieval improved from 13.18 to 17.13 tokens/s. [Serving receipt](../../results/cycle40-mayas-experts.json)
+
+## Recheck the serving optimizations
+
+Run `TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --serving`
+with the pinned Lean toolchain on PATH. This checks the address, ordering and
+arithmetic lemmas for the serving changes in seven bounded CPU cycles.
+
+The [index staging proof](../../specs/tensorlean/IndexStaging.lean) checks the
+addresses and stored values when several KV slots reuse one host transfer
+buffer. The [prompt lookup proof](../../specs/tensorlean/PromptLookup.lean)
+shows that target verification emits the same greedy prefix as scalar decoding
+when each row receives the same target function. Hardware replays check the
+actual stream ordering and model outputs.
