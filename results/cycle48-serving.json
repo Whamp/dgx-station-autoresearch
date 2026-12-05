@@ -1,0 +1,4650 @@
+{
+  "cycle": 48,
+  "source": "a442bf5b33722caae39a3d3da2cbccd0289251c0",
+  "normal_mode": "Four 1,048,576-token slots. The CLI runs without DS_GGUF performance switches. The plain comparison explicitly selects DS_DRAFTER=none. The default comparison allows normal automatic DSpark discovery. Long-context prefill TPS divides cold prompt tokens by client TTFT. C=1 decode excludes time to first token. Aggregate tokens/s includes queueing and prefill.",
+  "normal_status": {
+    "plain": {
+      "boot_exit": 0,
+      "boot_s": 61.79276084402227,
+      "sharding_selected": true,
+      "short": 0,
+      "matched": 0,
+      "long": 0,
+      "tool": 0,
+      "repository_edits": 0,
+      "three_turn": 0,
+      "mixed_prefill": 0,
+      "independent_slots": 0,
+      "release_capacity": {
+        "131072": 0,
+        "262132": 0,
+        "393192": 0,
+        "524282": 0,
+        "655342": 0,
+        "786402": 0,
+        "917462": 0,
+        "1048572": 0,
+        "branches": 0
+      }
+    },
+    "default": {
+      "boot_exit": 0,
+      "boot_s": 73.81499894501758,
+      "sharding_selected": true,
+      "short": 0,
+      "matched": 0,
+      "long": 0,
+      "tool": 0,
+      "repository_edits": 0,
+      "three_turn": 0,
+      "mixed_prefill": 0
+    }
+  },
+  "native": {
+    "plain": {
+      "warm_c1": {
+        "plain": {
+          "decode_tps": 52.33225931898473,
+          "ttft_ms": 1.1942099954467267,
+          "itl_ms": 19.108675555147297
+        }
+      },
+      "C2": {
+        "c2-0-0": {
+          "aggregate_e2e_tps": 67.25955353591685,
+          "streams": [
+            {
+              "decode_tps": 38.00245041189216,
+              "ttft_ms": 438.7365900038276,
+              "itl_ms": 26.31409262196073,
+              "input_tokens": 45,
+              "output_tokens": 128,
+              "cached_tokens": 0,
+              "reasoning_tokens": 128
+            },
+            {
+              "decode_tps": 43.60247578449315,
+              "ttft_ms": 842.0686229947023,
+              "itl_ms": 22.934477504042132,
+              "input_tokens": 46,
+              "output_tokens": 128,
+              "cached_tokens": 0,
+              "reasoning_tokens": 128
+            }
+          ]
+        },
+        "c2-0-1": {
+          "aggregate_e2e_tps": 91.52120150829872,
+          "streams": [
+            {
+              "decode_tps": 46.47457851979212,
+              "ttft_ms": 1.1082770070061088,
+              "itl_ms": 21.517139732082352,
+              "input_tokens": 45,
+              "output_tokens": 128,
+              "cached_tokens": 45,
+              "reasoning_tokens": 128
+            },
+            {
+              "decode_tps": 46.395651131731924,
+              "ttft_ms": 8.782576973317191,
+              "itl_ms": 21.553744275744375,
+              "input_tokens": 46,
+              "output_tokens": 128,
+              "cached_tokens": 46,
+              "reasoning_tokens": 128
+            }
+          ]
+        }
+      },
+      "cold": {
+        "16k": {
+          "status": "completed",
+          "input_tokens": 16411,
+          "cached_tokens": 0,
+          "output_tokens": 57,
+          "ttft_ms": 7839.1,
+          "decode_s": 1.3193,
+          "decode_tps": 42.45,
+          "e2e_s": 9.1827,
+          "itl_p50_ms": 23.779,
+          "prefill_tps": 2093.48,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        },
+        "131k": {
+          "status": "completed",
+          "input_tokens": 131099,
+          "cached_tokens": 0,
+          "output_tokens": 57,
+          "ttft_ms": 59814.69,
+          "decode_s": 1.3158,
+          "decode_tps": 42.56,
+          "e2e_s": 61.155,
+          "itl_p50_ms": 23.705,
+          "prefill_tps": 2191.75,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        }
+      },
+      "matched": {
+        "url": "http://127.0.0.1:44097",
+        "model": "current",
+        "results": {
+          "warmup": {
+            "status": "completed",
+            "input_tokens": 7,
+            "cached_tokens": 0,
+            "output_tokens": 2,
+            "ttft_ms": 130.14,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 0.1586,
+            "itl_p50_ms": null,
+            "prefill_tps": 53.79,
+            "text_head": "OK",
+            "reasoning_len": 0
+          },
+          "fib96_runs": [
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 343.04,
+              "decode_s": 2.0143,
+              "decode_tps": 47.16,
+              "e2e_s": 2.3575,
+              "itl_p50_ms": 20.984,
+              "prefill_tps": 99.12,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 343.37,
+              "decode_s": 1.9414,
+              "decode_tps": 48.93,
+              "e2e_s": 2.285,
+              "itl_p50_ms": 20.237,
+              "prefill_tps": 99.02,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 344.45,
+              "decode_s": 1.893,
+              "decode_tps": 50.18,
+              "e2e_s": 2.2377,
+              "itl_p50_ms": 19.841,
+              "prefill_tps": 98.71,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            }
+          ],
+          "fib96_median_tps": 48.93,
+          "code_reason_256": {
+            "status": "incomplete",
+            "input_tokens": 55,
+            "cached_tokens": 0,
+            "output_tokens": 256,
+            "ttft_ms": 492.94,
+            "decode_s": 4.9796,
+            "decode_tps": 51.21,
+            "e2e_s": 5.4729,
+            "itl_p50_ms": 19.398,
+            "prefill_tps": 111.58,
+            "text_head": "",
+            "reasoning_len": 1112
+          },
+          "c2": {
+            "concurrency": 2,
+            "wall_s": 3.068,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 62.58,
+            "per_stream_decode_tps": [
+              35.31,
+              40.56
+            ],
+            "min_stream_tps": 35.31,
+            "max_stream_tps": 40.56,
+            "sum_stream_decode_tps": 75.87,
+            "ttft_ms": [
+              349.36,
+              723.17
+            ]
+          },
+          "c4": {
+            "concurrency": 4,
+            "wall_s": 4.267,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 89.99,
+            "per_stream_decode_tps": [
+              34.22,
+              24.92,
+              30.29,
+              27.25
+            ],
+            "min_stream_tps": 24.92,
+            "max_stream_tps": 34.22,
+            "sum_stream_decode_tps": 116.68,
+            "ttft_ms": [
+              1490.09,
+              348.5,
+              1102.3,
+              719.31
+            ]
+          }
+        }
+      },
+      "tool": {
+        "status": "completed",
+        "prompt_tokens": 8098,
+        "cached_tokens": 7990,
+        "output_tokens": 16,
+        "reasoning_tokens": 13,
+        "ttft_ms": 858.99,
+        "itl_ms": 20.94,
+        "e2e_s": 1.173,
+        "decode_s": 0.314035,
+        "decode_tps": 47.77,
+        "e2e_tps": 13.64,
+        "reasoning_text": "The audit code is 47. Reply with just the number.",
+        "assistant_text": "47",
+        "tool_calls": []
+      },
+      "C4": [
+        {
+          "aggregate_e2e_tps": 103.09783911327058,
+          "streams": [
+            {
+              "decode_tps": 26.91887512757117,
+              "ttft_ms": 1.071787002729252,
+              "itl_ms": 37.148654810459306,
+              "input_tokens": 45,
+              "output_tokens": 96,
+              "cached_tokens": 45,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 26.4108214841652,
+              "ttft_ms": 7.266133005032316,
+              "itl_ms": 37.86326754734067,
+              "input_tokens": 46,
+              "output_tokens": 96,
+              "cached_tokens": 46,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 29.72951603748477,
+              "ttft_ms": 427.6578880089801,
+              "itl_ms": 33.63660541056704,
+              "input_tokens": 42,
+              "output_tokens": 96,
+              "cached_tokens": 0,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 34.75053162331143,
+              "ttft_ms": 832.483821985079,
+              "itl_ms": 28.776538179035445,
+              "input_tokens": 44,
+              "output_tokens": 96,
+              "cached_tokens": 0,
+              "reasoning_tokens": 96
+            }
+          ]
+        },
+        {
+          "aggregate_e2e_tps": 133.7834866621419,
+          "streams": [
+            {
+              "decode_tps": 35.66670824269687,
+              "ttft_ms": 1.106162992073223,
+              "itl_ms": 28.03735049490474,
+              "input_tokens": 45,
+              "output_tokens": 96,
+              "cached_tokens": 45,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 34.805012342856244,
+              "ttft_ms": 8.573269005864859,
+              "itl_ms": 28.731493905223417,
+              "input_tokens": 46,
+              "output_tokens": 96,
+              "cached_tokens": 46,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 34.72831337289925,
+              "ttft_ms": 18.39955901959911,
+              "itl_ms": 28.794948642117607,
+              "input_tokens": 42,
+              "output_tokens": 96,
+              "cached_tokens": 42,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 35.218961056054766,
+              "ttft_ms": 20.940941001754254,
+              "itl_ms": 28.393796126137634,
+              "input_tokens": 44,
+              "output_tokens": 96,
+              "cached_tokens": 44,
+              "reasoning_tokens": 96
+            }
+          ]
+        }
+      ],
+      "repository_edits": {
+        "revision": "8b96560",
+        "files": [
+          "crates/ds-config/src/lib.rs",
+          "crates/ds-engine/src/lane.rs",
+          "crates/ds-frontend/src/tokenizer.rs",
+          "crates/ds-server/src/http.rs",
+          "scripts/bench_coding.py"
+        ],
+        "shared_prefix_sha256": "3246a173143d2affa53c32b2a8a66e4bff7451c9a63a597afe6a8d8c896054d3",
+        "batches": [
+          {
+            "c": 1,
+            "wall_s": 25.33185646898346,
+            "aggregate_e2e_tps": 6.553013601796292,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 0,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 21345.78,
+                "itl_ms": 23.95,
+                "e2e_s": 25.2974,
+                "decode_s": 3.951595,
+                "decode_tps": 41.76,
+                "e2e_tps": 6.56,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=7.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 7.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 1,
+            "wall_s": 4.277196620008908,
+            "aggregate_e2e_tps": 37.641477421644616,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 478.47,
+                "itl_ms": 23.73,
+                "e2e_s": 4.275,
+                "decode_s": 3.796507,
+                "decode_tps": 42.14,
+                "e2e_tps": 37.66,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=12.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 12.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 2,
+            "wall_s": 5.237145510996925,
+            "aggregate_e2e_tps": 62.438593564636975,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 970.24,
+                "itl_ms": 25.84,
+                "e2e_s": 5.2335,
+                "decode_s": 4.263265,
+                "decode_tps": 38.7,
+                "e2e_tps": 31.72,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=17.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 17.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 496.48,
+                "itl_ms": 28.57,
+                "e2e_s": 5.0674,
+                "decode_s": 4.570945,
+                "decode_tps": 35.0,
+                "e2e_tps": 31.77,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=18.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 18.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 4,
+            "wall_s": 7.20039293699665,
+            "aggregate_e2e_tps": 90.82837641257804,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 1036.65,
+                "itl_ms": 37.11,
+                "e2e_s": 6.9737,
+                "decode_s": 5.937093,
+                "decode_tps": 26.95,
+                "e2e_tps": 23.09,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=22.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 22.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29641,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 1486.41,
+                "itl_ms": 34.71,
+                "e2e_s": 7.0395,
+                "decode_s": 5.553089,
+                "decode_tps": 28.81,
+                "e2e_tps": 22.87,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=23.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 23.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 523.95,
+                "itl_ms": 39.39,
+                "e2e_s": 7.0239,
+                "decode_s": 6.499923,
+                "decode_tps": 25.38,
+                "e2e_tps": 23.63,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=24.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 24.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29641,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 2025.55,
+                "itl_ms": 31.33,
+                "e2e_s": 7.1955,
+                "decode_s": 5.169953,
+                "decode_tps": 31.92,
+                "e2e_tps": 23.07,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=25.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 25.0,
+                "correct_python_ast": true
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "default": {
+      "warm_c1": {
+        "greedy": {
+          "decode_tps": 59.485335219592116,
+          "ttft_ms": 1.2753195042023435,
+          "itl_ms": 16.810890240067668
+        },
+        "sampled": {
+          "decode_tps": 50.4701897979955,
+          "ttft_ms": 1.169448485597968,
+          "itl_ms": 19.813677559122738
+        }
+      },
+      "C2": {
+        "c2-0-0": {
+          "aggregate_e2e_tps": 62.413255433412004,
+          "streams": [
+            {
+              "decode_tps": 36.14931001823467,
+              "ttft_ms": 467.8199469926767,
+              "itl_ms": 27.663045283452806,
+              "input_tokens": 45,
+              "output_tokens": 128,
+              "cached_tokens": 0,
+              "reasoning_tokens": 128
+            },
+            {
+              "decode_tps": 40.94681850731571,
+              "ttft_ms": 948.6134870094247,
+              "itl_ms": 24.421921811125234,
+              "input_tokens": 46,
+              "output_tokens": 128,
+              "cached_tokens": 0,
+              "reasoning_tokens": 128
+            }
+          ]
+        },
+        "c2-0-1": {
+          "aggregate_e2e_tps": 83.34343465536807,
+          "streams": [
+            {
+              "decode_tps": 43.03625949288651,
+              "ttft_ms": 1.1620689765550196,
+              "itl_ms": 23.23622014978534,
+              "input_tokens": 45,
+              "output_tokens": 128,
+              "cached_tokens": 45,
+              "reasoning_tokens": 128
+            },
+            {
+              "decode_tps": 42.22436141919426,
+              "ttft_ms": 12.828136997995898,
+              "itl_ms": 23.683010622048677,
+              "input_tokens": 46,
+              "output_tokens": 128,
+              "cached_tokens": 46,
+              "reasoning_tokens": 128
+            }
+          ]
+        },
+        "c2-1-0": {
+          "aggregate_e2e_tps": 85.10546767041853,
+          "streams": [
+            {
+              "decode_tps": 43.199161689929056,
+              "ttft_ms": 1.2397569953463972,
+              "itl_ms": 23.148597354219685,
+              "input_tokens": 45,
+              "output_tokens": 128,
+              "cached_tokens": 45,
+              "reasoning_tokens": 128
+            },
+            {
+              "decode_tps": 43.21942707449054,
+              "ttft_ms": 18.4372809890192,
+              "itl_ms": 23.13774308660911,
+              "input_tokens": 46,
+              "output_tokens": 128,
+              "cached_tokens": 46,
+              "reasoning_tokens": 128
+            }
+          ]
+        },
+        "c2-1-1": {
+          "aggregate_e2e_tps": 87.16565675393933,
+          "streams": [
+            {
+              "decode_tps": 44.249815529119545,
+              "ttft_ms": 1.1936099908780307,
+              "itl_ms": 22.5989642678155,
+              "input_tokens": 45,
+              "output_tokens": 128,
+              "cached_tokens": 45,
+              "reasoning_tokens": 128
+            },
+            {
+              "decode_tps": 44.28070817701505,
+              "ttft_ms": 17.802203976316378,
+              "itl_ms": 22.583197992282194,
+              "input_tokens": 46,
+              "output_tokens": 128,
+              "cached_tokens": 46,
+              "reasoning_tokens": 128
+            }
+          ]
+        }
+      },
+      "cold": {
+        "16k": {
+          "status": "completed",
+          "input_tokens": 16411,
+          "cached_tokens": 0,
+          "output_tokens": 57,
+          "ttft_ms": 8107.95,
+          "decode_s": 1.169,
+          "decode_tps": 47.9,
+          "e2e_s": 9.2772,
+          "itl_p50_ms": 0.045,
+          "prefill_tps": 2024.06,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        },
+        "131k": {
+          "status": "completed",
+          "input_tokens": 131099,
+          "cached_tokens": 0,
+          "output_tokens": 57,
+          "ttft_ms": 62917.85,
+          "decode_s": 1.0507,
+          "decode_tps": 53.3,
+          "e2e_s": 64.0196,
+          "itl_p50_ms": 0.039,
+          "prefill_tps": 2083.65,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        }
+      },
+      "matched": {
+        "url": "http://127.0.0.1:39503",
+        "model": "current",
+        "results": {
+          "warmup": {
+            "status": "completed",
+            "input_tokens": 7,
+            "cached_tokens": 0,
+            "output_tokens": 2,
+            "ttft_ms": 138.5,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 0.1952,
+            "itl_p50_ms": null,
+            "prefill_tps": 50.54,
+            "text_head": "OK",
+            "reasoning_len": 0
+          },
+          "fib96_runs": [
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 371.21,
+              "decode_s": 1.2298,
+              "decode_tps": 77.25,
+              "e2e_s": 1.6012,
+              "itl_p50_ms": 0.036,
+              "prefill_tps": 91.59,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 371.38,
+              "decode_s": 1.1661,
+              "decode_tps": 81.47,
+              "e2e_s": 1.5377,
+              "itl_p50_ms": 0.03,
+              "prefill_tps": 91.55,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 374.8,
+              "decode_s": 1.241,
+              "decode_tps": 76.55,
+              "e2e_s": 1.616,
+              "itl_p50_ms": 0.037,
+              "prefill_tps": 90.71,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            }
+          ],
+          "fib96_median_tps": 77.25,
+          "code_reason_256": {
+            "status": "incomplete",
+            "input_tokens": 55,
+            "cached_tokens": 0,
+            "output_tokens": 256,
+            "ttft_ms": 524.37,
+            "decode_s": 4.0821,
+            "decode_tps": 62.47,
+            "e2e_s": 4.6067,
+            "itl_p50_ms": 0.044,
+            "prefill_tps": 104.89,
+            "text_head": "",
+            "reasoning_len": 1112
+          },
+          "c2": {
+            "concurrency": 2,
+            "wall_s": 3.071,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 62.53,
+            "per_stream_decode_tps": [
+              57.03,
+              74.27
+            ],
+            "min_stream_tps": 57.03,
+            "max_stream_tps": 74.27,
+            "sum_stream_decode_tps": 131.3,
+            "ttft_ms": [
+              378.24,
+              1788.95
+            ]
+          },
+          "c4": {
+            "concurrency": 4,
+            "wall_s": 4.509,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 85.17,
+            "per_stream_decode_tps": [
+              29.02,
+              23.81,
+              33.0,
+              26.06
+            ],
+            "min_stream_tps": 23.81,
+            "max_stream_tps": 33.0,
+            "sum_stream_decode_tps": 111.89,
+            "ttft_ms": [
+              1207.81,
+              378.73,
+              1628.33,
+              798.02
+            ]
+          }
+        }
+      },
+      "tool": {
+        "status": "completed",
+        "prompt_tokens": 8098,
+        "cached_tokens": 8097,
+        "output_tokens": 16,
+        "reasoning_tokens": 13,
+        "ttft_ms": 45.86,
+        "itl_ms": 22.89,
+        "e2e_s": 0.3892,
+        "decode_s": 0.343367,
+        "decode_tps": 43.69,
+        "e2e_tps": 41.11,
+        "reasoning_text": "The audit code is 47. Reply with just the number.",
+        "assistant_text": "47",
+        "tool_calls": []
+      },
+      "C4": [
+        {
+          "aggregate_e2e_tps": 92.71155793971799,
+          "streams": [
+            {
+              "decode_tps": 26.506721145425416,
+              "ttft_ms": 1.3102299999445677,
+              "itl_ms": 37.72628061062852,
+              "input_tokens": 45,
+              "output_tokens": 96,
+              "cached_tokens": 45,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 25.677388295017614,
+              "ttft_ms": 17.290160001721233,
+              "itl_ms": 38.94477072631401,
+              "input_tokens": 46,
+              "output_tokens": 96,
+              "cached_tokens": 46,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 31.623198998214068,
+              "ttft_ms": 1035.9323669981677,
+              "itl_ms": 31.62235421079554,
+              "input_tokens": 42,
+              "output_tokens": 96,
+              "cached_tokens": 0,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 28.022646744615688,
+              "ttft_ms": 502.23638501483947,
+              "itl_ms": 35.685422905034535,
+              "input_tokens": 44,
+              "output_tokens": 96,
+              "cached_tokens": 0,
+              "reasoning_tokens": 96
+            }
+          ]
+        },
+        {
+          "aggregate_e2e_tps": 121.00534294365792,
+          "streams": [
+            {
+              "decode_tps": 36.20408139449027,
+              "ttft_ms": 1.1102909920737147,
+              "itl_ms": 27.62119522116049,
+              "input_tokens": 45,
+              "output_tokens": 96,
+              "cached_tokens": 45,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 34.612724905017245,
+              "ttft_ms": 11.22655300423503,
+              "itl_ms": 28.891108768354904,
+              "input_tokens": 46,
+              "output_tokens": 96,
+              "cached_tokens": 46,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 32.103873785425236,
+              "ttft_ms": 112.66107598203234,
+              "itl_ms": 31.14888896847046,
+              "input_tokens": 42,
+              "output_tokens": 96,
+              "cached_tokens": 42,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 32.7544543682546,
+              "ttft_ms": 26.40773297753185,
+              "itl_ms": 30.530198694721452,
+              "input_tokens": 44,
+              "output_tokens": 96,
+              "cached_tokens": 44,
+              "reasoning_tokens": 96
+            }
+          ]
+        }
+      ],
+      "repository_edits": {
+        "revision": "8b96560",
+        "files": [
+          "crates/ds-config/src/lib.rs",
+          "crates/ds-engine/src/lane.rs",
+          "crates/ds-frontend/src/tokenizer.rs",
+          "crates/ds-server/src/http.rs",
+          "scripts/bench_coding.py"
+        ],
+        "shared_prefix_sha256": "3246a173143d2affa53c32b2a8a66e4bff7451c9a63a597afe6a8d8c896054d3",
+        "batches": [
+          {
+            "c": 1,
+            "wall_s": 26.203446856990922,
+            "aggregate_e2e_tps": 6.33504442777963,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 0,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 24210.89,
+                "itl_ms": 11.87,
+                "e2e_s": 26.1689,
+                "decode_s": 1.958004,
+                "decode_tps": 84.27,
+                "e2e_tps": 6.34,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=7.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 7.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 1,
+            "wall_s": 2.353844194993144,
+            "aggregate_e2e_tps": 68.39874973138099,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 488.66,
+                "itl_ms": 11.64,
+                "e2e_s": 2.3515,
+                "decode_s": 1.862884,
+                "decode_tps": 85.89,
+                "e2e_tps": 68.47,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=12.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 12.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 2,
+            "wall_s": 4.671178032003809,
+            "aggregate_e2e_tps": 70.00375446185379,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 503.42,
+                "itl_ms": 25.06,
+                "e2e_s": 4.638,
+                "decode_s": 4.134571,
+                "decode_tps": 39.91,
+                "e2e_tps": 35.79,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=17.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 17.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 1084.36,
+                "itl_ms": 22.4,
+                "e2e_s": 4.6682,
+                "decode_s": 3.583861,
+                "decode_tps": 44.64,
+                "e2e_tps": 34.49,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=18.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 18.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 4,
+            "wall_s": 7.5609321979864035,
+            "aggregate_e2e_tps": 85.83597670308947,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29641,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 1672.4,
+                "itl_ms": 36.22,
+                "e2e_s": 7.4674,
+                "decode_s": 5.794968,
+                "decode_tps": 27.61,
+                "e2e_tps": 21.56,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=22.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 22.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 542.89,
+                "itl_ms": 39.05,
+                "e2e_s": 6.7917,
+                "decode_s": 6.248775,
+                "decode_tps": 25.61,
+                "e2e_tps": 23.71,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=23.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 23.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 1197.03,
+                "itl_ms": 38.06,
+                "e2e_s": 7.2872,
+                "decode_s": 6.090165,
+                "decode_tps": 26.27,
+                "e2e_tps": 22.09,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=24.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 24.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29641,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 2244.97,
+                "itl_ms": 32.19,
+                "e2e_s": 7.5566,
+                "decode_s": 5.311677,
+                "decode_tps": 31.06,
+                "e2e_tps": 21.97,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=25.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 25.0,
+                "correct_python_ast": true
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "maya": {
+    "plain": {
+      "warm_c1": {
+        "plain": {
+          "decode_tps": 53.1107224747778,
+          "ttft_ms": 25.194881498464383,
+          "itl_ms": 18.828636377923353
+        }
+      },
+      "C2": {
+        "c2-0-0": {
+          "aggregate_e2e_tps": 56.257197755487134,
+          "streams": [
+            {
+              "decode_tps": 31.67641316594596,
+              "ttft_ms": 515.9399970143568,
+              "itl_ms": 31.569230858342884,
+              "input_tokens": 45,
+              "output_tokens": 128,
+              "cached_tokens": 0,
+              "reasoning_tokens": 128
+            },
+            {
+              "decode_tps": 35.7309382807941,
+              "ttft_ms": 943.5313009889796,
+              "itl_ms": 27.98695047248492,
+              "input_tokens": 46,
+              "output_tokens": 128,
+              "cached_tokens": 0,
+              "reasoning_tokens": 128
+            }
+          ]
+        },
+        "c2-0-1": {
+          "aggregate_e2e_tps": 69.95519649242883,
+          "streams": [
+            {
+              "decode_tps": 35.43812532302714,
+              "ttft_ms": 34.65993399731815,
+              "itl_ms": 28.218196952710016,
+              "input_tokens": 45,
+              "output_tokens": 128,
+              "cached_tokens": 44,
+              "reasoning_tokens": 128
+            },
+            {
+              "decode_tps": 35.6463087547493,
+              "ttft_ms": 44.16071099694818,
+              "itl_ms": 28.053395566988854,
+              "input_tokens": 46,
+              "output_tokens": 128,
+              "cached_tokens": 45,
+              "reasoning_tokens": 128
+            }
+          ]
+        }
+      },
+      "cold": {
+        "16k": {
+          "status": "completed",
+          "input_tokens": 16411,
+          "cached_tokens": 0,
+          "output_tokens": 57,
+          "ttft_ms": 8970.44,
+          "decode_s": 1.2676,
+          "decode_tps": 44.18,
+          "e2e_s": 10.2634,
+          "itl_p50_ms": 23.226,
+          "prefill_tps": 1829.45,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        },
+        "131k": {
+          "status": "completed",
+          "input_tokens": 131099,
+          "cached_tokens": 0,
+          "output_tokens": 56,
+          "ttft_ms": 57246.65,
+          "decode_s": 1.1798,
+          "decode_tps": 46.62,
+          "e2e_s": 58.4503,
+          "itl_p50_ms": 21.426,
+          "prefill_tps": 2290.07,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        }
+      },
+      "matched": {
+        "url": "http://127.0.0.1:39481",
+        "model": "deepseek-v4.1-flash-abliterated",
+        "results": {
+          "warmup": {
+            "status": "completed",
+            "input_tokens": 7,
+            "cached_tokens": 0,
+            "output_tokens": 2,
+            "ttft_ms": 380.45,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 0.4049,
+            "itl_p50_ms": null,
+            "prefill_tps": 18.4,
+            "text_head": "OK",
+            "reasoning_len": 0
+          },
+          "fib96_runs": [
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 516.29,
+              "decode_s": 2.0712,
+              "decode_tps": 45.87,
+              "e2e_s": 2.588,
+              "itl_p50_ms": 21.805,
+              "prefill_tps": 65.85,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 420.87,
+              "decode_s": 1.7458,
+              "decode_tps": 54.41,
+              "e2e_s": 2.1673,
+              "itl_p50_ms": 18.322,
+              "prefill_tps": 80.79,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 412.79,
+              "decode_s": 1.6854,
+              "decode_tps": 56.37,
+              "e2e_s": 2.0985,
+              "itl_p50_ms": 17.582,
+              "prefill_tps": 82.37,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            }
+          ],
+          "fib96_median_tps": 54.41,
+          "code_reason_256": {
+            "status": "incomplete",
+            "input_tokens": 55,
+            "cached_tokens": 0,
+            "output_tokens": 256,
+            "ttft_ms": 613.93,
+            "decode_s": 5.1733,
+            "decode_tps": 49.29,
+            "e2e_s": 5.7879,
+            "itl_p50_ms": 19.515,
+            "prefill_tps": 89.59,
+            "text_head": "",
+            "reasoning_len": 1128
+          },
+          "c2": {
+            "concurrency": 2,
+            "wall_s": 3.62,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 53.04,
+            "per_stream_decode_tps": [
+              29.64,
+              34.21
+            ],
+            "min_stream_tps": 29.64,
+            "max_stream_tps": 34.21,
+            "sum_stream_decode_tps": 63.85,
+            "ttft_ms": [
+              412.21,
+              840.31
+            ]
+          },
+          "c4": {
+            "concurrency": 4,
+            "wall_s": 5.58,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 68.82,
+            "per_stream_decode_tps": [
+              20.14,
+              18.75,
+              22.09,
+              24.62
+            ],
+            "min_stream_tps": 18.75,
+            "max_stream_tps": 24.62,
+            "sum_stream_decode_tps": 85.6,
+            "ttft_ms": [
+              843.2,
+              464.68,
+              1277.01,
+              1717.87
+            ]
+          }
+        }
+      },
+      "tool": null,
+      "C4": [
+        {
+          "aggregate_e2e_tps": 77.98690870227729,
+          "streams": [
+            {
+              "decode_tps": 19.75452082532306,
+              "ttft_ms": 29.52127400203608,
+              "itl_ms": 50.62132404234848,
+              "input_tokens": 45,
+              "output_tokens": 96,
+              "cached_tokens": 44,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 19.84197361801252,
+              "ttft_ms": 37.03799200593494,
+              "itl_ms": 50.398212357877604,
+              "input_tokens": 46,
+              "output_tokens": 96,
+              "cached_tokens": 45,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 21.668562210051263,
+              "ttft_ms": 418.5134819999803,
+              "itl_ms": 46.14980866317637,
+              "input_tokens": 42,
+              "output_tokens": 96,
+              "cached_tokens": 0,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 23.967462527636677,
+              "ttft_ms": 806.5501440141816,
+              "itl_ms": 41.723232021199934,
+              "input_tokens": 44,
+              "output_tokens": 96,
+              "cached_tokens": 0,
+              "reasoning_tokens": 96
+            }
+          ]
+        },
+        {
+          "aggregate_e2e_tps": 91.6813776323106,
+          "streams": [
+            {
+              "decode_tps": 23.48451531014354,
+              "ttft_ms": 24.255992990219966,
+              "itl_ms": 42.58124925269696,
+              "input_tokens": 45,
+              "output_tokens": 96,
+              "cached_tokens": 44,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 23.248822608550913,
+              "ttft_ms": 32.13812501053326,
+              "itl_ms": 43.012930884173045,
+              "input_tokens": 46,
+              "output_tokens": 96,
+              "cached_tokens": 45,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 23.418962219688055,
+              "ttft_ms": 29.40675598802045,
+              "itl_ms": 42.70044037900669,
+              "input_tokens": 42,
+              "output_tokens": 96,
+              "cached_tokens": 41,
+              "reasoning_tokens": 96
+            },
+            {
+              "decode_tps": 23.73693316835217,
+              "ttft_ms": 33.68322900496423,
+              "itl_ms": 42.128441484314145,
+              "input_tokens": 44,
+              "output_tokens": 96,
+              "cached_tokens": 43,
+              "reasoning_tokens": 96
+            }
+          ]
+        }
+      ]
+    },
+    "dspark": {
+      "url": "http://127.0.0.1:18263",
+      "model": "deepseek-v4.1-flash-abliterated",
+      "results": {
+        "warmup": {
+          "status": "completed",
+          "input_tokens": 7,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 424.1,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.5058,
+          "itl_p50_ms": null,
+          "prefill_tps": 16.51,
+          "text_head": "OK",
+          "reasoning_len": 0
+        },
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 573.48,
+            "decode_s": 1.3619,
+            "decode_tps": 69.76,
+            "e2e_s": 1.9358,
+            "itl_p50_ms": 0.058,
+            "prefill_tps": 59.29,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 471.34,
+            "decode_s": 1.2337,
+            "decode_tps": 77.0,
+            "e2e_s": 1.7055,
+            "itl_p50_ms": 0.121,
+            "prefill_tps": 72.14,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 467.57,
+            "decode_s": 1.1106,
+            "decode_tps": 85.54,
+            "e2e_s": 1.5786,
+            "itl_p50_ms": 0.122,
+            "prefill_tps": 72.72,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          }
+        ],
+        "fib96_median_tps": 77.0,
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 616.83,
+          "decode_s": 4.4691,
+          "decode_tps": 57.06,
+          "e2e_s": 5.0877,
+          "itl_p50_ms": 0.122,
+          "prefill_tps": 89.17,
+          "text_head": "",
+          "reasoning_len": 1171
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 3.199,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 60.01,
+          "per_stream_decode_tps": [
+            34.79,
+            42.52
+          ],
+          "min_stream_tps": 34.79,
+          "max_stream_tps": 42.52,
+          "sum_stream_decode_tps": 77.31,
+          "ttft_ms": [
+            463.45,
+            960.02
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 6.095,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 63.0,
+          "per_stream_decode_tps": [
+            17.19,
+            18.52,
+            20.73,
+            23.72
+          ],
+          "min_stream_tps": 17.19,
+          "max_stream_tps": 23.72,
+          "sum_stream_decode_tps": 80.16,
+          "ttft_ms": [
+            466.69,
+            962.6,
+            1509.04,
+            2087.37
+          ]
+        },
+        "long_16k_gen128": {
+          "status": "completed",
+          "input_tokens": 16411,
+          "cached_tokens": 0,
+          "output_tokens": 52,
+          "ttft_ms": 9448.29,
+          "decode_s": 1.1711,
+          "decode_tps": 43.55,
+          "e2e_s": 10.6208,
+          "itl_p50_ms": 0.138,
+          "prefill_tps": 1736.93,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        },
+        "long_131k_gen128": {
+          "status": "completed",
+          "input_tokens": 131099,
+          "cached_tokens": 0,
+          "output_tokens": 50,
+          "ttft_ms": 61060.08,
+          "decode_s": 0.8872,
+          "decode_tps": 55.23,
+          "e2e_s": 62.0083,
+          "itl_p50_ms": 0.152,
+          "prefill_tps": 2147.05,
+          "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+          "reasoning_len": 0
+        }
+      }
+    },
+    "drafted_editor": {
+      "revision": "8b96560",
+      "files": [
+        "crates/ds-config/src/lib.rs",
+        "crates/ds-engine/src/lane.rs",
+        "crates/ds-frontend/src/tokenizer.rs",
+        "crates/ds-server/src/http.rs",
+        "scripts/bench_coding.py"
+      ],
+      "shared_prefix_sha256": "3246a173143d2affa53c32b2a8a66e4bff7451c9a63a597afe6a8d8c896054d3",
+      "batches": [
+        {
+          "c": 1,
+          "wall_s": 21.174607407010626,
+          "aggregate_e2e_tps": 7.8395786429097924,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 19044.18,
+              "itl_ms": 12.77,
+              "e2e_s": 21.1506,
+              "decode_s": 2.106388,
+              "decode_tps": 78.33,
+              "e2e_tps": 7.85,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=7.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 7.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 1,
+          "wall_s": 3.6886243490152992,
+          "aggregate_e2e_tps": 45.00322729917312,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1746.86,
+              "itl_ms": 11.75,
+              "e2e_s": 3.686,
+              "decode_s": 1.939107,
+              "decode_tps": 85.09,
+              "e2e_tps": 45.04,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=12.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 12.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 2,
+          "wall_s": 27.49882849599817,
+          "aggregate_e2e_tps": 12.073241594576114,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 23517.39,
+              "itl_ms": 24.1,
+              "e2e_s": 27.4947,
+              "decode_s": 3.977296,
+              "decode_tps": 41.49,
+              "e2e_tps": 6.04,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=17.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 17.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1875.85,
+              "itl_ms": 153.9,
+              "e2e_s": 27.2701,
+              "decode_s": 25.394224,
+              "decode_tps": 6.5,
+              "e2e_tps": 6.09,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=18.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 18.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 4,
+          "wall_s": 54.967957515997114,
+          "aggregate_e2e_tps": 12.079764830387933,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 36782.76,
+              "itl_ms": 110.15,
+              "e2e_s": 54.9582,
+              "decode_s": 18.17542,
+              "decode_tps": 9.08,
+              "e2e_tps": 3.02,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=22.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 22.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 3528.05,
+              "itl_ms": 309.74,
+              "e2e_s": 54.6346,
+              "decode_s": 51.106566,
+              "decode_tps": 3.23,
+              "e2e_tps": 3.04,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=23.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 23.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 47099.29,
+              "itl_ms": 47.64,
+              "e2e_s": 54.9592,
+              "decode_s": 7.859868,
+              "decode_tps": 20.99,
+              "e2e_tps": 3.02,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=24.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 24.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1894.93,
+              "itl_ms": 318.87,
+              "e2e_s": 54.5083,
+              "decode_s": 52.613335,
+              "decode_tps": 3.14,
+              "e2e_tps": 3.05,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=25.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 25.0,
+              "correct_python_ast": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "MayaS_head_to_head": "cycle42-mayas-head-to-head.json",
+  "capacity": "cycle41-four-histories.json",
+  "shared_repositories": "cycle51-prompt-lookup.json",
+  "fixed_and_free_logits": {
+    "fixed": {
+      "ear10_mean": 0.9993442513030303,
+      "ear10_median": 1.0,
+      "ear10_min": 0.9757993505083227,
+      "ear10_p5": 0.9952288814946945,
+      "full_vocab_ear_mean": 0.9992618624162727,
+      "kl_mean": 1.551279935121642e-05,
+      "max_abs_logit_diff": 0.860107421875,
+      "positions": 640,
+      "top1_agreement": 1.0,
+      "top5_agreement": 0.9993749999999999
+    },
+    "free": {
+      "ear10_mean": 0.9921806675606973,
+      "ear10_median": 1.0,
+      "ear10_min": 0.8249035166195585,
+      "ear10_p5": 0.941339773410132,
+      "full_vocab_ear_mean": 0.9912101812825339,
+      "kl_mean": 0.002357895209497492,
+      "max_abs_logit_diff": 6.3513675928115845,
+      "positions": 640,
+      "top1_agreement": 0.990625,
+      "top5_agreement": 0.9887499999999975
+    }
+  },
+  "three_turn_coding": {
+    "maya_plain": {
+      "timestamp": "20261205-024021",
+      "url": "http://127.0.0.1:52489",
+      "engine_mode": "unknown",
+      "model": "deepseek-v4.1-flash-abliterated",
+      "settings": {
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "reasoning_effort": "low",
+        "max_output_tokens_per_turn": 96,
+        "turns_per_session": 3,
+        "request_model": "deepseek-v4.1-flash-abliterated",
+        "salt": "server60-three-turn-v1"
+      },
+      "health_before": {
+        "status": "ok",
+        "max_context": 1048576,
+        "model": "deepseek-v4.1-flash-abliterated",
+        "max_text_file": 4194304,
+        "model_label": "DeepSeek V4.1 \u00b7 orcarouter Abliterated Mix-128G",
+        "images": true,
+        "api_key": false,
+        "defaults": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "reasoning_effort": "high"
+        },
+        "videos": false,
+        "version": "1.1.85",
+        "mcp_tools": false,
+        "unloaded": false,
+        "history_thinking": false,
+        "ablate": {
+          "available": true,
+          "default": false,
+          "why": ""
+        }
+      },
+      "c1": {
+        "concurrency": 1,
+        "wall_s": 14.478,
+        "total_prompt_tokens": 25779,
+        "total_cached_tokens": 17233,
+        "cache_hit_pct": 66.8,
+        "total_output_tokens": 288,
+        "max_turn_decode_tps": 48.74,
+        "per_stream_mean_decode_tps": 47.11,
+        "aggregate_decode_tps_sum": 47.11,
+        "aggregate_e2e_tps": 19.89,
+        "cold_ttft_mean_ms": 7531.2,
+        "warm_ttft_mean_ms": 448.4,
+        "ttft_p50_ms": 528.3,
+        "itl_mean_ms": 21.23,
+        "dspark_drafts": null,
+        "dspark_draft_tokens": null,
+        "dspark_accepted_tokens": null,
+        "dspark_avg_accepted_per_step": null,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 14.478,
+            "total_prompt_tokens": 25779,
+            "total_cached_tokens": 17233,
+            "cache_hit_pct": 66.8,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 48.74,
+            "mean_decode_tps": 47.11,
+            "e2e_tps": 19.89,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 7531.25,
+                "itl_ms": 22.31,
+                "e2e_s": 9.6503,
+                "decode_s": 2.119018,
+                "decode_tps": 44.83,
+                "e2e_tps": 9.95,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8600,
+                "cached_tokens": 8538,
+                "output_tokens": 96,
+                "reasoning_tokens": 63,
+                "ttft_ms": 528.31,
+                "itl_ms": 20.86,
+                "e2e_s": 2.5096,
+                "decode_s": 1.981302,
+                "decode_tps": 47.95,
+                "e2e_tps": 38.25,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8736,
+                "cached_tokens": 8695,
+                "output_tokens": 96,
+                "reasoning_tokens": 56,
+                "ttft_ms": 368.59,
+                "itl_ms": 20.52,
+                "e2e_s": 2.3178,
+                "decode_s": 1.949234,
+                "decode_tps": 48.74,
+                "e2e_tps": 41.42,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          }
+        ]
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 28.381,
+        "total_prompt_tokens": 51546,
+        "total_cached_tokens": 34162,
+        "cache_hit_pct": 66.3,
+        "total_output_tokens": 576,
+        "max_turn_decode_tps": 32.07,
+        "per_stream_mean_decode_tps": 23.21,
+        "aggregate_decode_tps_sum": 46.42,
+        "aggregate_e2e_tps": 20.3,
+        "cold_ttft_mean_ms": 13376.8,
+        "warm_ttft_mean_ms": 897.8,
+        "ttft_p50_ms": 1274.4,
+        "itl_mean_ms": 46.29,
+        "dspark_drafts": null,
+        "dspark_draft_tokens": null,
+        "dspark_accepted_tokens": null,
+        "dspark_avg_accepted_per_step": null,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 28.366,
+            "total_prompt_tokens": 25746,
+            "total_cached_tokens": 17014,
+            "cache_hit_pct": 66.1,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 32.07,
+            "mean_decode_tps": 17.1,
+            "e2e_tps": 10.15,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 47,
+                "ttft_ms": 9929.24,
+                "itl_ms": 104.2,
+                "e2e_s": 19.8282,
+                "decode_s": 9.89892,
+                "decode_tps": 9.6,
+                "e2e_tps": 4.84,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_6284e2e4d4ff4ba6a9b1ce09",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_629cb109f6a240ab9a5c27a8",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8571,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 20,
+                "ttft_ms": 673.48,
+                "itl_ms": 40.05,
+                "e2e_s": 4.4781,
+                "decode_s": 3.804643,
+                "decode_tps": 24.97,
+                "e2e_tps": 21.44,
+                "turn": 2,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_983444929c064364842619ba",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_30bdf1a0b69b402ba2addc51",
+                    "name": "read_file",
+                    "arguments": "{"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8732,
+                "cached_tokens": 8571,
+                "output_tokens": 96,
+                "reasoning_tokens": 20,
+                "ttft_ms": 1096.41,
+                "itl_ms": 31.19,
+                "e2e_s": 4.0591,
+                "decode_s": 2.962678,
+                "decode_tps": 32.07,
+                "e2e_tps": 23.65,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_289630f04b89418aa43332a5",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_263c718ba20f4cd4b6f8d678",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/Cargo.toml\""
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "stream_id": 1,
+            "wall_s": 28.365,
+            "total_prompt_tokens": 25800,
+            "total_cached_tokens": 17148,
+            "cache_hit_pct": 66.5,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 31.62,
+            "mean_decode_tps": 29.32,
+            "e2e_tps": 10.15,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 23,
+                "ttft_ms": 16824.33,
+                "itl_ms": 31.62,
+                "e2e_s": 19.8285,
+                "decode_s": 3.004138,
+                "decode_tps": 31.62,
+                "e2e_tps": 4.84,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_0836bb5f39b84548af04350b",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_5f4dcd72ad634c2f93dbeb52",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src/mod_00.rs\\u003c/\uff5cDSML\uff5c"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8610,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 1452.47,
+                "itl_ms": 31.85,
+                "e2e_s": 4.478,
+                "decode_s": 3.025495,
+                "decode_tps": 31.4,
+                "e2e_tps": 21.44,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8747,
+                "cached_tokens": 8705,
+                "output_tokens": 96,
+                "reasoning_tokens": 47,
+                "ttft_ms": 368.73,
+                "itl_ms": 38.84,
+                "e2e_s": 4.0586,
+                "decode_s": 3.689825,
+                "decode_tps": 25.75,
+                "e2e_tps": 23.65,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_0f06abb951db41a9a2fce4ce",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_4e7095544ad24cf2925e7cae",
+                    "name": "read_file",
+                    "arguments": "{"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 49.901,
+        "total_prompt_tokens": 103270,
+        "total_cached_tokens": 68412,
+        "cache_hit_pct": 66.2,
+        "total_output_tokens": 1152,
+        "max_turn_decode_tps": 20.38,
+        "per_stream_mean_decode_tps": 11.53,
+        "aggregate_decode_tps_sum": 46.12,
+        "aggregate_e2e_tps": 23.09,
+        "cold_ttft_mean_ms": 20403.9,
+        "warm_ttft_mean_ms": 1081.4,
+        "ttft_p50_ms": 1452.2,
+        "itl_mean_ms": 95.83,
+        "dspark_drafts": null,
+        "dspark_draft_tokens": null,
+        "dspark_accepted_tokens": null,
+        "dspark_avg_accepted_per_step": null,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 49.84,
+            "total_prompt_tokens": 25719,
+            "total_cached_tokens": 17009,
+            "cache_hit_pct": 66.1,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 15.5,
+            "mean_decode_tps": 7.39,
+            "e2e_tps": 5.78,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 63,
+                "ttft_ms": 9969.17,
+                "itl_ms": 267.98,
+                "e2e_s": 35.427,
+                "decode_s": 25.457799,
+                "decode_tps": 3.73,
+                "e2e_tps": 2.71,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_f7644c18ad664570815ed4c2",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_2263d62b2a9f49bbb49438dc",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src/mod_00"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8566,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 20,
+                "ttft_ms": 592.25,
+                "itl_ms": 73.66,
+                "e2e_s": 7.5899,
+                "decode_s": 6.997672,
+                "decode_tps": 13.58,
+                "e2e_tps": 12.65,
+                "turn": 2,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_bafb03cd47544896b5590ca3",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_dbc58c18128548a6a66f7a67",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src/lib.rs\""
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8710,
+                "cached_tokens": 8566,
+                "output_tokens": 96,
+                "reasoning_tokens": 61,
+                "ttft_ms": 693.58,
+                "itl_ms": 64.52,
+                "e2e_s": 6.823,
+                "decode_s": 6.129447,
+                "decode_tps": 15.5,
+                "e2e_tps": 14.07,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_bcacf8da81064ab6996e6b41",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_e4720d58237e4d7fa0877983",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src/lib.rs\\u003c/\uff5cDSML\uff5c parameter"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "stream_id": 1,
+            "wall_s": 49.876,
+            "total_prompt_tokens": 25833,
+            "total_cached_tokens": 17165,
+            "cache_hit_pct": 66.4,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 16.44,
+            "mean_decode_tps": 9.33,
+            "e2e_tps": 5.77,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 25,
+                "ttft_ms": 16939.98,
+                "itl_ms": 194.94,
+                "e2e_s": 35.459,
+                "decode_s": 18.519028,
+                "decode_tps": 5.13,
+                "e2e_tps": 2.71,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_d03914bb85a1433a805e6c0a",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_3b320881edf149e489fc43a5",
+                    "name": "read_file",
+                    "arguments": "{"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8627,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 87,
+                "ttft_ms": 1348.39,
+                "itl_ms": 65.69,
+                "e2e_s": 7.589,
+                "decode_s": 6.240656,
+                "decode_tps": 15.22,
+                "e2e_tps": 12.65,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8763,
+                "cached_tokens": 8722,
+                "output_tokens": 96,
+                "reasoning_tokens": 33,
+                "ttft_ms": 1049.82,
+                "itl_ms": 60.82,
+                "e2e_s": 6.8276,
+                "decode_s": 5.777749,
+                "decode_tps": 16.44,
+                "e2e_tps": 14.06,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 2,
+            "wall_s": 49.899,
+            "total_prompt_tokens": 25862,
+            "total_cached_tokens": 17179,
+            "cache_hit_pct": 66.4,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 17.54,
+            "mean_decode_tps": 12.01,
+            "e2e_tps": 5.77,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 38,
+                "ttft_ms": 23866.03,
+                "itl_ms": 128.26,
+                "e2e_s": 36.0504,
+                "decode_s": 12.184396,
+                "decode_tps": 7.8,
+                "e2e_tps": 2.66,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8641,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 1556.0,
+                "itl_ms": 64.58,
+                "e2e_s": 7.6908,
+                "decode_s": 6.134834,
+                "decode_tps": 15.49,
+                "e2e_tps": 12.48,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8778,
+                "cached_tokens": 8736,
+                "output_tokens": 96,
+                "reasoning_tokens": 22,
+                "ttft_ms": 742.6,
+                "itl_ms": 57.0,
+                "e2e_s": 6.1575,
+                "decode_s": 5.414949,
+                "decode_tps": 17.54,
+                "e2e_tps": 15.59,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_05225b9a6c7e4908ad3a740b",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_3974db56fa1f43499e9b0f2b",
+                    "name": "read_file",
+                    "arguments": "{"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "stream_id": 3,
+            "wall_s": 49.898,
+            "total_prompt_tokens": 25856,
+            "total_cached_tokens": 17059,
+            "cache_hit_pct": 66.0,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 20.38,
+            "mean_decode_tps": 17.39,
+            "e2e_tps": 5.77,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 29,
+                "ttft_ms": 30840.39,
+                "itl_ms": 63.13,
+                "e2e_s": 36.8376,
+                "decode_s": 5.99723,
+                "decode_tps": 15.84,
+                "e2e_tps": 2.61,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_623aa68db8d1406b9f931202",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_49d88bec39114d6a9e5b613f",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8616,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 52,
+                "ttft_ms": 1564.01,
+                "itl_ms": 60.32,
+                "e2e_s": 7.2948,
+                "decode_s": 5.730749,
+                "decode_tps": 16.58,
+                "e2e_tps": 13.16,
+                "turn": 2,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8797,
+                "cached_tokens": 8616,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 1104.36,
+                "itl_ms": 49.06,
+                "e2e_s": 5.7654,
+                "decode_s": 4.660997,
+                "decode_tps": 20.38,
+                "e2e_tps": 16.65,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "maya_dspark": {
+      "timestamp": "20261205-024410",
+      "url": "http://127.0.0.1:32939",
+      "engine_mode": "unknown",
+      "model": "deepseek-v4.1-flash-abliterated",
+      "settings": {
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "reasoning_effort": "low",
+        "max_output_tokens_per_turn": 96,
+        "turns_per_session": 3,
+        "request_model": "deepseek-v4.1-flash-abliterated",
+        "salt": "server60-three-turn-v1"
+      },
+      "health_before": {
+        "status": "ok",
+        "max_context": 1048576,
+        "model": "deepseek-v4.1-flash-abliterated",
+        "max_text_file": 4194304,
+        "model_label": "DeepSeek V4.1 \u00b7 orcarouter Abliterated Mix-128G",
+        "images": true,
+        "api_key": false,
+        "defaults": {
+          "temperature": 1.0,
+          "top_p": 1.0,
+          "reasoning_effort": "high"
+        },
+        "videos": false,
+        "version": "1.1.85",
+        "mcp_tools": false,
+        "unloaded": false,
+        "history_thinking": false,
+        "ablate": {
+          "available": true,
+          "default": false,
+          "why": ""
+        }
+      },
+      "c1": {
+        "concurrency": 1,
+        "wall_s": 13.563,
+        "total_prompt_tokens": 25778,
+        "total_cached_tokens": 17232,
+        "cache_hit_pct": 66.8,
+        "total_output_tokens": 288,
+        "max_turn_decode_tps": 65.68,
+        "per_stream_mean_decode_tps": 59.48,
+        "aggregate_decode_tps_sum": 59.48,
+        "aggregate_e2e_tps": 21.23,
+        "cold_ttft_mean_ms": 7671.7,
+        "warm_ttft_mean_ms": 549.7,
+        "ttft_p50_ms": 628.7,
+        "itl_mean_ms": 16.81,
+        "dspark_drafts": null,
+        "dspark_draft_tokens": null,
+        "dspark_accepted_tokens": null,
+        "dspark_avg_accepted_per_step": null,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 13.563,
+            "total_prompt_tokens": 25778,
+            "total_cached_tokens": 17232,
+            "cache_hit_pct": 66.8,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 65.68,
+            "mean_decode_tps": 59.48,
+            "e2e_tps": 21.23,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 74,
+                "ttft_ms": 7671.69,
+                "itl_ms": 19.05,
+                "e2e_s": 9.4818,
+                "decode_s": 1.810087,
+                "decode_tps": 52.48,
+                "e2e_tps": 10.12,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8599,
+                "cached_tokens": 8538,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 628.68,
+                "itl_ms": 16.16,
+                "e2e_s": 2.1638,
+                "decode_s": 1.53513,
+                "decode_tps": 61.88,
+                "e2e_tps": 44.37,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8736,
+                "cached_tokens": 8694,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 470.72,
+                "itl_ms": 15.22,
+                "e2e_s": 1.9171,
+                "decode_s": 1.446362,
+                "decode_tps": 65.68,
+                "e2e_tps": 50.08,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          }
+        ]
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 27.439,
+        "total_prompt_tokens": 51731,
+        "total_cached_tokens": 34457,
+        "cache_hit_pct": 66.6,
+        "total_output_tokens": 576,
+        "max_turn_decode_tps": 44.69,
+        "per_stream_mean_decode_tps": 25.03,
+        "aggregate_decode_tps_sum": 50.06,
+        "aggregate_e2e_tps": 20.99,
+        "cold_ttft_mean_ms": 13654.1,
+        "warm_ttft_mean_ms": 689.5,
+        "ttft_p50_ms": 913.3,
+        "itl_mean_ms": 43.17,
+        "dspark_drafts": null,
+        "dspark_draft_tokens": null,
+        "dspark_accepted_tokens": null,
+        "dspark_avg_accepted_per_step": null,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 27.237,
+            "total_prompt_tokens": 25870,
+            "total_cached_tokens": 17183,
+            "cache_hit_pct": 66.4,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 30.12,
+            "mean_decode_tps": 18.19,
+            "e2e_tps": 10.57,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 18,
+                "ttft_ms": 10055.7,
+                "itl_ms": 98.28,
+                "e2e_s": 19.3921,
+                "decode_s": 9.336396,
+                "decode_tps": 10.18,
+                "e2e_tps": 4.95,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8645,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 1046.42,
+                "itl_ms": 33.2,
+                "e2e_s": 4.2009,
+                "decode_s": 3.15445,
+                "decode_tps": 30.12,
+                "e2e_tps": 22.85,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8782,
+                "cached_tokens": 8740,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 470.03,
+                "itl_ms": 33.4,
+                "e2e_s": 3.6433,
+                "decode_s": 3.173315,
+                "decode_tps": 29.94,
+                "e2e_tps": 26.35,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 1,
+            "wall_s": 27.437,
+            "total_prompt_tokens": 25861,
+            "total_cached_tokens": 17274,
+            "cache_hit_pct": 66.8,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 44.69,
+            "mean_decode_tps": 31.87,
+            "e2e_tps": 10.5,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 40,
+                "ttft_ms": 17252.5,
+                "itl_ms": 38.12,
+                "e2e_s": 20.8741,
+                "decode_s": 3.621627,
+                "decode_tps": 26.23,
+                "e2e_tps": 4.6,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8641,
+                "cached_tokens": 8538,
+                "output_tokens": 96,
+                "reasoning_tokens": 86,
+                "ttft_ms": 780.15,
+                "itl_ms": 33.63,
+                "e2e_s": 3.975,
+                "decode_s": 3.194815,
+                "decode_tps": 29.74,
+                "e2e_tps": 24.15,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8777,
+                "cached_tokens": 8736,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 461.25,
+                "itl_ms": 22.38,
+                "e2e_s": 2.5871,
+                "decode_s": 2.12589,
+                "decode_tps": 44.69,
+                "e2e_tps": 37.11,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          }
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 50.35,
+        "total_prompt_tokens": 102884,
+        "total_cached_tokens": 68176,
+        "cache_hit_pct": 66.3,
+        "total_output_tokens": 1152,
+        "max_turn_decode_tps": 21.06,
+        "per_stream_mean_decode_tps": 12.23,
+        "aggregate_decode_tps_sum": 48.93,
+        "aggregate_e2e_tps": 22.88,
+        "cold_ttft_mean_ms": 20788.5,
+        "warm_ttft_mean_ms": 1500.1,
+        "ttft_p50_ms": 1883.6,
+        "itl_mean_ms": 93.06,
+        "dspark_drafts": null,
+        "dspark_draft_tokens": null,
+        "dspark_accepted_tokens": null,
+        "dspark_avg_accepted_per_step": null,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 50.291,
+            "total_prompt_tokens": 25714,
+            "total_cached_tokens": 17011,
+            "cache_hit_pct": 66.2,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 17.24,
+            "mean_decode_tps": 7.55,
+            "e2e_tps": 5.73,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 38,
+                "ttft_ms": 10032.57,
+                "itl_ms": 275.03,
+                "e2e_s": 36.1607,
+                "decode_s": 26.128165,
+                "decode_tps": 3.64,
+                "e2e_tps": 2.65,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_8e3a5395e8964c60a323144b",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_3f45898fb2a04aa4896241e1",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src/mod_"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8568,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 61,
+                "ttft_ms": 1288.0,
+                "itl_ms": 64.14,
+                "e2e_s": 7.3816,
+                "decode_s": 6.093572,
+                "decode_tps": 15.59,
+                "e2e_tps": 13.01,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8703,
+                "cached_tokens": 8568,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 1238.6,
+                "itl_ms": 57.99,
+                "e2e_s": 6.7481,
+                "decode_s": 5.509505,
+                "decode_tps": 17.24,
+                "e2e_tps": 14.23,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 1,
+            "wall_s": 50.349,
+            "total_prompt_tokens": 25712,
+            "total_cached_tokens": 17104,
+            "cache_hit_pct": 66.5,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 21.06,
+            "mean_decode_tps": 9.64,
+            "e2e_tps": 5.72,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 39,
+                "ttft_ms": 17173.22,
+                "itl_ms": 199.93,
+                "e2e_s": 36.1666,
+                "decode_s": 18.993427,
+                "decode_tps": 5.0,
+                "e2e_tps": 2.65,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_edab78ccf168474e99655a63",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_648f404f52a24c0d92cb653b",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src/mod_01.rs"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8566,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 1957.97,
+                "itl_ms": 63.68,
+                "e2e_s": 8.0073,
+                "decode_s": 6.049311,
+                "decode_tps": 15.7,
+                "e2e_tps": 11.99,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8703,
+                "cached_tokens": 8661,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 1663.38,
+                "itl_ms": 47.48,
+                "e2e_s": 6.1742,
+                "decode_s": 4.51084,
+                "decode_tps": 21.06,
+                "e2e_tps": 15.55,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 2,
+            "wall_s": 50.29,
+            "total_prompt_tokens": 25690,
+            "total_cached_tokens": 17008,
+            "cache_hit_pct": 66.2,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 15.42,
+            "mean_decode_tps": 11.54,
+            "e2e_tps": 5.73,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 62,
+                "ttft_ms": 24371.65,
+                "itl_ms": 124.11,
+                "e2e_s": 36.1622,
+                "decode_s": 11.790576,
+                "decode_tps": 8.06,
+                "e2e_tps": 2.65,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_960745decc5f4cd682b35475",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_8231ea595220472ca6899a26",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src/mod_02.rs"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8565,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 77,
+                "ttft_ms": 631.23,
+                "itl_ms": 71.02,
+                "e2e_s": 7.3785,
+                "decode_s": 6.747252,
+                "decode_tps": 14.08,
+                "e2e_tps": 13.01,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_5738267d5151473281bd27f2",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_573d803724344ae693f0c4cf",
+                    "name": "read_file",
+                    "arguments": "{"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8682,
+                "cached_tokens": 8565,
+                "output_tokens": 96,
+                "reasoning_tokens": 48,
+                "ttft_ms": 587.06,
+                "itl_ms": 64.86,
+                "e2e_s": 6.7487,
+                "decode_s": 6.161617,
+                "decode_tps": 15.42,
+                "e2e_tps": 14.23,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 3,
+            "wall_s": 50.318,
+            "total_prompt_tokens": 25768,
+            "total_cached_tokens": 17053,
+            "cache_hit_pct": 66.2,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 20.8,
+            "mean_decode_tps": 20.2,
+            "e2e_tps": 5.72,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8443,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 23,
+                "ttft_ms": 31576.54,
+                "itl_ms": 48.34,
+                "e2e_s": 36.1686,
+                "decode_s": 4.592036,
+                "decode_tps": 20.69,
+                "e2e_tps": 2.65,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_d4638b8c381942a68b0dba2e",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_f558b47e0ee7403ab9390559",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src/mod_00.rs\\u003c/\uff5cDSML\uff5c"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8610,
+                "cached_tokens": 8443,
+                "output_tokens": 96,
+                "reasoning_tokens": 65,
+                "ttft_ms": 2825.54,
+                "itl_ms": 48.08,
+                "e2e_s": 7.3935,
+                "decode_s": 4.567982,
+                "decode_tps": 20.8,
+                "e2e_tps": 12.98,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_dec22678464840a3a31a4c36",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_85c977206ffb49259a909770",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src/mod"
+                  }
+                ]
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8715,
+                "cached_tokens": 8610,
+                "output_tokens": 96,
+                "reasoning_tokens": 45,
+                "ttft_ms": 1809.19,
+                "itl_ms": 52.06,
+                "e2e_s": 6.7552,
+                "decode_s": 4.946011,
+                "decode_tps": 19.21,
+                "e2e_tps": 14.21,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": [
+                  {
+                    "id": "fc_fe44172d06fa46d981f0f757",
+                    "type": "function_call",
+                    "status": "incomplete",
+                    "call_id": "call_e11f350bfcd24756a6d2a839",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"crates/ds-engine/src/mod_03.rs\",\"offset\":"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "native_plain": {
+      "timestamp": "20261205-021428",
+      "url": "http://127.0.0.1:44097",
+      "engine_mode": "RigFull",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "settings": {
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "reasoning_effort": "low",
+        "max_output_tokens_per_turn": 96,
+        "turns_per_session": 3,
+        "request_model": "current",
+        "salt": "server60-three-turn-v1"
+      },
+      "health_before": {
+        "engine_mode": "RigFull",
+        "flight": {
+          "batch": 0,
+          "host_ram_available_gib": 66.3,
+          "inflight_ms": 0,
+          "layer": null,
+          "phase": "idle",
+          "rig_vram_free_mib": 806.0,
+          "running": 0,
+          "step_seq": 1925,
+          "subop": "none",
+          "waiting": 0
+        },
+        "max_num_seqs": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "status": "ok",
+        "trace_active": false,
+        "trace_dir": null
+      },
+      "c1": {
+        "concurrency": 1,
+        "wall_s": 14.171,
+        "total_prompt_tokens": 25717,
+        "total_cached_tokens": 17016,
+        "cache_hit_pct": 66.2,
+        "total_output_tokens": 271,
+        "max_turn_decode_tps": 47.22,
+        "per_stream_mean_decode_tps": 46.41,
+        "aggregate_decode_tps_sum": 46.41,
+        "aggregate_e2e_tps": 19.12,
+        "cold_ttft_mean_ms": 6435.3,
+        "warm_ttft_mean_ms": 980.2,
+        "ttft_p50_ms": 1086.3,
+        "itl_mean_ms": 21.53,
+        "dspark_drafts": 0,
+        "dspark_draft_tokens": 0,
+        "dspark_accepted_tokens": 0,
+        "dspark_avg_accepted_per_step": null,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 14.171,
+            "total_prompt_tokens": 25717,
+            "total_cached_tokens": 17016,
+            "cache_hit_pct": 66.2,
+            "total_output_tokens": 271,
+            "max_turn_decode_tps": 47.22,
+            "mean_decode_tps": 46.41,
+            "e2e_tps": 19.12,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 81,
+                "ttft_ms": 6435.27,
+                "itl_ms": 21.7,
+                "e2e_s": 8.4971,
+                "decode_s": 2.061862,
+                "decode_tps": 46.07,
+                "e2e_tps": 11.3,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8587,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 49,
+                "ttft_ms": 1086.3,
+                "itl_ms": 21.7,
+                "e2e_s": 3.1474,
+                "decode_s": 2.061097,
+                "decode_tps": 46.09,
+                "e2e_tps": 30.5,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 8699,
+                "cached_tokens": 8586,
+                "output_tokens": 79,
+                "reasoning_tokens": 53,
+                "ttft_ms": 874.18,
+                "itl_ms": 21.18,
+                "e2e_s": 2.5262,
+                "decode_s": 1.651972,
+                "decode_tps": 47.22,
+                "e2e_tps": 31.27,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          }
+        ]
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 18.045,
+        "total_prompt_tokens": 51424,
+        "total_cached_tokens": 42375,
+        "cache_hit_pct": 82.4,
+        "total_output_tokens": 576,
+        "max_turn_decode_tps": 41.11,
+        "per_stream_mean_decode_tps": 31.26,
+        "aggregate_decode_tps_sum": 62.52,
+        "aggregate_e2e_tps": 31.92,
+        "cold_ttft_mean_ms": 6869.3,
+        "warm_ttft_mean_ms": 1006.5,
+        "ttft_p50_ms": 1070.9,
+        "itl_mean_ms": 32.05,
+        "dspark_drafts": 0,
+        "dspark_draft_tokens": 0,
+        "dspark_accepted_tokens": 0,
+        "dspark_avg_accepted_per_step": null,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 18.044,
+            "total_prompt_tokens": 25759,
+            "total_cached_tokens": 25397,
+            "cache_hit_pct": 98.6,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 41.11,
+            "mean_decode_tps": 32.72,
+            "e2e_tps": 15.96,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 8368,
+                "output_tokens": 96,
+                "reasoning_tokens": 24,
+                "ttft_ms": 7216.54,
+                "itl_ms": 33.84,
+                "e2e_s": 10.4312,
+                "decode_s": 3.21461,
+                "decode_tps": 29.55,
+                "e2e_tps": 9.2,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8600,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 87,
+                "ttft_ms": 1186.4,
+                "itl_ms": 33.52,
+                "e2e_s": 4.3711,
+                "decode_s": 3.184737,
+                "decode_tps": 29.83,
+                "e2e_tps": 21.96,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8728,
+                "cached_tokens": 8599,
+                "output_tokens": 96,
+                "reasoning_tokens": 19,
+                "ttft_ms": 929.9,
+                "itl_ms": 24.32,
+                "e2e_s": 3.2407,
+                "decode_s": 2.310782,
+                "decode_tps": 41.11,
+                "e2e_tps": 29.62,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 1,
+            "wall_s": 17.995,
+            "total_prompt_tokens": 25665,
+            "total_cached_tokens": 16978,
+            "cache_hit_pct": 66.2,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 31.91,
+            "mean_decode_tps": 29.8,
+            "e2e_tps": 16.0,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 38,
+                "ttft_ms": 6522.07,
+                "itl_ms": 31.34,
+                "e2e_s": 9.4995,
+                "decode_s": 2.977393,
+                "decode_tps": 31.91,
+                "e2e_tps": 10.11,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8549,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 79,
+                "ttft_ms": 955.49,
+                "itl_ms": 35.96,
+                "e2e_s": 4.372,
+                "decode_s": 3.416519,
+                "decode_tps": 27.81,
+                "e2e_tps": 21.96,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8685,
+                "cached_tokens": 8548,
+                "output_tokens": 96,
+                "reasoning_tokens": 37,
+                "ttft_ms": 954.15,
+                "itl_ms": 33.35,
+                "e2e_s": 4.1224,
+                "decode_s": 3.168296,
+                "decode_tps": 29.98,
+                "e2e_tps": 23.29,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          }
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 25.371,
+        "total_prompt_tokens": 103097,
+        "total_cached_tokens": 93201,
+        "cache_hit_pct": 90.4,
+        "total_output_tokens": 1140,
+        "max_turn_decode_tps": 34.02,
+        "per_stream_mean_decode_tps": 18.11,
+        "aggregate_decode_tps_sum": 72.44,
+        "aggregate_e2e_tps": 44.93,
+        "cold_ttft_mean_ms": 7342.5,
+        "warm_ttft_mean_ms": 1127.0,
+        "ttft_p50_ms": 1169.2,
+        "itl_mean_ms": 55.34,
+        "dspark_drafts": 0,
+        "dspark_draft_tokens": 0,
+        "dspark_accepted_tokens": 0,
+        "dspark_avg_accepted_per_step": null,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 25.21,
+            "total_prompt_tokens": 25742,
+            "total_cached_tokens": 17016,
+            "cache_hit_pct": 66.1,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 20.92,
+            "mean_decode_tps": 17.03,
+            "e2e_tps": 11.42,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 94,
+                "ttft_ms": 6394.76,
+                "itl_ms": 47.81,
+                "e2e_s": 10.9368,
+                "decode_s": 4.542031,
+                "decode_tps": 20.92,
+                "e2e_tps": 8.78,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8587,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 96,
+                "ttft_ms": 1068.53,
+                "itl_ms": 65.13,
+                "e2e_s": 7.2563,
+                "decode_s": 6.187823,
+                "decode_tps": 15.35,
+                "e2e_tps": 13.23,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8724,
+                "cached_tokens": 8586,
+                "output_tokens": 96,
+                "reasoning_tokens": 74,
+                "ttft_ms": 1007.43,
+                "itl_ms": 63.25,
+                "e2e_s": 7.016,
+                "decode_s": 6.008567,
+                "decode_tps": 15.81,
+                "e2e_tps": 13.68,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 1,
+            "wall_s": 25.37,
+            "total_prompt_tokens": 25776,
+            "total_cached_tokens": 25395,
+            "cache_hit_pct": 98.5,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 34.02,
+            "mean_decode_tps": 19.35,
+            "e2e_tps": 11.35,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 8368,
+                "output_tokens": 96,
+                "reasoning_tokens": 22,
+                "ttft_ms": 8314.19,
+                "itl_ms": 63.65,
+                "e2e_s": 14.3607,
+                "decode_s": 6.046555,
+                "decode_tps": 15.71,
+                "e2e_tps": 6.68,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8598,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 26,
+                "ttft_ms": 1221.59,
+                "itl_ms": 62.02,
+                "e2e_s": 7.1133,
+                "decode_s": 5.891694,
+                "decode_tps": 16.12,
+                "e2e_tps": 13.5,
+                "turn": 2,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8747,
+                "cached_tokens": 8597,
+                "output_tokens": 96,
+                "reasoning_tokens": 62,
+                "ttft_ms": 1102.78,
+                "itl_ms": 29.39,
+                "e2e_s": 3.8952,
+                "decode_s": 2.792392,
+                "decode_tps": 34.02,
+                "e2e_tps": 24.65,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 2,
+            "wall_s": 24.936,
+            "total_prompt_tokens": 25789,
+            "total_cached_tokens": 25395,
+            "cache_hit_pct": 98.5,
+            "total_output_tokens": 276,
+            "max_turn_decode_tps": 18.94,
+            "mean_decode_tps": 17.45,
+            "e2e_tps": 11.07,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 8368,
+                "output_tokens": 96,
+                "reasoning_tokens": 22,
+                "ttft_ms": 7013.0,
+                "itl_ms": 52.79,
+                "e2e_s": 12.0281,
+                "decode_s": 5.015118,
+                "decode_tps": 18.94,
+                "e2e_tps": 7.98,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8598,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 23,
+                "ttft_ms": 1165.44,
+                "itl_ms": 63.91,
+                "e2e_s": 7.2368,
+                "decode_s": 6.071413,
+                "decode_tps": 15.65,
+                "e2e_tps": 13.27,
+                "turn": 2,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 8760,
+                "cached_tokens": 8597,
+                "output_tokens": 84,
+                "reasoning_tokens": 22,
+                "ttft_ms": 1112.57,
+                "itl_ms": 54.91,
+                "e2e_s": 5.6703,
+                "decode_s": 4.557683,
+                "decode_tps": 18.21,
+                "e2e_tps": 14.81,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 3,
+            "wall_s": 25.299,
+            "total_prompt_tokens": 25790,
+            "total_cached_tokens": 25395,
+            "cache_hit_pct": 98.5,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 25.13,
+            "mean_decode_tps": 18.61,
+            "e2e_tps": 11.38,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 8368,
+                "output_tokens": 96,
+                "reasoning_tokens": 22,
+                "ttft_ms": 7648.24,
+                "itl_ms": 58.73,
+                "e2e_s": 13.2279,
+                "decode_s": 5.579673,
+                "decode_tps": 17.03,
+                "e2e_tps": 7.26,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8598,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 24,
+                "ttft_ms": 1164.47,
+                "itl_ms": 62.66,
+                "e2e_s": 7.1175,
+                "decode_s": 5.953077,
+                "decode_tps": 15.96,
+                "e2e_tps": 13.49,
+                "turn": 2,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8761,
+                "cached_tokens": 8597,
+                "output_tokens": 96,
+                "reasoning_tokens": 57,
+                "ttft_ms": 1172.91,
+                "itl_ms": 39.79,
+                "e2e_s": 4.9528,
+                "decode_s": 3.779837,
+                "decode_tps": 25.13,
+                "e2e_tps": 19.38,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "native_dspark": {
+      "timestamp": "20261205-023426",
+      "url": "http://127.0.0.1:39503",
+      "engine_mode": "RigFull",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "settings": {
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "reasoning_effort": "low",
+        "max_output_tokens_per_turn": 96,
+        "turns_per_session": 3,
+        "request_model": "current",
+        "salt": "server60-three-turn-v1"
+      },
+      "health_before": {
+        "engine_mode": "RigFull",
+        "flight": {
+          "batch": 0,
+          "host_ram_available_gib": 59.4,
+          "inflight_ms": 0,
+          "layer": null,
+          "phase": "idle",
+          "rig_vram_free_mib": 732.0,
+          "running": 0,
+          "step_seq": 1093,
+          "subop": "none",
+          "waiting": 0
+        },
+        "max_num_seqs": 4,
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "status": "ok",
+        "trace_active": false,
+        "trace_dir": null
+      },
+      "c1": {
+        "concurrency": 1,
+        "wall_s": 13.378,
+        "total_prompt_tokens": 25717,
+        "total_cached_tokens": 17016,
+        "cache_hit_pct": 66.2,
+        "total_output_tokens": 271,
+        "max_turn_decode_tps": 79.31,
+        "per_stream_mean_decode_tps": 68.35,
+        "aggregate_decode_tps_sum": 68.35,
+        "aggregate_e2e_tps": 20.26,
+        "cold_ttft_mean_ms": 7416.3,
+        "warm_ttft_mean_ms": 1020.2,
+        "ttft_p50_ms": 1128.8,
+        "itl_mean_ms": 14.51,
+        "dspark_drafts": 64,
+        "dspark_draft_tokens": 320,
+        "dspark_accepted_tokens": 167,
+        "dspark_avg_accepted_per_step": 2.61,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 13.378,
+            "total_prompt_tokens": 25717,
+            "total_cached_tokens": 17016,
+            "cache_hit_pct": 66.2,
+            "total_output_tokens": 271,
+            "max_turn_decode_tps": 79.31,
+            "mean_decode_tps": 68.35,
+            "e2e_tps": 20.26,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 81,
+                "ttft_ms": 7416.34,
+                "itl_ms": 16.62,
+                "e2e_s": 8.9956,
+                "decode_s": 1.57925,
+                "decode_tps": 60.16,
+                "e2e_tps": 10.67,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8587,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 49,
+                "ttft_ms": 1128.77,
+                "itl_ms": 14.3,
+                "e2e_s": 2.4871,
+                "decode_s": 1.358278,
+                "decode_tps": 69.94,
+                "e2e_tps": 38.6,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 8699,
+                "cached_tokens": 8586,
+                "output_tokens": 79,
+                "reasoning_tokens": 53,
+                "ttft_ms": 911.67,
+                "itl_ms": 12.61,
+                "e2e_s": 1.8952,
+                "decode_s": 0.983526,
+                "decode_tps": 79.31,
+                "e2e_tps": 41.68,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          }
+        ]
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 19.783,
+        "total_prompt_tokens": 51424,
+        "total_cached_tokens": 42375,
+        "cache_hit_pct": 82.4,
+        "total_output_tokens": 576,
+        "max_turn_decode_tps": 39.94,
+        "per_stream_mean_decode_tps": 31.23,
+        "aggregate_decode_tps_sum": 62.45,
+        "aggregate_e2e_tps": 29.12,
+        "cold_ttft_mean_ms": 7939.2,
+        "warm_ttft_mean_ms": 1326.6,
+        "ttft_p50_ms": 1642.6,
+        "itl_mean_ms": 32.03,
+        "dspark_drafts": 22,
+        "dspark_draft_tokens": 110,
+        "dspark_accepted_tokens": 70,
+        "dspark_avg_accepted_per_step": 3.18,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 19.662,
+            "total_prompt_tokens": 25759,
+            "total_cached_tokens": 25397,
+            "cache_hit_pct": 98.6,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 39.94,
+            "mean_decode_tps": 31.31,
+            "e2e_tps": 14.65,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 8368,
+                "output_tokens": 96,
+                "reasoning_tokens": 24,
+                "ttft_ms": 8337.81,
+                "itl_ms": 35.17,
+                "e2e_s": 11.6794,
+                "decode_s": 3.34161,
+                "decode_tps": 28.43,
+                "e2e_tps": 8.22,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8600,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 87,
+                "ttft_ms": 1288.51,
+                "itl_ms": 25.04,
+                "e2e_s": 3.6669,
+                "decode_s": 2.378438,
+                "decode_tps": 39.94,
+                "e2e_tps": 26.18,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8728,
+                "cached_tokens": 8599,
+                "output_tokens": 96,
+                "reasoning_tokens": 19,
+                "ttft_ms": 931.81,
+                "itl_ms": 35.61,
+                "e2e_s": 4.3151,
+                "decode_s": 3.383315,
+                "decode_tps": 28.08,
+                "e2e_tps": 22.25,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 1,
+            "wall_s": 19.781,
+            "total_prompt_tokens": 25665,
+            "total_cached_tokens": 16978,
+            "cache_hit_pct": 66.2,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 39.26,
+            "mean_decode_tps": 31.14,
+            "e2e_tps": 14.56,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 38,
+                "ttft_ms": 7540.67,
+                "itl_ms": 31.82,
+                "e2e_s": 10.5632,
+                "decode_s": 3.022503,
+                "decode_tps": 31.43,
+                "e2e_tps": 9.09,
+                "turn": 1,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8549,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 79,
+                "ttft_ms": 1089.42,
+                "itl_ms": 39.07,
+                "e2e_s": 4.8008,
+                "decode_s": 3.711393,
+                "decode_tps": 25.6,
+                "e2e_tps": 20.0,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8685,
+                "cached_tokens": 8548,
+                "output_tokens": 96,
+                "reasoning_tokens": 37,
+                "ttft_ms": 1996.74,
+                "itl_ms": 25.47,
+                "e2e_s": 4.4164,
+                "decode_s": 2.419693,
+                "decode_tps": 39.26,
+                "e2e_tps": 21.74,
+                "turn": 3,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              }
+            ]
+          }
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 26.863,
+        "total_prompt_tokens": 103151,
+        "total_cached_tokens": 93293,
+        "cache_hit_pct": 90.4,
+        "total_output_tokens": 1152,
+        "max_turn_decode_tps": 32.67,
+        "per_stream_mean_decode_tps": 18.04,
+        "aggregate_decode_tps_sum": 72.14,
+        "aggregate_e2e_tps": 42.88,
+        "cold_ttft_mean_ms": 8393.6,
+        "warm_ttft_mean_ms": 1254.5,
+        "ttft_p50_ms": 1395.4,
+        "itl_mean_ms": 55.6,
+        "dspark_drafts": 4,
+        "dspark_draft_tokens": 20,
+        "dspark_accepted_tokens": 8,
+        "dspark_avg_accepted_per_step": 2.0,
+        "sessions": [
+          {
+            "stream_id": 0,
+            "wall_s": 26.863,
+            "total_prompt_tokens": 25913,
+            "total_cached_tokens": 25476,
+            "cache_hit_pct": 98.3,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 32.0,
+            "mean_decode_tps": 19.09,
+            "e2e_tps": 10.72,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 8368,
+                "output_tokens": 96,
+                "reasoning_tokens": 17,
+                "ttft_ms": 9423.18,
+                "itl_ms": 67.38,
+                "e2e_s": 15.8247,
+                "decode_s": 6.401484,
+                "decode_tps": 14.84,
+                "e2e_tps": 6.07,
+                "turn": 1,
+                "valid_tool_calls": 2,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8679,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 83,
+                "ttft_ms": 1563.75,
+                "itl_ms": 58.51,
+                "e2e_s": 7.1225,
+                "decode_s": 5.55879,
+                "decode_tps": 17.09,
+                "e2e_tps": 13.48,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8803,
+                "cached_tokens": 8678,
+                "output_tokens": 96,
+                "reasoning_tokens": 18,
+                "ttft_ms": 945.87,
+                "itl_ms": 31.25,
+                "e2e_s": 3.915,
+                "decode_s": 2.969105,
+                "decode_tps": 32.0,
+                "e2e_tps": 24.52,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 1,
+            "wall_s": 26.724,
+            "total_prompt_tokens": 25739,
+            "total_cached_tokens": 25395,
+            "cache_hit_pct": 98.7,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 21.1,
+            "mean_decode_tps": 17.24,
+            "e2e_tps": 10.78,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 8368,
+                "output_tokens": 96,
+                "reasoning_tokens": 22,
+                "ttft_ms": 8064.11,
+                "itl_ms": 55.75,
+                "e2e_s": 13.36,
+                "decode_s": 5.295896,
+                "decode_tps": 17.94,
+                "e2e_tps": 7.19,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8598,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 71,
+                "ttft_ms": 1226.75,
+                "itl_ms": 70.86,
+                "e2e_s": 7.9589,
+                "decode_s": 6.732165,
+                "decode_tps": 14.11,
+                "e2e_tps": 12.06,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8710,
+                "cached_tokens": 8597,
+                "output_tokens": 96,
+                "reasoning_tokens": 26,
+                "ttft_ms": 901.66,
+                "itl_ms": 47.4,
+                "e2e_s": 5.4044,
+                "decode_s": 4.502765,
+                "decode_tps": 21.1,
+                "e2e_tps": 17.76,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 2,
+            "wall_s": 26.549,
+            "total_prompt_tokens": 25792,
+            "total_cached_tokens": 17027,
+            "cache_hit_pct": 66.0,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 20.34,
+            "mean_decode_tps": 16.98,
+            "e2e_tps": 10.85,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 0,
+                "output_tokens": 96,
+                "reasoning_tokens": 22,
+                "ttft_ms": 7352.11,
+                "itl_ms": 49.16,
+                "e2e_s": 12.0222,
+                "decode_s": 4.670048,
+                "decode_tps": 20.34,
+                "e2e_tps": 7.99,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8598,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 26,
+                "ttft_ms": 1226.96,
+                "itl_ms": 70.78,
+                "e2e_s": 7.9513,
+                "decode_s": 6.724293,
+                "decode_tps": 14.13,
+                "e2e_tps": 12.07,
+                "turn": 2,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8763,
+                "cached_tokens": 8597,
+                "output_tokens": 96,
+                "reasoning_tokens": 34,
+                "ttft_ms": 1183.06,
+                "itl_ms": 56.76,
+                "e2e_s": 6.5749,
+                "decode_s": 5.391875,
+                "decode_tps": 17.62,
+                "e2e_tps": 14.6,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              }
+            ]
+          },
+          {
+            "stream_id": 3,
+            "wall_s": 26.861,
+            "total_prompt_tokens": 25707,
+            "total_cached_tokens": 25395,
+            "cache_hit_pct": 98.8,
+            "total_output_tokens": 288,
+            "max_turn_decode_tps": 32.67,
+            "mean_decode_tps": 18.83,
+            "e2e_tps": 10.72,
+            "turns": [
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8431,
+                "cached_tokens": 8368,
+                "output_tokens": 96,
+                "reasoning_tokens": 22,
+                "ttft_ms": 8735.1,
+                "itl_ms": 62.1,
+                "e2e_s": 14.6343,
+                "decode_s": 5.899166,
+                "decode_tps": 16.1,
+                "e2e_tps": 6.56,
+                "turn": 1,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8598,
+                "cached_tokens": 8430,
+                "output_tokens": 96,
+                "reasoning_tokens": 39,
+                "ttft_ms": 1222.1,
+                "itl_ms": 66.64,
+                "e2e_s": 7.553,
+                "decode_s": 6.330907,
+                "decode_tps": 15.01,
+                "e2e_tps": 12.71,
+                "turn": 2,
+                "valid_tool_calls": 0,
+                "invalid_tool_calls": []
+              },
+              {
+                "status": "incomplete",
+                "prompt_tokens": 8678,
+                "cached_tokens": 8597,
+                "output_tokens": 96,
+                "reasoning_tokens": 37,
+                "ttft_ms": 1765.75,
+                "itl_ms": 30.61,
+                "e2e_s": 4.6733,
+                "decode_s": 2.907571,
+                "decode_tps": 32.67,
+                "e2e_tps": 20.54,
+                "turn": 3,
+                "valid_tool_calls": 1,
+                "invalid_tool_calls": []
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "interactive_during_131k_prefill": {
+    "maya_plain": {
+      "long": {
+        "sent_at_s": 0.5070888790069148,
+        "first_at_s": 65.95266486899345,
+        "done_at_s": 65.98697933400399,
+        "ttft_s": 65.44642034498975,
+        "wall_s": 65.48073481000029,
+        "input_tokens": 131095,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "text": "47",
+        "status": "completed"
+      },
+      "warm_short_alone": {
+        "sent_at_s": 0.44555030899937265,
+        "first_at_s": 0.477342108002631,
+        "done_at_s": 0.5021535159903578,
+        "ttft_s": 0.0320334889984224,
+        "wall_s": 0.05684489698614925,
+        "input_tokens": 25,
+        "cached_tokens": 24,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "warm_short_concurrent": {
+        "sent_at_s": 1.507934772002045,
+        "first_at_s": 5.785705618996872,
+        "done_at_s": 15.17348352400586,
+        "ttft_s": 4.278073100984329,
+        "wall_s": 13.665851005993318,
+        "input_tokens": 25,
+        "cached_tokens": 24,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "short_seed": {
+        "sent_at_s": 0.00399575600749813,
+        "first_at_s": 0.41442288301186636,
+        "done_at_s": 0.44522610199055634,
+        "ttft_s": 0.4117034840164706,
+        "wall_s": 0.4425067029951606,
+        "input_tokens": 25,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "short_finished_before_long_first_token": true,
+      "short_arrived_before_long_first_token": true
+    },
+    "maya_dspark": {
+      "long": {
+        "sent_at_s": 0.5909216419968288,
+        "first_at_s": 70.12079152301885,
+        "done_at_s": 70.1951121330203,
+        "ttft_s": 69.53067644400289,
+        "wall_s": 69.60499705400434,
+        "input_tokens": 131095,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "text": "47",
+        "status": "completed"
+      },
+      "warm_short_alone": {
+        "sent_at_s": 0.48721487700822763,
+        "first_at_s": 0.5210551200143527,
+        "done_at_s": 0.5870903480099514,
+        "ttft_s": 0.034150041989050806,
+        "wall_s": 0.1001852699846495,
+        "input_tokens": 25,
+        "cached_tokens": 24,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "warm_short_concurrent": {
+        "sent_at_s": 1.5917827040248085,
+        "first_at_s": 5.852162619004957,
+        "done_at_s": 15.696493610012112,
+        "ttft_s": 4.260666279005818,
+        "wall_s": 14.104997270012973,
+        "input_tokens": 25,
+        "cached_tokens": 24,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "short_seed": {
+        "sent_at_s": 0.0026246100023854524,
+        "first_at_s": 0.4125195140077267,
+        "done_at_s": 0.48679760401137173,
+        "ttft_s": 0.41116800499730743,
+        "wall_s": 0.4854460950009525,
+        "input_tokens": 25,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "short_finished_before_long_first_token": true,
+      "short_arrived_before_long_first_token": true
+    },
+    "native_plain": {
+      "long": {
+        "sent_at_s": 0.3586333479906898,
+        "first_at_s": 60.53618184599327,
+        "done_at_s": 61.19800937900436,
+        "ttft_s": 60.17823568399763,
+        "wall_s": 60.84006321700872,
+        "input_tokens": 131095,
+        "cached_tokens": 0,
+        "output_tokens": 28,
+        "text": "47\nA reviewer can verify it by checking the inventory ledger entry for Item 05, which lists its verified capacity as 47.",
+        "status": "completed"
+      },
+      "warm_short_alone": {
+        "sent_at_s": 0.33404809999046847,
+        "first_at_s": 0.3346090569975786,
+        "done_at_s": 0.3555806750082411,
+        "ttft_s": 0.0007741920126136392,
+        "wall_s": 0.021745810023276135,
+        "input_tokens": 25,
+        "cached_tokens": 25,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "warm_short_concurrent": {
+        "sent_at_s": 1.359425796981668,
+        "first_at_s": 60.558768646005774,
+        "done_at_s": 60.59027103398694,
+        "ttft_s": 59.19959890600876,
+        "wall_s": 59.23110129398992,
+        "input_tokens": 25,
+        "cached_tokens": 25,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "short_seed": {
+        "sent_at_s": 0.002988150983583182,
+        "first_at_s": 0.3084584820026066,
+        "done_at_s": 0.33375974200316705,
+        "ttft_s": 0.3068749610101804,
+        "wall_s": 0.33217622101074085,
+        "input_tokens": 25,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "short_finished_before_long_first_token": false,
+      "short_arrived_before_long_first_token": true
+    },
+    "native_dspark": {
+      "long": {
+        "sent_at_s": 0.44811440602643415,
+        "first_at_s": 63.763611374015454,
+        "done_at_s": 64.37226391400327,
+        "ttft_s": 63.3161724320089,
+        "wall_s": 63.92482497199671,
+        "input_tokens": 131095,
+        "cached_tokens": 0,
+        "output_tokens": 28,
+        "text": "47\nA reviewer can verify it by checking the inventory ledger entry for Item 05, which lists its verified capacity as 47.",
+        "status": "completed"
+      },
+      "warm_short_alone": {
+        "sent_at_s": 0.39120706100948155,
+        "first_at_s": 0.3918266390101053,
+        "done_at_s": 0.445150070998352,
+        "ttft_s": 0.000801483984105289,
+        "wall_s": 0.05412491597235203,
+        "input_tokens": 25,
+        "cached_tokens": 25,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "warm_short_concurrent": {
+        "sent_at_s": 1.4488899570133071,
+        "first_at_s": 63.811907158000395,
+        "done_at_s": 63.98193800801528,
+        "ttft_s": 62.36327263599378,
+        "wall_s": 62.53330348600866,
+        "input_tokens": 25,
+        "cached_tokens": 25,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "short_seed": {
+        "sent_at_s": 0.0036275270103942603,
+        "first_at_s": 0.33583478501532227,
+        "done_at_s": 0.39095893999910913,
+        "ttft_s": 0.334206058003474,
+        "wall_s": 0.3893302129872609,
+        "input_tokens": 25,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "text": "42",
+        "status": "completed"
+      },
+      "short_finished_before_long_first_token": false,
+      "short_arrived_before_long_first_token": true
+    }
+  },
+  "release_capacity_notes": "These extension requests check exact output, KV reuse, and admission on the same normal plain server. Low-priority CPU checks for the next scheduler ran during some extensions. Those extension wall times are not used as head-to-head performance measurements.",
+  "scan_followup": "See cycle53-workload.zip for the rerun of the changes scanner after addressing both Python diagnostics and checking the scheduler.",
+  "release_capacity": {
+    "release-near-limit-1048572": {
+      "wall_s": 6.008402916020714,
+      "results": [
+        {
+          "status": "completed",
+          "input_tokens": 1048572,
+          "cached_tokens": 1048562,
+          "output_tokens": 2,
+          "ttft_ms": 4971.48,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 4.9717,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "44",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 1048572,
+          "cached_tokens": 1048562,
+          "output_tokens": 2,
+          "ttft_ms": 5904.89,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 5.9371,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "45",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 1048572,
+          "cached_tokens": 1048562,
+          "output_tokens": 2,
+          "ttft_ms": 4505.44,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 4.5057,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "46",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 1048572,
+          "cached_tokens": 1048571,
+          "output_tokens": 2,
+          "ttft_ms": 5880.21,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 5.908,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        }
+      ],
+      "aggregate_e2e_tps": 1.3314686301527685,
+      "scheduler_samples": 21,
+      "max_running": 2,
+      "max_batch_rows": 1048572,
+      "min_available_host_GiB": 56.9,
+      "all_expected_numbers": true,
+      "expected_numbers": [
+        44,
+        45,
+        46,
+        47
+      ]
+    },
+    "release-seed-1048572": {
+      "status": "completed",
+      "input_tokens": 1048572,
+      "cached_tokens": 917444,
+      "output_tokens": 2,
+      "ttft_ms": 112458.6,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 112.5116,
+      "itl_p50_ms": null,
+      "prefill_tps": null,
+      "text_head": "47",
+      "reasoning_len": 0
+    },
+    "release-seed-917462": {
+      "status": "completed",
+      "input_tokens": 917462,
+      "cached_tokens": 786384,
+      "output_tokens": 2,
+      "ttft_ms": 108606.34,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 108.6382,
+      "itl_p50_ms": null,
+      "prefill_tps": null,
+      "text_head": "47",
+      "reasoning_len": 0
+    },
+    "release-seed-786402": {
+      "status": "completed",
+      "input_tokens": 786402,
+      "cached_tokens": 655324,
+      "output_tokens": 2,
+      "ttft_ms": 105126.04,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 105.1719,
+      "itl_p50_ms": null,
+      "prefill_tps": null,
+      "text_head": "47",
+      "reasoning_len": 0
+    },
+    "release-seed-655342": {
+      "status": "completed",
+      "input_tokens": 655342,
+      "cached_tokens": 524264,
+      "output_tokens": 2,
+      "ttft_ms": 99698.83,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 99.7251,
+      "itl_p50_ms": null,
+      "prefill_tps": null,
+      "text_head": "47",
+      "reasoning_len": 0
+    },
+    "release-seed-524282": {
+      "status": "completed",
+      "input_tokens": 524282,
+      "cached_tokens": 393174,
+      "output_tokens": 2,
+      "ttft_ms": 95895.55,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 95.9264,
+      "itl_p50_ms": null,
+      "prefill_tps": null,
+      "text_head": "47",
+      "reasoning_len": 0
+    },
+    "release-seed-393192": {
+      "status": "completed",
+      "input_tokens": 393192,
+      "cached_tokens": 262114,
+      "output_tokens": 2,
+      "ttft_ms": 90031.29,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 90.0563,
+      "itl_p50_ms": null,
+      "prefill_tps": null,
+      "text_head": "47",
+      "reasoning_len": 0
+    },
+    "release-seed-262132": {
+      "status": "completed",
+      "input_tokens": 262132,
+      "cached_tokens": 131054,
+      "output_tokens": 2,
+      "ttft_ms": 84562.79,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 84.5867,
+      "itl_p50_ms": null,
+      "prefill_tps": null,
+      "text_head": "47",
+      "reasoning_len": 0
+    },
+    "release-seed-131072": {
+      "status": "completed",
+      "input_tokens": 131072,
+      "cached_tokens": 16366,
+      "output_tokens": 2,
+      "ttft_ms": 52125.32,
+      "decode_s": 0.0,
+      "decode_tps": 0.0,
+      "e2e_s": 52.1481,
+      "itl_p50_ms": null,
+      "prefill_tps": null,
+      "text_head": "47",
+      "reasoning_len": 0
+    }
+  },
+  "release_over_limit": {
+    "input_tokens": 1048582,
+    "max_output_tokens": 1,
+    "http_status": 400,
+    "body": {
+      "error": {
+        "code": "context_length_exceeded",
+        "message": "prompt length (1048582) leaves no output capacity in the 1048576 token context window",
+        "param": "input",
+        "type": "invalid_request_error"
+      }
+    },
+    "health_after": {
+      "engine_mode": "RigFull",
+      "flight": {
+        "batch": 0,
+        "host_ram_available_gib": 57.0,
+        "inflight_ms": 0,
+        "layer": null,
+        "phase": "idle",
+        "rig_vram_free_mib": 804.0,
+        "running": 0,
+        "step_seq": 2579,
+        "subop": "none",
+        "waiting": 0
+      },
+      "max_num_seqs": 4,
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "status": "ok",
+      "trace_active": false,
+      "trace_dir": null
+    }
+  },
+  "serving_lean_exit": 0,
+  "per_slot_staging_check": {
+    "stage-slot-turn-1-16384": {
+      "wall_s": 1.7371998919988982,
+      "results": [
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16390,
+          "output_tokens": 38,
+          "ttft_ms": 342.14,
+          "decode_s": 1.3709,
+          "decode_tps": 26.99,
+          "e2e_s": 1.7349,
+          "itl_p50_ms": 31.21,
+          "prefill_tps": null,
+          "text_head": "Verified capacity of item 05 is 57. A reviewer checks it by matching the item to its ledger entry and confirming the ver",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16390,
+          "output_tokens": 32,
+          "ttft_ms": 519.15,
+          "decode_s": 1.0936,
+          "decode_tps": 28.35,
+          "e2e_s": 1.6422,
+          "itl_p50_ms": 31.38,
+          "prefill_tps": null,
+          "text_head": "Verified capacity of item 05 is 77. A reviewer checks it by comparing the item\u2019s verified capacity against the audit rec",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16390,
+          "output_tokens": 32,
+          "ttft_ms": 711.35,
+          "decode_s": 0.9506,
+          "decode_tps": 32.61,
+          "e2e_s": 1.6951,
+          "itl_p50_ms": 31.162,
+          "prefill_tps": null,
+          "text_head": "The verified capacity of item 05 is **47**. A reviewer checks it by comparing the ledger entry for item 05 against the p",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16390,
+          "output_tokens": 28,
+          "ttft_ms": 177.94,
+          "decode_s": 1.1557,
+          "decode_tps": 23.36,
+          "e2e_s": 1.3646,
+          "itl_p50_ms": 31.491,
+          "prefill_tps": null,
+          "text_head": "67. A reviewer checks it by matching item 05\u2019s verified capacity in the inventory ledger to the stated value, 67.",
+          "reasoning_len": 0
+        }
+      ],
+      "aggregate_e2e_tps": 74.83306935416414,
+      "scheduler_samples": 23,
+      "max_running": 4,
+      "max_batch_rows": 16394,
+      "min_available_host_GiB": 61.5,
+      "all_expected_numbers": true,
+      "history_order": [
+        1,
+        3,
+        0,
+        2
+      ]
+    },
+    "stage-slot-turn-0-16384": {
+      "wall_s": 3.021564352005953,
+      "results": [
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16376,
+          "output_tokens": 34,
+          "ttft_ms": 991.15,
+          "decode_s": 1.9125,
+          "decode_tps": 17.25,
+          "e2e_s": 2.9341,
+          "itl_p50_ms": 32.078,
+          "prefill_tps": null,
+          "text_head": "Verified capacity of item 05 is 67. A reviewer checks it by comparing the ledger entry for item 05 against the verified ",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16376,
+          "output_tokens": 31,
+          "ttft_ms": 1502.2,
+          "decode_s": 1.4151,
+          "decode_tps": 21.2,
+          "e2e_s": 2.947,
+          "itl_p50_ms": 32.0,
+          "prefill_tps": null,
+          "text_head": "The verified capacity of item 05 is 47. A reviewer checks it by comparing the item\u2019s ledger entry against the public cat",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16376,
+          "output_tokens": 35,
+          "ttft_ms": 497.52,
+          "decode_s": 2.3182,
+          "decode_tps": 14.67,
+          "e2e_s": 2.8486,
+          "itl_p50_ms": 32.14,
+          "prefill_tps": null,
+          "text_head": "Verified capacity of item 05 is 77. A reviewer checks it by comparing the ledger entry for item 05 against the final cat",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16376,
+          "output_tokens": 31,
+          "ttft_ms": 2058.45,
+          "decode_s": 0.939,
+          "decode_tps": 31.95,
+          "e2e_s": 3.0197,
+          "itl_p50_ms": 31.909,
+          "prefill_tps": null,
+          "text_head": "Verified capacity of item 05 is 57. A reviewer checks it by matching the item to its ledger entry and confirming the rec",
+          "reasoning_len": 0
+        }
+      ],
+      "aggregate_e2e_tps": 43.355025655181514,
+      "scheduler_samples": 40,
+      "max_running": 4,
+      "max_batch_rows": 16394,
+      "min_available_host_GiB": 61.5,
+      "all_expected_numbers": true,
+      "history_order": [
+        2,
+        0,
+        3,
+        1
+      ]
+    },
+    "stage-slots-seeds": [
+      {
+        "status": "completed",
+        "input_tokens": 16384,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 7373.11,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 7.3948,
+        "itl_p50_ms": null,
+        "prefill_tps": 2222.13,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      {
+        "status": "completed",
+        "input_tokens": 16384,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 7306.45,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 7.337,
+        "itl_p50_ms": null,
+        "prefill_tps": 2242.4,
+        "text_head": "57",
+        "reasoning_len": 0
+      },
+      {
+        "status": "completed",
+        "input_tokens": 16384,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 7489.78,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 7.5199,
+        "itl_p50_ms": null,
+        "prefill_tps": 2187.51,
+        "text_head": "67",
+        "reasoning_len": 0
+      },
+      {
+        "status": "completed",
+        "input_tokens": 16384,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 7529.71,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 7.5608,
+        "itl_p50_ms": null,
+        "prefill_tps": 2175.91,
+        "text_head": "77",
+        "reasoning_len": 0
+      }
+    ]
+  },
+  "binary_sha256": "da98f4118ad70e492d222cb8eb1e728b8d8cd056da3f8bb07b4ea578e19e7248",
+  "final_suite_exit": 0,
+  "archive_sha256": "6f6e841a972df3c63fac793d359794192a7c107518d68e3de7e866b24a3cca70"
+}
