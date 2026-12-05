@@ -208,6 +208,48 @@ def stream_responses_turn(
     }
 
 
+def record_coding_turn(
+    reply: dict[str, Any],
+    history: list[dict[str, Any]],
+    stream_id: int,
+    turn: int,
+) -> dict[str, Any]:
+    """Replay complete calls to the fixture tools and retain unusable calls in the receipt."""
+    if reply["reasoning_text"]:
+        history.append({"type": "reasoning", "content": [
+            {"type": "reasoning_text", "text": reply["reasoning_text"]}
+        ]})
+    if reply["assistant_text"]:
+        history.append({"role": "assistant", "content": reply["assistant_text"]})
+
+    invalid = []
+    for index, call in enumerate(reply["tool_calls"]):
+        name = call.get("name")
+        arguments = call.get("arguments")
+        try:
+            args = json.loads(arguments) if isinstance(arguments, str) else None
+        except json.JSONDecodeError:
+            args = None
+        required = {"read_file": "path", "run_tests": "package"}.get(name)
+        if not isinstance(args, dict) or not required or not isinstance(args.get(required), str):
+            invalid.append(call)
+            continue
+        call_id = call.get("call_id") or f"call_{stream_id}_{turn}_{index}"
+        result = (
+            f"pub struct RingSlot{stream_id:02d} {{ pub head: u32, pub tail: u32, pub mask: u32, pub gen: u64 }}\n"
+            if name == "read_file" else "test result: ok. 4 passed; 0 failed; finished in 0.01s\n"
+        )
+        history.append({"type": "function_call", "call_id": call_id, "name": name, "arguments": arguments})
+        history.append({"type": "function_call_output", "call_id": call_id, "output": result})
+
+    return {
+        **{k: v for k, v in reply.items() if k not in ("reasoning_text", "assistant_text", "tool_calls")},
+        "turn": turn,
+        "valid_tool_calls": len(reply["tool_calls"]) - len(invalid),
+        "invalid_tool_calls": invalid,
+    }
+
+
 def run_coding_session(
     base_url: str,
     shared_sys: str,
@@ -243,34 +285,14 @@ def run_coding_session(
         "stream": True,
         "input": history,
     })
-    turns.append({"turn": 1, **{k: v for k, v in t1.items() if k not in ("reasoning_text", "assistant_text", "tool_calls")}})
-
-    # Echo assistant output (preserving reasoning + tool call round-trip if any) into Turn 2
-    if t1["reasoning_text"]:
-        history.append({"type": "reasoning", "content": [{"type": "reasoning_text", "text": t1["reasoning_text"]}]})
-    if t1["assistant_text"]:
-        history.append({"role": "assistant", "content": t1["assistant_text"]})
-    if t1["tool_calls"]:
-        for tc in t1["tool_calls"]:
-            cid = tc.get("call_id") or f"call_{stream_id}_1"
-            history.append({
-                "type": "function_call",
-                "call_id": cid,
-                "name": tc.get("name", "read_file"),
-                "arguments": tc.get("arguments", "{}"),
-            })
-            history.append({
-                "type": "function_call_output",
-                "call_id": cid,
-                "output": f"pub struct RingSlot{stream_id:02d} {{ pub head: u32, pub tail: u32, pub mask: u32, pub gen: u64 }}\n",
-            })
+    turns.append(record_coding_turn(t1, history, stream_id, 1))
 
     # Turn 2 (warm prefix hit!): add batch push/pop + cache-line padding
     history.append({
         "role": "user",
         "content": (
             "Now optimize `SpscRing<T>` to avoid false sharing between producer `tail` and consumer `head` "
-            "with `#[repr(align(128))]` (Grace Neoverse-V2 cache line), and add `push_slice` / `pop_slice`."
+            "with `#[repr(align(64))]` for the rig's Zen 2 cores, and add `push_slice` / `pop_slice`."
         ),
     })
     t2 = stream_responses_turn(base_url, {
@@ -284,26 +306,7 @@ def run_coding_session(
         "stream": True,
         "input": history,
     })
-    turns.append({"turn": 2, **{k: v for k, v in t2.items() if k not in ("reasoning_text", "assistant_text", "tool_calls")}})
-
-    if t2["reasoning_text"]:
-        history.append({"type": "reasoning", "content": [{"type": "reasoning_text", "text": t2["reasoning_text"]}]})
-    if t2["assistant_text"]:
-        history.append({"role": "assistant", "content": t2["assistant_text"]})
-    if t2["tool_calls"]:
-        for tc in t2["tool_calls"]:
-            cid = tc.get("call_id") or f"call_{stream_id}_2"
-            history.append({
-                "type": "function_call",
-                "call_id": cid,
-                "name": tc.get("name", "run_tests"),
-                "arguments": tc.get("arguments", "{}"),
-            })
-            history.append({
-                "type": "function_call_output",
-                "call_id": cid,
-                "output": "test result: ok. 4 passed; 0 failed; finished in 0.01s\n",
-            })
+    turns.append(record_coding_turn(t2, history, stream_id, 2))
 
     # Turn 3 (warm prefix hit!): write thorough wrap-around & memory-ordering unit tests
     history.append({
@@ -324,7 +327,7 @@ def run_coding_session(
         "stream": True,
         "input": history,
     })
-    turns.append({"turn": 3, **{k: v for k, v in t3.items() if k not in ("reasoning_text", "assistant_text", "tool_calls")}})
+    turns.append(record_coding_turn(t3, history, stream_id, 3))
 
     wall_s = max(time.perf_counter() - t_sess_start, 1e-6)
     tot_in = sum(t["prompt_tokens"] for t in turns)
