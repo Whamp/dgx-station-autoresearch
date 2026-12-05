@@ -1,11 +1,46 @@
 # Four RTX 3090s against Project Maya
 
-Drafted C=1 is the primary speed target. Compare DSpark or prompt lookup on
+Preserve the measured drafted C=1 leads on short workloads. Compare DSpark or prompt lookup on
 short code, reasoning plus code, and repository edits. Keep undrafted C=1 as
 a reference and track C=2/C=4 throughput, first-token latency, quality, and
 four independent 1M-token slots alongside each drafted result.
 
 Measured on server60 with four RTX 3090s. The four-slot model and KV measurements below used native source `6c5bb4faaee4`. Mix-128G used four native BF16 KV slots, each with a 1,048,576-token limit. Both engines ran alone on private ports with the same installed GGUF. [Final rig run and workload](cycle55-shared-cache-budget.json)
+
+## Cleanup measurements
+
+The baseline used the release executable from `7804c4b`. Both checkpoints used
+four slots and the same synthetic coding and reasoning prompts. Each short
+counting rate includes the time to first token. The 131K explanation uses
+DSpark. The capacity ledger uses plain decode and four independent slot states
+with a shared prefix. All four clients reserved and generated 256 tokens each
+from 1,048,277 input tokens.
+
+| Workload | Release before cleanup |
+| --- | ---: |
+| Mix-128G DSpark Fibonacci decode, tok/s | 79.83 |
+| Mix-128G DSpark reasoning plus code decode, tok/s | 61.26 |
+| Mix-128G DSpark C=2 counting, aggregate tok/s | 68.90 |
+| Mix-128G DSpark C=4 counting, aggregate tok/s | 86.29 |
+| Mix-128G DSpark 131K cold time to first token, s | 62.53 |
+| Mix-128G DSpark 131K cold decode, tok/s | 48.26 |
+| Mix-128G DSpark 131K reused time to first token, s | 0.26 |
+| Mix-128G DSpark 131K reused decode, tok/s | 50.95 |
+| Maya-S DSpark Fibonacci decode, tok/s | 37.91 |
+| Maya-S DSpark reasoning plus code decode, tok/s | 30.94 |
+| Maya-S DSpark C=2 counting, aggregate tok/s | 37.47 |
+| Maya-S DSpark C=4 counting, aggregate tok/s | 43.40 |
+| Maya-S DSpark 131K cold time to first token, s | 121.64 |
+| Maya-S DSpark 131K cold decode, tok/s | 26.94 |
+| Maya-S DSpark 131K reused time to first token, s | 0.32 |
+| Maya-S DSpark 131K reused decode, tok/s | 27.21 |
+| Mix-128G DSpark warm repository edit, tok/s | 87.53 |
+| Mix-128G plain 131K repeated first token, s | 0.26 |
+| Mix-128G plain 524K repeated first token, s | 1.21 |
+| Mix-128G plain 1M repeated first token, s | 2.47 |
+| Mix-128G plain four near-1M streams, aggregate tok/s | 60.75 |
+
+[Measurements and output checks](cycle57-cleanup.json) · [Replay clients, raw streams and numerical reports](cycle57-cleanup-workload.zip)
 
 ## Concurrent first-token latency
 
