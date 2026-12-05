@@ -13583,7 +13583,7 @@ impl RigModelRunner {
     }
 
     pub(crate) fn can_cache_prompt_logits(&self, len: usize) -> bool {
-        (crate::kv_cache::KV_BLOCK_TOKENS..=64).contains(&len)
+        (crate::kv_cache::KV_BLOCK_TOKENS..=crate::lane::SHORT_PREFILL_TOKENS).contains(&len)
             && self.gguf_pipeline.is_some()
             && !self.has_dfly2()
     }

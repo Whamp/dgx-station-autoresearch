@@ -436,6 +436,7 @@ impl EngineHandle {
                 let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
                 let mut lane_state = lane::State::new();
+                let mut short_prefill_next = true;
                 let pad_cid = engram_hasher_for_thread
                     .as_ref()
                     .map_or(2, |h| h.pad_compressed_id());
@@ -608,18 +609,11 @@ impl EngineHandle {
                             lane_state = lane::step(lane_state, lane::Event { has_prefill, has_decode });
 
                             if lane_state.chosen == Lane::Prefill {
-                                // Prefer advancing a sequence already mid-prefill so shared prefix
-                                // snapshots become available to waiting peers as quickly as possible.
-                                let p_idx = active
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, s)| {
-                                        seq_phase(s.prefill_idx, s.req.prompt_tokens.len())
-                                            == SeqPhase::Prefilling
-                                    })
-                                    .max_by_key(|(_, s)| s.prefill_idx)
-                                    .map(|(i, _)| i)
-                                    .unwrap();
+                                let p_idx = lane::next_prefill_slot(
+                                    &mut short_prefill_next,
+                                    active.iter().map(|s| (s.prefill_idx, s.req.prompt_tokens.len())),
+                                )
+                                .expect("prefill lane has a pending prompt");
                                 let target = compute_shared_prefix_target(p_idx, &active, &waiting);
                                 if active[p_idx].encoded_images.is_empty()
                                     && !active[p_idx].req.images.is_empty()

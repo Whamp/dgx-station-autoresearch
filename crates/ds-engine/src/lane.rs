@@ -21,7 +21,7 @@
 /// The lane one scheduler iteration runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
-    /// One chunked prefill for the sequence furthest into its prompt.
+    /// Advance one pending prompt, alternating short and long work at chunk boundaries.
     Prefill,
     /// Advance ready streams using single-stream, paired speculative, or batched decode.
     Decode,
@@ -105,6 +105,25 @@ pub fn seq_phase(prefill_idx: usize, promt_tokens: usize) -> SeqPhase {
     } else {
         SeqPhase::Decoding
     }
+}
+
+pub(crate) const SHORT_PREFILL_TOKENS: usize = 64;
+
+/// Pick an active slot for a prefill turn. Within each class, finish the most
+/// advanced prompt first so its siblings can reuse the resulting snapshot.
+pub(crate) fn next_prefill_slot(
+    short_next: &mut bool,
+    prompts: impl Iterator<Item = (usize, usize)>,
+) -> Option<usize> {
+    let (index, (done, total)) = prompts
+        .enumerate()
+        .filter(|(_, (done, total))| done < total)
+        .max_by_key(|(_, (done, total))| {
+            let short = total - done <= SHORT_PREFILL_TOKENS;
+            (short == *short_next, *done)
+        })?;
+    *short_next = total - done > SHORT_PREFILL_TOKENS;
+    Some(index)
 }
 
 /// A greedy pair gets two trial rounds per request. Past that point, keep
@@ -200,6 +219,65 @@ mod tests {
         assert!(!super::pair_draft_pays(5, [(3, 10), (3, 9)]));
         assert!(super::pair_draft_pays(5, [(3, 10), (3, 10)]));
         assert!(super::pair_draft_pays(4, [(3, 8), (3, 8)]));
+    }
+
+    #[test]
+    fn everystate_conform_prefill_priority() -> anyhow::Result<()> {
+        use std::io::Write;
+
+        let mut short_next = true;
+        let path =
+            std::env::temp_dir().join(format!("ds-prefill-priority-{}.jsonl", std::process::id()));
+        let mut trace = std::fs::File::create(&path)?;
+        writeln!(
+            trace,
+            r#"{{"state":{{"shortNext":true,"chosenShort":false}}}}"#
+        )?;
+        // Completed slots never enter selection. Exactly 64 rows qualify as
+        // short. Within one class the larger completed prefix still wins.
+        let both = &[(9, 9), (2048, 8192), (1, 65), (7, 72)][..];
+        let cases: &[(&[(usize, usize)], usize, bool, bool)] = &[
+            (both, 2, true, true),
+            (both, 1, true, true),
+            (&[(3, 67), (19, 21)], 1, true, false),
+            (&[(9, 9), (3, 68)], 1, false, true),
+            (both, 2, true, true),
+        ];
+        for &(prompts, expected, has_short, has_long) in cases {
+            let slot = super::next_prefill_slot(&mut short_next, prompts.iter().copied());
+            assert_eq!(slot, Some(expected));
+            let (done, total) = prompts[expected];
+            let chosen_short = total - done <= 64;
+            writeln!(
+                trace,
+                r#"{{"action":"Select","params":[{has_short},{has_long}],"state":{{"shortNext":{short_next},"chosenShort":{chosen_short}}}}}"#
+            )?;
+        }
+        let saved = short_next;
+        assert_eq!(
+            super::next_prefill_slot(&mut short_next, [(8, 8)].into_iter()),
+            None
+        );
+        assert_eq!(short_next, saved);
+        drop(trace);
+        let specs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs");
+        let output = std::process::Command::new("everystate")
+            .arg("conform")
+            .arg("-config")
+            .arg(specs.join("PrefillPriority.cfg"))
+            .arg("-trace")
+            .arg(&path)
+            .arg(specs.join("PrefillPriority.tla"))
+            .output();
+        std::fs::remove_file(path)?;
+        let output = output?;
+        anyhow::ensure!(
+            output.status.success(),
+            "prefill priority trace diverged: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
     }
 
     #[test]
