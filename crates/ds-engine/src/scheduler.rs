@@ -644,12 +644,21 @@ impl EngineHandle {
                                     }
                                 }
                                 let remaining = stop_at - cur;
+                                // Split the first turn only on long prompts. A prompt that fits
+                                // within two turns benefits from a full first pipeline wave.
+                                let turn_limit = if cur == seq.cached_tokens
+                                    && remaining >= 2 * max_prefill_chunk
+                                {
+                                    r.opening_prefill_chunk(max_prefill_chunk)
+                                } else {
+                                    max_prefill_chunk
+                                };
                                 let k = if r.supports_ragged_prefill()
                                     || (!captures_inline && max_prefill_chunk >= 64)
                                 {
-                                    remaining.min(max_prefill_chunk)
+                                    remaining.min(turn_limit)
                                 } else {
-                                    choose_prefill_chunk(remaining, max_prefill_chunk)
+                                    choose_prefill_chunk(remaining, turn_limit)
                                 };
                                 let is_final = cur + k >= plen;
                                 let next_tokens = if is_final {

@@ -11031,6 +11031,21 @@ impl RigModelRunner {
         }
     }
 
+    /// Leave an early admission point before filling the normal Mix four-GPU pipeline.
+    pub(crate) fn opening_prefill_chunk(&self, normal_rows: usize) -> usize {
+        if normal_rows == 16 * 1024
+            && self.scratch.max_batch == 4
+            && self
+                .gguf_pipeline
+                .as_ref()
+                .is_some_and(|pipeline| pipeline.head.dtype == DType::Q6_K)
+        {
+            normal_rows / 2
+        } else {
+            normal_rows
+        }
+    }
+
     /// Causal multi-token prompt prefill chunk (`tokens.len() <= max_prefill_chunk()`) for one `seq_slot`.
     /// Dispatches `k <= 16` to the warm CUDA-Graph path (taking the intermediate-prefill fast path
     /// when `!is_final`) and `17..=512` to the dedicated large-chunk Tensor Core MXFP4 `MoE` + `FlashMLA`
