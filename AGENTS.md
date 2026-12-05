@@ -8,15 +8,15 @@ names and `ds` commands. Optimize persistent and fused Ampere `sm_86` kernels
 together with the four-GPU pipeline and batched execution. Measure every step
 on this rig.
 
-## Co-equal goals
+## Performance priorities
 
-1. Far exceed live Project Maya at C=1 on the same `Mix-128G` GGUFs on this
-   4× Gen4 ×16 rig, both without a drafter (live Maya: `55.0 tok/s`) and with
-   speculative decoding (`DSpark` / `DFly2` / suffix drafting — live Maya:
-   `83.0 tok/s` short code, `68.4 tok/s` reasoning+code, `44.2 / 52.4 tok/s`
-   at 16K / 131K). Report decode TPS, inter-token latency (ITL), TTFT, and
-   prefill throughput separately (live Maya prefill: `1,755 / 2,141 tok/s` at
-   16K / 131K).
+1. Substantially exceed live Project Maya at single-user (C=1) decode with
+   DSpark or prompt lookup on realistic coding, repository edits, and reasoning.
+   Compare the same GGUF, prompts, cache state, and rig. Report decode rate, inter-token
+   latency, time to first token, and prefill throughput separately. Track
+   undrafted C=1 as a reference. Historical Maya drafted rates on Mix-128G
+   were 83.0 tok/s on short code, 68.4 on reasoning plus code, and 44.2 and
+   52.4 at 16K and 131K. Prefill reached 1,755 and 2,141 tok/s at 16K and 131K.
 2. Optimize concurrency for **C=1, C=2, and C=4** (dropping the C=8 target so
    host RAM and device scratch go toward faster C=1/C=2/C=4 serving). Preserve
    Maya's 512K–1,048,576-token per-request KV capacity (`4 × 1M` native BF16
@@ -206,11 +206,10 @@ parity, transfer behavior, and production-scale capacity have separate gates.
 1. Reduce DSpark verification time on reasoning and improve proposal acceptance
    at 16K/131K. Compare each change with plain decoding on the same prompts.
 2. Maintain the live GGUF expert cache’s `95–98%+` decode/verify VRAM hit rate,
-   keep the default four full-context slots, and optimize `M=1` and
-   `M=6` decode/verify kernels to beat live Project Maya (`55.0 tok/s` plain,
-   `83.0 / 68.4 / 52.4 tok/s` DSpark) on 4× Gen4 ×16.
-3. Add zero-cost prompt-suffix drafting and confidence-gated adaptive drafting,
-   and revisit `DFly2` at 16K–131K with long-context oracle verification and
+   keep the default four full-context slots, and optimize the decode and verify
+   kernels that limit end-to-end drafted throughput on 4× Gen4 ×16.
+3. Improve verified prompt lookup on repository edits and confidence-gated
+   drafting on reasoning workloads. Revisit `DFly2` at 16K–131K with long-context oracle verification and
    dead-expert pruning.
 4. Extend the measured 512K and 1M shared-prefix lookups to four unrelated
    histories in the native `4 × 1M` allocation (`12.50 GiB`). Exercise 16-token

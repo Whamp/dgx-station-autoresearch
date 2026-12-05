@@ -1,0 +1,1618 @@
+{
+  "base": "b8f7e4b",
+  "hardware": "server60 4x RTX 3090, native BF16 KV, 4 x 1,048,576 token slots",
+  "binary_sha256": {
+    "before": "d0535dd4cdf841dcb1360b36bf1993ac8d0bbd1aa8427effa37e5b919eb4ad41",
+    "after": "1dd505c95bc610294e6f7c841aad770e78cfb7df8ddd908a13b9041e59a9576b"
+  },
+  "conditions": "Dedicated private server and four GPUs per arm, temperature 0, no shared daemon. New and immediately repeated prompts run in three C=2/C=4 pairs. Cold refers to a new prompt on a running process. Each named arm starts a fresh process. Warm TTFT includes prompt recognition and interference from the other streams.",
+  "os": {
+    "kernel": "7.0.0-44-generic",
+    "transparent_hugepage": "madvise",
+    "defrag": "madvise"
+  },
+  "root_cause": "An HTTP worker copied a short prompt into an untouched anonymous request arena carrying MADV_HUGEPAGE. Linux tried direct compaction in that worker under real model memory pressure before generation was submitted. Cold physical page backing and concurrent checkout explain why later identical prompts could be quick. The archived 14.70, 30.37 and 35.75 s runs have insufficient samples to attribute each one individually.",
+  "fix": "Apply MADV_NOHUGEPAGE only when creating an ArenaPool mapping, including new overflow arenas.",
+  "tests": {
+    "workspace": 156,
+    "formal_configurations": 25,
+    "broken_mutations": 38,
+    "red_flag": "hg",
+    "green_flag": "nh"
+  },
+  "full_stream_comparison": {
+    "fixed-mayas": {
+      "requests": 36,
+      "identical": 36
+    },
+    "fixed-mix": {
+      "requests": 36,
+      "identical": 36
+    }
+  },
+  "runs": {
+    "base-mix": {
+      "drafter": "none",
+      "checkpoint": "Mix-128G",
+      "matrix": {
+        "C2-new": {
+          "requests": 6,
+          "max_header_ms": 4.76,
+          "min_first_s": 0.359,
+          "max_first_s": 0.788,
+          "throughput_tps": [
+            63.79,
+            70.09,
+            70.32
+          ]
+        },
+        "C2-repeated": {
+          "requests": 6,
+          "max_header_ms": 0.79,
+          "min_first_s": 0.001,
+          "max_first_s": 0.022,
+          "throughput_tps": [
+            94.82,
+            95.33,
+            95.52
+          ]
+        },
+        "C4-new": {
+          "requests": 12,
+          "max_header_ms": 2.41,
+          "min_first_s": 0.357,
+          "max_first_s": 1.522,
+          "throughput_tps": [
+            90.97,
+            92.29,
+            91.83
+          ]
+        },
+        "C4-repeated": {
+          "requests": 12,
+          "max_header_ms": 2.25,
+          "min_first_s": 0.002,
+          "max_first_s": 0.08,
+          "throughput_tps": [
+            138.6,
+            139.11,
+            138.72
+          ]
+        }
+      }
+    },
+    "base-mayas": {
+      "drafter": "none",
+      "checkpoint": "Maya-S",
+      "matrix": {
+        "C2-new": {
+          "requests": 6,
+          "max_header_ms": 3.94,
+          "min_first_s": 0.81,
+          "max_first_s": 1.697,
+          "throughput_tps": [
+            39.99,
+            42.12,
+            32.32
+          ]
+        },
+        "C2-repeated": {
+          "requests": 6,
+          "max_header_ms": 1.04,
+          "min_first_s": 0.001,
+          "max_first_s": 0.035,
+          "throughput_tps": [
+            62.65,
+            65.77,
+            67.06
+          ]
+        },
+        "C4-new": {
+          "requests": 12,
+          "max_header_ms": 2483.21,
+          "min_first_s": 0.812,
+          "max_first_s": 3.458,
+          "throughput_tps": [
+            55.06,
+            56.51,
+            56.41
+          ]
+        },
+        "C4-repeated": {
+          "requests": 12,
+          "max_header_ms": 4.55,
+          "min_first_s": 0.001,
+          "max_first_s": 0.133,
+          "throughput_tps": [
+            106.7,
+            109.35,
+            108.96
+          ]
+        }
+      },
+      "matched": {
+        "warmup": {
+          "status": "completed",
+          "input_tokens": 7,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 286.94,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.3262,
+          "itl_p50_ms": null,
+          "prefill_tps": 24.4,
+          "text_head": "OK",
+          "reasoning_len": 0
+        },
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 994.5,
+            "decode_s": 4.5219,
+            "decode_tps": 21.01,
+            "e2e_s": 5.5166,
+            "itl_p50_ms": 47.966,
+            "prefill_tps": 34.19,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          },
+          {
+            "status": "completed",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 83,
+            "ttft_ms": 834.12,
+            "decode_s": 3.4081,
+            "decode_tps": 24.06,
+            "e2e_s": 4.2751,
+            "itl_p50_ms": 42.868,
+            "prefill_tps": 40.76,
+            "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 852.36,
+            "decode_s": 3.9555,
+            "decode_tps": 24.02,
+            "e2e_s": 4.8081,
+            "itl_p50_ms": 42.489,
+            "prefill_tps": 39.89,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          }
+        ],
+        "fib96_median_tps": 24.02,
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 1348.18,
+          "decode_s": 11.4361,
+          "decode_tps": 22.3,
+          "e2e_s": 12.7844,
+          "itl_p50_ms": 44.274,
+          "prefill_tps": 40.8,
+          "text_head": "",
+          "reasoning_len": 1089
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 25.97,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 7.39,
+          "per_stream_decode_tps": [
+            26.8,
+            28.38
+          ],
+          "min_stream_tps": 26.8,
+          "max_stream_tps": 28.38,
+          "sum_stream_decode_tps": 55.18,
+          "ttft_ms": [
+            853.03,
+            22605.98
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 7.433,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 51.66,
+          "per_stream_decode_tps": [
+            20.05,
+            14.79,
+            24.75,
+            16.96
+          ],
+          "min_stream_tps": 14.79,
+          "max_stream_tps": 24.75,
+          "sum_stream_decode_tps": 76.55,
+          "ttft_ms": [
+            2653.64,
+            847.0,
+            3593.27,
+            1734.07
+          ]
+        }
+      },
+      "http_headers": [
+        {
+          "thread": "MainThread",
+          "headers_ms": 7.65
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 1.04
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.48
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.6
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 1.06
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_0",
+          "headers_ms": 1.16
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_1",
+          "headers_ms": 21756.78
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_1",
+          "headers_ms": 1.54
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_2",
+          "headers_ms": 1.31
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_0",
+          "headers_ms": 2.6
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_3",
+          "headers_ms": 1.44
+        }
+      ]
+    },
+    "profile-mayas": {
+      "drafter": "none",
+      "checkpoint": "Maya-S",
+      "matrix": {
+        "C2-new": {
+          "requests": 6,
+          "max_header_ms": 3.61,
+          "min_first_s": 0.777,
+          "max_first_s": 1.636,
+          "throughput_tps": [
+            40.39,
+            42.55,
+            42.94
+          ]
+        },
+        "C2-repeated": {
+          "requests": 6,
+          "max_header_ms": 0.93,
+          "min_first_s": 0.001,
+          "max_first_s": 0.036,
+          "throughput_tps": [
+            62.43,
+            65.33,
+            66.54
+          ]
+        },
+        "C4-new": {
+          "requests": 12,
+          "max_header_ms": 1.61,
+          "min_first_s": 0.77,
+          "max_first_s": 3.321,
+          "throughput_tps": [
+            56.17,
+            57.62,
+            57.26
+          ]
+        },
+        "C4-repeated": {
+          "requests": 12,
+          "max_header_ms": 1.68,
+          "min_first_s": 0.001,
+          "max_first_s": 0.134,
+          "throughput_tps": [
+            107.09,
+            109.2,
+            108.3
+          ]
+        }
+      },
+      "matched": {
+        "warmup": {
+          "status": "completed",
+          "input_tokens": 7,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 459.53,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.5326,
+          "itl_p50_ms": null,
+          "prefill_tps": 15.23,
+          "text_head": "OK",
+          "reasoning_len": 0
+        },
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 986.14,
+            "decode_s": 4.564,
+            "decode_tps": 20.82,
+            "e2e_s": 5.5504,
+            "itl_p50_ms": 48.405,
+            "prefill_tps": 34.48,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          },
+          {
+            "status": "completed",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 83,
+            "ttft_ms": 795.66,
+            "decode_s": 3.419,
+            "decode_tps": 23.98,
+            "e2e_s": 4.2476,
+            "itl_p50_ms": 43.179,
+            "prefill_tps": 42.73,
+            "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 812.96,
+            "decode_s": 3.9565,
+            "decode_tps": 24.01,
+            "e2e_s": 4.7697,
+            "itl_p50_ms": 42.426,
+            "prefill_tps": 41.82,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          }
+        ],
+        "fib96_median_tps": 23.98,
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 1292.41,
+          "decode_s": 11.4637,
+          "decode_tps": 22.24,
+          "e2e_s": 12.7563,
+          "itl_p50_ms": 44.337,
+          "prefill_tps": 42.56,
+          "text_head": "",
+          "reasoning_len": 1089
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 19.597,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 9.8,
+          "per_stream_decode_tps": [
+            26.73,
+            28.31
+          ],
+          "min_stream_tps": 26.73,
+          "max_stream_tps": 28.31,
+          "sum_stream_decode_tps": 55.04,
+          "ttft_ms": [
+            820.12,
+            16224.99
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 7.318,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 52.47,
+          "per_stream_decode_tps": [
+            15.02,
+            24.66,
+            17.23,
+            20.28
+          ],
+          "min_stream_tps": 15.02,
+          "max_stream_tps": 24.66,
+          "sum_stream_decode_tps": 77.19,
+          "ttft_ms": [
+            830.85,
+            3463.73,
+            1706.61,
+            2588.01
+          ]
+        }
+      },
+      "http_headers": [
+        {
+          "thread": "MainThread",
+          "headers_ms": 187.58
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.8
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.53
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.76
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.85
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_0",
+          "headers_ms": 1.07
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_1",
+          "headers_ms": 15420.7
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_0",
+          "headers_ms": 1.87
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_1",
+          "headers_ms": 1.68
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_2",
+          "headers_ms": 1.93
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_3",
+          "headers_ms": 1.72
+        }
+      ],
+      "workers_perf": {
+        "sample_scope": "Four HTTP worker threads, cpu-clock at 99 Hz for up to 180 seconds after readiness",
+        "samples": 2310,
+        "direct_compaction": 2046,
+        "arena_push_str_and_compaction": 1517,
+        "call_path": [
+          "ArenaString::push_str",
+          "__memmove_avx_unaligned_erms",
+          "do_huge_pmd_anonymous_page",
+          "__alloc_pages_direct_compact",
+          "compact_zone"
+        ]
+      },
+      "zero_output_wall_s": [
+        [
+          0.17961771599948406,
+          0.20539413101505488
+        ],
+        [
+          5.547972292988561,
+          5.5479253539815545,
+          0.20842913599335589,
+          0.18910829100059345
+        ],
+        [
+          0.13038509100442752,
+          0.17017212600330822,
+          0.19489528200938366,
+          0.33198634898872115
+        ],
+        [
+          0.18540460700751282,
+          0.277607802010607,
+          0.18290903797606006,
+          0.27778366598067805
+        ]
+      ]
+    },
+    "fixed-mix": {
+      "drafter": "none",
+      "checkpoint": "Mix-128G",
+      "matrix": {
+        "C2-new": {
+          "requests": 6,
+          "max_header_ms": 3.25,
+          "min_first_s": 0.359,
+          "max_first_s": 0.745,
+          "throughput_tps": [
+            68.57,
+            69.41,
+            69.61
+          ]
+        },
+        "C2-repeated": {
+          "requests": 6,
+          "max_header_ms": 0.83,
+          "min_first_s": 0.001,
+          "max_first_s": 0.021,
+          "throughput_tps": [
+            93.37,
+            94.38,
+            94.28
+          ]
+        },
+        "C4-new": {
+          "requests": 12,
+          "max_header_ms": 1.38,
+          "min_first_s": 0.353,
+          "max_first_s": 1.517,
+          "throughput_tps": [
+            90.48,
+            90.94,
+            90.43
+          ]
+        },
+        "C4-repeated": {
+          "requests": 12,
+          "max_header_ms": 1.61,
+          "min_first_s": 0.001,
+          "max_first_s": 0.079,
+          "throughput_tps": [
+            136.56,
+            135.74,
+            135.34
+          ]
+        }
+      },
+      "matched": {
+        "warmup": {
+          "status": "completed",
+          "input_tokens": 7,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 138.41,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.3654,
+          "itl_p50_ms": null,
+          "prefill_tps": 50.57,
+          "text_head": "OK",
+          "reasoning_len": 0
+        },
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 362.8,
+            "decode_s": 1.9813,
+            "decode_tps": 47.95,
+            "e2e_s": 2.3443,
+            "itl_p50_ms": 20.689,
+            "prefill_tps": 93.72,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 344.76,
+            "decode_s": 1.8561,
+            "decode_tps": 51.18,
+            "e2e_s": 2.201,
+            "itl_p50_ms": 19.514,
+            "prefill_tps": 98.62,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 346.62,
+            "decode_s": 1.7958,
+            "decode_tps": 52.9,
+            "e2e_s": 2.1426,
+            "itl_p50_ms": 18.774,
+            "prefill_tps": 98.09,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          }
+        ],
+        "fib96_median_tps": 51.18,
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 507.38,
+          "decode_s": 5.1662,
+          "decode_tps": 49.36,
+          "e2e_s": 5.6737,
+          "itl_p50_ms": 20.078,
+          "prefill_tps": 108.4,
+          "text_head": "",
+          "reasoning_len": 1112
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 3.0,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 64.01,
+          "per_stream_decode_tps": [
+            41.99,
+            36.44
+          ],
+          "min_stream_tps": 36.44,
+          "max_stream_tps": 41.99,
+          "sum_stream_decode_tps": 78.43,
+          "ttft_ms": [
+            720.87,
+            349.82
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 4.276,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 89.81,
+          "per_stream_decode_tps": [
+            24.83,
+            30.05,
+            33.92,
+            27.12
+          ],
+          "min_stream_tps": 24.83,
+          "max_stream_tps": 33.92,
+          "sum_stream_decode_tps": 115.92,
+          "ttft_ms": [
+            342.04,
+            1088.29,
+            1472.93,
+            708.73
+          ]
+        }
+      },
+      "http_headers": [
+        {
+          "thread": "MainThread",
+          "headers_ms": 4.42
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 2.06
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.74
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.9
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.62
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_1",
+          "headers_ms": 0.8
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_0",
+          "headers_ms": 1.63
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_0",
+          "headers_ms": 1.48
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_2",
+          "headers_ms": 1.09
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_1",
+          "headers_ms": 2.01
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_3",
+          "headers_ms": 0.84
+        }
+      ],
+      "workers_perf": {
+        "sample_scope": "Four HTTP worker threads, cpu-clock at 99 Hz for up to 180 seconds after readiness",
+        "samples": 157,
+        "direct_compaction": 0,
+        "arena_push_str_and_compaction": 0,
+        "call_path": []
+      },
+      "zero_output_wall_s": [
+        [
+          0.1129913569893688,
+          0.11469889999716543
+        ],
+        [
+          0.3006741199933458,
+          0.30074309100746177,
+          0.3007177230028901,
+          0.09927444599452429
+        ],
+        [
+          0.10440981900319457,
+          0.20090001699281856,
+          0.11464075997355394,
+          0.10443788199336268
+        ],
+        [
+          0.19818650200613774,
+          0.10659336499520577,
+          0.10880438599269837,
+          0.1988434900122229
+        ]
+      ]
+    },
+    "fixed-mayas": {
+      "drafter": "none",
+      "checkpoint": "Maya-S",
+      "matrix": {
+        "C2-new": {
+          "requests": 6,
+          "max_header_ms": 3.46,
+          "min_first_s": 0.777,
+          "max_first_s": 1.635,
+          "throughput_tps": [
+            40.47,
+            42.72,
+            43.06
+          ]
+        },
+        "C2-repeated": {
+          "requests": 6,
+          "max_header_ms": 1.02,
+          "min_first_s": 0.001,
+          "max_first_s": 0.035,
+          "throughput_tps": [
+            62.68,
+            65.57,
+            66.78
+          ]
+        },
+        "C4-new": {
+          "requests": 12,
+          "max_header_ms": 1.51,
+          "min_first_s": 0.782,
+          "max_first_s": 3.324,
+          "throughput_tps": [
+            56.29,
+            57.49,
+            57.32
+          ]
+        },
+        "C4-repeated": {
+          "requests": 12,
+          "max_header_ms": 1.5,
+          "min_first_s": 0.002,
+          "max_first_s": 0.134,
+          "throughput_tps": [
+            107.65,
+            108.55,
+            108.36
+          ]
+        }
+      },
+      "matched": {
+        "warmup": {
+          "status": "completed",
+          "input_tokens": 7,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 279.2,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.3207,
+          "itl_p50_ms": null,
+          "prefill_tps": 25.07,
+          "text_head": "OK",
+          "reasoning_len": 0
+        },
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 971.07,
+            "decode_s": 4.524,
+            "decode_tps": 21.0,
+            "e2e_s": 5.4953,
+            "itl_p50_ms": 47.966,
+            "prefill_tps": 35.01,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          },
+          {
+            "status": "completed",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 83,
+            "ttft_ms": 796.0,
+            "decode_s": 3.4184,
+            "decode_tps": 23.99,
+            "e2e_s": 4.2477,
+            "itl_p50_ms": 42.97,
+            "prefill_tps": 42.71,
+            "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 812.99,
+            "decode_s": 3.9582,
+            "decode_tps": 24.0,
+            "e2e_s": 4.7714,
+            "itl_p50_ms": 42.253,
+            "prefill_tps": 41.82,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          }
+        ],
+        "fib96_median_tps": 23.99,
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 1292.31,
+          "decode_s": 11.4537,
+          "decode_tps": 22.26,
+          "e2e_s": 12.7464,
+          "itl_p50_ms": 44.262,
+          "prefill_tps": 42.56,
+          "text_head": "",
+          "reasoning_len": 1089
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 5.643,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 34.03,
+          "per_stream_decode_tps": [
+            19.92,
+            23.98
+          ],
+          "min_stream_tps": 19.92,
+          "max_stream_tps": 23.98,
+          "sum_stream_decode_tps": 43.9,
+          "ttft_ms": [
+            820.3,
+            1676.61
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 7.296,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 52.63,
+          "per_stream_decode_tps": [
+            15.07,
+            24.74,
+            20.35,
+            17.23
+          ],
+          "min_stream_tps": 15.07,
+          "max_stream_tps": 24.74,
+          "sum_stream_decode_tps": 77.39,
+          "ttft_ms": [
+            826.58,
+            3455.14,
+            2580.57,
+            1682.74
+          ]
+        }
+      },
+      "http_headers": [
+        {
+          "thread": "MainThread",
+          "headers_ms": 6.84
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.65
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.77
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.69
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.88
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_0",
+          "headers_ms": 1.3
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_1",
+          "headers_ms": 1.22
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_0",
+          "headers_ms": 1.68
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_1",
+          "headers_ms": 1.72
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_2",
+          "headers_ms": 1.73
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_3",
+          "headers_ms": 1.52
+        }
+      ],
+      "workers_perf": {
+        "sample_scope": "Four HTTP worker threads, cpu-clock at 99 Hz for up to 180 seconds after readiness",
+        "samples": 186,
+        "direct_compaction": 0,
+        "arena_push_str_and_compaction": 0,
+        "call_path": []
+      },
+      "zero_output_wall_s": [
+        [
+          0.16158601301140152,
+          0.1500411309825722
+        ],
+        [
+          0.2196180109749548,
+          0.13099752899142914,
+          0.21967409699573182,
+          0.16295341798104346
+        ],
+        [
+          0.10188040797947906,
+          0.22893971198936924,
+          0.22891439401428215,
+          0.13420523598324507
+        ],
+        [
+          0.13807764599914663,
+          0.2035330229846295,
+          0.1277283939998597,
+          0.20352971702232026
+        ]
+      ]
+    },
+    "fixed-mix-draft": {
+      "drafter": "dspark",
+      "checkpoint": "Mix-128G",
+      "matrix": {
+        "C2-new": {
+          "requests": 6,
+          "max_header_ms": 3.43,
+          "min_first_s": 0.366,
+          "max_first_s": 0.809,
+          "throughput_tps": [
+            74.2,
+            74.78,
+            74.96
+          ]
+        },
+        "C2-repeated": {
+          "requests": 6,
+          "max_header_ms": 0.9,
+          "min_first_s": 0.001,
+          "max_first_s": 0.066,
+          "throughput_tps": [
+            104.63,
+            105.02,
+            104.72
+          ]
+        },
+        "C4-new": {
+          "requests": 12,
+          "max_header_ms": 1.4,
+          "min_first_s": 0.377,
+          "max_first_s": 1.622,
+          "throughput_tps": [
+            88.35,
+            88.76,
+            88.36
+          ]
+        },
+        "C4-repeated": {
+          "requests": 12,
+          "max_header_ms": 1.38,
+          "min_first_s": 0.001,
+          "max_first_s": 0.126,
+          "throughput_tps": [
+            135.02,
+            135.13,
+            133.64
+          ]
+        }
+      },
+      "matched": {
+        "warmup": {
+          "status": "completed",
+          "input_tokens": 7,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 148.68,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.2174,
+          "itl_p50_ms": null,
+          "prefill_tps": 47.08,
+          "text_head": "OK",
+          "reasoning_len": 0
+        },
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 383.7,
+            "decode_s": 1.2066,
+            "decode_tps": 78.73,
+            "e2e_s": 1.5905,
+            "itl_p50_ms": 0.03,
+            "prefill_tps": 88.61,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 361.57,
+            "decode_s": 1.1119,
+            "decode_tps": 85.44,
+            "e2e_s": 1.4736,
+            "itl_p50_ms": 0.031,
+            "prefill_tps": 94.03,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 363.59,
+            "decode_s": 1.1868,
+            "decode_tps": 80.05,
+            "e2e_s": 1.5506,
+            "itl_p50_ms": 0.03,
+            "prefill_tps": 93.51,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          }
+        ],
+        "fib96_median_tps": 80.05,
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 536.85,
+          "decode_s": 4.1808,
+          "decode_tps": 60.99,
+          "e2e_s": 4.7178,
+          "itl_p50_ms": 0.042,
+          "prefill_tps": 102.45,
+          "text_head": "",
+          "reasoning_len": 1112
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 2.778,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 69.11,
+          "per_stream_decode_tps": [
+            41.42,
+            48.7
+          ],
+          "min_stream_tps": 41.42,
+          "max_stream_tps": 48.7,
+          "sum_stream_decode_tps": 90.12,
+          "ttft_ms": [
+            374.33,
+            823.36
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 4.447,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 86.36,
+          "per_stream_decode_tps": [
+            24.8,
+            33.65,
+            26.6,
+            29.65
+          ],
+          "min_stream_tps": 24.8,
+          "max_stream_tps": 33.65,
+          "sum_stream_decode_tps": 114.7,
+          "ttft_ms": [
+            371.72,
+            1621.98,
+            809.43,
+            1212.79
+          ]
+        }
+      },
+      "http_headers": [
+        {
+          "thread": "MainThread",
+          "headers_ms": 5.14
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.6
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.6
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.87
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.84
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_1",
+          "headers_ms": 0.92
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_0",
+          "headers_ms": 1.69
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_0",
+          "headers_ms": 1.18
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_1",
+          "headers_ms": 2.08
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_3",
+          "headers_ms": 1.11
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_2",
+          "headers_ms": 2.45
+        }
+      ],
+      "drafted_single_client": {
+        "warmup": {
+          "dspark_steps": 1.0,
+          "dspark_accepted": 1.0,
+          "avg_tok_per_step": 2.0,
+          "draft_ms": 8.85,
+          "verify_ms": 59.75,
+          "seed_ms": 0.0
+        },
+        "Fibonacci 1": {
+          "dspark_steps": 19.0,
+          "dspark_accepted": 77.0,
+          "avg_tok_per_step": 5.05,
+          "draft_ms": 8.85,
+          "verify_ms": 54.59,
+          "seed_ms": 0.0
+        },
+        "Fibonacci 2": {
+          "dspark_steps": 19.0,
+          "dspark_accepted": 77.0,
+          "avg_tok_per_step": 5.05,
+          "draft_ms": 9.42,
+          "verify_ms": 49.0,
+          "seed_ms": 0.0
+        },
+        "Fibonacci 3": {
+          "dspark_steps": 21.0,
+          "dspark_accepted": 73.0,
+          "avg_tok_per_step": 4.48,
+          "draft_ms": 9.23,
+          "verify_ms": 46.07,
+          "seed_ms": 0.0
+        },
+        "reasoning plus code": {
+          "dspark_steps": 83.0,
+          "dspark_accepted": 160.0,
+          "avg_tok_per_step": 2.93,
+          "draft_ms": 8.66,
+          "verify_ms": 40.29,
+          "seed_ms": 0.0
+        }
+      },
+      "workers_perf": {
+        "sample_scope": "Four HTTP worker threads, cpu-clock at 99 Hz for up to 180 seconds after readiness",
+        "samples": 184,
+        "direct_compaction": 0,
+        "arena_push_str_and_compaction": 0,
+        "call_path": []
+      },
+      "zero_output_wall_s": [
+        [
+          0.09813856598339044,
+          0.11752391699701548
+        ],
+        [
+          0.19591335201403126,
+          0.10227502600173466,
+          0.10989243400399573,
+          0.11707960398052819
+        ],
+        [
+          0.10696834401460364,
+          0.12106683198362589,
+          0.21324235998326913,
+          0.10351767501560971
+        ],
+        [
+          0.2013639569922816,
+          0.2051787459931802,
+          0.20515783701557666,
+          0.20155219300067984
+        ]
+      ],
+      "edits": [
+        {
+          "c": 1,
+          "aggregate_e2e_tps": 6.291035002280267,
+          "correct": [
+            true
+          ]
+        },
+        {
+          "c": 1,
+          "aggregate_e2e_tps": 69.55566778000791,
+          "correct": [
+            true
+          ]
+        },
+        {
+          "c": 2,
+          "aggregate_e2e_tps": 70.95894607421234,
+          "correct": [
+            true,
+            true
+          ]
+        },
+        {
+          "c": 4,
+          "aggregate_e2e_tps": 89.45382236710358,
+          "correct": [
+            true,
+            true,
+            true,
+            true
+          ]
+        }
+      ]
+    },
+    "fixed-mayas-draft": {
+      "drafter": "dspark",
+      "checkpoint": "Maya-S",
+      "matrix": {
+        "C2-new": {
+          "requests": 6,
+          "max_header_ms": 3.4,
+          "min_first_s": 0.885,
+          "max_first_s": 1.9,
+          "throughput_tps": [
+            40.77,
+            42.99,
+            43.14
+          ]
+        },
+        "C2-repeated": {
+          "requests": 6,
+          "max_header_ms": 0.99,
+          "min_first_s": 0.001,
+          "max_first_s": 0.1,
+          "throughput_tps": [
+            68.63,
+            71.69,
+            71.97
+          ]
+        },
+        "C4-new": {
+          "requests": 12,
+          "max_header_ms": 1.48,
+          "min_first_s": 0.901,
+          "max_first_s": 3.847,
+          "throughput_tps": [
+            47.01,
+            48.06,
+            47.88
+          ]
+        },
+        "C4-repeated": {
+          "requests": 12,
+          "max_header_ms": 1.43,
+          "min_first_s": 0.002,
+          "max_first_s": 0.205,
+          "throughput_tps": [
+            86.62,
+            86.63,
+            87.67
+          ]
+        }
+      },
+      "matched": {
+        "warmup": {
+          "status": "completed",
+          "input_tokens": 7,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 297.38,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.397,
+          "itl_p50_ms": null,
+          "prefill_tps": 23.54,
+          "text_head": "OK",
+          "reasoning_len": 0
+        },
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 1043.44,
+            "decode_s": 2.5043,
+            "decode_tps": 37.93,
+            "e2e_s": 3.5479,
+            "itl_p50_ms": 0.032,
+            "prefill_tps": 32.58,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          },
+          {
+            "status": "completed",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 83,
+            "ttft_ms": 902.05,
+            "decode_s": 2.1139,
+            "decode_tps": 38.79,
+            "e2e_s": 3.0927,
+            "itl_p50_ms": 0.032,
+            "prefill_tps": 37.69,
+            "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 917.61,
+            "decode_s": 5.8034,
+            "decode_tps": 16.37,
+            "e2e_s": 6.7212,
+            "itl_p50_ms": 0.036,
+            "prefill_tps": 37.05,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          }
+        ],
+        "fib96_median_tps": 37.93,
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 1418.77,
+          "decode_s": 8.2285,
+          "decode_tps": 30.99,
+          "e2e_s": 9.6475,
+          "itl_p50_ms": 0.046,
+          "prefill_tps": 38.77,
+          "text_head": "",
+          "reasoning_len": 1089
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 5.121,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 37.49,
+          "per_stream_decode_tps": [
+            23.2,
+            29.79
+          ],
+          "min_stream_tps": 23.2,
+          "max_stream_tps": 29.79,
+          "sum_stream_decode_tps": 52.99,
+          "ttft_ms": [
+            903.45,
+            1914.5
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 8.852,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 43.38,
+          "per_stream_decode_tps": [
+            12.68,
+            19.23,
+            14.06,
+            16.2
+          ],
+          "min_stream_tps": 12.68,
+          "max_stream_tps": 19.23,
+          "sum_stream_decode_tps": 62.17,
+          "ttft_ms": [
+            923.65,
+            3911.23,
+            1968.3,
+            2934.83
+          ]
+        }
+      },
+      "http_headers": [
+        {
+          "thread": "MainThread",
+          "headers_ms": 6.73
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.71
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.49
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.63
+        },
+        {
+          "thread": "MainThread",
+          "headers_ms": 0.88
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_0",
+          "headers_ms": 1.22
+        },
+        {
+          "thread": "ThreadPoolExecutor-0_1",
+          "headers_ms": 1.02
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_0",
+          "headers_ms": 1.78
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_3",
+          "headers_ms": 0.97
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_1",
+          "headers_ms": 2.21
+        },
+        {
+          "thread": "ThreadPoolExecutor-1_2",
+          "headers_ms": 2.01
+        }
+      ],
+      "drafted_single_client": {
+        "warmup": {
+          "dspark_steps": 1.0,
+          "dspark_accepted": 1.0,
+          "avg_tok_per_step": 2.0,
+          "draft_ms": 10.58,
+          "verify_ms": 89.18,
+          "seed_ms": 0.0
+        },
+        "Fibonacci 1": {
+          "dspark_steps": 19.0,
+          "dspark_accepted": 77.0,
+          "avg_tok_per_step": 5.05,
+          "draft_ms": 9.23,
+          "verify_ms": 122.52,
+          "seed_ms": 0.0
+        },
+        "Fibonacci 2": {
+          "dspark_steps": 19.0,
+          "dspark_accepted": 64.0,
+          "avg_tok_per_step": 4.37,
+          "draft_ms": 9.66,
+          "verify_ms": 105.56,
+          "seed_ms": 0.0
+        },
+        "Fibonacci 3": {
+          "dspark_steps": 19.0,
+          "dspark_accepted": 75.0,
+          "avg_tok_per_step": 4.95,
+          "draft_ms": 9.37,
+          "verify_ms": 111.1,
+          "seed_ms": 0.0
+        },
+        "reasoning plus code": {
+          "dspark_steps": 87.0,
+          "dspark_accepted": 167.0,
+          "avg_tok_per_step": 2.92,
+          "draft_ms": 9.05,
+          "verify_ms": 84.94,
+          "seed_ms": 0.0
+        }
+      },
+      "workers_perf": {
+        "sample_scope": "Four HTTP worker threads, cpu-clock at 99 Hz for up to 180 seconds after readiness",
+        "samples": 170,
+        "direct_compaction": 0,
+        "arena_push_str_and_compaction": 0,
+        "call_path": []
+      },
+      "zero_output_wall_s": [
+        [
+          0.12725525599671528,
+          0.133576683991123
+        ],
+        [
+          0.1329215599980671,
+          0.24002775599365123,
+          0.0996641319943592,
+          0.14284065601532348
+        ],
+        [
+          0.22444102398003452,
+          0.10196888499194756,
+          0.13608408201253042,
+          0.2243678949889727
+        ],
+        [
+          0.12627223099116236,
+          0.23041826800908893,
+          0.0996177839988377,
+          0.12887884699739516
+        ]
+      ]
+    }
+  }
+}

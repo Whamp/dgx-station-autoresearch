@@ -1,6 +1,48 @@
 # Four RTX 3090s against Project Maya
 
-Measured on server60 with four RTX 3090s. The latest native source is `6c5bb4faaee4`. Mix-128G used four native BF16 KV slots, each with a 1,048,576-token limit. Both engines ran alone on private ports with the same installed GGUF. [Final rig run and workload](cycle55-shared-cache-budget.json)
+Drafted C=1 is the primary speed target. Compare DSpark or prompt lookup on
+short code, reasoning plus code, and repository edits. Keep undrafted C=1 as
+a reference and track C=2/C=4 throughput, first-token latency, quality, and
+four independent 1M-token slots alongside each drafted result.
+
+Measured on server60 with four RTX 3090s. The four-slot model and KV measurements below used native source `6c5bb4faaee4`. Mix-128G used four native BF16 KV slots, each with a 1,048,576-token limit. Both engines ran alone on private ports with the same installed GGUF. [Final rig run and workload](cycle55-shared-cache-budget.json)
+
+## Concurrent first-token latency
+
+The same Maya-S two-client counting workload reproduced the stall twice on
+`b8f7e4b`. The later first token arrived at 22.61 and 16.22 s.
+Both requests had already reached the server. Linux tried to allocate a
+transparent huge page on the HTTP worker's first write into a prompt-formatting
+arena. A CPU profile caught the worker in direct memory compaction, beneath
+`ArenaString::push_str`. On the patched Maya-S process, both clients received
+headers within 1.30 ms and a first token within 1.68 s.
+
+The release uses base pages for pooled HTTP request buffers. Each row below uses
+three sets of new prompts and three immediate repeats on a freshly started
+server. The values are the **slowest client** in each condition, in seconds.
+
+| Checkpoint and drafter | C=2 new | C=2 repeated | C=4 new | C=4 repeated |
+| --- | ---: | ---: | ---: | ---: |
+| Mix-128G plain | 0.745 | 0.021 | 1.517 | 0.079 |
+| Mix-128G DSpark | 0.809 | 0.066 | 1.622 | 0.126 |
+| Maya-S plain | 1.635 | 0.035 | 3.324 | 0.134 |
+| Maya-S DSpark | 1.900 | 0.100 | 3.847 | 0.205 |
+
+All 144 patched matrix requests completed. The two undrafted A/B comparisons
+matched 72/72 complete output hashes. The regression test checks the
+actual Linux page policy on both preallocated and overflow request buffers.
+The original 14.70, 30.37 and 35.75 s observations predate the worker profiles.
+[Timings, output checks and kernel stacks](cycle56-first-token.json) ·
+[Replay clients and raw measurements](cycle56-workload.zip)
+
+### Drafted single-user reference after the latency fix
+
+| Checkpoint | Fibonacci median, tok/s | Reasoning plus code, tok/s |
+| --- | ---: | ---: |
+| Mix-128G with DSpark | 80.05 | 60.99 |
+| Maya-S with DSpark | 37.93 | 30.99 |
+
+On Mix-128G the warm single-client repository edit decoded at 87.48 tok/s. Across C=1, C=2 and C=4, 8/8 edits matched the expected Python syntax tree.
 
 ## Long histories with different suffixes
 
@@ -26,7 +68,7 @@ The four simultaneous clients reserved 256 output tokens apiece and produced 102
 | C=2 counting aggregate, tok/s | 64.05 | 53.04 | 68.67 | 59.01 |
 | C=4 counting aggregate, tok/s | 23.21 | 68.82 | 85.38 | 61.55 |
 
-The first undrafted four-client counting run measured 23.21 tok/s, with a 14.70 s first-token delay on one client. A fresh server repeated the same trial at 89.57 tok/s. Immediate reuse of all four prompts yielded 133.57. Four new prompts yielded 88.84. The cause of the first delay is unresolved.
+The first undrafted four-client counting run measured 23.21 tok/s, with a 14.70 s first-token delay on one client. A fresh server repeated the same trial at 89.57 tok/s. Immediate reuse of all four prompts yielded 133.57. Four new prompts yielded 88.84. Cycle 56 reproduced the symptom on Maya-S and traced it to direct memory compaction on the HTTP worker. The original Mix run lacked a worker profile.
 
 ## Prefill chunk size on the four-slot Mix server
 

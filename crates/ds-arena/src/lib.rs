@@ -42,6 +42,10 @@ impl BumpArena {
     /// Allocate a new bump arena with at least `capacity` bytes, backed by anonymous `mmap`
     /// on Linux, with a heap fallback if the mapping fails.
     pub fn new(capacity: usize) -> Self {
+        Self::with_huge_pages(capacity, true)
+    }
+
+    fn with_huge_pages(capacity: usize, huge_pages: bool) -> Self {
         let cap = capacity.max(SLAB_ALIGN).next_multiple_of(SLAB_ALIGN);
         // SAFETY: Anonymous private mmap with valid length.
         let ptr = unsafe {
@@ -67,10 +71,16 @@ impl BumpArena {
                 backed_by_mmap: false,
             };
         }
-        // Let Linux use transparent huge pages for the mapping.
+        // Request formatting can first touch a cold mapping while weights pin most RAM.
+        // Base pages avoid direct compaction on the HTTP worker.
         #[cfg(target_os = "linux")]
         unsafe {
-            let _ = libc::madvise(ptr, cap, libc::MADV_HUGEPAGE);
+            let advice = if huge_pages {
+                libc::MADV_HUGEPAGE
+            } else {
+                libc::MADV_NOHUGEPAGE
+            };
+            let _ = libc::madvise(ptr, cap, advice);
         }
         Self {
             base: NonNull::new(ptr.cast::<u8>()).expect("mmap returned null"),
@@ -390,7 +400,7 @@ impl ArenaPool {
     pub fn new(arena_capacity: usize, prewarm: usize, max_pooled: usize) -> Self {
         let mut arenas = Vec::with_capacity(prewarm);
         for _ in 0..prewarm {
-            arenas.push(BumpArena::new(arena_capacity));
+            arenas.push(BumpArena::with_huge_pages(arena_capacity, false));
         }
         Self {
             inner: Arc::new(Mutex::new(arenas)),
@@ -404,7 +414,7 @@ impl ArenaPool {
             .inner
             .lock()
             .pop()
-            .unwrap_or_else(|| BumpArena::new(self.arena_capacity));
+            .unwrap_or_else(|| BumpArena::with_huge_pages(self.arena_capacity, false));
         PooledArena {
             arena: Some(arena),
             pool: self.clone(),
@@ -495,6 +505,36 @@ mod tests {
         assert!(oversized.is_empty());
         oversized.push_str(&prefix);
         assert_eq!(oversized.len(), prefix.len());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn first_touch_of_each_request_arena_uses_base_pages() {
+        let pool = ArenaPool::new(4 * 1024 * 1024, 1, 2);
+        // Hold the prewarmed arena while checking out an overflow arena.
+        let arenas = [pool.checkout(), pool.checkout()];
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        for arena in arenas {
+            let address = arena.base_ptr().addr();
+            let mut lines = maps.lines();
+            lines
+                .find(|line| {
+                    let Some((start, rest)) = line.split_once('-') else {
+                        return false;
+                    };
+                    let end = rest.split_ascii_whitespace().next().unwrap_or("");
+                    matches!(
+                        (usize::from_str_radix(start, 16), usize::from_str_radix(end, 16)),
+                        (Ok(start), Ok(end)) if (start..end).contains(&address)
+                    )
+                })
+                .expect("request arena mapping");
+            let flags = lines.find(|line| line.starts_with("VmFlags:")).unwrap();
+            assert!(
+                flags.split_ascii_whitespace().any(|flag| flag == "nh"),
+                "{flags}"
+            );
+        }
     }
 
     #[test]
