@@ -1,7 +1,7 @@
 //! Bound optional host copies independently of the live KV allocation.
 use super::{
     COMP_STATE_RING, MAX_PREFIX_SNAPSHOT_BYTES, MAX_PREFIX_SNAPSHOTS,
-    MAX_PREFIX_WIN_BLOCKS_PER_SNAP, PREFIX_WIN_BLOCK, PrefixSnapshot, RigModelRunner,
+    MAX_PREFIX_WIN_BLOCKS_PER_SNAP, PREFIX_WIN_BLOCK, PrefixSnapshot, PrefixWords, RigModelRunner,
     WINDOW_RING_CAP, WindowBlock, ds41,
 };
 
@@ -44,14 +44,31 @@ fn earlier_revision(saved: &[u32], incoming: &[u32]) -> bool {
         && incoming.starts_with(&saved[..shared])
 }
 
-pub(super) fn make_snapshot_space(
-    cache: &mut Vec<PrefixSnapshot>,
-    tokens: &[u32],
-    windows: &mut Vec<std::sync::Arc<WindowBlock>>,
-    bytes: &mut usize,
-) {
-    let charged: usize = cache.iter().map(|snap| snap.approx_bytes).sum();
-    let mut excess = (charged + *bytes).saturating_sub(MAX_PREFIX_SNAPSHOT_BYTES);
+/// Shared BF16 chunks count once while at least one cached snapshot owns them.
+fn excess_bytes(cache: &[PrefixSnapshot], incoming: &PrefixSnapshot) -> usize {
+    let snapshots = cache.iter().chain(std::iter::once(incoming));
+    let logical: usize = snapshots.clone().map(|snap| snap.approx_bytes).sum();
+    if logical <= MAX_PREFIX_SNAPSHOT_BYTES {
+        return 0;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut duplicate_bytes = 0;
+    for snap in snapshots {
+        for words in snap.compress_kv.iter().chain(&snap.index_k) {
+            if let PrefixWords::Chunks(chunks) = words {
+                for chunk in chunks {
+                    if !seen.insert(chunk.as_ptr()) {
+                        duplicate_bytes += size_of_val(chunk.as_ref());
+                    }
+                }
+            }
+        }
+    }
+    (logical - duplicate_bytes).saturating_sub(MAX_PREFIX_SNAPSHOT_BYTES)
+}
+
+pub(super) fn make_snapshot_space(cache: &mut Vec<PrefixSnapshot>, incoming: &mut PrefixSnapshot) {
+    let mut excess = excess_bytes(cache, incoming);
     if excess > 0 {
         let mut oldest: Vec<_> = cache
             .iter_mut()
@@ -66,19 +83,24 @@ pub(super) fn make_snapshot_space(
                 break;
             }
         }
-        let freed = discard_window_tail(windows, bytes, excess);
+        let freed = discard_window_tail(
+            &mut incoming.window_blocks,
+            &mut incoming.approx_bytes,
+            excess,
+        );
         excess = excess.saturating_sub(freed);
     }
     while !cache.is_empty() && (excess > 0 || cache.len() >= MAX_PREFIX_SNAPSHOTS) {
-        let Some((victim, _)) = cache
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, s)| (!earlier_revision(&s.prefix_tokens, tokens), s.last_used))
-        else {
+        let Some((victim, _)) = cache.iter().enumerate().min_by_key(|(_, s)| {
+            (
+                !earlier_revision(&s.prefix_tokens, &incoming.prefix_tokens),
+                s.last_used,
+            )
+        }) else {
             break;
         };
-        let old = cache.swap_remove(victim);
-        excess = excess.saturating_sub(old.approx_bytes);
+        cache.swap_remove(victim);
+        excess = excess_bytes(cache, incoming);
     }
 }
 
@@ -197,12 +219,7 @@ mod tests {
             .map(|k| snapshot(k, GIB, 4 * GIB, k.into()))
             .collect();
         let mut next = snapshot(4, GIB, 4 * GIB, 4);
-        make_snapshot_space(
-            &mut cache,
-            &next.prefix_tokens,
-            &mut next.window_blocks,
-            &mut next.approx_bytes,
-        );
+        make_snapshot_space(&mut cache, &mut next);
         cache.push(next);
         assert_eq!(cache.len(), 4);
         assert!(cache[0].window_blocks.is_empty());
@@ -219,15 +236,92 @@ mod tests {
         let mut next = snapshot(4, 4 * GIB, 0, 5);
         next.prefix_tokens.truncate(990);
         next.prefix_tokens.extend([99; 80]);
-        make_snapshot_space(
-            &mut cache,
-            &next.prefix_tokens,
-            &mut next.window_blocks,
-            &mut next.approx_bytes,
-        );
+        make_snapshot_space(&mut cache, &mut next);
         assert_eq!(
             cache.iter().map(|s| s.prefix_tokens[0]).collect::<Vec<_>>(),
             [1, 2, 3]
         );
+    }
+    #[test]
+    fn everystate_conform_prefix_chunk_charge() -> anyhow::Result<()> {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        // The incoming private payload fills the cap so excess reports the owners' actual bytes.
+        let incoming = snapshot(9, MAX_PREFIX_SNAPSHOT_BYTES, 0, 0);
+        let shared: Arc<[u16]> = Arc::from([7, 8]);
+        let mut cache = Vec::new();
+        let path =
+            std::env::temp_dir().join(format!("ds-prefix-charge-{}.jsonl", std::process::id()));
+        let mut trace = std::fs::File::create(&path)?;
+        writeln!(
+            trace,
+            r#"{{"state":{{"first":false,"second":false,"bytes":0}}}}"#
+        )?;
+        for (owner, add, expected) in [(0, true, 6), (1, true, 8), (0, false, 6), (1, false, 0)] {
+            if add {
+                let mut entry = snapshot(owner, 6, 0, owner.into());
+                entry
+                    .compress_kv
+                    .push(PrefixWords::Chunks(vec![Arc::clone(&shared)]));
+                cache.push(entry);
+            } else {
+                cache.retain(|s| s.prefix_tokens[0] != owner);
+            }
+            let bytes = excess_bytes(&cache, &incoming);
+            assert_eq!(bytes, expected);
+            let holds = |id| cache.iter().any(|s| s.prefix_tokens[0] == id);
+            writeln!(
+                trace,
+                r#"{{"action":"SetOwner","params":[{owner},{add}],"state":{{"first":{},"second":{},"bytes":{bytes}}}}}"#,
+                holds(0),
+                holds(1)
+            )?;
+        }
+        drop(trace);
+        let specs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs");
+        let result = std::process::Command::new("everystate")
+            .arg("conform")
+            .arg("-config")
+            .arg(specs.join("PrefixChunkCharge.cfg"))
+            .arg("-trace")
+            .arg(&path)
+            .arg(specs.join("PrefixChunkCharge.tla"))
+            .output();
+        std::fs::remove_file(path)?;
+        let result = result?;
+        anyhow::ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn eviction_charges_remaining_owners_and_counts_equal_independent_allocations() {
+        use std::sync::Arc;
+        let words: Arc<[u16]> = Arc::from([1, 2]);
+        let mut first = snapshot(1, 6, 0, 1);
+        first
+            .compress_kv
+            .push(PrefixWords::Chunks(vec![Arc::clone(&words)]));
+        let mut second = snapshot(2, 4, 0, 2);
+        second.index_k.push(PrefixWords::Chunks(vec![words]));
+        let mut cache = vec![first, second];
+        let mut incoming = snapshot(3, MAX_PREFIX_SNAPSHOT_BYTES - 1, 0, 3);
+        // Removing the first owner frees only its two private bytes. The four shared bytes
+        // are still allocated, so the second owner must also be evicted.
+        assert_eq!(excess_bytes(&cache, &incoming), 5);
+        make_snapshot_space(&mut cache, &mut incoming);
+        assert!(cache.is_empty());
+        incoming
+            .index_k
+            .push(PrefixWords::Chunks(vec![Arc::from([1, 2])]));
+        let mut other = snapshot(4, 4, 0, 4);
+        other
+            .index_k
+            .push(PrefixWords::Chunks(vec![Arc::from([1, 2])]));
+        assert_eq!(excess_bytes(&[other], &incoming), 3);
     }
 }
