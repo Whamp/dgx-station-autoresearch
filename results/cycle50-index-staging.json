@@ -1,0 +1,223 @@
+{
+  "cycle": 50,
+  "hypothesis": "The native Maya-S + DSpark runtime fell below the 5 GiB host safety margin during its third short greedy request. Its four 1M request slots already own separate 2.50 GiB BF16 index storage on their GPUs. The additional 2.50 GiB on the host is used only during serial snapshot save and restore. Use one 0.625 GiB host staging slot for all four GPU slots, reclaiming 1.875 GiB without changing a stored bit, slot capacity, or device layout. Measure real Maya-S + DSpark memory headroom, short / long generation and tools, and replay restores across different slot indices on real Mix histories. Keep the all-host reference at four slots when the device index is disabled.",
+  "changes": "Device-owned BF16 indices have one temporary host transfer range per compressor, sized for one entire history. The canonical GPU indices retain disjoint ranges for all four slots. The host-only mode still stores each slot independently. Saving synchronizes before copying each result into the snapshot. Restoring waits before the next reuse.",
+  "address_proof": "specs/tensorlean/IndexStaging.lean proves slot disjointness, staging bounds, exact restoration to a destination slot and preservation of all addresses outside the transfer. Allocation and stream ordering are checked separately in the implementation and slot replay.",
+  "default_native_bytes": {
+    "slots": 4,
+    "tokens_per_slot": 1048576,
+    "logical_kv": 13421772800,
+    "compressed_values_host": 10737418240,
+    "canonical_indices_on_device": 2684354560,
+    "host_index_transfer_staging": 671088640,
+    "host_bytes_saved": 2013265920
+  },
+  "MayaS_DSpark_before": {
+    "reservations": [
+      {
+        "slots": 4,
+        "context_tokens": 1048576,
+        "kv_bytes": 13421772800,
+        "device_index_bytes": 2684354560
+      }
+    ],
+    "startup": {
+      "seconds": 198.92545265398803,
+      "stages": 4,
+      "prefill_chunks": 16
+    },
+    "min_available_kib": 5150496,
+    "safety_floor_kib": 5150496,
+    "shutdown": -9,
+    "tool": null
+  },
+  "MayaS_DSpark_after": {
+    "reservations": [
+      {
+        "slots": 4,
+        "context_tokens": 1048576,
+        "kv_bytes": 13421772800,
+        "host_cache_bytes": 11408506880,
+        "host_index_bytes": 671088640,
+        "device_index_bytes": 2684354560
+      }
+    ],
+    "startup": {
+      "seconds": 220.98975388499093,
+      "stages": 4,
+      "prefill_chunks": 16
+    },
+    "min_available_kib": 6248880,
+    "safety_floor_kib": null,
+    "shutdown": 0,
+    "tool": {
+      "status": "completed",
+      "prompt_tokens": 8104,
+      "cached_tokens": 7990,
+      "output_tokens": 3,
+      "reasoning_tokens": 0,
+      "ttft_ms": 2200.45,
+      "itl_ms": 16.97,
+      "e2e_s": 2.2344,
+      "decode_s": 0.033949,
+      "decode_tps": 58.91,
+      "e2e_tps": 1.34,
+      "reasoning_text": "",
+      "assistant_text": "47",
+      "tool_calls": []
+    }
+  },
+  "after_status": {
+    "exit": 0
+  },
+  "staging_before_tmpfs_reclamation": null,
+  "Mix_four_slot_restore": {
+    "stage-slot-turn-1-16384": {
+      "wall_s": 1.7371998919988982,
+      "results": [
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16390,
+          "output_tokens": 38,
+          "ttft_ms": 342.14,
+          "decode_s": 1.3709,
+          "decode_tps": 26.99,
+          "e2e_s": 1.7349,
+          "itl_p50_ms": 31.21,
+          "prefill_tps": null,
+          "text_head": "Verified capacity of item 05 is 57. A reviewer checks it by matching the item to its ledger entry and confirming the ver",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16390,
+          "output_tokens": 32,
+          "ttft_ms": 519.15,
+          "decode_s": 1.0936,
+          "decode_tps": 28.35,
+          "e2e_s": 1.6422,
+          "itl_p50_ms": 31.38,
+          "prefill_tps": null,
+          "text_head": "Verified capacity of item 05 is 77. A reviewer checks it by comparing the item\u2019s verified capacity against the audit rec",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16390,
+          "output_tokens": 32,
+          "ttft_ms": 711.35,
+          "decode_s": 0.9506,
+          "decode_tps": 32.61,
+          "e2e_s": 1.6951,
+          "itl_p50_ms": 31.162,
+          "prefill_tps": null,
+          "text_head": "The verified capacity of item 05 is **47**. A reviewer checks it by comparing the ledger entry for item 05 against the p",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16390,
+          "output_tokens": 28,
+          "ttft_ms": 177.94,
+          "decode_s": 1.1557,
+          "decode_tps": 23.36,
+          "e2e_s": 1.3646,
+          "itl_p50_ms": 31.491,
+          "prefill_tps": null,
+          "text_head": "67. A reviewer checks it by matching item 05\u2019s verified capacity in the inventory ledger to the stated value, 67.",
+          "reasoning_len": 0
+        }
+      ],
+      "aggregate_e2e_tps": 74.83306935416414,
+      "scheduler_samples": 23,
+      "max_running": 4,
+      "max_batch_rows": 16394,
+      "min_available_host_GiB": 61.5,
+      "all_expected_numbers": true,
+      "history_order": [
+        1,
+        3,
+        0,
+        2
+      ]
+    },
+    "stage-slot-turn-0-16384": {
+      "wall_s": 3.021564352005953,
+      "results": [
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16376,
+          "output_tokens": 34,
+          "ttft_ms": 991.15,
+          "decode_s": 1.9125,
+          "decode_tps": 17.25,
+          "e2e_s": 2.9341,
+          "itl_p50_ms": 32.078,
+          "prefill_tps": null,
+          "text_head": "Verified capacity of item 05 is 67. A reviewer checks it by comparing the ledger entry for item 05 against the verified ",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16376,
+          "output_tokens": 31,
+          "ttft_ms": 1502.2,
+          "decode_s": 1.4151,
+          "decode_tps": 21.2,
+          "e2e_s": 2.947,
+          "itl_p50_ms": 32.0,
+          "prefill_tps": null,
+          "text_head": "The verified capacity of item 05 is 47. A reviewer checks it by comparing the item\u2019s ledger entry against the public cat",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16376,
+          "output_tokens": 35,
+          "ttft_ms": 497.52,
+          "decode_s": 2.3182,
+          "decode_tps": 14.67,
+          "e2e_s": 2.8486,
+          "itl_p50_ms": 32.14,
+          "prefill_tps": null,
+          "text_head": "Verified capacity of item 05 is 77. A reviewer checks it by comparing the ledger entry for item 05 against the final cat",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 16395,
+          "cached_tokens": 16376,
+          "output_tokens": 31,
+          "ttft_ms": 2058.45,
+          "decode_s": 0.939,
+          "decode_tps": 31.95,
+          "e2e_s": 3.0197,
+          "itl_p50_ms": 31.909,
+          "prefill_tps": null,
+          "text_head": "Verified capacity of item 05 is 57. A reviewer checks it by matching the item to its ledger entry and confirming the rec",
+          "reasoning_len": 0
+        }
+      ],
+      "aggregate_e2e_tps": 43.355025655181514,
+      "scheduler_samples": 40,
+      "max_running": 4,
+      "max_batch_rows": 16394,
+      "min_available_host_GiB": 61.5,
+      "all_expected_numbers": true,
+      "history_order": [
+        2,
+        0,
+        3,
+        1
+      ]
+    }
+  },
+  "archive_sha256": "87644578fc5fdb5ed25eba354158bb0eebb7d0c862cbbdf5fe06e4db59345fe3"
+}
