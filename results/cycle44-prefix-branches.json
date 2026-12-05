@@ -1,0 +1,1259 @@
+{
+  "cycle": 44,
+  "base": "6a10896",
+  "hypothesis": "Four branches of one 524K prefix were copying 1.72GB each to host on small edits. Keep immutable 512KiB chunks across adjacent snapshots only after checking actual BF16 bits; keep the original physical headroom and logical cache limits.",
+  "status": {
+    "MayaS_production_router_audit": 0,
+    "maya": "Traceback (most recent call last):\n  File \"/tmp/ds-kernel-verification/cycle32/branch-campaign.py\", line 122, in <module>\n    if kind=='maya':maya()\n                    ~~~~^^\n  File \"/tmp/ds-kernel-verification/cycle32/branch-campaign.py\", line 72, in maya\n    workload(out,url,cfg['model_name'],env)\n    ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/ds-kernel-verification/cycle32/branch-campaign.py\", line 30, in workload\n    cycle(out,'seed-'+str(n),[sys.executable,str(w/'branch-workloads.py'),url,model,str(out),'seed',str(n)],env)\n    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/ds-kernel-verification/cycle32/branch-campaign.py\", line 7, in cycle\n    p.check_returncode()\n    ~~~~~~~~~~~~~~~~~~^^\n  File \"/home/linuxbrew/.linuxbrew/opt/python@3.15/lib/python3.15/subprocess.py\", line 623, in check_returncode\n    raise CalledProcessError(self.returncode, self.args, self.stdout,\n                             self.stderr)\nsubprocess.CalledProcessError: Command ['./scripts/run_test_cycle.sh', '--command', '/home/linuxbrew/.linuxbrew/opt/python@3.15/bin/python3.15', '/tmp/ds-kernel-verification/cycle32/branch-workloads.py', 'http://127.0.0.1:39481', 'deepseek-v4.1-flash-abliterated', '/tmp/ds-kernel-verification/cycle32/branch-maya', 'seed', '655342'] returned non-zero exit status 124.\n",
+    "original": "complete",
+    "chunks": "complete",
+    "maya_drafted_editor": 0
+  },
+  "profiles": {
+    "original": {
+      "131072": {
+        "seed": {
+          "status": "completed",
+          "input_tokens": 131072,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 53220.38,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 53.2455,
+          "itl_p50_ms": null,
+          "prefill_tps": 2462.82,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "branch_exits": {
+          "alpha": 0,
+          "bravo": 0,
+          "charlie": 0,
+          "delta": 0,
+          "echo": 0,
+          "foxtrot": 0,
+          "golf": 0
+        },
+        "C1_numeric": {
+          "median_ttft_ms": 805.45,
+          "worst_ttft_ms": 841.71,
+          "cache_range": [
+            131062,
+            131064
+          ],
+          "wall_seconds": [
+            0.8771501619776245,
+            0.7958377039758489
+          ],
+          "all_correct": true
+        },
+        "C2_numeric": {
+          "median_ttft_ms": 1114.88,
+          "worst_ttft_ms": 1484.21,
+          "cache_range": [
+            131062,
+            131064
+          ],
+          "wall_seconds": [
+            1.5184061209729407,
+            1.3471804649743717
+          ],
+          "all_correct": true
+        },
+        "C4_numeric": {
+          "median_ttft_ms": 1706.395,
+          "worst_ttft_ms": 2689.11,
+          "cache_range": [
+            131062,
+            131064
+          ],
+          "wall_seconds": [
+            2.72242239699699,
+            2.4280051690002438
+          ],
+          "all_correct": true
+        },
+        "C4_explanation": {
+          "width": 4,
+          "id": "golf",
+          "explanation": true,
+          "wall_s": 4.34603096099454,
+          "aggregate_e2e_tps": 31.062825187307634,
+          "results": [
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 131064,
+              "output_tokens": 32,
+              "ttft_ms": 1697.71,
+              "decode_s": 2.2743,
+              "decode_tps": 13.63,
+              "e2e_s": 4.003,
+              "itl_p50_ms": 33.87,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 02 is 44. To verify it, check the inventory ledger entry for item 02 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 131064,
+              "output_tokens": 32,
+              "ttft_ms": 2403.1,
+              "decode_s": 1.6637,
+              "decode_tps": 18.63,
+              "e2e_s": 4.0941,
+              "itl_p50_ms": 33.621,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 03 is 45. To verify it, check the inventory ledger entry for item 03 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 131064,
+              "output_tokens": 39,
+              "ttft_ms": 3153.78,
+              "decode_s": 1.1554,
+              "decode_tps": 32.89,
+              "e2e_s": 4.332,
+              "itl_p50_ms": 33.318,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 04 is 46. \n\nTo verify it, check the inventory ledger entry for item 04 and confirm that it",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 131064,
+              "output_tokens": 32,
+              "ttft_ms": 989.65,
+              "decode_s": 2.8688,
+              "decode_tps": 10.81,
+              "e2e_s": 3.8925,
+              "itl_p50_ms": 33.916,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 05 is 47. To verify it, check the inventory ledger entry for item 05 against the public ca",
+              "reasoning_len": 0
+            }
+          ],
+          "answers_correct": true
+        },
+        "snapshot_observations": [
+          {
+            "prefix_tokens": 131071,
+            "snapshot_bytes": 5830470656,
+            "host_copy_us": 230077
+          },
+          {
+            "prefix_tokens": 131074,
+            "snapshot_bytes": 5835725056,
+            "host_copy_us": 229809
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 5835726336,
+            "host_copy_us": 248444
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 5835726336,
+            "host_copy_us": 252601
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 467017216,
+            "host_copy_us": 252870
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 5835726336,
+            "host_copy_us": 247452
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 467017216,
+            "host_copy_us": 248246
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 5038808576,
+            "host_copy_us": 239819
+          },
+          {
+            "prefix_tokens": 131074,
+            "snapshot_bytes": 3969259776,
+            "host_copy_us": 243102
+          },
+          {
+            "prefix_tokens": 131074,
+            "snapshot_bytes": 467015936,
+            "host_copy_us": 248339
+          },
+          {
+            "prefix_tokens": 131074,
+            "snapshot_bytes": 3969259776,
+            "host_copy_us": 237721
+          },
+          {
+            "prefix_tokens": 131076,
+            "snapshot_bytes": 467022336,
+            "host_copy_us": 181714
+          },
+          {
+            "prefix_tokens": 131076,
+            "snapshot_bytes": 467022336,
+            "host_copy_us": 175324
+          },
+          {
+            "prefix_tokens": 131076,
+            "snapshot_bytes": 3969266176,
+            "host_copy_us": 170466
+          },
+          {
+            "prefix_tokens": 131076,
+            "snapshot_bytes": 467022336,
+            "host_copy_us": 223913
+          },
+          {
+            "prefix_tokens": 131080,
+            "snapshot_bytes": 467035136,
+            "host_copy_us": 238519
+          },
+          {
+            "prefix_tokens": 131080,
+            "snapshot_bytes": 3969278976,
+            "host_copy_us": 256584
+          },
+          {
+            "prefix_tokens": 131080,
+            "snapshot_bytes": 467035136,
+            "host_copy_us": 235914
+          },
+          {
+            "prefix_tokens": 131080,
+            "snapshot_bytes": 467035136,
+            "host_copy_us": 242373
+          },
+          {
+            "prefix_tokens": 131083,
+            "snapshot_bytes": 1625719296,
+            "host_copy_us": 176995
+          }
+        ]
+      },
+      "524282": {
+        "seed": {
+          "status": "completed",
+          "input_tokens": 524282,
+          "cached_tokens": 393174,
+          "output_tokens": 2,
+          "ttft_ms": 85817.5,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 85.8421,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "branch_exits": {
+          "alpha": 0,
+          "bravo": 0,
+          "charlie": 0,
+          "delta": 0,
+          "echo": 0,
+          "foxtrot": 0,
+          "golf": 0
+        },
+        "C1_numeric": {
+          "median_ttft_ms": 2679.315,
+          "worst_ttft_ms": 2759.53,
+          "cache_range": [
+            524272,
+            524274
+          ],
+          "wall_seconds": [
+            2.638319213001523,
+            2.8007119380054064
+          ],
+          "all_correct": true
+        },
+        "C2_numeric": {
+          "median_ttft_ms": 3388.045,
+          "worst_ttft_ms": 4109.13,
+          "cache_range": [
+            524272,
+            524274
+          ],
+          "wall_seconds": [
+            4.011734441999579,
+            4.1609368410136085
+          ],
+          "all_correct": true
+        },
+        "C4_numeric": {
+          "median_ttft_ms": 5019.78,
+          "worst_ttft_ms": 7125.13,
+          "cache_range": [
+            524272,
+            524274
+          ],
+          "wall_seconds": [
+            7.210269014001824,
+            7.166010204993654
+          ],
+          "all_correct": true
+        },
+        "C4_explanation": {
+          "width": 4,
+          "id": "golf",
+          "explanation": true,
+          "wall_s": 9.104807675001211,
+          "aggregate_e2e_tps": 14.058506732816074,
+          "results": [
+            {
+              "status": "completed",
+              "input_tokens": 524291,
+              "cached_tokens": 524274,
+              "output_tokens": 32,
+              "ttft_ms": 4753.79,
+              "decode_s": 4.0794,
+              "decode_tps": 7.6,
+              "e2e_s": 8.8684,
+              "itl_p50_ms": 33.69,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 02 is 44. To verify it, check the inventory ledger entry for item 02 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 524291,
+              "cached_tokens": 524274,
+              "output_tokens": 32,
+              "ttft_ms": 3117.58,
+              "decode_s": 5.6001,
+              "decode_tps": 5.54,
+              "e2e_s": 8.7517,
+              "itl_p50_ms": 33.827,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 03 is 45. To verify it, check the inventory ledger entry for item 03 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 524291,
+              "cached_tokens": 524274,
+              "output_tokens": 32,
+              "ttft_ms": 8013.61,
+              "decode_s": 1.0114,
+              "decode_tps": 30.65,
+              "e2e_s": 9.0492,
+              "itl_p50_ms": 33.675,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 04 is 46. To verify it, check the inventory ledger entry for item 04 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 524291,
+              "cached_tokens": 524274,
+              "output_tokens": 32,
+              "ttft_ms": 6335.17,
+              "decode_s": 2.6239,
+              "decode_tps": 11.81,
+              "e2e_s": 8.9877,
+              "itl_p50_ms": 33.75,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 05 is 47. To verify it, check the inventory ledger entry for item 05 against the public ca",
+              "reasoning_len": 0
+            }
+          ],
+          "answers_correct": true
+        },
+        "snapshot_observations": [
+          {
+            "prefix_tokens": 524281,
+            "snapshot_bytes": 1725276416,
+            "host_copy_us": 910108
+          },
+          {
+            "prefix_tokens": 524284,
+            "snapshot_bytes": 1725287936,
+            "host_copy_us": 977053
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "host_copy_us": 859007
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "host_copy_us": 1007430
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "host_copy_us": 1028453
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "host_copy_us": 972101
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "host_copy_us": 970879
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "host_copy_us": 1061022
+          },
+          {
+            "prefix_tokens": 524284,
+            "snapshot_bytes": 1725287936,
+            "host_copy_us": 1042334
+          },
+          {
+            "prefix_tokens": 524284,
+            "snapshot_bytes": 1725287936,
+            "host_copy_us": 1143653
+          },
+          {
+            "prefix_tokens": 524284,
+            "snapshot_bytes": 1725287936,
+            "host_copy_us": 960753
+          },
+          {
+            "prefix_tokens": 524286,
+            "snapshot_bytes": 1725294336,
+            "host_copy_us": 1006445
+          },
+          {
+            "prefix_tokens": 524286,
+            "snapshot_bytes": 1725294336,
+            "host_copy_us": 1001731
+          },
+          {
+            "prefix_tokens": 524286,
+            "snapshot_bytes": 1725294336,
+            "host_copy_us": 1005242
+          },
+          {
+            "prefix_tokens": 524286,
+            "snapshot_bytes": 1725294336,
+            "host_copy_us": 956664
+          },
+          {
+            "prefix_tokens": 524290,
+            "snapshot_bytes": 1725307136,
+            "host_copy_us": 977730
+          },
+          {
+            "prefix_tokens": 524290,
+            "snapshot_bytes": 1725307136,
+            "host_copy_us": 1061742
+          },
+          {
+            "prefix_tokens": 524290,
+            "snapshot_bytes": 1725307136,
+            "host_copy_us": 963099
+          },
+          {
+            "prefix_tokens": 524290,
+            "snapshot_bytes": 1725307136,
+            "host_copy_us": 1073845
+          }
+        ]
+      },
+      "arithmetic_controls": {
+        "arithmetic-131k-high": {
+          "status": "completed",
+          "input_tokens": 131110,
+          "cached_tokens": 222,
+          "output_tokens": 45,
+          "ttft_ms": 52037.62,
+          "decode_s": 1.001,
+          "decode_tps": 43.95,
+          "e2e_s": 53.0613,
+          "itl_p50_ms": 22.851,
+          "prefill_tps": null,
+          "text_head": "39",
+          "reasoning_len": 160
+        },
+        "arithmetic-131k-none": {
+          "status": "completed",
+          "input_tokens": 131084,
+          "cached_tokens": 196,
+          "output_tokens": 2,
+          "ttft_ms": 51319.06,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 51.3512,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "8",
+          "reasoning_len": 0
+        },
+        "arithmetic-short-high": {
+          "status": "completed",
+          "input_tokens": 252,
+          "cached_tokens": 0,
+          "output_tokens": 42,
+          "ttft_ms": 1202.21,
+          "decode_s": 0.8286,
+          "decode_tps": 49.48,
+          "e2e_s": 2.0503,
+          "itl_p50_ms": 20.5,
+          "prefill_tps": 209.61,
+          "text_head": "39",
+          "reasoning_len": 144
+        },
+        "arithmetic-short-none": {
+          "status": "completed",
+          "input_tokens": 226,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 1058.75,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 1.0782,
+          "itl_p50_ms": null,
+          "prefill_tps": 213.46,
+          "text_head": "47",
+          "reasoning_len": 0
+        }
+      }
+    },
+    "chunks": {
+      "131072": {
+        "seed": {
+          "status": "completed",
+          "input_tokens": 131072,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 54238.33,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 54.2632,
+          "itl_p50_ms": null,
+          "prefill_tps": 2416.59,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "branch_exits": {
+          "alpha": 0,
+          "bravo": 0,
+          "charlie": 0,
+          "delta": 0,
+          "echo": 0,
+          "foxtrot": 0,
+          "golf": 0
+        },
+        "C1_numeric": {
+          "median_ttft_ms": 613.28,
+          "worst_ttft_ms": 671.44,
+          "cache_range": [
+            131062,
+            131064
+          ],
+          "wall_seconds": [
+            0.7059984170191456,
+            0.5826692029950209
+          ],
+          "all_correct": true
+        },
+        "C2_numeric": {
+          "median_ttft_ms": 824.835,
+          "worst_ttft_ms": 1149.59,
+          "cache_range": [
+            131062,
+            131064
+          ],
+          "wall_seconds": [
+            1.184224571014056,
+            1.0036058489931747
+          ],
+          "all_correct": true
+        },
+        "C4_numeric": {
+          "median_ttft_ms": 1386.6750000000002,
+          "worst_ttft_ms": 2004.13,
+          "cache_range": [
+            131062,
+            131064
+          ],
+          "wall_seconds": [
+            2.0374263359990437,
+            1.9293348399805836
+          ],
+          "all_correct": true
+        },
+        "C4_explanation": {
+          "width": 4,
+          "id": "golf",
+          "explanation": true,
+          "wall_s": 3.5876104880007915,
+          "aggregate_e2e_tps": 37.62950310562539,
+          "results": [
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 131064,
+              "output_tokens": 32,
+              "ttft_ms": 1333.02,
+              "decode_s": 1.8789,
+              "decode_tps": 16.5,
+              "e2e_s": 3.2429,
+              "itl_p50_ms": 33.926,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 02 is 44. To verify it, check the inventory ledger entry for item 02 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 131064,
+              "output_tokens": 32,
+              "ttft_ms": 1849.92,
+              "decode_s": 1.4647,
+              "decode_tps": 21.17,
+              "e2e_s": 3.3417,
+              "itl_p50_ms": 33.688,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 03 is 45. To verify it, check the inventory ledger entry for item 03 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 131064,
+              "output_tokens": 39,
+              "ttft_ms": 2392.21,
+              "decode_s": 1.157,
+              "decode_tps": 32.84,
+              "e2e_s": 3.5715,
+              "itl_p50_ms": 33.331,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 04 is 46. \n\nTo verify it, check the inventory ledger entry for item 04 and confirm that it",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 131064,
+              "output_tokens": 32,
+              "ttft_ms": 844.92,
+              "decode_s": 2.2552,
+              "decode_tps": 13.75,
+              "e2e_s": 3.1341,
+              "itl_p50_ms": 34.079,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 05 is 47. To verify it, check the inventory ledger entry for item 05 against the public ca",
+              "reasoning_len": 0
+            }
+          ],
+          "answers_correct": true
+        },
+        "snapshot_observations": [
+          {
+            "prefix_tokens": 131071,
+            "snapshot_bytes": 5830470656,
+            "shared_bytes": 0,
+            "host_copy_us": 313280
+          },
+          {
+            "prefix_tokens": 131074,
+            "snapshot_bytes": 5835725056,
+            "shared_bytes": 415236096,
+            "host_copy_us": 65481
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 5835726336,
+            "shared_bytes": 415236096,
+            "host_copy_us": 67329
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 5835726336,
+            "shared_bytes": 415236096,
+            "host_copy_us": 61929
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 5038808576,
+            "shared_bytes": 415236096,
+            "host_copy_us": 60817
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 467017216,
+            "shared_bytes": 415236096,
+            "host_copy_us": 65671
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 5835726336,
+            "shared_bytes": 415236096,
+            "host_copy_us": 60538
+          },
+          {
+            "prefix_tokens": 131075,
+            "snapshot_bytes": 5038808576,
+            "shared_bytes": 415236096,
+            "host_copy_us": 66494
+          },
+          {
+            "prefix_tokens": 131074,
+            "snapshot_bytes": 467015936,
+            "shared_bytes": 415236096,
+            "host_copy_us": 63938
+          },
+          {
+            "prefix_tokens": 131074,
+            "snapshot_bytes": 467015936,
+            "shared_bytes": 415236096,
+            "host_copy_us": 62365
+          },
+          {
+            "prefix_tokens": 131074,
+            "snapshot_bytes": 467015936,
+            "shared_bytes": 415236096,
+            "host_copy_us": 65871
+          },
+          {
+            "prefix_tokens": 131076,
+            "snapshot_bytes": 467022336,
+            "shared_bytes": 415236096,
+            "host_copy_us": 63202
+          },
+          {
+            "prefix_tokens": 131076,
+            "snapshot_bytes": 467022336,
+            "shared_bytes": 415236096,
+            "host_copy_us": 40620
+          },
+          {
+            "prefix_tokens": 131076,
+            "snapshot_bytes": 467022336,
+            "shared_bytes": 415236096,
+            "host_copy_us": 39436
+          },
+          {
+            "prefix_tokens": 131076,
+            "snapshot_bytes": 2564174336,
+            "shared_bytes": 415236096,
+            "host_copy_us": 40067
+          },
+          {
+            "prefix_tokens": 131080,
+            "snapshot_bytes": 467035136,
+            "shared_bytes": 415236096,
+            "host_copy_us": 38445
+          },
+          {
+            "prefix_tokens": 131080,
+            "snapshot_bytes": 467035136,
+            "shared_bytes": 415236096,
+            "host_copy_us": 39420
+          },
+          {
+            "prefix_tokens": 131080,
+            "snapshot_bytes": 467035136,
+            "shared_bytes": 415236096,
+            "host_copy_us": 38643
+          },
+          {
+            "prefix_tokens": 131080,
+            "snapshot_bytes": 2564187136,
+            "shared_bytes": 415236096,
+            "host_copy_us": 39333
+          }
+        ]
+      },
+      "524282": {
+        "seed": {
+          "status": "completed",
+          "input_tokens": 524282,
+          "cached_tokens": 393174,
+          "output_tokens": 2,
+          "ttft_ms": 85216.93,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 85.2403,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "branch_exits": {
+          "alpha": 0,
+          "bravo": 0,
+          "charlie": 0,
+          "delta": 0,
+          "echo": 0,
+          "foxtrot": 0,
+          "golf": 0
+        },
+        "C1_numeric": {
+          "median_ttft_ms": 1701.46,
+          "worst_ttft_ms": 1749.3,
+          "cache_range": [
+            524272,
+            524274
+          ],
+          "wall_seconds": [
+            1.7903881279926281,
+            1.6942563229822554
+          ],
+          "all_correct": true
+        },
+        "C2_numeric": {
+          "median_ttft_ms": 2234.535,
+          "worst_ttft_ms": 2594.51,
+          "cache_range": [
+            524272,
+            524274
+          ],
+          "wall_seconds": [
+            2.65024086899939,
+            2.430707882012939
+          ],
+          "all_correct": true
+        },
+        "C4_numeric": {
+          "median_ttft_ms": 3141.9799999999996,
+          "worst_ttft_ms": 3993.79,
+          "cache_range": [
+            524272,
+            524274
+          ],
+          "wall_seconds": [
+            4.080962995009031,
+            3.9901676769950427
+          ],
+          "all_correct": true
+        },
+        "C4_explanation": {
+          "width": 4,
+          "id": "golf",
+          "explanation": true,
+          "wall_s": 5.837682115990901,
+          "aggregate_e2e_tps": 21.92651080629679,
+          "results": [
+            {
+              "status": "completed",
+              "input_tokens": 524291,
+              "cached_tokens": 524274,
+              "output_tokens": 32,
+              "ttft_ms": 3977.23,
+              "decode_s": 1.6964,
+              "decode_tps": 18.27,
+              "e2e_s": 5.702,
+              "itl_p50_ms": 33.615,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 02 is 44. To verify it, check the inventory ledger entry for item 02 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 524291,
+              "cached_tokens": 524274,
+              "output_tokens": 32,
+              "ttft_ms": 3229.99,
+              "decode_s": 2.3387,
+              "decode_tps": 13.26,
+              "e2e_s": 5.6038,
+              "itl_p50_ms": 33.561,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 03 is 45. To verify it, check the inventory ledger entry for item 03 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 524291,
+              "cached_tokens": 524274,
+              "output_tokens": 32,
+              "ttft_ms": 4747.33,
+              "decode_s": 1.011,
+              "decode_tps": 30.66,
+              "e2e_s": 5.7826,
+              "itl_p50_ms": 33.615,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 04 is 46. To verify it, check the inventory ledger entry for item 04 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 524291,
+              "cached_tokens": 524274,
+              "output_tokens": 32,
+              "ttft_ms": 2523.59,
+              "decode_s": 2.9441,
+              "decode_tps": 10.53,
+              "e2e_s": 5.502,
+              "itl_p50_ms": 33.628,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 05 is 47. To verify it, check the inventory ledger entry for item 05 against the public ca",
+              "reasoning_len": 0
+            }
+          ],
+          "answers_correct": true
+        },
+        "snapshot_observations": [
+          {
+            "prefix_tokens": 524281,
+            "snapshot_bytes": 1725276416,
+            "shared_bytes": 1254096896,
+            "host_copy_us": 159582
+          },
+          {
+            "prefix_tokens": 524284,
+            "snapshot_bytes": 1725287936,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 146547
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 145223
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 155834
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 174086
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 162239
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 159907
+          },
+          {
+            "prefix_tokens": 524285,
+            "snapshot_bytes": 1725289216,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 157288
+          },
+          {
+            "prefix_tokens": 524284,
+            "snapshot_bytes": 1725287936,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 155700
+          },
+          {
+            "prefix_tokens": 524284,
+            "snapshot_bytes": 1725287936,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 148018
+          },
+          {
+            "prefix_tokens": 524284,
+            "snapshot_bytes": 1725287936,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 148458
+          },
+          {
+            "prefix_tokens": 524286,
+            "snapshot_bytes": 1725294336,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 155660
+          },
+          {
+            "prefix_tokens": 524286,
+            "snapshot_bytes": 1725294336,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 150612
+          },
+          {
+            "prefix_tokens": 524286,
+            "snapshot_bytes": 1725294336,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 152246
+          },
+          {
+            "prefix_tokens": 524286,
+            "snapshot_bytes": 1725294336,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 148832
+          },
+          {
+            "prefix_tokens": 524290,
+            "snapshot_bytes": 1725307136,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 150415
+          },
+          {
+            "prefix_tokens": 524290,
+            "snapshot_bytes": 1725307136,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 149446
+          },
+          {
+            "prefix_tokens": 524290,
+            "snapshot_bytes": 1725307136,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 144148
+          },
+          {
+            "prefix_tokens": 524290,
+            "snapshot_bytes": 1725307136,
+            "shared_bytes": 1673527296,
+            "host_copy_us": 146782
+          }
+        ]
+      },
+      "arithmetic_controls": {}
+    },
+    "maya": {
+      "131072": {
+        "seed": {
+          "status": "completed",
+          "input_tokens": 131072,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 57124.66,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 57.1589,
+          "itl_p50_ms": null,
+          "prefill_tps": 2294.49,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "branch_exits": {
+          "alpha": 0,
+          "bravo": 0,
+          "charlie": 0,
+          "delta": 0,
+          "echo": 0,
+          "foxtrot": 0,
+          "golf": 0
+        },
+        "C1_numeric": {
+          "median_ttft_ms": 1433.565,
+          "worst_ttft_ms": 1459.52,
+          "cache_range": [
+            130560,
+            130564
+          ],
+          "wall_seconds": [
+            1.4923415789962746,
+            1.4350816959922668
+          ],
+          "all_correct": true
+        },
+        "C2_numeric": {
+          "median_ttft_ms": 2073.955,
+          "worst_ttft_ms": 63025.56,
+          "cache_range": [
+            0,
+            130564
+          ],
+          "wall_seconds": [
+            63.063514138018945,
+            2.668090362014482
+          ],
+          "all_correct": true
+        },
+        "C4_numeric": {
+          "median_ttft_ms": 3456.0950000000003,
+          "worst_ttft_ms": 174771.8,
+          "cache_range": [
+            0,
+            130564
+          ],
+          "wall_seconds": [
+            174.81335622799816,
+            5.329651771986391
+          ],
+          "all_correct": true
+        },
+        "C4_explanation": {
+          "width": 4,
+          "id": "golf",
+          "explanation": true,
+          "wall_s": 7.262122626998462,
+          "aggregate_e2e_tps": 17.625700717877333,
+          "results": [
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 130564,
+              "output_tokens": 32,
+              "ttft_ms": 2876.75,
+              "decode_s": 4.3096,
+              "decode_tps": 7.19,
+              "e2e_s": 7.2245,
+              "itl_p50_ms": 59.406,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 02 is 44. To verify it, check the inventory ledger entry for item 02 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 130560,
+              "output_tokens": 32,
+              "ttft_ms": 5453.14,
+              "decode_s": 1.7903,
+              "decode_tps": 17.32,
+              "e2e_s": 7.2453,
+              "itl_p50_ms": 57.529,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 03 is 45. To verify it, check the inventory ledger entry for item 03 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 130564,
+              "output_tokens": 32,
+              "ttft_ms": 1628.48,
+              "decode_s": 5.5116,
+              "decode_tps": 5.62,
+              "e2e_s": 7.1913,
+              "itl_p50_ms": 60.034,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 04 is 46. To verify it, check the inventory ledger entry for item 04 against the public ca",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 131081,
+              "cached_tokens": 130564,
+              "output_tokens": 32,
+              "ttft_ms": 4146.19,
+              "decode_s": 3.0822,
+              "decode_tps": 10.06,
+              "e2e_s": 7.2519,
+              "itl_p50_ms": 58.131,
+              "prefill_tps": null,
+              "text_head": "The verified capacity of item 05 is 47. To verify it, check the inventory ledger entry for item 05 against the public ca",
+              "reasoning_len": 0
+            }
+          ],
+          "answers_correct": true
+        }
+      },
+      "524282": {
+        "seed": {
+          "status": "completed",
+          "input_tokens": 524282,
+          "cached_tokens": 130564,
+          "output_tokens": 2,
+          "ttft_ms": 275788.29,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 275.8132,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "47",
+          "reasoning_len": 0
+        },
+        "branch_exits": {
+          "alpha": 0,
+          "bravo": 124,
+          "charlie": 124,
+          "delta": 0,
+          "echo": 77,
+          "foxtrot": 77,
+          "golf": 77
+        },
+        "C1_numeric": {
+          "median_ttft_ms": 278182.605,
+          "worst_ttft_ms": 280664.61,
+          "cache_range": [
+            130564,
+            130564
+          ],
+          "wall_seconds": [
+            275.74195464199875,
+            280.7068625300017
+          ],
+          "all_correct": true
+        }
+      },
+      "arithmetic_controls": {
+        "arithmetic-131k-high": {
+          "status": "completed",
+          "input_tokens": 131110,
+          "cached_tokens": 0,
+          "output_tokens": 45,
+          "ttft_ms": 58485.62,
+          "decode_s": 0.9824,
+          "decode_tps": 44.79,
+          "e2e_s": 59.469,
+          "itl_p50_ms": 22.3,
+          "prefill_tps": 2241.75,
+          "text_head": "39",
+          "reasoning_len": 160
+        },
+        "arithmetic-131k-none": {
+          "status": "completed",
+          "input_tokens": 131084,
+          "cached_tokens": 130564,
+          "output_tokens": 2,
+          "ttft_ms": 1389.05,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 1.4166,
+          "itl_p50_ms": null,
+          "prefill_tps": null,
+          "text_head": "8",
+          "reasoning_len": 0
+        },
+        "arithmetic-short-high": {
+          "status": "completed",
+          "input_tokens": 252,
+          "cached_tokens": 0,
+          "output_tokens": 40,
+          "ttft_ms": 863.03,
+          "decode_s": 0.7859,
+          "decode_tps": 49.62,
+          "e2e_s": 1.6681,
+          "itl_p50_ms": 20.809,
+          "prefill_tps": 291.99,
+          "text_head": "39",
+          "reasoning_len": 137
+        },
+        "arithmetic-short-none": {
+          "status": "completed",
+          "input_tokens": 226,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 778.96,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.7987,
+          "itl_p50_ms": null,
+          "prefill_tps": 290.13,
+          "text_head": "47",
+          "reasoning_len": 0
+        }
+      }
+    }
+  },
+  "decision": "Keep immutable 512 KiB chunks for host copies of long BF16 compressed keys and values. Each reused chunk must compare equal word for word. Admission and eviction still charge the complete logical snapshot. At 524K the first C=1/C=2/C=4 branches fell from 2.64/4.01/7.21 to 1.79/2.65/4.08 seconds. Repeated branches fell from 2.80/4.16/7.17 to 1.69/2.43/3.99 seconds. A typical save reused 1,673,527,296 bytes. The live Maya C=1 branches took 275.74 and 280.71 seconds. Its first C=2 and C=4 batches exhausted the bounded cycle, and later repeats of those widths were not measured.",
+  "qualification": "Changed-content, extended final chunk, partial and full restoration, and parent eviction tested directly; 23 protocol configurations, 34 mutations and the workspace Rust tests passed. Immutable equality requires no assumption about chunk-size-dependent floating-point results.",
+  "archive_sha256": "d72ae4e9d2db4c7d986c808220549166dfc9c515b980ebb7312450cd053452cd"
+}

@@ -2761,8 +2761,8 @@ struct PrefixSnapshot {
     mtp_window_kv: Option<Vec<u16>>, // [3, min(prefix length, draft ring capacity), 512]
     /// 128-token block history covering `[0 .. window_blocks.len() * 128)` for arbitrary partial-prefix reuse!
     window_blocks: Vec<Arc<WindowBlock>>,
-    compress_kv: Vec<Vec<u16>>,      // 4 x [comp_len, 512]
-    index_k: Vec<Vec<u16>>,          // 4 x [comp_len, 128]
+    compress_kv: Vec<PrefixWords>,   // 4 x [comp_len, 512]
+    index_k: Vec<PrefixWords>,       // 4 x [comp_len, 128]
     comp_kv_state: Vec<Vec<f32>>,    // 3 x [32, 512]
     comp_sc_state: Vec<Vec<f32>>,    // 3 x [32, 512]
     approx_bytes: usize,
@@ -3575,8 +3575,10 @@ mod dfly2;
 mod head_shards;
 mod peer_rows;
 mod prefix_budget;
+mod prefix_words;
 mod live_experts;
 use live_experts::LiveExperts;
+use prefix_words::PrefixWords;
 
 struct GgufExpertMatrix<'a> {
     format: DsGgufType,
@@ -13832,11 +13834,28 @@ impl RigModelRunner {
         if mtp_window_kv.is_some() {
             approx_bytes += mtp_total * 2;
         }
+        // Use matching prompt tokens only to choose a candidate. The immutable
+        // chunks themselves must match exactly, including every BF16 bit.
+        let first_page = prefix_tokens.get(..crate::kv_cache::KV_BLOCK_TOKENS);
+        let related = self
+            .prefix_cache
+            .iter()
+            .filter(|snap| snap.prefix_tokens.get(..crate::kv_cache::KV_BLOCK_TOKENS) == first_page)
+            .max_by_key(|snap| snap.last_used);
+        let mut shared_bytes = 0;
         for src in 0..4 {
             let (c_rows, i_rows) = self.scratch.prefix_compressed_ranges(src, seq_slot, len);
             approx_bytes += (c_rows.len() + i_rows.len()) * size_of::<u16>();
-            compress_kv.push(self.scratch.compress_kv[src].as_slice()[c_rows].to_vec());
-            index_k.push(self.scratch.index_k[src].as_slice()[self.scratch.host_index_range(i_rows)].to_vec());
+            compress_kv.push(PrefixWords::save(
+                &self.scratch.compress_kv[src].as_slice()[c_rows],
+                related.map(|s| &s.compress_kv[src]),
+                &mut shared_bytes,
+            ));
+            index_k.push(PrefixWords::save(
+                &self.scratch.index_k[src].as_slice()[self.scratch.host_index_range(i_rows)],
+                related.map(|s| &s.index_k[src]),
+                &mut shared_bytes,
+            ));
         }
 
         let want_blocks = len / PREFIX_WIN_BLOCK;
@@ -13878,6 +13897,7 @@ impl RigModelRunner {
         tracing::debug!(
             prefix_tokens = len,
             snapshot_bytes = approx_bytes,
+            shared_bytes,
             window_drain_us = window_drain.as_micros() as u64,
             dma_us = dma_done.saturating_sub(window_drain).as_micros() as u64,
             host_copy_us = started.elapsed().saturating_sub(dma_done).as_micros() as u64,
@@ -14208,14 +14228,12 @@ impl RigModelRunner {
             let (c_rows, i_rows) = self
                 .scratch
                 .prefix_compressed_ranges(src, seq_slot, best_len);
-            let c_elems = c_rows.len();
             let i_elems = i_rows.len();
-            self.scratch.compress_kv[src].as_mut_slice()[c_rows]
-                .copy_from_slice(&snap.compress_kv[src][..c_elems]);
+            snap.compress_kv[src]
+                .restore(&mut self.scratch.compress_kv[src].as_mut_slice()[c_rows]);
             let index_start = i_rows.start;
             let host_rows = self.scratch.host_index_range(i_rows);
-            self.scratch.index_k[src].as_mut_slice()[host_rows]
-                .copy_from_slice(&snap.index_k[src][..i_elems]);
+            snap.index_k[src].restore(&mut self.scratch.index_k[src].as_mut_slice()[host_rows]);
             if let Some(keys) = self.scratch.device_index_keys.get(src) {
                 let (_, stream) = Self::cache_gpu(
                     self.gguf_pipeline.as_ref(),

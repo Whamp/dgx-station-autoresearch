@@ -109,3 +109,11 @@ backing costs 1.64 GiB across the four stages. Reusing one BF16 index transfer
 buffer saved 1.875 GiB on the same host. Drafted runs and the host-only index
 setting use the four-slot policy on large layers. [Measured placement and
 serving results](../../results/cycle52-mayas-live-experts.json)
+
+When two saved continuations have matching compressed KV or index data, their
+host snapshots share the equal 512 KiB chunks. The comparison checks every BF16
+word, including its sign and payload bits. A partial restoration reads only the
+requested rows. Evicting a snapshot releases its references, and the prefix
+budget still charges each snapshot its full logical size. Four first-use
+branches of one 524K prefix finished in 4.08 seconds, down from 7.21 seconds
+with independent copies. [Branch measurements](../../results/cycle44-prefix-branches.json)
