@@ -52,9 +52,9 @@ The loader uses checkpoint routing counts to place the initial weights. During
 decode and speculative verification the router also records the experts it
 actually selects. For a partially resident backbone layer whose experts share
 one native layout, the loader reserves up to 16 of its lowest-ranked local
-expert slots. A layer with at least 1 GiB of cold backing uses at most four
-slots to leave host memory available for checkpoint paging. One stays free for uploads. The others start with their original
-weights. All selected experts retain a pinned host copy. Fully resident layers
+expert slots. At 1 GiB or more of cold backing, the limit is four slots.
+Undrafted Maya-S with four device-indexed KV slots raises this limit to eight.
+One slot stays free for uploads. The other slots start with their original weights. All selected experts retain a pinned host copy. Fully resident layers
 and layers with incompatible formats keep their startup placement.
 
 A low-priority stream copies all three matrices into the free slot. After the
@@ -72,6 +72,11 @@ Its pinned host copies and descriptor tables add memory overhead.
 completed promotions, and uploaded weight bytes. Divide hits by routes for the
 observed backbone decode and verification hit rate. A rejected speculative row
 still counts if the target evaluated it.
+
+The eight-slot Maya-S policy lets seven experts change during serving. Its
+extra pinned backing costs 1.64 GiB across the rig. Reusing one BF16 index
+transfer buffer saved 1.875 GiB on the same host. [Measured placement and
+serving results](../../results/cycle52-mayas-live-experts.json)
 
 ## KV capacity
 
@@ -101,14 +106,6 @@ The four active KV slots reserve 12.50 GiB of native BF16 compressed payload. A 
 Before saving optional 128-token window blocks, the engine reserves 6 GiB of Linux available memory, the pending window copies, and the estimated bytes of the complete snapshot. When the snapshot cache reaches its byte limit, it releases historical window blocks from older entries first. Exact tail-window and compressed state can still serve a repeat or a nearby suffix. An earlier branch can reuse only the contiguous window coverage that remains. When there is too little host memory for even the complete snapshot, the active request finishes and a later request can recompute the prompt.
 
 On the 166 GiB Maya-S checkpoint, the original cache crossed the private test's 5 GiB host cutoff during a 131K request. With the host budget, the same four-slot server returned the ledger value 47 at 16,411 and 131,099 input tokens. Minimum available memory measured 5.84 GiB. [Hardware receipt](../../results/cycle38-host-prefix.json)
-
-For the default four-slot Maya-S configuration without a drafter, a large
-layer uses eight live expert slots, including one spare for the next DMA
-transfer. Seven experts can therefore change during serving. The extra host
-backing costs 1.64 GiB across the four stages. Reusing one BF16 index transfer
-buffer saved 1.875 GiB on the same host. Drafted runs and the host-only index
-setting use the four-slot policy on large layers. [Measured placement and
-serving results](../../results/cycle52-mayas-live-experts.json)
 
 When two saved continuations have matching compressed KV or index data, their
 host snapshots share the equal 512 KiB chunks. The comparison checks every BF16
