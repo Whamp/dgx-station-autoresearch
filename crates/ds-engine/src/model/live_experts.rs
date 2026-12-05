@@ -9,7 +9,6 @@ use std::sync::Mutex;
 const CACHE_SLOTS: usize = 16;
 // Larger Maya-S layers leave less host RAM for shadow copies and checkpoint paging.
 const LARGE_COLD_LAYER_BYTES: usize = 1 << 30;
-const LARGE_COLD_LAYER_SLOTS: usize = 4;
 type Descriptor = ffi::DsGgufExpertPtrs;
 
 #[derive(Clone, Copy)]
@@ -54,6 +53,7 @@ impl LiveExperts {
         entries: &[[GgufExpertMatrix<'_>; 3]],
         hot: &mut [bool],
         profile: &[u32],
+        large_layer_slots: usize,
     ) -> Vec<usize> {
         let mut eligible: Vec<_> = (0..hot.len()).filter(|&i| hot[i]).collect();
         if eligible.len() < 2 || eligible.len() == hot.len() {
@@ -74,7 +74,7 @@ impl LiveExperts {
             .sum();
         let cold_bytes = (hot.len() - eligible.len()) * bytes_per_expert;
         let limit = if cold_bytes >= LARGE_COLD_LAYER_BYTES {
-            LARGE_COLD_LAYER_SLOTS
+            large_layer_slots
         } else {
             CACHE_SLOTS
         };
@@ -347,7 +347,7 @@ mod tests {
         let profile: Vec<_> = (0..20).collect();
         let original: Vec<_> = (0..20).map(|i| i < 19).collect();
         let mut hot = original.clone();
-        let slots = LiveExperts::reserve(&entries, &mut hot, &profile);
+        let slots = LiveExperts::reserve(&entries, &mut hot, &profile, 4);
         assert_eq!(slots, (0..16).rev().collect::<Vec<_>>());
         assert_eq!(&hot[16..], &[true, true, true, false]);
         assert!(hot[..16].iter().all(|&v| !v));
@@ -355,7 +355,7 @@ mod tests {
         // The cold expert can be promoted later, so it must fit the same layout.
         entries[19][2].format = DsGgufType::IQ1_M;
         let mut hot = original.clone();
-        assert!(LiveExperts::reserve(&entries, &mut hot, &profile).is_empty());
+        assert!(LiveExperts::reserve(&entries, &mut hot, &profile, 4).is_empty());
         assert_eq!(hot, original);
     }
 
@@ -371,10 +371,12 @@ mod tests {
                 })
             })
             .collect();
-        let mut hot: Vec<_> = (0..384).map(|i| i < 20).collect();
-        let slots = LiveExperts::reserve(&entries, &mut hot, &[0; 384]);
-        assert_eq!(slots.len(), 4);
-        assert_eq!(hot.iter().filter(|&&resident| resident).count(), 16);
+        for limit in [4, 8] {
+            let mut hot: Vec<_> = (0..384).map(|i| i < 20).collect();
+            let slots = LiveExperts::reserve(&entries, &mut hot, &[0; 384], limit);
+            assert_eq!(slots.len(), limit);
+            assert_eq!(hot.iter().filter(|&&resident| resident).count(), 20 - limit);
+        }
     }
 
     #[test]

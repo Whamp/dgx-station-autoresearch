@@ -101,3 +101,11 @@ The four active KV slots reserve 12.50 GiB of native BF16 compressed payload. A 
 Before saving optional 128-token window blocks, the engine reserves 6 GiB of Linux available memory, the pending window copies, and the estimated bytes of the complete snapshot. When the snapshot cache reaches its byte limit, it releases historical window blocks from older entries first. Exact tail-window and compressed state can still serve a repeat or a nearby suffix. An earlier branch can reuse only the contiguous window coverage that remains. When there is too little host memory for even the complete snapshot, the active request finishes and a later request can recompute the prompt.
 
 On the 166 GiB Maya-S checkpoint, the original cache crossed the private test's 5 GiB host cutoff during a 131K request. With the host budget, the same four-slot server returned the ledger value 47 at 16,411 and 131,099 input tokens. Minimum available memory measured 5.84 GiB. [Hardware receipt](../../results/cycle38-host-prefix.json)
+
+For the default four-slot Maya-S configuration without a drafter, a large
+layer uses eight live expert slots, including one spare for the next DMA
+transfer. Seven experts can therefore change during serving. The extra host
+backing costs 1.64 GiB across the four stages. Reusing one BF16 index transfer
+buffer saved 1.875 GiB on the same host. Drafted runs and the host-only index
+setting use the four-slot policy on large layers. [Measured placement and
+serving results](../../results/cycle52-mayas-live-experts.json)

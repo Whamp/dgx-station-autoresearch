@@ -1,0 +1,897 @@
+{
+  "cycle": 52,
+  "hypothesis": "Preserve all four 1M BF16 slots and their stage weight budgets. On Maya-S without a drafter, allow four additional installed hot expert slots on large layers to rotate. This needs 1.64 GiB more host backing than four slots under the same reserved VRAM. The one-slot host index buffer freed 1.875 GiB. Compare fresh A/B servers on the same source with this buffer enabled, normal short coding, cold 16K/131K, C2/C4, true GPU route counters, actual available host memory and retrieval. The previous live replay predicts a 2.6\u20137.8 point improvement. DSpark keeps the smaller host allocation. Do not keep this trade if service latency, stream decode or memory reserve suffers.",
+  "revision": "d20997acea1a4ca52442b2e9d60168f2659e75a4",
+  "status": {
+    "4": 0,
+    "8": 0
+  },
+  "causal_predictions": {
+    "0": {
+      "extra_host_bytes": 0,
+      "domains": {
+        "rust": {
+          "routes": 30720,
+          "misses": 10270,
+          "multi_miss_layers": 3280,
+          "mapped_weight_MiB": 107190.87890625,
+          "queued_swaps": 216,
+          "uploaded_MiB": 2266.34765625,
+          "hit_fraction": 0.6656901041666667
+        },
+        "python": {
+          "routes": 30720,
+          "misses": 9513,
+          "multi_miss_layers": 3056,
+          "mapped_weight_MiB": 99446.748046875,
+          "queued_swaps": 242,
+          "uploaded_MiB": 2544.609375,
+          "hit_fraction": 0.69033203125
+        },
+        "math": {
+          "routes": 30720,
+          "misses": 9722,
+          "multi_miss_layers": 3098,
+          "mapped_weight_MiB": 100737.421875,
+          "queued_swaps": 202,
+          "uploaded_MiB": 2107.44140625,
+          "hit_fraction": 0.6835286458333334
+        },
+        "technical": {
+          "routes": 30720,
+          "misses": 6478,
+          "multi_miss_layers": 1930,
+          "mapped_weight_MiB": 67964.4140625,
+          "queued_swaps": 199,
+          "uploaded_MiB": 2086.787109375,
+          "hit_fraction": 0.7891276041666666
+        },
+        "needle": {
+          "routes": 30720,
+          "misses": 6862,
+          "multi_miss_layers": 2007,
+          "mapped_weight_MiB": 72319.39453125,
+          "queued_swaps": 202,
+          "uploaded_MiB": 2128.7109375,
+          "hit_fraction": 0.7766276041666667
+        }
+      }
+    },
+    "2": {
+      "extra_host_bytes": 880312320,
+      "domains": {
+        "rust": {
+          "routes": 30720,
+          "misses": 9236,
+          "multi_miss_layers": 2943,
+          "mapped_weight_MiB": 96324.08203125,
+          "queued_swaps": 350,
+          "uploaded_MiB": 3659.4140625,
+          "hit_fraction": 0.6993489583333333
+        },
+        "python": {
+          "routes": 30720,
+          "misses": 8555,
+          "multi_miss_layers": 2715,
+          "mapped_weight_MiB": 89498.935546875,
+          "queued_swaps": 378,
+          "uploaded_MiB": 3965.625,
+          "hit_fraction": 0.7215169270833333
+        },
+        "math": {
+          "routes": 30720,
+          "misses": 8276,
+          "multi_miss_layers": 2594,
+          "mapped_weight_MiB": 85955.80078125,
+          "queued_swaps": 313,
+          "uploaded_MiB": 3271.904296875,
+          "hit_fraction": 0.7305989583333333
+        },
+        "technical": {
+          "routes": 30720,
+          "misses": 5894,
+          "multi_miss_layers": 1694,
+          "mapped_weight_MiB": 61835.44921875,
+          "queued_swaps": 295,
+          "uploaded_MiB": 3088.037109375,
+          "hit_fraction": 0.8081380208333333
+        },
+        "needle": {
+          "routes": 30720,
+          "misses": 6354,
+          "multi_miss_layers": 1830,
+          "mapped_weight_MiB": 66989.53125,
+          "queued_swaps": 310,
+          "uploaded_MiB": 3258.984375,
+          "hit_fraction": 0.7931640625
+        }
+      }
+    },
+    "4": {
+      "extra_host_bytes": 1760624640,
+      "domains": {
+        "rust": {
+          "routes": 30720,
+          "misses": 8598,
+          "multi_miss_layers": 2710,
+          "mapped_weight_MiB": 89637.71484375,
+          "queued_swaps": 464,
+          "uploaded_MiB": 4850.33203125,
+          "hit_fraction": 0.7201171875
+        },
+        "python": {
+          "routes": 30720,
+          "misses": 7862,
+          "multi_miss_layers": 2425,
+          "mapped_weight_MiB": 82268.26171875,
+          "queued_swaps": 476,
+          "uploaded_MiB": 4990.95703125,
+          "hit_fraction": 0.7440755208333334
+        },
+        "math": {
+          "routes": 30720,
+          "misses": 7319,
+          "multi_miss_layers": 2203,
+          "mapped_weight_MiB": 76103.173828125,
+          "queued_swaps": 398,
+          "uploaded_MiB": 4158.10546875,
+          "hit_fraction": 0.7617513020833333
+        },
+        "technical": {
+          "routes": 30720,
+          "misses": 5526,
+          "multi_miss_layers": 1571,
+          "mapped_weight_MiB": 57997.96875,
+          "queued_swaps": 379,
+          "uploaded_MiB": 3989.267578125,
+          "hit_fraction": 0.8201171875
+        },
+        "needle": {
+          "routes": 30720,
+          "misses": 6054,
+          "multi_miss_layers": 1725,
+          "mapped_weight_MiB": 63831.62109375,
+          "queued_swaps": 407,
+          "uploaded_MiB": 4276.142578125,
+          "hit_fraction": 0.8029296875
+        }
+      }
+    },
+    "8": {
+      "extra_host_bytes": 3521249280,
+      "domains": {
+        "rust": {
+          "routes": 30720,
+          "misses": 7894,
+          "multi_miss_layers": 2439,
+          "mapped_weight_MiB": 82276.5234375,
+          "queued_swaps": 649,
+          "uploaded_MiB": 6784.013671875,
+          "hit_fraction": 0.7430338541666667
+        },
+        "python": {
+          "routes": 30720,
+          "misses": 7120,
+          "multi_miss_layers": 2141,
+          "mapped_weight_MiB": 74635.13671875,
+          "queued_swaps": 643,
+          "uploaded_MiB": 6740.771484375,
+          "hit_fraction": 0.7682291666666666
+        },
+        "math": {
+          "routes": 30720,
+          "misses": 6628,
+          "multi_miss_layers": 1904,
+          "mapped_weight_MiB": 69122.8125,
+          "queued_swaps": 561,
+          "uploaded_MiB": 5871.357421875,
+          "hit_fraction": 0.7842447916666666
+        },
+        "technical": {
+          "routes": 30720,
+          "misses": 5098,
+          "multi_miss_layers": 1373,
+          "mapped_weight_MiB": 53490.234375,
+          "queued_swaps": 533,
+          "uploaded_MiB": 5596.083984375,
+          "hit_fraction": 0.8340494791666666
+        },
+        "needle": {
+          "routes": 30720,
+          "misses": 5555,
+          "multi_miss_layers": 1519,
+          "mapped_weight_MiB": 58546.318359375,
+          "queued_swaps": 544,
+          "uploaded_MiB": 5718.8671875,
+          "hit_fraction": 0.8191731770833334
+        }
+      }
+    }
+  },
+  "on_rig": {
+    "4": {
+      "counters": {
+        "vram_hits_total": [
+          30698,
+          28258,
+          31574,
+          30555
+        ],
+        "routes_total": [
+          38160,
+          38160,
+          38160,
+          38160
+        ],
+        "promotions_total": [
+          50,
+          58,
+          49,
+          48
+        ],
+        "upload_bytes_total": [
+          574525440,
+          614707200,
+          519321600,
+          549273600
+        ],
+        "fraction_resident": 0.793271750524109
+      },
+      "boot": {
+        "seconds": 200.71880316498573,
+        "stages": 4,
+        "prefill_chunks": 16
+      },
+      "first_short": {
+        "temperature": 0,
+        "seed": 29,
+        "usage": {
+          "input_tokens": 48,
+          "input_tokens_details": {
+            "cached_tokens": 0
+          },
+          "output_tokens": 128,
+          "output_tokens_details": {
+            "reasoning_tokens": 128
+          },
+          "total_tokens": 176
+        },
+        "ttft_ms": 1274.5963849883992,
+        "itl_ms": 46.22944314963199,
+        "decode_tps": 21.63123610992404,
+        "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+      },
+      "short_warm_medians": {
+        "decode_tps": 22.812904510010277,
+        "ttft_ms": 1.3088734995108098,
+        "itl_ms": 43.83483916137452
+      },
+      "matched": {
+        "url": "http://127.0.0.1:40987",
+        "model": "current",
+        "results": {
+          "warmup": {
+            "status": "completed",
+            "input_tokens": 7,
+            "cached_tokens": 0,
+            "output_tokens": 2,
+            "ttft_ms": 263.9,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 0.3026,
+            "itl_p50_ms": null,
+            "prefill_tps": 26.52,
+            "text_head": "OK",
+            "reasoning_len": 0
+          },
+          "fib96_runs": [
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 864.5,
+              "decode_s": 5.0672,
+              "decode_tps": 18.75,
+              "e2e_s": 5.9318,
+              "itl_p50_ms": 53.224,
+              "prefill_tps": 39.33,
+              "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 83,
+              "ttft_ms": 865.58,
+              "decode_s": 4.3036,
+              "decode_tps": 19.05,
+              "e2e_s": 5.2034,
+              "itl_p50_ms": 54.026,
+              "prefill_tps": 39.28,
+              "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 870.81,
+              "decode_s": 4.9001,
+              "decode_tps": 19.39,
+              "e2e_s": 5.7711,
+              "itl_p50_ms": 51.801,
+              "prefill_tps": 39.04,
+              "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+              "reasoning_len": 0
+            }
+          ],
+          "fib96_median_tps": 19.05,
+          "code_reason_256": {
+            "status": "incomplete",
+            "input_tokens": 55,
+            "cached_tokens": 0,
+            "output_tokens": 256,
+            "ttft_ms": 1262.69,
+            "decode_s": 11.6561,
+            "decode_tps": 21.88,
+            "e2e_s": 12.919,
+            "itl_p50_ms": 45.477,
+            "prefill_tps": 43.56,
+            "text_head": "",
+            "reasoning_len": 1089
+          },
+          "c2": {
+            "concurrency": 2,
+            "wall_s": 5.991,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 32.05,
+            "per_stream_decode_tps": [
+              18.71,
+              22.35
+            ],
+            "min_stream_tps": 18.71,
+            "max_stream_tps": 22.35,
+            "sum_stream_decode_tps": 41.06,
+            "ttft_ms": [
+              843.01,
+              1722.95
+            ]
+          },
+          "c4": {
+            "concurrency": 4,
+            "wall_s": 8.093,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 47.45,
+            "per_stream_decode_tps": [
+              13.52,
+              21.11,
+              15.35,
+              17.73
+            ],
+            "min_stream_tps": 13.52,
+            "max_stream_tps": 21.11,
+            "sum_stream_decode_tps": 67.71,
+            "ttft_ms": [
+              865.1,
+              3591.12,
+              1778.21,
+              2677.2
+            ]
+          }
+        }
+      },
+      "warm": {
+        "2": [
+          {
+            "concurrency": 2,
+            "wall_s": 3.835,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 50.06,
+            "per_stream_decode_tps": [
+              25.19,
+              25.09
+            ],
+            "min_stream_tps": 25.09,
+            "max_stream_tps": 25.19,
+            "sum_stream_decode_tps": 50.28,
+            "ttft_ms": [
+              12.3,
+              46.36
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 3.745,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 51.27,
+            "per_stream_decode_tps": [
+              25.71,
+              25.62
+            ],
+            "min_stream_tps": 25.62,
+            "max_stream_tps": 25.71,
+            "sum_stream_decode_tps": 51.33,
+            "ttft_ms": [
+              1.58,
+              36.06
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 3.682,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 52.14,
+            "per_stream_decode_tps": [
+              26.16,
+              26.06
+            ],
+            "min_stream_tps": 26.06,
+            "max_stream_tps": 26.16,
+            "sum_stream_decode_tps": 52.22,
+            "ttft_ms": [
+              1.64,
+              35.59
+            ]
+          }
+        ],
+        "4": [
+          {
+            "concurrency": 4,
+            "wall_s": 4.176,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 91.95,
+            "per_stream_decode_tps": [
+              23.79,
+              23.56,
+              23.59,
+              23.52
+            ],
+            "min_stream_tps": 23.52,
+            "max_stream_tps": 23.79,
+            "sum_stream_decode_tps": 94.46,
+            "ttft_ms": [
+              2.28,
+              143.8,
+              37.38,
+              83.79
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 4.044,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 94.95,
+            "per_stream_decode_tps": [
+              24.36,
+              24.57,
+              24.36,
+              24.28
+            ],
+            "min_stream_tps": 24.28,
+            "max_stream_tps": 24.57,
+            "sum_stream_decode_tps": 97.57,
+            "ttft_ms": [
+              143.87,
+              1.83,
+              37.15,
+              80.96
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 4.0,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 96.01,
+            "per_stream_decode_tps": [
+              24.61,
+              24.62,
+              24.84,
+              24.54
+            ],
+            "min_stream_tps": 24.54,
+            "max_stream_tps": 24.84,
+            "sum_stream_decode_tps": 98.61,
+            "ttft_ms": [
+              35.86,
+              140.42,
+              1.64,
+              78.98
+            ]
+          }
+        ]
+      },
+      "cold_16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 92,
+        "ttft_ms": 15905.43,
+        "decode_s": 4.8366,
+        "decode_tps": 18.81,
+        "e2e_s": 20.7923,
+        "itl_p50_ms": 54.102,
+        "prefill_tps": 1031.79,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+        "reasoning_len": 0
+      },
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 63,
+        "ttft_ms": 115232.67,
+        "decode_s": 3.3731,
+        "decode_tps": 18.38,
+        "e2e_s": 118.6591,
+        "itl_p50_ms": 55.687,
+        "prefill_tps": 1137.69,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+        "reasoning_len": 0
+      },
+      "tool": {
+        "status": "completed",
+        "prompt_tokens": 8104,
+        "cached_tokens": 7990,
+        "output_tokens": 3,
+        "reasoning_tokens": 0,
+        "ttft_ms": 2083.51,
+        "itl_ms": 15.91,
+        "e2e_s": 2.1153,
+        "decode_s": 0.031812,
+        "decode_tps": 62.87,
+        "e2e_tps": 1.42,
+        "reasoning_text": "",
+        "assistant_text": "47",
+        "tool_calls": []
+      },
+      "minimum_available_kib": 9228460,
+      "floor": null
+    },
+    "8": {
+      "counters": {
+        "vram_hits_total": [
+          32557,
+          30577,
+          33503,
+          32776
+        ],
+        "routes_total": [
+          38160,
+          38160,
+          38160,
+          38160
+        ],
+        "promotions_total": [
+          96,
+          112,
+          107,
+          114
+        ],
+        "upload_bytes_total": [
+          1090437120,
+          1187020800,
+          1134028800,
+          1305538560
+        ],
+        "fraction_resident": 0.847831498951782
+      },
+      "boot": {
+        "seconds": 171.7701531810162,
+        "stages": 4,
+        "prefill_chunks": 16
+      },
+      "first_short": {
+        "temperature": 0,
+        "seed": 29,
+        "usage": {
+          "input_tokens": 48,
+          "input_tokens_details": {
+            "cached_tokens": 0
+          },
+          "output_tokens": 128,
+          "output_tokens_details": {
+            "reasoning_tokens": 128
+          },
+          "total_tokens": 176
+        },
+        "ttft_ms": 18577.120211994043,
+        "itl_ms": 42.93478322838705,
+        "decode_tps": 23.291138904337902,
+        "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+      },
+      "short_warm_medians": {
+        "decode_tps": 26.449623229780315,
+        "ttft_ms": 1.4428180147660896,
+        "itl_ms": 37.807728629903025
+      },
+      "matched": {
+        "url": "http://127.0.0.1:34079",
+        "model": "current",
+        "results": {
+          "warmup": {
+            "status": "completed",
+            "input_tokens": 7,
+            "cached_tokens": 0,
+            "output_tokens": 2,
+            "ttft_ms": 267.23,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 0.3055,
+            "itl_p50_ms": null,
+            "prefill_tps": 26.19,
+            "text_head": "OK",
+            "reasoning_len": 0
+          },
+          "fib96_runs": [
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 823.5,
+              "decode_s": 4.876,
+              "decode_tps": 19.48,
+              "e2e_s": 5.6998,
+              "itl_p50_ms": 51.683,
+              "prefill_tps": 41.29,
+              "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+              "reasoning_len": 0
+            },
+            {
+              "status": "completed",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 83,
+              "ttft_ms": 824.22,
+              "decode_s": 4.0253,
+              "decode_tps": 20.37,
+              "e2e_s": 4.8835,
+              "itl_p50_ms": 50.882,
+              "prefill_tps": 41.25,
+              "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 820.47,
+              "decode_s": 4.5547,
+              "decode_tps": 20.86,
+              "e2e_s": 5.3753,
+              "itl_p50_ms": 48.229,
+              "prefill_tps": 41.44,
+              "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+              "reasoning_len": 0
+            }
+          ],
+          "fib96_median_tps": 20.37,
+          "code_reason_256": {
+            "status": "incomplete",
+            "input_tokens": 55,
+            "cached_tokens": 0,
+            "output_tokens": 256,
+            "ttft_ms": 1199.02,
+            "decode_s": 10.4783,
+            "decode_tps": 24.34,
+            "e2e_s": 11.6775,
+            "itl_p50_ms": 41.137,
+            "prefill_tps": 45.87,
+            "text_head": "",
+            "reasoning_len": 1089
+          },
+          "c2": {
+            "concurrency": 2,
+            "wall_s": 5.839,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 32.88,
+            "per_stream_decode_tps": [
+              19.2,
+              22.94
+            ],
+            "min_stream_tps": 19.2,
+            "max_stream_tps": 22.94,
+            "sum_stream_decode_tps": 42.14,
+            "ttft_ms": [
+              823.18,
+              1682.1
+            ]
+          },
+          "c4": {
+            "concurrency": 4,
+            "wall_s": 7.563,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 50.77,
+            "per_stream_decode_tps": [
+              14.5,
+              23.22,
+              19.3,
+              16.49
+            ],
+            "min_stream_tps": 14.5,
+            "max_stream_tps": 23.22,
+            "sum_stream_decode_tps": 73.51,
+            "ttft_ms": [
+              832.16,
+              3470.6,
+              2588.11,
+              1690.68
+            ]
+          }
+        }
+      },
+      "warm": {
+        "2": [
+          {
+            "concurrency": 2,
+            "wall_s": 3.393,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 56.58,
+            "per_stream_decode_tps": [
+              28.34,
+              28.38
+            ],
+            "min_stream_tps": 28.34,
+            "max_stream_tps": 28.38,
+            "sum_stream_decode_tps": 56.72,
+            "ttft_ms": [
+              11.4,
+              43.96
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 3.262,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 58.86,
+            "per_stream_decode_tps": [
+              29.54,
+              29.45
+            ],
+            "min_stream_tps": 29.45,
+            "max_stream_tps": 29.54,
+            "sum_stream_decode_tps": 58.99,
+            "ttft_ms": [
+              1.54,
+              35.06
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 3.192,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 60.16,
+            "per_stream_decode_tps": [
+              30.11,
+              30.07
+            ],
+            "min_stream_tps": 30.07,
+            "max_stream_tps": 30.11,
+            "sum_stream_decode_tps": 60.18,
+            "ttft_ms": [
+              36.35,
+              1.16
+            ]
+          }
+        ],
+        "4": [
+          {
+            "concurrency": 4,
+            "wall_s": 3.723,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 103.14,
+            "per_stream_decode_tps": [
+              26.66,
+              26.47,
+              26.4,
+              26.46
+            ],
+            "min_stream_tps": 26.4,
+            "max_stream_tps": 26.66,
+            "sum_stream_decode_tps": 105.99,
+            "ttft_ms": [
+              1.83,
+              133.79,
+              80.03,
+              34.79
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 3.676,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 104.45,
+            "per_stream_decode_tps": [
+              27.01,
+              26.83,
+              26.76,
+              26.81
+            ],
+            "min_stream_tps": 26.76,
+            "max_stream_tps": 27.01,
+            "sum_stream_decode_tps": 107.41,
+            "ttft_ms": [
+              3.25,
+              133.59,
+              80.63,
+              35.85
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 3.631,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 105.77,
+            "per_stream_decode_tps": [
+              27.33,
+              27.17,
+              27.09,
+              27.13
+            ],
+            "min_stream_tps": 27.09,
+            "max_stream_tps": 27.33,
+            "sum_stream_decode_tps": 108.72,
+            "ttft_ms": [
+              2.5,
+              132.69,
+              79.75,
+              35.13
+            ]
+          }
+        ]
+      },
+      "cold_16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 92,
+        "ttft_ms": 15627.55,
+        "decode_s": 4.8227,
+        "decode_tps": 18.87,
+        "e2e_s": 20.4988,
+        "itl_p50_ms": 54.421,
+        "prefill_tps": 1050.13,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+        "reasoning_len": 0
+      },
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 63,
+        "ttft_ms": 112598.85,
+        "decode_s": 3.3611,
+        "decode_tps": 18.45,
+        "e2e_s": 116.0111,
+        "itl_p50_ms": 55.337,
+        "prefill_tps": 1164.3,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+        "reasoning_len": 0
+      },
+      "tool": {
+        "status": "completed",
+        "prompt_tokens": 8104,
+        "cached_tokens": 7990,
+        "output_tokens": 3,
+        "reasoning_tokens": 0,
+        "ttft_ms": 2025.29,
+        "itl_ms": 14.97,
+        "e2e_s": 2.0552,
+        "decode_s": 0.029948,
+        "decode_tps": 66.78,
+        "e2e_tps": 1.46,
+        "reasoning_text": "",
+        "assistant_text": "47",
+        "tool_calls": []
+      },
+      "minimum_available_kib": 7537024,
+      "floor": null
+    }
+  },
+  "decision": "Use eight rotation slots, including the DMA spare, on the large layers of undrafted Maya-S with the default four device-owned BF16 index slots. Four extra movable experts per qualifying layer use 1.64 GiB more pinned backing than the four-slot policy. The host index change saves 1.875 GiB. The aggregate measured route hit fraction rose from 79.33% to 84.78% and GPU uploads increased from 2.10 to 4.39 GiB through the matched short/retrieval suite. Warm coding rose from 22.81 to 26.45 tok/s, and short reasoning from 21.88 to 24.34. Warm C2 aggregate medians rose from 51.27 to 58.86 and C4 from 94.95 to 104.45 tok/s. Cold 131K decode was nearly unchanged (18.38 to 18.45); TTFT fell from 115.23 to 112.60 s. Keep the smaller allocation for draft or host-only index configurations and the exact reference.",
+  "archive_sha256": "eb744c1492f3eac695a259fb9eb180d4cebd975c52f5ea586792c0e81bcf420c"
+}

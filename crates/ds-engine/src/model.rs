@@ -3743,12 +3743,12 @@ impl GgufExperts {
         entries: &[[GgufExpertMatrix<'_>; 3]],
         mut hot: Vec<bool>,
         profile: &[u32],
-        live: bool,
+        live_slots: Option<usize>,
         staging: &mut PinnedHostBuf<u8>,
         stream: &CudaStream,
     ) -> Result<(Self, usize, usize)> {
-        let slots = if live {
-            LiveExperts::reserve(entries, &mut hot, profile)
+        let slots = if let Some(limit) = live_slots {
+            LiveExperts::reserve(entries, &mut hot, profile, limit)
         } else {
             Vec::new()
         };
@@ -4962,10 +4962,12 @@ impl RigModelRunner {
         stage: &mut GpuExecCtx,
         cold_banks: usize,
         use_dspark: bool,
+        large_layer_slots: usize,
         mut dspark_layer: Option<(usize, &mut DsparkLayerWeights)>,
     ) -> Result<(Vec<LayerWeights>, usize, usize)> {
         device.set_device(gpu)?;
         let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
+        let live_slots = stage.live_transfer.as_ref().map(|_| large_layer_slots);
         let mut staging = PinnedHostBuf::alloc(GGUF_UPLOAD_CHUNK_BYTES)?;
         let mut layers = Vec::with_capacity(end - first);
         // Reserve all dense tensors before dividing the remaining VRAM among experts.
@@ -5131,7 +5133,7 @@ impl RigModelRunner {
                     &entries,
                     mask,
                     &bb_counts[lid - first],
-                    stage.live_transfer.is_some(),
+                    live_slots,
                     &mut staging,
                     &stage.stream,
                 )
@@ -5206,10 +5208,10 @@ impl RigModelRunner {
                         .map(|((entries, order), profile)| {
                             let (mut hot, _, host) =
                                 GgufExperts::select_resident_experts(entries, order, budget);
-                            if stage.live_transfer.is_none() {
+                            let Some(limit) = live_slots else {
                                 return host;
-                            }
-                            let slots = LiveExperts::reserve(entries, &mut hot, profile);
+                            };
+                            let slots = LiveExperts::reserve(entries, &mut hot, profile, limit);
                             host + slots.len()
                                 * entries[0]
                                     .iter()
@@ -5249,7 +5251,7 @@ impl RigModelRunner {
                     &entries,
                     mask,
                     &profiles[lid - first],
-                    stage.live_transfer.is_some(),
+                    live_slots,
                     &mut staging,
                     &stage.stream,
                 )
@@ -5476,6 +5478,15 @@ impl RigModelRunner {
         };
         let cold_banks = GgufColdExpertSlabs::from_env()?;
         store.advise_engram_random();
+        // Four extra movable experts on large Maya-S layers cost 1.64 GiB of pinned
+        // backing. Four device-owned KV index slots save 1.875 GiB of host staging.
+        let large_layer_slots = if device_index && max_batch == 4 && head.dtype == DType::Q8_0
+            && !use_dspark && dfly2.is_none() && !exact_reference
+        {
+            8
+        } else {
+            4
+        };
         let (layers, hbm_total, uva_total) = std::thread::scope(|scope| -> Result<_> {
             let mut dspark_by_gpu: [Option<(usize, &mut DsparkLayerWeights)>; ds_config::hw::NUM_GPUS] =
                 std::array::from_fn(|_| None);
@@ -5498,6 +5509,7 @@ impl RigModelRunner {
                             stage,
                             cold_banks,
                             use_dspark,
+                            large_layer_slots,
                             dspark_layer,
                         )
                     })
