@@ -1,6 +1,6 @@
 ---- MODULE IdleWarmup ----
 \* Formal TLA+ model of post-boot deferred idle CUDA Graph warmup and immediate request
-\* preemption (`crates/ds-engine/src/scheduler.rs` + `crates/ds-engine/src/model.rs`:
+\* preemption (`crates/ds-engine/src/scheduler.rs` + `crates/ds-engine/src/model/warmup.rs`:
 \* `idle_warmup_queue`, `has_pending_idle_warmup`, `warmup_next_idle_task`, `in_warmup`).
 \*
 \* Verifies:

@@ -118,7 +118,7 @@ AdmitLong(s) ==
                  hotSwapRace, engramExpected, engramReady>>
 
 \* ---------------------------------------------------------------------------
-\* 2. Large-chunk prefill (`model.rs: forward_real_prefill_large`)
+\* 2. Large-chunk prefill (`model/prefill.rs: forward_real_prefill_large`)
 \* ---------------------------------------------------------------------------
 \* Start a prefill chunk for slot s. A long prompt consumes device headroom if its
 \* overflow KV pages lack pinned host backing.
@@ -203,7 +203,7 @@ GpuDrainColdBanks ==
                  stageBankSeq, bankOverwrites, hotSwapRace, engramExpected, engramReady>>
 
 \* ---------------------------------------------------------------------------
-\* 3. Decode + Engram Staging Flag + Async Hot-Swap (`model.rs: forward_real_step`, `step_async_hot_swap`)
+\* 3. Decode + Engram Staging Flag + Async Hot-Swap (`model/decode.rs: forward_real_step`, `step_async_hot_swap`)
 \* ---------------------------------------------------------------------------
 DecodeStep ==
   /\ ~wedged /\ prefillLayer = 0

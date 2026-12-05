@@ -10,6 +10,7 @@ and [setup and baseline](../../README.md).
 | [SM86 kernels and static audit](sm86-kernels-and-audit.md) | Ampere instructions, compiler resources, and CPU-only SASS audit |
 | [How Project Maya decodes](project-maya-decode.md) | Controlled four-GPU measurements of expert placement, draft confidence, and context allocation |
 | [Benchmarking and receipts](benchmarking-and-receipts.md) | Maya comparisons, bounded cycles, and what each mode measures |
+| [Retired GGUF experiments](retired-experiments.md) | Measured results, recovery revisions and the runtime controls used for current comparisons |
 | [Autoresearch history](autoresearch-history.md) | Historical experiments on the original platform |
 
 Tie measurements to a receipt, revision, checkpoint, and workload. Label

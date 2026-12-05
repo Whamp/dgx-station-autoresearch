@@ -16,31 +16,51 @@ DSpark. The capacity ledger uses plain decode and four independent slot states
 with a shared prefix. All four clients reserved and generated 256 tokens each
 from 1,048,277 input tokens.
 
-| Workload | Release before cleanup |
-| --- | ---: |
-| Mix-128G DSpark Fibonacci decode, tok/s | 79.83 |
-| Mix-128G DSpark reasoning plus code decode, tok/s | 61.26 |
-| Mix-128G DSpark C=2 counting, aggregate tok/s | 68.90 |
-| Mix-128G DSpark C=4 counting, aggregate tok/s | 86.29 |
-| Mix-128G DSpark 131K cold time to first token, s | 62.53 |
-| Mix-128G DSpark 131K cold decode, tok/s | 48.26 |
-| Mix-128G DSpark 131K reused time to first token, s | 0.26 |
-| Mix-128G DSpark 131K reused decode, tok/s | 50.95 |
-| Maya-S DSpark Fibonacci decode, tok/s | 37.91 |
-| Maya-S DSpark reasoning plus code decode, tok/s | 30.94 |
-| Maya-S DSpark C=2 counting, aggregate tok/s | 37.47 |
-| Maya-S DSpark C=4 counting, aggregate tok/s | 43.40 |
-| Maya-S DSpark 131K cold time to first token, s | 121.64 |
-| Maya-S DSpark 131K cold decode, tok/s | 26.94 |
-| Maya-S DSpark 131K reused time to first token, s | 0.32 |
-| Maya-S DSpark 131K reused decode, tok/s | 27.21 |
-| Mix-128G DSpark warm repository edit, tok/s | 87.53 |
-| Mix-128G plain 131K repeated first token, s | 0.26 |
-| Mix-128G plain 524K repeated first token, s | 1.21 |
-| Mix-128G plain 1M repeated first token, s | 2.47 |
-| Mix-128G plain four near-1M streams, aggregate tok/s | 60.75 |
+| Workload | Release before cleanup | Release after cleanup |
+| --- | ---: | ---: |
+| Mix-128G DSpark Fibonacci decode, tok/s | 79.83 | 79.54 |
+| Mix-128G DSpark reasoning plus code decode, tok/s | 61.26 | 60.96 |
+| Mix-128G DSpark C=2 counting, aggregate tok/s | 68.90 | 69.12 |
+| Mix-128G DSpark C=4 counting, aggregate tok/s | 86.29 | 86.48 |
+| Mix-128G DSpark 131K cold time to first token, s | 62.53 | 62.36 |
+| Mix-128G DSpark 131K cold decode, tok/s | 48.26 | 48.27 |
+| Mix-128G DSpark 131K reused time to first token, s | 0.26 | 0.33 |
+| Mix-128G DSpark 131K reused decode, tok/s | 50.95 | 50.80 |
+| Maya-S DSpark Fibonacci decode, tok/s | 37.91 | 38.79 |
+| Maya-S DSpark reasoning plus code decode, tok/s | 30.94 | 30.99 |
+| Maya-S DSpark C=2 counting, aggregate tok/s | 37.47 | 37.47 |
+| Maya-S DSpark C=4 counting, aggregate tok/s | 43.40 | 43.17 |
+| Maya-S DSpark 131K cold time to first token, s | 121.64 | 123.01 |
+| Maya-S DSpark 131K cold decode, tok/s | 26.94 | 27.00 |
+| Maya-S DSpark 131K reused time to first token, s | 0.32 | 0.30 |
+| Maya-S DSpark 131K reused decode, tok/s | 27.21 | 27.27 |
+| Mix-128G DSpark warm repository edit, tok/s | 87.53 | 87.35 |
+| Mix-128G plain 131K repeated first token, s | 0.26 | 0.28 |
+| Mix-128G plain 524K repeated first token, s | 1.21 | 1.19 |
+| Mix-128G plain 1M repeated first token, s | 2.47 | 2.49 |
+| Mix-128G plain four near-1M streams, aggregate tok/s | 60.75 | 60.01 |
 
-[Measurements and output checks](cycle57-cleanup.json) · [Replay clients, raw streams and numerical reports](cycle57-cleanup-workload.zip)
+Of 178 comparisons, 177 matched exactly, including all 144 complete counting
+outputs, the four near-limit streams and the short and 131K drafted responses.
+One concurrent repository edit had a Markdown fence only on the baseline.
+All eight edits returned identical Python source. Two more runs controlled
+client arrival order, first forward and then reversed. All 16 complete edit
+responses matched byte for byte across releases in those runs. Each checkpoint reproduced all 640
+per-position numerical records with both fixed and free routing. Mix-128G
+scored 0.999344/0.992181 and Maya-S scored 0.999429/0.994758. The release also
+passed 156 workspace tests, 22 CUDA tests including the real-weight cases,
+25 protocol configurations and 38 broken mutations.
+
+The first 131K Mix-128G cache hit took 261 ms before and 330 ms after cleanup.
+A separate server restart on each release repeated the same cached request six
+times. The medians were 284 and 268 ms, respectively. All twelve responses
+reused 131,098 tokens and matched the original full output.
+
+TensorLean checked the compiled gate, paired gate and grouped verify kernels.
+The GPU reproduced the numerical witnesses and the bounded-input checks.
+The routed replay placed all 8,957,952 checked values inside the proved bound.
+
+[Measurements and output checks](cycle57-cleanup.json) · [Replay clients, raw timings, output hashes and numerical reports](cycle57-cleanup-workload.zip)
 
 ## Concurrent first-token latency
 

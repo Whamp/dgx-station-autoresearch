@@ -3860,14 +3860,9 @@ mod tests {
         )?;
         let mut actual = vec![0; M * N];
         output.copy_to_host(&mut actual, &stream)?;
-        let fp16 = std::env::var("DS_FP16_PREFILL").as_deref() == Ok("1")
-            && std::env::var("DS_EXACT_FP32_PREFILL").as_deref() != Ok("1");
         for (i, got) in actual.into_iter().enumerate() {
             let expected = if i % N % 2 == 0 {
                 0.0
-            } else if fp16 && i / N % 2 == 0 {
-                // FP16 rounds 3 * (1 + 2^-10) to 3 + 2^-8 before cancellation.
-                1.0 / 256.0
             } else {
                 3.0 / 1024.0 * input_value(i / N)
             };

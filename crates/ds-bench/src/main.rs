@@ -1601,14 +1601,6 @@ fn run_main() -> Result<u8> {
             "--ear10 requires DS_DRAFTER=none"
         );
         ensure!(
-            std::env::var("DS_EXACT_FP16_PREFILL").as_deref() != Ok("1")
-                && (std::env::var("DS_EXACT_FP32_PREFILL").as_deref() == Ok("1")
-                    || ["DS_FP16_PREFILL", "DS_FP16_EXPERT_PREFILL"]
-                        .iter()
-                        .all(|name| std::env::var(name).as_deref() != Ok("1"))),
-            "--ear10 requires native BF16/FP32 reference projections"
-        );
-        ensure!(
             service_state.project_maya_processes.as_deref() == Some(&[])
                 && hardware.gpus.len() == 4,
             "EAR requires the operator-approved four-GPU window with Project Maya idle"

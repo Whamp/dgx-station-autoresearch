@@ -9,11 +9,7 @@ Keep accumulation, activations, and native BF16 KV at the reference precision.
 - Fuse GGUF block unpacking and scaling with decode GEMV. Compare grouped
   GEMM for mixed prefill and batched routes. Check the CPU and GPU
   reference outputs before timing.
-- Benchmark FP16 cuBLASLt operand staging as an explicit experiment.
-  Cycle 11 measured faster dense projections and a serial-versus-pipeline
-  logit difference above the gate. Keep native BF16 as the default.
-  Enable `DS_EXACT_FP32_PREFILL=1` to select the exact path when testing
-  FP16 options.
+- The [retired experiments](retired-experiments.md) record the FP16 accuracy and throughput trials.
 - Evaluate warp-level `mma.sync` and `ldmatrix` for compatible tiles.
   Evaluate `cp.async` for overlapping global-to-shared copies with useful
   compute. Track copy group commits, waits, and bank reuse.
@@ -378,7 +374,7 @@ The proof covers count packing, radix rank and stable output positions. The hard
 
 Maya-S uses IQ3_XXS down weights in 32 layers and IQ3_S in eight. Single-token decode assigns a warp to each of the six selected experts for an output channel. The lane that owns the output still accumulates the six FP32 terms in route order. When a selected expert is host-resident, the GPU copies its original gate, down and up matrices into the stage's existing 64 MiB prefill buffer. That stream finishes using the buffer before the next layer reuses it. Experts beyond the available space keep their original pointers.
 
-Set both `DS_GGUF_IQ3_PARALLEL_DOWN=0` and `DS_GGUF_IQ3_STAGE_EXPERTS=0` to run the previous Maya-S path. `DS_GGUF_EXACT_REF=1` also selects the original kernels. Mix-128G has no IQ3 down weights. These changes require no additional KV or weight allocation.
+Set `DS_GGUF_EXACT_REF=1` to select the original kernels. Mix-128G has no IQ3 down weights. These changes require no additional KV or weight allocation.
 
 Run `specs/tensorlean/verify.sh --routed-down` with the pinned TensorLean checkout. Lean checks the warp-to-route mapping, FP32 operation order for an identical per-route dot, and the workspace bounds. The [hardware workload](../../results/cycle40-workload.zip) compares the routed dot outputs and the actual GGUF byte copies. It includes invalid IDs, a repeated ID and a workspace too small to copy all six selected experts. On the four-3090 rig, the repeated coding request improved from 17.45 to 21.57 tokens/s. Cold 131K retrieval improved from 13.18 to 17.13 tokens/s. [Serving receipt](../../results/cycle40-mayas-experts.json)
 

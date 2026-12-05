@@ -1,6 +1,6 @@
 ---- MODULE ExpertHotSwap ----
 \* Formal TLA+ model of dynamic HBM <-> Grace-UVA expert residency & lazy shadow packing
-\* (`crates/ds-engine/src/model.rs`: `step_async_hot_swap`, `commit_completed_hot_swaps`,
+\* (`crates/ds-engine/src/model/decode.rs`: `step_async_hot_swap`, `commit_completed_hot_swaps`,
 \*  `ds_patch_expert_tables`, and `load_layer_slabs` lazy spare UVA slots).
 \*
 \* Verifies:

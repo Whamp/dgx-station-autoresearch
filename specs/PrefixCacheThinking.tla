@@ -2,7 +2,7 @@
 \* Formal TLA+ model of DeepSeek-V4.1 prompt thinking-drop semantics
 \* (`crates/ds-frontend/src/template.rs`, matching `encoding/encoding.py`)
 \* coupled with prefix-cache snapshotting & restore
-\* (`crates/ds-engine/src/scheduler.rs`, `crates/ds-engine/src/model.rs`).
+\* (`crates/ds-engine/src/scheduler.rs`, `crates/ds-engine/src/model/prefix_cache.rs`).
 \*
 \* Verifies:
 \*   1. `CachedPrefixExactMatch`: restored KV prefix matches Turn N+1 tokens 100% verbatim
@@ -45,7 +45,7 @@ LcpLen(a, b, idx, maxLen) ==
   ELSE idx - 1
 
 \* Match length of a cached snapshot `snap` against `prompt` under our exact + even-partial rule
-\* (`model.rs: restore_prefix_snapshot`):
+\* (`model/prefix_cache.rs: restore_prefix_snapshot`):
 \*   - Exact match (`lcp = Len(snap)`): restores full `Len(snap)` (even or odd, with live comp_state)
 \*   - Partial match (`lcp < Len(snap)`): must floor to EVEN index `(lcp \div 2) * 2`
 SnapMatchLen(snap, prompt) ==
