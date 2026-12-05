@@ -1,0 +1,362 @@
+{
+  "cycle": 58,
+  "source": "f5cc7451a161cc23abc08cd627e4127256fa2bad",
+  "release_binary_sha256": "389405247570b397cb1deb59f3629aafc9a464682453f9ef4203f57420a83a3f",
+  "hardware": "server60, four RTX 3090, four native BF16 1M slots",
+  "checkpoint": "Maya-S",
+  "drafter": "DSpark",
+  "hypothesis": "The four-slot Maya-S DSpark release took 123.01 s to first token on a cold 131K ledger explanation. The prior matched cross-engine measurement on the 131K retrieval workload was 121.95 s natively and 70.40 s with Maya. Native decode was faster after the first token. Profile an eight-second interval starting 30 seconds into the explanation. The larger host-resident expert set could expose expert weight staging or IQ3 expert computation. Record per-GPU kernel and copy intervals, overlap and top kernels before choosing a code change. Explicit copies exclude mapped host reads. Preserve the four native BF16 KV slots, precision and output. The trace is diagnostic and its wall time is not a release benchmark.",
+  "capture": {
+    "start_s_after_request": 30,
+    "requested_s": 8,
+    "report_sha256": "68127c61f3ae626faee922ad109737b53bcc0b828955d9a9820ce1ee2c27e00b",
+    "sqlite_sha256": "433632a86a2ce98f7541401b9c805f9be5317b32e8a85c7b9dae4febfaea2798"
+  },
+  "input": {
+    "status": "completed",
+    "input_tokens": 131099,
+    "cached_tokens": 0,
+    "output_tokens": 63,
+    "ttft_ms": 134277.64,
+    "decode_s": 2.102,
+    "decode_tps": 29.5,
+    "e2e_s": 136.3803,
+    "itl_p50_ms": 0.041,
+    "prefill_tps": 976.33,
+    "text_sha256": "90daf909d8b67943cc4430878ba0cdec8dda6af4dc16366af438af4c969849a5",
+    "reasoning_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+    "reasoning_len": 0
+  },
+  "unprofiled_ttft_ms": 123013.59,
+  "same_complete_reply_as_unprofiled": true,
+  "sample": {
+    "active_interval_s": 7.457189134,
+    "kernel_calls": 70796,
+    "summed_kernel_seconds": 18.069185026000003,
+    "top_kernels": [
+      {
+        "kernel": "gguf_moe_mma_kernel",
+        "calls": 492,
+        "kernel_seconds": 10.580265582000003,
+        "percent_kernel_time": 58.55419359963335
+      },
+      {
+        "kernel": "gguf_grouped_expert_kernel",
+        "calls": 494,
+        "kernel_seconds": 1.9646731580000003,
+        "percent_kernel_time": 10.873059051490172
+      },
+      {
+        "kernel": "gguf_dequant_iq_bf16_kernel",
+        "calls": 22536,
+        "kernel_seconds": 1.7380415170000012,
+        "percent_kernel_time": 9.618815206657683
+      },
+      {
+        "kernel": "Kernel2",
+        "calls": 4547,
+        "kernel_seconds": 0.8441795269999972,
+        "percent_kernel_time": 4.671929175473578
+      },
+      {
+        "kernel": "ampere_s16816gemm_bf16_128x64__2...",
+        "calls": 10286,
+        "kernel_seconds": 0.6102618390000023,
+        "percent_kernel_time": 3.3773622779438477
+      },
+      {
+        "kernel": "gguf_prefill_mma_kernel",
+        "calls": 105,
+        "kernel_seconds": 0.35529582600000015,
+        "percent_kernel_time": 1.9663079739831097
+      },
+      {
+        "kernel": "sparse_mla_tc_fused_kernel",
+        "calls": 234,
+        "kernel_seconds": 0.347308268,
+        "percent_kernel_time": 1.9221025602441573
+      },
+      {
+        "kernel": "hc_mixes_dot_sq_m16_kernel",
+        "calls": 494,
+        "kernel_seconds": 0.3152600350000001,
+        "percent_kernel_time": 1.7447385399306499
+      },
+      {
+        "kernel": "gguf_dequant_kernel",
+        "calls": 1976,
+        "kernel_seconds": 0.20317503100000017,
+        "percent_kernel_time": 1.1244283054694983
+      },
+      {
+        "kernel": "ampere_bf16_s16816gemm_bf16_64_1...",
+        "calls": 247,
+        "kernel_seconds": 0.178313057,
+        "percent_kernel_time": 0.9868350827301998
+      },
+      {
+        "kernel": "ampere_s16816gemm_bf16_128x128_3...",
+        "calls": 1756,
+        "kernel_seconds": 0.1308657769999999,
+        "percent_kernel_time": 0.7242483643379339
+      },
+      {
+        "kernel": "gguf_expert_gather_bf16",
+        "calls": 7512,
+        "kernel_seconds": 0.12279354799999961,
+        "percent_kernel_time": 0.6795743572458318
+      },
+      {
+        "kernel": "indexer_score_tc_qtiled_32x128_kernel",
+        "calls": 784,
+        "kernel_seconds": 0.12225055100000004,
+        "percent_kernel_time": 0.6765692576842398
+      },
+      {
+        "kernel": "gguf_expert_save_partials",
+        "calls": 7512,
+        "kernel_seconds": 0.10596187200000041,
+        "percent_kernel_time": 0.5864230835399074
+      },
+      {
+        "kernel": "ampere_s16816gemm_bf16_128x128_4...",
+        "calls": 436,
+        "kernel_seconds": 0.07178097000000001,
+        "percent_kernel_time": 0.39725626748917214
+      },
+      {
+        "kernel": "gguf_bucket_expert_routes",
+        "calls": 247,
+        "kernel_seconds": 0.05533024700000003,
+        "percent_kernel_time": 0.3062132958425328
+      },
+      {
+        "kernel": "gguf_expert_compact_swiglu",
+        "calls": 7512,
+        "kernel_seconds": 0.053522116000000106,
+        "percent_kernel_time": 0.29620658553767854
+      },
+      {
+        "kernel": "gguf_reduce_expert_routes",
+        "calls": 245,
+        "kernel_seconds": 0.04565358499999998,
+        "percent_kernel_time": 0.2526599010099703
+      },
+      {
+        "kernel": "indexer_topk_radix8_candidates_kernel",
+        "calls": 384,
+        "kernel_seconds": 0.039477242,
+        "percent_kernel_time": 0.21847826530745934
+      },
+      {
+        "kernel": "hc_post_pre_rmsnorm_5120_kernel",
+        "calls": 213,
+        "kernel_seconds": 0.037685006999999986,
+        "percent_kernel_time": 0.20855952797967645
+      },
+      {
+        "kernel": "indexer_topk_radix8_kernel",
+        "calls": 400,
+        "kernel_seconds": 0.035709087,
+        "percent_kernel_time": 0.1976242257114402
+      },
+      {
+        "kernel": "hc_post_kernel",
+        "calls": 279,
+        "kernel_seconds": 0.03283774200000001,
+        "percent_kernel_time": 0.1817333872709219
+      },
+      {
+        "kernel": "kv_norm_rope_scatter_strided_bf16_kernel",
+        "calls": 247,
+        "kernel_seconds": 0.02019953,
+        "percent_kernel_time": 0.11178993391752098
+      },
+      {
+        "kernel": "hc_pre_rmsnorm_5120_kernel",
+        "calls": 287,
+        "kernel_seconds": 0.018371333000000004,
+        "percent_kernel_time": 0.10167217267167963
+      },
+      {
+        "kernel": "sparse_mla_tc_causal_window_4h_kernel",
+        "calls": 13,
+        "kernel_seconds": 0.007355043,
+        "percent_kernel_time": 0.04070489615008494
+      },
+      {
+        "kernel": "swiglu_stacked_w13_bf16_kernel",
+        "calls": 247,
+        "kernel_seconds": 0.005247558999999999,
+        "percent_kernel_time": 0.029041481353194478
+      },
+      {
+        "kernel": "indexer_append_k_and_rope_latent_bf16_kernel",
+        "calls": 25,
+        "kernel_seconds": 0.005188419999999999,
+        "percent_kernel_time": 0.028714189336897646
+      },
+      {
+        "kernel": "hc_sinkhorn_finalize_fast_kernel",
+        "calls": 494,
+        "kernel_seconds": 0.004126737,
+        "percent_kernel_time": 0.022838534189903864
+      },
+      {
+        "kernel": "indexer_select_candidate_blocks_kernel",
+        "calls": 112,
+        "kernel_seconds": 0.0035580669999999994,
+        "percent_kernel_time": 0.019691352957425842
+      },
+      {
+        "kernel": "engram_gate_kernel",
+        "calls": 12,
+        "kernel_seconds": 0.0027051849999999997,
+        "percent_kernel_time": 0.014971261825630052
+      },
+      {
+        "kernel": "rmsnorm_bf16_kernel",
+        "calls": 247,
+        "kernel_seconds": 0.002582685,
+        "percent_kernel_time": 0.014293312046358142
+      },
+      {
+        "kernel": "moe_gate_topk_384_6_kernel",
+        "calls": 247,
+        "kernel_seconds": 0.0023323479999999997,
+        "percent_kernel_time": 0.012907876014573714
+      },
+      {
+        "kernel": "gguf_embed_kernel",
+        "calls": 7,
+        "kernel_seconds": 0.002075548,
+        "percent_kernel_time": 0.011486671905863296
+      },
+      {
+        "kernel": "ampere_s16816gemm_bf16_64x64_s_5...",
+        "calls": 49,
+        "kernel_seconds": 0.001515539,
+        "percent_kernel_time": 0.008387423106350782
+      },
+      {
+        "kernel": "extract_hc_mean_bf16_kernel",
+        "calls": 18,
+        "kernel_seconds": 0.001141994,
+        "percent_kernel_time": 0.006320119022284452
+      },
+      {
+        "kernel": "rope_bf16_tok_r64_kernel",
+        "calls": 49,
+        "kernel_seconds": 0.001022477,
+        "percent_kernel_time": 0.005658678011923302
+      },
+      {
+        "kernel": "compressor_pool_norm_bf16_kernel",
+        "calls": 25,
+        "kernel_seconds": 0.0009679179999999999,
+        "percent_kernel_time": 0.005356733015945374
+      },
+      {
+        "kernel": "build_window_topk_idxs_kernel",
+        "calls": 13,
+        "kernel_seconds": 8.5634e-05,
+        "percent_kernel_time": 0.00047392286855649576
+      },
+      {
+        "kernel": "wait_uva_flag_u32_kernel",
+        "calls": 13,
+        "kernel_seconds": 6.7425e-05,
+        "percent_kernel_time": 0.0003731490927951716
+      }
+    ],
+    "per_gpu": [
+      {
+        "device": 0,
+        "any_kernel_percent": 48.116543506190226,
+        "copy_without_kernel_percent": 0.32942259554603914,
+        "no_recorded_kernel_or_copy_percent": 51.55403389826374
+      },
+      {
+        "device": 1,
+        "any_kernel_percent": 70.50462664314664,
+        "copy_without_kernel_percent": 0.36219967758162536,
+        "no_recorded_kernel_or_copy_percent": 29.133173679271735
+      },
+      {
+        "device": 2,
+        "any_kernel_percent": 65.282983997332,
+        "copy_without_kernel_percent": 0.3739453096724957,
+        "no_recorded_kernel_or_copy_percent": 34.34307069299551
+      },
+      {
+        "device": 3,
+        "any_kernel_percent": 54.01344059567204,
+        "copy_without_kernel_percent": 0.10985864583544033,
+        "no_recorded_kernel_or_copy_percent": 45.876700758492525
+      }
+    ],
+    "explicit_copies": {
+      "Peer-to-Peer": {
+        "bytes": 1808875520,
+        "sum_seconds": 0.08865861000000001
+      },
+      "Device-to-Device": {
+        "bytes": 114688,
+        "sum_seconds": 1.1775999999999999e-05
+      },
+      "Device-to-Host": {
+        "bytes": 379392,
+        "sum_seconds": 0.000308418
+      },
+      "Host-to-Device": {
+        "bytes": 305135616,
+        "sum_seconds": 0.011660508
+      }
+    }
+  },
+  "routed_mma_specializations": [
+    {
+      "signature": "void <unnamed>::gguf_moe_mma_kernel<(DsGgufType)6, (bool)0, (bool)1, (int)2>(const unsigned short *, const DsGgufExpertPtrs *, int *, void *, int, int, int, int, float, bool, DsGgufExpertPtrs, <unnamed>::ExpertGroup)",
+      "grid": [
+        72,
+        128,
+        1
+      ],
+      "calls": 198,
+      "kernel_seconds": 5.414952917
+    },
+    {
+      "signature": "void <unnamed>::gguf_moe_mma_kernel<(DsGgufType)8, (bool)1, (bool)1, (int)2>(const unsigned short *, const DsGgufExpertPtrs *, int *, void *, int, int, int, int, float, bool, DsGgufExpertPtrs, <unnamed>::ExpertGroup)",
+      "grid": [
+        80,
+        128,
+        1
+      ],
+      "calls": 196,
+      "kernel_seconds": 3.739878164
+    },
+    {
+      "signature": "void <unnamed>::gguf_moe_mma_kernel<(DsGgufType)7, (bool)0, (bool)1, (int)2>(const unsigned short *, const DsGgufExpertPtrs *, int *, void *, int, int, int, int, float, bool, DsGgufExpertPtrs, <unnamed>::ExpertGroup)",
+      "grid": [
+        72,
+        128,
+        1
+      ],
+      "calls": 49,
+      "kernel_seconds": 0.971024274
+    },
+    {
+      "signature": "void <unnamed>::gguf_moe_mma_kernel<(DsGgufType)9, (bool)1, (bool)1, (int)2>(const unsigned short *, const DsGgufExpertPtrs *, int *, void *, int, int, int, int, float, bool, DsGgufExpertPtrs, <unnamed>::ExpertGroup)",
+      "grid": [
+        80,
+        128,
+        1
+      ],
+      "calls": 49,
+      "kernel_seconds": 0.454410227
+    }
+  ],
+  "decision": "Isolate the IQ2_XXS gate/up projection first, then IQ3_XXS down. Separate device-resident and mapped host weights with identical routes. The trace attributes on-device time and does not establish the cause of the full difference from Maya.",
+  "workload_sha256": "fbb7e21c03682c7444ee690a5a1113ca032e4c661699bd0652a12283cba085c0"
+}

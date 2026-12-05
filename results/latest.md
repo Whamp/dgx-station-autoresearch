@@ -7,6 +7,22 @@ four independent 1M-token slots alongside each drafted result.
 
 Measured on server60 with four RTX 3090s. The four-slot model and KV measurements below used native source `6c5bb4faaee4`. Mix-128G used four native BF16 KV slots, each with a 1,048,576-token limit. Both engines ran alone on private ports with the same installed GGUF. [Final rig run and workload](cycle55-shared-cache-budget.json)
 
+## Where Maya-S spends cold prefill time
+
+The four-slot DSpark release took **123.01 s to first token** on the uncached
+131,099-token ledger explanation. An eight-second Nsight capture during
+prefill recorded 7.46 s of GPU activity from first event to last. Across four
+GPUs, the routed expert matrix kernel accounted for **58.6%** of summed kernel
+time. The IQ2_XXS gate/up projection alone used 5.42 GPU-seconds and the
+IQ3_XXS down projection used 3.74, out of 18.07 across all kernels.
+The profiled request returned the same 63 tokens as the release benchmark.
+
+Explicit copies ran without an overlapping kernel for less than 0.4% of the
+interval on each GPU. Mapped host weight reads occur inside kernels. The next
+comparison is the IQ2_XXS gate/up projection with the same expert routes and
+resident versus mapped weights. This sample measures the native engine.
+[Kernel timings and per-GPU activity](cycle58-mayas-prefill.json) · [Replay commands](cycle58-mayas-prefill-workload.zip)
+
 ## Cleanup measurements
 
 The baseline used the release executable from `7804c4b`. Both checkpoints used
