@@ -1,0 +1,1684 @@
+{
+  "cycle": 55,
+  "checkpoint": "DeepSeek-V4.1-Flash-1017 Mix-128G, native BF16 KV, four 1,048,576-token slots, no precision change",
+  "base_source": "aac3cd474270bbda655174a058a8bfb9babcc6e0",
+  "source": "6c5bb4faaee401448689a8f7c9280fcdec645303",
+  "binary_sha256": "d0535dd4cdf841dcb1360b36bf1993ac8d0bbd1aa8427effa37e5b919eb4ad41",
+  "hypothesis": "The release reached four exact 1,048,572-token branches, then gave no output within a 285-second command deadline when the shared ledger changed near 1,047K instead of in the final 1K. The normal Mix window ring can recover about 1,024 trailing tokens, and long host snapshots currently charge the same 512-KiB backing allocation once per reference. Under a 16 GiB cache ledger, closely related recent branches can evict an older exact restart point even when stored BF16 words are shared. Retain the 64-history limit, the 16 GiB charged payload cap, conservative charges for windows/private data, and the Linux free-RAM pre-copy reserve. Charge identical backing allocations once across currently owned snapshots, recomputing ownership after eviction. Replay the same full growth, final four edits, 1,280-token-back edit, equality checks and concurrent reverse lookups. Capture actual restored lengths. Reject if admission exceeds either budget, numerical checks fail or deep forks still cannot finish within a cycle.",
+  "decision": "Retained allocation-based charging for shared BF16 KV and index chunks. The same deep ledger edit that previously produced no first token by the 285-second command deadline returned 47 after 111.61 s. All four first reads recovered 917,444 of 1,048,260 input tokens and returned the four expected codes in 111.61\u2013112.43 s. Each changed fact was 128 filler records before the final question. Opening the four saved branches together in reverse order reused 1,048,252 of 1,048,277 tokens per request and returned 77, 67, 57 and 47. The device scheduler sampled four actual decode rows at once. The batch generated 1,024 tokens in 16.82 s (60.89 aggregate tok/s), with at least 57.9 GiB of host RAM available in the health samples. These branches share their initial ledger. The earlier four entirely unrelated million-token histories are documented separately in cycle41. First use of a deep edit still rereads the suffix after the most recent restorable checkpoint.",
+  "baseline": {
+    "status": 124,
+    "stage": "first 47-valued amber edit, after four exact 1,048,572-token branches",
+    "cycle": "cycle54-prefill-quantum.json",
+    "stage_receipt": {
+      "schema_version": 3,
+      "timestamp": "20261205-035349",
+      "timestamp_unix": 1796443114,
+      "mode": "Command",
+      "engine_mode": "external",
+      "is_real_model": false,
+      "deadline_seconds": 300,
+      "elapsed_seconds": 285,
+      "benchmark_elapsed_seconds": null,
+      "timed_out": true,
+      "exit_code": 124,
+      "failure": "External --command (python3.15) timed out after 285s (cap=300s, exit=124)",
+      "context_length": "NOT VALIDATED",
+      "kv_capacity": "NOT MEASURED",
+      "kv_precision": "NOT VALIDATED",
+      "revision": {
+        "git_sha": "b1d23659d61d057a0d6d75bd84548dab118e898f",
+        "git_short_sha": "b1d23659d61d",
+        "git_dirty": true,
+        "model_symlink": "models/deepseek-4.1-flash-1017",
+        "model_snapshot": "Mix-128G"
+      },
+      "stages": {
+        "build": {
+          "status": "not_run",
+          "detail": null
+        },
+        "unit_tests": {
+          "status": "not_run",
+          "detail": null
+        },
+        "cuda_kernels": {
+          "status": "not_run",
+          "detail": "not run in --command wrapper"
+        },
+        "benchmark": {
+          "status": "timeout",
+          "detail": "External --command (python3.15) timed out after 285s (cap=300s, exit=124)"
+        }
+      },
+      "workload": {
+        "name": "command:python3.15",
+        "requested_concurrencies": [],
+        "tested_concurrencies": [],
+        "max_output_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "reasoning_effort": null,
+        "shared_prefix_enabled": null,
+        "cache_state": "not_measured",
+        "stream": null,
+        "target_url": null
+      },
+      "hardware": {
+        "gpus": [
+          {
+            "uuid": "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e",
+            "free_gib": 0.228515625,
+            "used_gib": 23.3828125,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017",
+            "free_gib": 0.232421875,
+            "used_gib": 23.37890625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d",
+            "free_gib": 0.1640625,
+            "used_gib": 23.447265625,
+            "total_gib": 24
+          },
+          {
+            "uuid": "GPU-4ac7d064-93e5-eca1-73b7-1062935863e8",
+            "free_gib": 0.162109375,
+            "used_gib": 23.44921875,
+            "total_gib": 24
+          }
+        ],
+        "aggregate_vram_gib": {
+          "free": 0.787109375,
+          "used": 93.658203125,
+          "total": 96
+        },
+        "gpu_state_source": "nvidia-smi (passive)"
+      },
+      "service_state": {
+        "project_maya_processes": [],
+        "live_services_modified": false,
+        "note": "The runner passively reads process names and GPU memory."
+      },
+      "validation": {
+        "native_precision": "NOT VALIDATED",
+        "native_precision_detail": "No real model execution completed in this cycle.",
+        "full_context": "NOT VALIDATED",
+        "native_context_length": null,
+        "tested_context_lengths": [],
+        "quality": "NOT VALIDATED",
+        "quality_detail": "No real model output quality validation completed in this cycle.",
+        "kv_capacity": {
+          "status": "NOT MEASURED",
+          "reserved_kv_bytes": null,
+          "usable_kv_tokens": null,
+          "prefix_cache_allowance": null,
+          "runtime_safety_headroom_bytes": null,
+          "note": "KV budget and token capacity not measured in this cycle."
+        },
+        "kernel_profiling": {
+          "status": "NOT MEASURED",
+          "fusion_coverage": null,
+          "registers": null,
+          "spills_local_mem": null,
+          "shared_mem_bytes": null,
+          "dominant_stalls": null,
+          "note": "SM86 compiler register/spill reports and hardware stall counters not collected."
+        }
+      },
+      "verification": {
+        "note": "Runner receipt emitted without completed real-model inference benchmark."
+      },
+      "coherence": null,
+      "single_stream": null,
+      "kernels": [],
+      "layer0_probe": [],
+      "responses_api": []
+    }
+  },
+  "modes": {
+    "plain": {
+      "cold-16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 7764.73,
+        "decode_s": 1.3033,
+        "decode_tps": 42.97,
+        "e2e_s": 9.0921,
+        "itl_p50_ms": 23.621,
+        "prefill_tps": 2113.53,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "exits": {
+        "boot": 0,
+        "early": 0,
+        "matched": 0,
+        "16k": 0,
+        "repository": 0,
+        "131072": 0,
+        "262132": 0,
+        "393192": 0,
+        "524282": 0,
+        "655342": 0,
+        "786402": 0,
+        "917462": 0,
+        "1048572": 0,
+        "branches": 0,
+        "fork-47": 0,
+        "fork-57": 0,
+        "fork-67": 0,
+        "fork-77": 0,
+        "fork-batch": 0
+      },
+      "final-forks-1048252": {
+        "wall_s": 16.81666132097598,
+        "results": [
+          {
+            "status": "incomplete",
+            "input_tokens": 1048277,
+            "cached_tokens": 1048252,
+            "output_tokens": 256,
+            "ttft_ms": 6323.24,
+            "decode_s": 10.341,
+            "decode_tps": 24.66,
+            "e2e_s": 16.6876,
+            "itl_p50_ms": 37.05,
+            "prefill_tps": null,
+            "text_head": "The amber audit code for this ledger is 77.\n\nTo verify the code and document the audit, a reviewer could follow these st",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 1048277,
+            "cached_tokens": 1048252,
+            "output_tokens": 256,
+            "ttft_ms": 7249.14,
+            "decode_s": 9.4988,
+            "decode_tps": 26.85,
+            "e2e_s": 16.7488,
+            "itl_p50_ms": 37.136,
+            "prefill_tps": null,
+            "text_head": "The amber audit code for this ledger is 67.\n\nTo verify the code and document the audit, a reviewer could follow these st",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 1048277,
+            "cached_tokens": 1048252,
+            "output_tokens": 256,
+            "ttft_ms": 4128.3,
+            "decode_s": 12.3659,
+            "decode_tps": 20.62,
+            "e2e_s": 16.4948,
+            "itl_p50_ms": 37.037,
+            "prefill_tps": null,
+            "text_head": "The amber audit code for this ledger is 57.\n\nTo verify the code and document the audit, a reviewer could follow these st",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 1048277,
+            "cached_tokens": 1048252,
+            "output_tokens": 256,
+            "ttft_ms": 5446.25,
+            "decode_s": 11.1952,
+            "decode_tps": 22.78,
+            "e2e_s": 16.6421,
+            "itl_p50_ms": 37.052,
+            "prefill_tps": null,
+            "text_head": "The amber audit code for this ledger is 47.\n\nTo verify the code and document the audit, a reviewer could follow these st",
+            "reasoning_len": 0
+          }
+        ],
+        "aggregate_e2e_tps": 60.89199160612997,
+        "scheduler_samples": 163,
+        "max_running": 4,
+        "max_batch_rows": 1048277,
+        "min_available_host_GiB": 57.9,
+        "all_expected_numbers": true,
+        "observed_by_phase": {
+          "decode_batched": {
+            "max_batch_rows": 4,
+            "max_running": 4
+          },
+          "idle": {
+            "max_batch_rows": 0,
+            "max_running": 0
+          },
+          "prefill_small": {
+            "max_batch_rows": 24,
+            "max_running": 4
+          },
+          "prefix_restore": {
+            "max_batch_rows": 1048277,
+            "max_running": 4
+          },
+          "prefix_save": {
+            "max_batch_rows": 1048276,
+            "max_running": 4
+          }
+        },
+        "expected_codes": [
+          77,
+          67,
+          57,
+          47
+        ],
+        "seed_correct": {
+          "77": true,
+          "67": true,
+          "57": true,
+          "47": true
+        }
+      },
+      "fork-seed-47": {
+        "status": "completed",
+        "input_tokens": 1048260,
+        "cached_tokens": 917444,
+        "output_tokens": 2,
+        "ttft_ms": 111609.56,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 111.6368,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0,
+        "expected_number": 47,
+        "correct": true
+      },
+      "fork-seed-57": {
+        "status": "completed",
+        "input_tokens": 1048260,
+        "cached_tokens": 917444,
+        "output_tokens": 2,
+        "ttft_ms": 111993.52,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 112.0297,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "57",
+        "reasoning_len": 0,
+        "expected_number": 57,
+        "correct": true
+      },
+      "fork-seed-67": {
+        "status": "completed",
+        "input_tokens": 1048260,
+        "cached_tokens": 917444,
+        "output_tokens": 2,
+        "ttft_ms": 112132.91,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 112.1901,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "67",
+        "reasoning_len": 0,
+        "expected_number": 67,
+        "correct": true
+      },
+      "fork-seed-77": {
+        "status": "completed",
+        "input_tokens": 1048260,
+        "cached_tokens": 917444,
+        "output_tokens": 2,
+        "ttft_ms": 112425.98,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 112.4625,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "77",
+        "reasoning_len": 0,
+        "expected_number": 77,
+        "correct": true
+      },
+      "matched": {
+        "url": "http://127.0.0.1:38265",
+        "model": "current",
+        "results": {
+          "warmup": {
+            "status": "completed",
+            "input_tokens": 7,
+            "cached_tokens": 0,
+            "output_tokens": 2,
+            "ttft_ms": 129.82,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 0.1568,
+            "itl_p50_ms": null,
+            "prefill_tps": 53.92,
+            "text_head": "OK",
+            "reasoning_len": 0
+          },
+          "fib96_runs": [
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 350.26,
+              "decode_s": 1.9613,
+              "decode_tps": 48.44,
+              "e2e_s": 2.3119,
+              "itl_p50_ms": 20.51,
+              "prefill_tps": 97.07,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 344.88,
+              "decode_s": 1.8697,
+              "decode_tps": 50.81,
+              "e2e_s": 2.2149,
+              "itl_p50_ms": 19.648,
+              "prefill_tps": 98.59,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 348.3,
+              "decode_s": 1.7836,
+              "decode_tps": 53.26,
+              "e2e_s": 2.1321,
+              "itl_p50_ms": 18.65,
+              "prefill_tps": 97.62,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            }
+          ],
+          "fib96_median_tps": 50.81,
+          "code_reason_256": {
+            "status": "incomplete",
+            "input_tokens": 55,
+            "cached_tokens": 0,
+            "output_tokens": 256,
+            "ttft_ms": 503.99,
+            "decode_s": 5.1059,
+            "decode_tps": 49.94,
+            "e2e_s": 5.6101,
+            "itl_p50_ms": 19.862,
+            "prefill_tps": 109.13,
+            "text_head": "",
+            "reasoning_len": 1112
+          },
+          "c2": {
+            "concurrency": 2,
+            "wall_s": 2.998,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 64.05,
+            "per_stream_decode_tps": [
+              36.22,
+              41.7
+            ],
+            "min_stream_tps": 36.22,
+            "max_stream_tps": 41.7,
+            "sum_stream_decode_tps": 77.92,
+            "ttft_ms": [
+              347.01,
+              717.32
+            ]
+          },
+          "c4": {
+            "concurrency": 4,
+            "wall_s": 16.544,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 23.21,
+            "per_stream_decode_tps": [
+              30.2,
+              33.79,
+              38.67,
+              51.7
+            ],
+            "min_stream_tps": 30.2,
+            "max_stream_tps": 51.7,
+            "sum_stream_decode_tps": 154.36,
+            "ttft_ms": [
+              341.58,
+              711.04,
+              1090.35,
+              14703.66
+            ]
+          }
+        }
+      },
+      "mixed-prefill": {
+        "long": {
+          "sent_at_s": 2.5796599019959103,
+          "first_at_s": 63.645030382991536,
+          "done_at_s": 63.66817300199182,
+          "ttft_s": 61.066000157996314,
+          "wall_s": 61.089142776996596,
+          "input_tokens": 131095,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "text": "47",
+          "status": "completed"
+        },
+        "warm_short_alone": {
+          "sent_at_s": 2.5508527150086593,
+          "first_at_s": 2.552513402013574,
+          "done_at_s": 2.576678343990352,
+          "ttft_s": 0.0018426630122121423,
+          "wall_s": 0.02600760498899035,
+          "input_tokens": 25,
+          "cached_tokens": 25,
+          "output_tokens": 2,
+          "text": "42",
+          "status": "completed"
+        },
+        "warm_short_concurrent": {
+          "sent_at_s": 3.5804363950155675,
+          "first_at_s": 7.0876855769893155,
+          "done_at_s": 7.111186908005038,
+          "ttft_s": 3.5075227529741824,
+          "wall_s": 3.531024083989905,
+          "input_tokens": 25,
+          "cached_tokens": 25,
+          "output_tokens": 2,
+          "text": "42",
+          "status": "completed"
+        },
+        "short_seed": {
+          "sent_at_s": 0.004600546002620831,
+          "first_at_s": 0.48690901399822906,
+          "done_at_s": 2.550606937002158,
+          "ttft_s": 0.4845289799850434,
+          "wall_s": 2.548226902988972,
+          "input_tokens": 25,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "text": "42",
+          "status": "completed"
+        },
+        "short_finished_before_long_first_token": true,
+        "short_arrived_before_long_first_token": true
+      },
+      "over-limit": {
+        "input_tokens": 1048582,
+        "max_output_tokens": 1,
+        "http_status": 400,
+        "body": {
+          "error": {
+            "code": "context_length_exceeded",
+            "message": "prompt length (1048582) leaves no output capacity in the 1048576 token context window",
+            "param": "input",
+            "type": "invalid_request_error"
+          }
+        },
+        "health_after": {
+          "engine_mode": "RigFull",
+          "flight": {
+            "batch": 0,
+            "host_ram_available_gib": 58.8,
+            "inflight_ms": 0,
+            "layer": null,
+            "phase": "idle",
+            "rig_vram_free_mib": 806.0,
+            "running": 0,
+            "step_seq": 1272,
+            "subop": "none",
+            "waiting": 0
+          },
+          "max_num_seqs": 4,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+          "status": "ok",
+          "trace_active": false,
+          "trace_dir": null
+        }
+      },
+      "release-near-limit-1048572": {
+        "wall_s": 7.706588914006716,
+        "results": [
+          {
+            "status": "completed",
+            "input_tokens": 1048572,
+            "cached_tokens": 1048562,
+            "output_tokens": 2,
+            "ttft_ms": 5769.8,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 5.77,
+            "itl_p50_ms": null,
+            "prefill_tps": null,
+            "text_head": "44",
+            "reasoning_len": 0
+          },
+          {
+            "status": "completed",
+            "input_tokens": 1048572,
+            "cached_tokens": 1048562,
+            "output_tokens": 2,
+            "ttft_ms": 7575.82,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 7.6361,
+            "itl_p50_ms": null,
+            "prefill_tps": null,
+            "text_head": "45",
+            "reasoning_len": 0
+          },
+          {
+            "status": "completed",
+            "input_tokens": 1048572,
+            "cached_tokens": 1048562,
+            "output_tokens": 2,
+            "ttft_ms": 6887.7,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 6.9406,
+            "itl_p50_ms": null,
+            "prefill_tps": null,
+            "text_head": "46",
+            "reasoning_len": 0
+          },
+          {
+            "status": "completed",
+            "input_tokens": 1048572,
+            "cached_tokens": 1048571,
+            "output_tokens": 2,
+            "ttft_ms": 5394.64,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 5.3948,
+            "itl_p50_ms": null,
+            "prefill_tps": null,
+            "text_head": "47",
+            "reasoning_len": 0
+          }
+        ],
+        "aggregate_e2e_tps": 1.0380727568665316,
+        "scheduler_samples": 28,
+        "max_running": 2,
+        "max_batch_rows": 1048572,
+        "min_available_host_GiB": 58.5,
+        "all_expected_numbers": true,
+        "expected_numbers": [
+          44,
+          45,
+          46,
+          47
+        ]
+      },
+      "release-seed-1048572": {
+        "status": "completed",
+        "input_tokens": 1048572,
+        "cached_tokens": 917444,
+        "output_tokens": 2,
+        "ttft_ms": 112309.13,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 112.3367,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "release-seed-131072": {
+        "status": "completed",
+        "input_tokens": 131072,
+        "cached_tokens": 0,
+        "output_tokens": 2,
+        "ttft_ms": 60296.21,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 60.3191,
+        "itl_p50_ms": null,
+        "prefill_tps": 2173.8,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "release-seed-262132": {
+        "status": "completed",
+        "input_tokens": 262132,
+        "cached_tokens": 131054,
+        "output_tokens": 2,
+        "ttft_ms": 84722.55,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 84.7464,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "release-seed-393192": {
+        "status": "completed",
+        "input_tokens": 393192,
+        "cached_tokens": 262114,
+        "output_tokens": 2,
+        "ttft_ms": 90604.37,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 90.6291,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "release-seed-524282": {
+        "status": "completed",
+        "input_tokens": 524282,
+        "cached_tokens": 393174,
+        "output_tokens": 2,
+        "ttft_ms": 95961.73,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 95.9965,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "release-seed-655342": {
+        "status": "completed",
+        "input_tokens": 655342,
+        "cached_tokens": 524264,
+        "output_tokens": 2,
+        "ttft_ms": 100062.74,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 100.0894,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "release-seed-786402": {
+        "status": "completed",
+        "input_tokens": 786402,
+        "cached_tokens": 655324,
+        "output_tokens": 2,
+        "ttft_ms": 105446.43,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 105.4727,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "release-seed-917462": {
+        "status": "completed",
+        "input_tokens": 917462,
+        "cached_tokens": 786384,
+        "output_tokens": 2,
+        "ttft_ms": 109128.39,
+        "decode_s": 0.0,
+        "decode_tps": 0.0,
+        "e2e_s": 109.1557,
+        "itl_p50_ms": null,
+        "prefill_tps": null,
+        "text_head": "47",
+        "reasoning_len": 0
+      },
+      "repo-edits": {
+        "revision": "8b96560",
+        "files": [
+          "crates/ds-config/src/lib.rs",
+          "crates/ds-engine/src/lane.rs",
+          "crates/ds-frontend/src/tokenizer.rs",
+          "crates/ds-server/src/http.rs",
+          "scripts/bench_coding.py"
+        ],
+        "shared_prefix_sha256": "3246a173143d2affa53c32b2a8a66e4bff7451c9a63a597afe6a8d8c896054d3",
+        "batches": [
+          {
+            "c": 1,
+            "wall_s": 25.22453200398013,
+            "aggregate_e2e_tps": 6.580895137075573,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 0,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 21286.7,
+                "itl_ms": 23.64,
+                "e2e_s": 25.1868,
+                "decode_s": 3.900084,
+                "decode_tps": 42.31,
+                "e2e_tps": 6.59,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=7.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 7.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 1,
+            "wall_s": 4.213326636992861,
+            "aggregate_e2e_tps": 38.21208604773853,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 481.6,
+                "itl_ms": 23.31,
+                "e2e_s": 4.211,
+                "decode_s": 3.729357,
+                "decode_tps": 42.9,
+                "e2e_tps": 38.23,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=12.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 12.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 2,
+            "wall_s": 5.15561965102097,
+            "aggregate_e2e_tps": 63.42593560703106,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 494.84,
+                "itl_ms": 28.23,
+                "e2e_s": 5.1522,
+                "decode_s": 4.657354,
+                "decode_tps": 35.43,
+                "e2e_tps": 32.22,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=17.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 17.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 962.77,
+                "itl_ms": 25.79,
+                "e2e_s": 5.0898,
+                "decode_s": 4.126995,
+                "decode_tps": 38.77,
+                "e2e_tps": 31.63,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=18.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 18.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 4,
+            "wall_s": 6.87680474400986,
+            "aggregate_e2e_tps": 94.37522572751841,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29641,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 944.19,
+                "itl_ms": 36.21,
+                "e2e_s": 6.7386,
+                "decode_s": 5.794357,
+                "decode_tps": 27.61,
+                "e2e_tps": 23.89,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=22.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 22.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29641,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 1801.36,
+                "itl_ms": 31.51,
+                "e2e_s": 6.8425,
+                "decode_s": 5.041163,
+                "decode_tps": 31.74,
+                "e2e_tps": 23.53,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=23.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 23.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 1367.06,
+                "itl_ms": 33.93,
+                "e2e_s": 6.7965,
+                "decode_s": 5.42948,
+                "decode_tps": 29.47,
+                "e2e_tps": 23.69,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=24.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 24.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29641,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 540.69,
+                "itl_ms": 38.37,
+                "e2e_s": 6.8724,
+                "decode_s": 6.331745,
+                "decode_tps": 26.06,
+                "e2e_tps": 24.15,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=25.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 25.0,
+                "correct_python_ast": true
+              }
+            ]
+          }
+        ]
+      },
+      "shutdown": 0
+    },
+    "default": {
+      "cold-16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 57,
+        "ttft_ms": 7941.9,
+        "decode_s": 1.1501,
+        "decode_tps": 48.69,
+        "e2e_s": 9.0922,
+        "itl_p50_ms": 0.044,
+        "prefill_tps": 2066.38,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, cross-check each item\u2019s stated verified capacity against the correspondi",
+        "reasoning_len": 0
+      },
+      "exits": {
+        "boot": 0,
+        "early": 0,
+        "matched": 0,
+        "16k": 0,
+        "repository": 0
+      },
+      "matched": {
+        "url": "http://127.0.0.1:38125",
+        "model": "current",
+        "results": {
+          "warmup": {
+            "status": "completed",
+            "input_tokens": 7,
+            "cached_tokens": 0,
+            "output_tokens": 2,
+            "ttft_ms": 150.27,
+            "decode_s": 0.0,
+            "decode_tps": 0.0,
+            "e2e_s": 0.1996,
+            "itl_p50_ms": null,
+            "prefill_tps": 46.58,
+            "text_head": "OK",
+            "reasoning_len": 0
+          },
+          "fib96_runs": [
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 384.85,
+              "decode_s": 1.189,
+              "decode_tps": 79.9,
+              "e2e_s": 1.574,
+              "itl_p50_ms": 0.029,
+              "prefill_tps": 88.35,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 364.21,
+              "decode_s": 1.1268,
+              "decode_tps": 84.31,
+              "e2e_s": 1.4912,
+              "itl_p50_ms": 0.028,
+              "prefill_tps": 93.35,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            },
+            {
+              "status": "incomplete",
+              "input_tokens": 34,
+              "cached_tokens": 0,
+              "output_tokens": 96,
+              "ttft_ms": 366.07,
+              "decode_s": 1.2017,
+              "decode_tps": 79.05,
+              "e2e_s": 1.568,
+              "itl_p50_ms": 0.035,
+              "prefill_tps": 92.88,
+              "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+              "reasoning_len": 0
+            }
+          ],
+          "fib96_median_tps": 79.9,
+          "code_reason_256": {
+            "status": "incomplete",
+            "input_tokens": 55,
+            "cached_tokens": 0,
+            "output_tokens": 256,
+            "ttft_ms": 536.03,
+            "decode_s": 4.1774,
+            "decode_tps": 61.04,
+            "e2e_s": 4.7136,
+            "itl_p50_ms": 0.044,
+            "prefill_tps": 102.61,
+            "text_head": "",
+            "reasoning_len": 1112
+          },
+          "c2": {
+            "concurrency": 2,
+            "wall_s": 2.796,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 68.67,
+            "per_stream_decode_tps": [
+              41.09,
+              48.32
+            ],
+            "min_stream_tps": 41.09,
+            "max_stream_tps": 48.32,
+            "sum_stream_decode_tps": 89.41,
+            "ttft_ms": [
+              375.88,
+              827.28
+            ]
+          },
+          "c4": {
+            "concurrency": 4,
+            "wall_s": 4.498,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 85.38,
+            "per_stream_decode_tps": [
+              24.49,
+              33.18,
+              29.27,
+              26.23
+            ],
+            "min_stream_tps": 24.49,
+            "max_stream_tps": 33.18,
+            "sum_stream_decode_tps": 113.17,
+            "ttft_ms": [
+              373.71,
+              1633.58,
+              1223.33,
+              811.32
+            ]
+          }
+        }
+      },
+      "mixed-prefill": {
+        "long": {
+          "sent_at_s": 0.6189741989946924,
+          "first_at_s": 64.4415718819946,
+          "done_at_s": 64.48545583701343,
+          "ttft_s": 63.8232780059916,
+          "wall_s": 63.867161961010424,
+          "input_tokens": 131095,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "text": "47",
+          "status": "completed"
+        },
+        "warm_short_alone": {
+          "sent_at_s": 0.5578169640211854,
+          "first_at_s": 0.558761880005477,
+          "done_at_s": 0.6159205340081826,
+          "ttft_s": 0.0011484629940241575,
+          "wall_s": 0.058307116996729746,
+          "input_tokens": 25,
+          "cached_tokens": 25,
+          "output_tokens": 2,
+          "text": "42",
+          "status": "completed"
+        },
+        "warm_short_concurrent": {
+          "sent_at_s": 1.6197761920047924,
+          "first_at_s": 5.325616440997692,
+          "done_at_s": 5.377229631005321,
+          "ttft_s": 3.7060990009922534,
+          "wall_s": 3.7577121909998823,
+          "input_tokens": 25,
+          "cached_tokens": 25,
+          "output_tokens": 2,
+          "text": "42",
+          "status": "completed"
+        },
+        "short_seed": {
+          "sent_at_s": 0.004121164995012805,
+          "first_at_s": 0.49017725299927406,
+          "done_at_s": 0.5575455780199263,
+          "ttft_s": 0.48812939997878857,
+          "wall_s": 0.5554977249994408,
+          "input_tokens": 25,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "text": "42",
+          "status": "completed"
+        },
+        "short_finished_before_long_first_token": true,
+        "short_arrived_before_long_first_token": true
+      },
+      "repo-edits": {
+        "revision": "8b96560",
+        "files": [
+          "crates/ds-config/src/lib.rs",
+          "crates/ds-engine/src/lane.rs",
+          "crates/ds-frontend/src/tokenizer.rs",
+          "crates/ds-server/src/http.rs",
+          "scripts/bench_coding.py"
+        ],
+        "shared_prefix_sha256": "3246a173143d2affa53c32b2a8a66e4bff7451c9a63a597afe6a8d8c896054d3",
+        "batches": [
+          {
+            "c": 1,
+            "wall_s": 26.05402463299106,
+            "aggregate_e2e_tps": 6.371376489365929,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 0,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 24089.73,
+                "itl_ms": 11.7,
+                "e2e_s": 26.0203,
+                "decode_s": 1.930537,
+                "decode_tps": 85.47,
+                "e2e_tps": 6.38,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=7.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 7.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 1,
+            "wall_s": 2.3211564170196652,
+            "aggregate_e2e_tps": 69.3619778570209,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 491.73,
+                "itl_ms": 11.42,
+                "e2e_s": 2.3188,
+                "decode_s": 1.827094,
+                "decode_tps": 87.57,
+                "e2e_tps": 69.43,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=12.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 12.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 2,
+            "wall_s": 4.670723931019893,
+            "aggregate_e2e_tps": 70.01056042475128,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 166,
+                "reasoning_tokens": 0,
+                "ttft_ms": 1070.14,
+                "itl_ms": 21.8,
+                "e2e_s": 4.6671,
+                "decode_s": 3.59699,
+                "decode_tps": 45.87,
+                "e2e_tps": 35.57,
+                "reasoning_text": "",
+                "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=17.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+                "tool_calls": [],
+                "expected_timeout": 17.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 500.69,
+                "itl_ms": 24.7,
+                "e2e_s": 4.4522,
+                "decode_s": 3.951533,
+                "decode_tps": 40.49,
+                "e2e_tps": 36.16,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=18.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 18.0,
+                "correct_python_ast": true
+              }
+            ]
+          },
+          {
+            "c": 4,
+            "wall_s": 7.3554109539836645,
+            "aggregate_e2e_tps": 87.55459131093306,
+            "streams": [
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 1182.3,
+                "itl_ms": 37.35,
+                "e2e_s": 7.158,
+                "decode_s": 5.975653,
+                "decode_tps": 26.78,
+                "e2e_tps": 22.49,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=22.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 22.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29641,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 1611.98,
+                "itl_ms": 35.85,
+                "e2e_s": 7.3485,
+                "decode_s": 5.736547,
+                "decode_tps": 27.89,
+                "e2e_tps": 21.91,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=23.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 23.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29641,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 2146.73,
+                "itl_ms": 32.52,
+                "e2e_s": 7.3506,
+                "decode_s": 5.203855,
+                "decode_tps": 30.75,
+                "e2e_tps": 21.9,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=24.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 24.0,
+                "correct_python_ast": true
+              },
+              {
+                "status": "completed",
+                "prompt_tokens": 29654,
+                "cached_tokens": 29640,
+                "output_tokens": 161,
+                "reasoning_tokens": 0,
+                "ttft_ms": 530.53,
+                "itl_ms": 38.37,
+                "e2e_s": 6.6704,
+                "decode_s": 6.139907,
+                "decode_tps": 26.06,
+                "e2e_tps": 24.14,
+                "reasoning_text": "",
+                "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=25.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+                "tool_calls": [],
+                "expected_timeout": 25.0,
+                "correct_python_ast": true
+              }
+            ]
+          }
+        ]
+      },
+      "shutdown": 0
+    }
+  },
+  "fixed_and_free_logits": {
+    "fixed": {
+      "positions": 640,
+      "summary": {
+        "ear10_mean": 0.9993442513030303,
+        "ear10_median": 1.0,
+        "ear10_min": 0.9757993505083227,
+        "ear10_p5": 0.9952288814946945,
+        "full_vocab_ear_mean": 0.9992618624162727,
+        "kl_mean": 1.551279935121642e-05,
+        "max_abs_logit_diff": 0.860107421875,
+        "positions": 640,
+        "top1_agreement": 1.0,
+        "top5_agreement": 0.9993749999999999
+      }
+    },
+    "free": {
+      "positions": 640,
+      "summary": {
+        "ear10_mean": 0.9921806675606973,
+        "ear10_median": 1.0,
+        "ear10_min": 0.8249035166195585,
+        "ear10_p5": 0.941339773410132,
+        "full_vocab_ear_mean": 0.9912101812825339,
+        "kl_mean": 0.002357895209497492,
+        "max_abs_logit_diff": 6.3513675928115845,
+        "positions": 640,
+        "top1_agreement": 0.990625,
+        "top5_agreement": 0.9887499999999975
+      }
+    }
+  },
+  "plain_counting_replays": {
+    "matched-2": {
+      "url": "http://127.0.0.1:46035",
+      "model": "current",
+      "results": {
+        "warmup": {
+          "status": "completed",
+          "input_tokens": 7,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 124.28,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.1457,
+          "itl_p50_ms": null,
+          "prefill_tps": 56.32,
+          "text_head": "OK",
+          "reasoning_len": 0
+        },
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 34,
+            "output_tokens": 96,
+            "ttft_ms": 1.21,
+            "decode_s": 1.8319,
+            "decode_tps": 51.86,
+            "e2e_s": 1.8333,
+            "itl_p50_ms": 19.183,
+            "prefill_tps": null,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 34,
+            "output_tokens": 96,
+            "ttft_ms": 0.97,
+            "decode_s": 1.8899,
+            "decode_tps": 50.27,
+            "e2e_s": 1.891,
+            "itl_p50_ms": 19.752,
+            "prefill_tps": null,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 34,
+            "output_tokens": 96,
+            "ttft_ms": 1.11,
+            "decode_s": 1.885,
+            "decode_tps": 50.4,
+            "e2e_s": 1.8863,
+            "itl_p50_ms": 19.818,
+            "prefill_tps": null,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          }
+        ],
+        "fib96_median_tps": 50.4,
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 55,
+          "output_tokens": 256,
+          "ttft_ms": 1.15,
+          "decode_s": 5.1521,
+          "decode_tps": 49.49,
+          "e2e_s": 5.1534,
+          "itl_p50_ms": 20.054,
+          "prefill_tps": null,
+          "text_head": "",
+          "reasoning_len": 1112
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 2.107,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 91.12,
+          "per_stream_decode_tps": [
+            45.74,
+            45.58
+          ],
+          "min_stream_tps": 45.58,
+          "max_stream_tps": 45.74,
+          "sum_stream_decode_tps": 91.32,
+          "ttft_ms": [
+            1.54,
+            20.49
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 2.875,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 133.57,
+          "per_stream_decode_tps": [
+            34.31,
+            34.0,
+            33.92,
+            34.01
+          ],
+          "min_stream_tps": 33.92,
+          "max_stream_tps": 34.31,
+          "sum_stream_decode_tps": 136.24,
+          "ttft_ms": [
+            1.74,
+            79.64,
+            47.15,
+            19.87
+          ]
+        }
+      }
+    },
+    "matched-3": {
+      "url": "http://127.0.0.1:46035",
+      "model": "current",
+      "results": {
+        "warmup": {
+          "status": "completed",
+          "input_tokens": 7,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 123.38,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.1452,
+          "itl_p50_ms": null,
+          "prefill_tps": 56.73,
+          "text_head": "OK",
+          "reasoning_len": 0
+        },
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 36,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 352.68,
+            "decode_s": 1.8547,
+            "decode_tps": 51.22,
+            "e2e_s": 2.2076,
+            "itl_p50_ms": 19.453,
+            "prefill_tps": 102.08,
+            "text_head": "Here's a clean iterative Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: ",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 36,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 355.37,
+            "decode_s": 1.8604,
+            "decode_tps": 51.06,
+            "e2e_s": 2.216,
+            "itl_p50_ms": 19.545,
+            "prefill_tps": 101.3,
+            "text_head": "Here's a clean iterative Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed: f",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 36,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 355.38,
+            "decode_s": 1.8551,
+            "decode_tps": 51.21,
+            "e2e_s": 2.2106,
+            "itl_p50_ms": 19.522,
+            "prefill_tps": 101.3,
+            "text_head": "Here's a clean iterative Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed: f",
+            "reasoning_len": 0
+          }
+        ],
+        "fib96_median_tps": 51.21,
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 57,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 502.72,
+          "decode_s": 5.1228,
+          "decode_tps": 49.78,
+          "e2e_s": 5.6257,
+          "itl_p50_ms": 19.949,
+          "prefill_tps": 113.38,
+          "text_head": "",
+          "reasoning_len": 1164
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 2.858,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 67.18,
+          "per_stream_decode_tps": [
+            38.58,
+            45.04
+          ],
+          "min_stream_tps": 38.58,
+          "max_stream_tps": 45.04,
+          "sum_stream_decode_tps": 83.62,
+          "ttft_ms": [
+            367.93,
+            745.71
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 4.323,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 88.84,
+          "per_stream_decode_tps": [
+            24.62,
+            34.1,
+            30.03,
+            26.97
+          ],
+          "min_stream_tps": 24.62,
+          "max_stream_tps": 34.1,
+          "sum_stream_decode_tps": 115.72,
+          "ttft_ms": [
+            356.81,
+            1535.67,
+            1131.9,
+            737.49
+          ]
+        }
+      }
+    },
+    "matched": {
+      "url": "http://127.0.0.1:46035",
+      "model": "current",
+      "results": {
+        "warmup": {
+          "status": "completed",
+          "input_tokens": 7,
+          "cached_tokens": 0,
+          "output_tokens": 2,
+          "ttft_ms": 130.04,
+          "decode_s": 0.0,
+          "decode_tps": 0.0,
+          "e2e_s": 0.1569,
+          "itl_p50_ms": null,
+          "prefill_tps": 53.83,
+          "text_head": "OK",
+          "reasoning_len": 0
+        },
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 353.11,
+            "decode_s": 1.9564,
+            "decode_tps": 48.56,
+            "e2e_s": 2.3097,
+            "itl_p50_ms": 20.452,
+            "prefill_tps": 96.29,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 345.15,
+            "decode_s": 1.8716,
+            "decode_tps": 50.76,
+            "e2e_s": 2.217,
+            "itl_p50_ms": 19.633,
+            "prefill_tps": 98.51,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 347.97,
+            "decode_s": 1.7942,
+            "decode_tps": 52.95,
+            "e2e_s": 2.1423,
+            "itl_p50_ms": 18.829,
+            "prefill_tps": 97.71,
+            "text_head": "Here's a clean iterative implementation:\n\n```python\ndef fib(n):\n    \"\"\"Return the n-th Fibonacci number (0-indexed: fib(",
+            "reasoning_len": 0
+          }
+        ],
+        "fib96_median_tps": 50.76,
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 506.84,
+          "decode_s": 5.1384,
+          "decode_tps": 49.63,
+          "e2e_s": 5.6455,
+          "itl_p50_ms": 19.993,
+          "prefill_tps": 108.52,
+          "text_head": "",
+          "reasoning_len": 1112
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 3.019,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 63.61,
+          "per_stream_decode_tps": [
+            36.16,
+            41.68
+          ],
+          "min_stream_tps": 36.16,
+          "max_stream_tps": 41.68,
+          "sum_stream_decode_tps": 77.84,
+          "ttft_ms": [
+            348.5,
+            722.69
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 4.287,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 89.57,
+          "per_stream_decode_tps": [
+            24.78,
+            30.06,
+            33.99,
+            27.09
+          ],
+          "min_stream_tps": 24.78,
+          "max_stream_tps": 33.99,
+          "sum_stream_decode_tps": 115.92,
+          "ttft_ms": [
+            345.49,
+            1099.81,
+            1490.61,
+            715.55
+          ]
+        }
+      }
+    }
+  },
+  "protocol_summary": "25 configurations, 4 liveness checks and 38 negative controls. Host reserve inequalities checked on the extracted Rust function. A separate TLA+ state machine and real Rust trace check shared owner insert and eviction. Full suite exit zero.",
+  "archive_sha256": "f83aeb2fa0f06bf6aef0327f41c35258eb294092d0562dfda46b0edcb205dffd"
+}

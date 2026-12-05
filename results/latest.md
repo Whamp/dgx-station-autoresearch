@@ -1,3 +1,174 @@
+# Four RTX 3090s against Project Maya
+
+Measured on server60 with four RTX 3090s. The latest native source is `6c5bb4faaee4`. Mix-128G used four native BF16 KV slots, each with a 1,048,576-token limit. Both engines ran alone on private ports with the same installed GGUF. [Final rig run and workload](cycle55-shared-cache-budget.json)
+
+## Long histories with different suffixes
+
+Retained allocation-based charging for shared BF16 KV and index chunks. The same deep ledger edit that previously produced no first token by the 285-second command deadline returned 47 after 111.61 s. All four first reads recovered 917,444 of 1,048,260 input tokens and returned the four expected codes in 111.61–112.43 s. Each changed fact was 128 filler records before the final question. Opening the four saved branches together in reverse order reused 1,048,252 of 1,048,277 tokens per request and returned 77, 67, 57 and 47. The device scheduler sampled four actual decode rows at once. The batch generated 1,024 tokens in 16.82 s (60.89 aggregate tok/s), with at least 57.9 GiB of host RAM available in the health samples. These branches share their initial ledger. The earlier four entirely unrelated million-token histories are documented separately in cycle41. First use of a deep edit still rereads the suffix after the most recent restorable checkpoint.
+
+| Near-million-token edit | Answer | Input tokens | Cached tokens | Time to first token, s |
+| --- | ---: | ---: | ---: | ---: |
+| First read, code 47 | 47 | 1,048,260 | 917,444 | 111.61 |
+| First read, code 57 | 57 | 1,048,260 | 917,444 | 111.99 |
+| First read, code 67 | 67 | 1,048,260 | 917,444 | 112.13 |
+| First read, code 77 | 77 | 1,048,260 | 917,444 | 112.43 |
+| Four clients together, code 77 | 77 | 1,048,277 | 1,048,252 | 6.32 |
+| Four clients together, code 67 | 67 | 1,048,277 | 1,048,252 | 7.25 |
+| Four clients together, code 57 | 57 | 1,048,277 | 1,048,252 | 4.13 |
+| Four clients together, code 47 | 47 | 1,048,277 | 1,048,252 | 5.45 |
+
+The four simultaneous clients reserved 256 output tokens apiece and produced 1024 tokens in 16.82 seconds. Health samples observed 4 rows in one batched decode. Native mean EAR@10 on the same 640 positions was 0.999344 fixed-router and 0.992181 free-router. [Texts, timelines, cache usage and logits](cycle55-shared-cache-budget.json)
+
+| Four-slot Mix comparison | Latest plain | Maya plain | Latest DSpark | Maya DSpark |
+| --- | ---: | ---: | ---: | ---: |
+| Fibonacci C=1 decode, tok/s | 50.81 | 54.41 | 79.90 | 77.23 |
+| Reasoning and code C=1 decode, tok/s | 49.94 | 49.29 | 61.04 | 56.41 |
+| C=2 counting aggregate, tok/s | 64.05 | 53.04 | 68.67 | 59.01 |
+| C=4 counting aggregate, tok/s | 23.21 | 68.82 | 85.38 | 61.55 |
+
+The first undrafted four-client counting run measured 23.21 tok/s, with a 14.70 s first-token delay on one client. A fresh server repeated the same trial at 89.57 tok/s. Immediate reuse of all four prompts yielded 133.57. Four new prompts yielded 88.84. The cause of the first delay is unresolved.
+
+## Prefill chunk size on the four-slot Mix server
+
+Retained an 8,192-token opening turn for four-slot Mix requests with at least 32,768 uncached tokens to process. Later turns use the original 16,384-token limit. Limiting every turn to 8,192 reduced isolated 131K throughput by 11–12 percent. Limiting only the opening turn reached 2,192 tok/s plain and 2,091 with DSpark on the same isolated prompt. On the release build the early short client reached its first token in 3.55 s plain and 3.78 s drafted, alongside 61.66 s and 64.87 s for the cold long client. Live Maya took 4.28/4.26 s for the short client and 65.45/69.53 s for the long client. With the later arrival, the opening-turn candidate took 5.67 s plain versus Maya’s 5.19 s and 6.67 s drafted versus 8.14 s. Both engines returned 42 and 47. A different near-million-token edit, made 128 filler records before the question, reached the native test deadline before the first answer. The steps after that timeout were unmeasured in this cycle.
+
+The short and long columns give both observed times to first token for each client. Each short request arrived one second into the long request. [Full A/B, isolated prefill and correctness checks](cycle54-prefill-quantum.json)
+
+| Mode | 16K short, s | 8K short, s | 16K long, s | 8K long, s | Maya short / long, s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain | 6.40 / 6.38 | 3.52 / 3.38 | 61.24 / 60.14 | 68.43 / 68.36 | 4.28 / 65.45 |
+| DSpark | 6.85 / 6.74 | 3.79 / 3.56 | 63.71 / 63.21 | 72.20 / 71.43 | 4.26 / 69.53 |
+
+| Opening chunk only | Short at 1 s, first / repeat | Long at 1 s, first / repeat | Short at 13 s, native / Maya | Isolated 131K prefill, tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Plain | 3.54 / 3.39 | 61.05 / 61.22 | 5.67 / 5.19 | 2192.43 |
+| DSpark | 3.83 / 3.69 | 64.79 / 64.84 | 6.67 / 8.14 | 2090.70 |
+
+The release uses the smaller opening only when at least 32,768 uncached rows remain on the normal four-slot Mix configuration. The release measurements below use that exact binary.
+
+| Release | Short during cold 131K, s | Long first token, s | Cold 16K first token, s | Cold 29K edit first token, s | Warm C=1 edit decode, tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain | 3.55 | 61.66 | 7.78 | 21.60 | 42.75 |
+| DSpark | 3.78 | 64.87 | 8.07 | 24.23 | 87.56 |
+
+| Matched decode and counting | Release plain | Maya plain | Release DSpark | Maya DSpark |
+| --- | ---: | ---: | ---: | ---: |
+| Fibonacci C=1, decode tok/s | 50.62 | 54.41 | 79.25 | 77.23 |
+| Reasoning and code C=1, decode tok/s | 49.51 | 49.29 | 60.83 | 56.41 |
+| Two counting sessions, aggregate tok/s | 63.68 | 53.04 | 68.40 | 59.01 |
+| Four counting sessions, aggregate tok/s | 89.59 | 68.82 | 85.41 | 61.55 |
+
+The release answered 44, 45, 46 and 47 on four 1,048,572-token branches, each with four tokens reserved for generation. The scheduler observed two running together during these short answers. A request over the limit received HTTP 400. A separate edit about 1,280 tokens before the end of a near-million-token prompt produced no answer before the 285-second command deadline. [Admission, output and timeout records](cycle54-prefill-quantum.json)
+
+
+The final no-drafter Fibonacci trace captured 20 output intervals after two warm runs. The leading kernels by summed GPU duration were `gguf_staged_gemv_kernel` (180.7 ms), `gguf_moe_w13_kernel` (73.8 ms), `gguf_reordered_k_gemv` (60.6 ms). GPU work on different cards can overlap. [Nsight capture and replay](cycle54-workload.zip)
+
+## Fair scheduling before the opening-chunk change
+
+The native scheduler at `d1ebe2ff9871` gives short pending prompts a turn between long prefill chunks. A short arithmetic request arrived one second into another client's cold 131K prompt. A separate model checker and a Rust trace cover the choice between short and long work. [Matched trials, answers, full coding sessions and protocol checks](cycle53-interactive-prefill.json)
+
+| Short request time to first token, s | Previous native | Fair scheduling, first | Fair scheduling, repeat | Live Maya |
+| --- | ---: | ---: | ---: | ---: |
+| Plain | 59.20 | 6.40 | 6.38 | 4.28 |
+| DSpark | 62.36 | 6.85 | 6.74 | 4.26 |
+
+Retained the alternating selector. Undrafted short-client time to first token fell from 59.20 s to 6.40 and 6.38 s; DSpark fell from 62.36 s to 6.85 and 6.74 s. The cold long client reached its first token in 60.14–61.24 s plain and 63.21–63.71 s drafted. Live Maya took 4.28/4.26 s for the short client and 65.45/69.53 s for the long client. Both native modes returned 42 and 47, passed all eight exact-repository edits and the tool-result check, and completed the three-turn C=1/C=2/C=4 sessions. The four independent plain slots restored their own values in both reorderings. Both mixed comparisons ran without a build in progress. A lower-priority CPU compile overlapped the plain matched short benchmark and part of its repository test, so the previous isolated run remains the throughput baseline for those workloads.
+
+The detailed throughput and capacity tables below record the full run on the preceding binary. The alternating scheduler was also exercised on the matched C=1/C=2/C=4 workloads, a cold 131K prompt, repository edits, tool calls and three-turn coding in both modes.
+
+## Mix-128G on the normal entry
+
+| Workload | Native plain | Maya plain | Native DSpark | Maya DSpark |
+| --- | ---: | ---: | ---: | ---: |
+| Fibonacci, C=1 decode tok/s | 48.93 | 54.41 | 77.25 | 77.23 |
+| Reasoning and code, C=1 decode tok/s | 51.21 | 49.29 | 62.47 | 56.41 |
+| Two counting streams, aggregate tok/s | 62.58 | 53.04 | 62.53 | 59.01 |
+| Four counting streams, aggregate tok/s | 89.99 | 68.82 | 85.17 | 61.55 |
+
+Decode rate excludes time to first token. Aggregate throughput includes queueing and prompt processing. Maya used its installed precision and cache implementation. Our target retains native BF16 KV and FP32 accumulation. The historical Maya records of 55.0 plain, 83.0 short drafted code and 68.4 drafted reasoning were on earlier runs.
+
+| Cold 131K retrieval and explanation | Native plain | Maya plain | Native DSpark | Maya DSpark |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill through first token, tok/s | 2191.75 | 2290.07 | 2083.65 | 2147.05 |
+| Time to first token, s | 59.81 | 57.25 | 62.92 | 61.06 |
+| Decode, tok/s | 42.56 | 46.62 | 53.30 | 55.23 |
+| Generated tokens | 57.00 | 56.00 | 57.00 | 50.00 |
+
+## Real repository edit
+
+The prompt contains five files from this repository and asks for a one-line timeout change. A Python syntax-tree comparison checks the complete returned function. Timings include the HTTP path. The [A/B/B/A study](cycle51-prompt-lookup.json) used 128 prefill chunks and returned the same scalar text with and without prompt lookup. The [normal CLI run](cycle48-serving.json) uses its default allocation.
+
+| DSpark workload | Native 128 chunks | Native normal entry | Live Maya | Maya after a tool turn |
+| --- | ---: | ---: | ---: | ---: |
+| First edit, TTFT (s) | 22.99 | 24.21 | 19.04 | 1.67 |
+| Second edit, TTFT (s) | 0.49 | 0.49 | 1.75 | 1.65 |
+| Second edit, mean ITL (ms) | 11.70 | 11.64 | 11.75 | 11.43 |
+| Second edit, C=1 decode tok/s | 85.49 | 85.89 | 85.09 | 87.52 |
+| Two edits, aggregate tok/s | 69.85 | 70.00 | 12.07 | 47.31 |
+| Four edits, aggregate tok/s | 87.43 | 85.84 | 12.08 | 12.20 |
+
+Maya’s first two-client edit reused 29,170 tokens for one client and reread the whole prompt for its sibling. After the tool turn, both clients reused 29,170 tokens. On both four-client attempts, two clients reread the entire repository. Native prefix reuse and true per-stream measurements are in the linked results.
+
+## Maya-S, cache capacity and quality
+
+On Maya-S, undrafted warm C=1 coding reached **26.45 tok/s** with seven movable experts per large layer. At 131K, native DSpark generated **26.95 tok/s** versus live Maya DSpark’s **17.02**, with cold TTFT of **121.95 s** versus **70.40 s**. Short Fibonacci measured **36.82** versus **18.55 tok/s** and reasoning plus code **32.28** versus **16.84**. Maya won the repeated C=2 counting benchmark (116.11 aggregate on its third pass versus 65.30 natively). The native staged DSpark server completed the 16K/131K retrieval and tool workloads with at least 5.96 GiB of host RAM available. [Full Maya-S comparison](cycle42-mayas-head-to-head.json) · [Measured cache policy](cycle52-mayas-live-experts.json)
+
+The Mix-128G rig returned the four distinct values 47, 57, 67 and 77 from four separate 1,048,572-token inputs, allowing four output tokens per request. Those short answers did not overlap all four decode streams at the limit. The scheduler did observe four independent streams running together at 983,009 tokens (27.19 aggregate tok/s). Maya-S independently retrieved 47 from one 1,048,572-token input, with 917,444 tokens cached. [Four Mix histories and admission limits](cycle41-four-histories.json) · [Maya-S capacity and output checks](cycle47-mayas-single-miss.json)
+
+At 1,047,960 Mix input tokens and high reasoning effort, the engine retrieved 47, subtracted eight and answered **39**. With 1,047,970 input tokens it generated `return 47 - reserved`, which returned **47, 39, 26 and 0** for the four test arguments. The earlier low-effort subtraction returned the retrieved value of 47. These remain individual quality cases. Native Maya-S produced mean EAR@10 **0.999429** with fixed expert choices and **0.994758** with free routing over all 640 scored positions. The combined scorer emitted its full result before its process-cleanup timeout. [Reasoning, code and numerical results](cycle42-mayas-head-to-head.json)
+
+## Experiment decisions
+
+- Keep immutable 512 KiB chunks for host copies of long BF16 compressed keys and values. Each reused chunk must compare equal word for word. Admission and eviction still charge the complete logical snapshot. At 524K the first C=1/C=2/C=4 branches fell from 2.64/4.01/7.21 to 1.79/2.65/4.08 seconds. Repeated branches fell from 2.80/4.16/7.17 to 1.69/2.43/3.99 seconds. A typical save reused 1,673,527,296 bytes. The live Maya C=1 branches took 275.74 and 280.71 seconds. Its first C=2 and C=4 batches exhausted the bounded cycle, and later repeats of those widths were not measured. [Cycle 44](cycle44-prefix-branches.json)
+- Keep one-miss staging for Maya-S scalar IQ3 routing. Warm C1 coding 21.62 to 22.77 tok/s, Fibonacci 18.42 to 19.03, reasoning 20.82 to 21.84, cold-prompt 16K decode 18.10 to 18.78 and 131K decode 17.73 to 18.37. The first short request ran slower after loading (4.75 vs 20.66). One C2 client waited 30.37 s at first use; repeated C2/C4 reached 49.74–52.10 and 91.67–95.93 aggregate. Larger first-token outliers occurred in both arms. The isolated CUDA check was bit-identical, and measured fixed/free EAR@10 on all 640 positions were 0.999429/0.994758. Both local numeric gates passed before the audit command hit its cleanup timeout. Keep the original exact-reference mode. [Cycle 47](cycle47-mayas-single-miss.json)
+- Keep the five-row DSpark proposal. The trained head returns accurate probabilities, but at 0.50 cutoff the 131K answer fell from 53.20 to 40.64 tokens/s. At 0.25 it fell from 52.90 to 49.88 for the same 57 tokens. The lower cutoff gave 59.04 versus 58.69 warm coding and 70.35 versus 71.01 reasoning. There was no repeatable gain across the priority workloads that paid for the additional device projection and shorter windows. Both experiments returned all 28 greedy controls identically on each measured startup. [Cycle 49](cycle49-confidence.json)
+- Device-owned BF16 indices have one temporary host transfer range per compressor, sized for one entire history. The canonical GPU indices retain disjoint ranges for all four slots. The host-only mode still stores each slot independently. Saving synchronizes before copying each result into the snapshot. Restoring waits before the next reuse. [Cycle 50](cycle50-index-staging.json)
+- Use eight rotation slots, including the DMA spare, on the large layers of undrafted Maya-S with the default four device-owned BF16 index slots. Four extra movable experts per qualifying layer use 1.64 GiB more pinned backing than the four-slot policy. The host index change saves 1.875 GiB. The aggregate measured route hit fraction rose from 79.33% to 84.78% and GPU uploads increased from 2.10 to 4.39 GiB through the matched short/retrieval suite. Warm coding rose from 22.81 to 26.45 tok/s, and short reasoning from 21.88 to 24.34. Warm C2 aggregate medians rose from 51.27 to 58.86 and C4 from 94.95 to 104.45 tok/s. Cold 131K decode was nearly unchanged (18.38 to 18.45); TTFT fell from 115.23 to 112.60 s. Keep the smaller allocation for draft or host-only index configurations and the exact reference. [Cycle 52](cycle52-mayas-live-experts.json)
+
+## Three-turn coding sessions
+
+Each session requested a Rust implementation, a revision, and tests. Each server received the same generated repository prefix and generation settings, with a 96-token output cap per turn. Follow-up inputs include the actual preceding reply from that engine. These are workload timings. The separate repository edit above has a syntax-tree correctness check. [Per-session tokens, TTFT, ITL and cache hits](cycle48-serving.json)
+
+| Aggregate end-to-end tok/s | Native plain | Maya plain | Native DSpark | Maya DSpark |
+| --- | ---: | ---: | ---: | ---: |
+| C=1 | 19.12 | 19.89 | 20.26 | 21.23 |
+| C=2 | 31.92 | 20.30 | 29.12 | 20.99 |
+| C=4 | 44.93 | 23.09 | 42.88 | 22.88 |
+| Invalid tool calls at the 96-token cap | 0 | 11 | 0 | 7 |
+
+## Interactive request during another client’s cold 131K prefill
+
+The short client first warmed a small arithmetic prompt, then sent it again one second after the long request body was sent. The timings below are seconds to the first output on the short client. Each mode has one observed overlap. [Timelines, cache use and returned text](cycle48-serving.json)
+
+| Short answer TTFT (s) | Native plain | Maya plain | Native DSpark | Maya DSpark |
+| --- | ---: | ---: | ---: | ---: |
+| Alone, warm | 0.00 | 0.03 | 0.00 | 0.03 |
+| During 131K prefill | 59.20 | 4.28 | 62.36 | 4.26 |
+
+## Shared 524K history
+
+One server per arm, the same 524K ledger, and a different final question per client. Wall time includes all requests in the batch. Both native arms used 128 prefill chunks and disabled vocabulary sharding to isolate the snapshot implementation. The live Maya comparison used its installed Mix profile with four slots and tensor parallelism of two. [Per-stream timings and completed answers](cycle44-prefix-branches.json)
+
+| Batch wall time (s) | Native original | Native shared chunks | Live Maya |
+| --- | ---: | ---: | ---: |
+| First C=1 | 2.64 | 1.79 | 275.74 |
+| First C=2 | 4.01 | 2.65 | cycle timed out |
+| First C=4 | 7.21 | 4.08 | cycle timed out |
+| Repeated C=1 | 2.80 | 1.69 | 280.71 |
+| Repeated C=2 | 4.16 | 2.43 | not measured |
+| Repeated C=4 | 7.17 | 3.99 | not measured |
+| C=4 with explanations | 9.10 | 5.84 | not measured |
+
+The live Maya extension to 655,342 tokens reached the 300-second cycle cap. Its near-one-million-token arithmetic could not be measured on this sequence. At 131K, it returned 39 for the subtraction with high reasoning effort and 8 with reasoning disabled.
+
+The shipping binary also served 4 branches of one 1,048,572-token history with four tokens of generation room per request. It returned 44, 45, 46, 47. The least reused prefix had 1,048,562 tokens. The scheduler observed at most 2 running during these short answers. The separate over-limit request received HTTP 400. [Release capacity results](cycle48-serving.json)
+
+Four independent 16K histories went through 2 changes of slot order. The scheduler observed four running decoders, each request reused 16,376–16,390 tokens, and 2 of 2 batches returned every expected number. [Slot replay](cycle50-index-staging.json)
+
+The shipping Mix-128G build scored mean EAR@10 0.999344 with fixed routing and 0.992181 with free routing. [Numerical results and raw stream data](cycle48-serving.json)
+
+---
+
 # Cycle 33 · Exact attention selection on long-context decode
 
 On the same four RTX 3090s, changing only the attention selector improved repeated 131K decode from 38.62 to 39.77 tokens/s. Cold decode rose from 37.37 to 38.22 tokens/s. Short decode measured 50.19 and 50.13 tokens/s. Both builds returned 47 on all four ledger requests and generated 57 tokens each. Live Project Maya reached 46.62 tokens/s on the cold 131K workload.

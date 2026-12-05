@@ -116,3 +116,9 @@ Private data and optional sliding-window copies retain their conservative charge
 The engine still checks available Linux RAM before allocating a snapshot. Four first-use
 branches of one 524K prefix finished in 4.08 seconds, down from 7.21 seconds
 with independent copies. [Branch measurements](../../results/cycle44-prefix-branches.json)
+
+Four cached Mix branches with distinct audit codes also decoded together at
+1,048,277 input tokens per request, with 256 output tokens reserved apiece.
+The earlier first-use test of a deep edit timed out. Charging shared memory
+once retained a 917,444-token restart point, and the first edit then answered
+in 111.61 seconds. [Deep edits and concurrent replay](../../results/cycle55-shared-cache-budget.json)
