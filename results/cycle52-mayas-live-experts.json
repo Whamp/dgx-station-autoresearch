@@ -892,6 +892,34 @@
       "floor": null
     }
   },
+  "production_ear10": {
+    "fixed": {
+      "ear10_mean": 0.9994290741352145,
+      "ear10_median": 1.0,
+      "ear10_min": 0.9911441536784791,
+      "ear10_p5": 0.9952438561825614,
+      "full_vocab_ear_mean": 0.9993715530390513,
+      "kl_mean": 1.1394207001775094e-05,
+      "max_abs_logit_diff": 5.721582889556885,
+      "positions": 640,
+      "top1_agreement": 0.996875,
+      "top5_agreement": 0.9987499999999997
+    },
+    "free": {
+      "ear10_mean": 0.9947577500927778,
+      "ear10_median": 1.0,
+      "ear10_min": 0.9105579747917762,
+      "ear10_p5": 0.9598435480720731,
+      "full_vocab_ear_mean": 0.994166805327648,
+      "kl_mean": 0.00101143513528535,
+      "max_abs_logit_diff": 6.760871410369873,
+      "positions": 640,
+      "top1_agreement": 0.9890625,
+      "top5_agreement": 0.991249999999998
+    }
+  },
+  "production_audit_finished": 0,
+  "production_wrapper_exit": 137,
   "decision": "Use eight rotation slots, including the DMA spare, on the large layers of undrafted Maya-S with the default four device-owned BF16 index slots. Four extra movable experts per qualifying layer use 1.64 GiB more pinned backing than the four-slot policy. The host index change saves 1.875 GiB. The aggregate measured route hit fraction rose from 79.33% to 84.78% and GPU uploads increased from 2.10 to 4.39 GiB through the matched short/retrieval suite. Warm coding rose from 22.81 to 26.45 tok/s, and short reasoning from 21.88 to 24.34. Warm C2 aggregate medians rose from 51.27 to 58.86 and C4 from 94.95 to 104.45 tok/s. Cold 131K decode was nearly unchanged (18.38 to 18.45); TTFT fell from 115.23 to 112.60 s. Keep the smaller allocation for draft or host-only index configurations and the exact reference.",
-  "archive_sha256": "eb744c1492f3eac695a259fb9eb180d4cebd975c52f5ea586792c0e81bcf420c"
+  "archive_sha256": "5c09fc3908486944f748bff1b39b478525b35b8f8adbc7fa20ae6240a368ff69"
 }
