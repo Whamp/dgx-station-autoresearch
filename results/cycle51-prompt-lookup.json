@@ -527,7 +527,7 @@
     }
   },
   "decision": "Enable prompt lookup for single-stream greedy Mix-128G DSpark. In off/on/on/off order, the warm 29,654-token repository edit ran at 76.53 / 85.49 / 85.46 / 76.34 decode tokens/s. The four cold-edit decode rates were 75.49 / 83.45 / 83.26 / 75.65; cold prefill dominated first-token time. All 32 returned Python functions have exactly the requested syntax tree. Both scalar edits on each startup were byte-identical across all four arms. Some C=4 replies added a Markdown fence, including the final disabled control. The separate 28 coding/reasoning controls matched the scalar target text and length on each startup. Every copied proposal passes through the native target verifier. Sampling, paired verification, plain and exact-reference modes retain their previous proposal paths. Maya-S defaults off until measured.",
-  "archive_sha256": "aeca634b95d0aab1639f1506b7180416551a7209ab8df44ec3be885a926562fe",
+  "archive_sha256": "8f0b53bfb8128a7b60d040971b75f606d8d6a006a64709878ccaa2c6fd5a42c2",
   "causal_replay": {
     "method": "Simulates five proposals, greedy termination on first mismatch, a minimum matching suffix and an 8192-token history. Searches the newest 64 matches and prefers the longest preceding context. Every proposed token occurs before the cursor. A miss advances by one ordinary target token; this gives opportunity counts only, without measuring GPU time. Teacher IDs are exact. Generated texts are decoded/retokenized and omit template control tokens; stream boundary tokenization can differ.",
     "samples": {
@@ -926,7 +926,560 @@
     }
   ],
   "live_maya_repository_edits": {
-    "plain": null,
-    "drafted": null
+    "plain": {
+      "revision": "8b96560",
+      "files": [
+        "crates/ds-config/src/lib.rs",
+        "crates/ds-engine/src/lane.rs",
+        "crates/ds-frontend/src/tokenizer.rs",
+        "crates/ds-server/src/http.rs",
+        "scripts/bench_coding.py"
+      ],
+      "shared_prefix_sha256": "3246a173143d2affa53c32b2a8a66e4bff7451c9a63a597afe6a8d8c896054d3",
+      "batches": [
+        {
+          "c": 1,
+          "wall_s": 20.89884632299072,
+          "aggregate_e2e_tps": 7.703774529548297,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 161,
+              "reasoning_tokens": 0,
+              "ttft_ms": 17233.64,
+              "itl_ms": 22.7,
+              "e2e_s": 20.8652,
+              "decode_s": 3.631598,
+              "decode_tps": 44.06,
+              "e2e_tps": 7.72,
+              "reasoning_text": "",
+              "assistant_text": "def fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=7.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out",
+              "tool_calls": [],
+              "expected_timeout": 7.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 1,
+          "wall_s": 5.0505073410167824,
+          "aggregate_e2e_tps": 32.86798509366792,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1585.68,
+              "itl_ms": 20.99,
+              "e2e_s": 5.0482,
+              "decode_s": 3.46253,
+              "decode_tps": 47.65,
+              "e2e_tps": 32.88,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=12.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 12.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 2,
+          "wall_s": 27.51866457698634,
+          "aggregate_e2e_tps": 12.064538926705376,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1724.49,
+              "itl_ms": 156.18,
+              "e2e_s": 27.4934,
+              "decode_s": 25.768899,
+              "decode_tps": 6.4,
+              "e2e_tps": 6.04,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=17.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 17.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 22233.04,
+              "itl_ms": 32.01,
+              "e2e_s": 27.5148,
+              "decode_s": 5.281788,
+              "decode_tps": 31.24,
+              "e2e_tps": 6.03,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=18.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 18.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 4,
+          "wall_s": 52.54193585799658,
+          "aggregate_e2e_tps": 12.637524467971103,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1784.48,
+              "itl_ms": 306.89,
+              "e2e_s": 52.4211,
+              "decode_s": 50.636575,
+              "decode_tps": 3.26,
+              "e2e_tps": 3.17,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=22.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 22.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 3210.62,
+              "itl_ms": 298.44,
+              "e2e_s": 52.4525,
+              "decode_s": 49.241926,
+              "decode_tps": 3.35,
+              "e2e_tps": 3.16,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=23.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 23.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 34628.1,
+              "itl_ms": 108.53,
+              "e2e_s": 52.5349,
+              "decode_s": 17.90679,
+              "decode_tps": 9.21,
+              "e2e_tps": 3.16,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=24.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 24.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 44299.13,
+              "itl_ms": 49.93,
+              "e2e_s": 52.5376,
+              "decode_s": 8.238462,
+              "decode_tps": 20.03,
+              "e2e_tps": 3.16,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=25.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 25.0,
+              "correct_python_ast": true
+            }
+          ]
+        }
+      ]
+    },
+    "drafted": {
+      "revision": "8b96560",
+      "files": [
+        "crates/ds-config/src/lib.rs",
+        "crates/ds-engine/src/lane.rs",
+        "crates/ds-frontend/src/tokenizer.rs",
+        "crates/ds-server/src/http.rs",
+        "scripts/bench_coding.py"
+      ],
+      "shared_prefix_sha256": "3246a173143d2affa53c32b2a8a66e4bff7451c9a63a597afe6a8d8c896054d3",
+      "batches": [
+        {
+          "c": 1,
+          "wall_s": 21.174607407010626,
+          "aggregate_e2e_tps": 7.8395786429097924,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 19044.18,
+              "itl_ms": 12.77,
+              "e2e_s": 21.1506,
+              "decode_s": 2.106388,
+              "decode_tps": 78.33,
+              "e2e_tps": 7.85,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=7.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 7.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 1,
+          "wall_s": 3.6886243490152992,
+          "aggregate_e2e_tps": 45.00322729917312,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1746.86,
+              "itl_ms": 11.75,
+              "e2e_s": 3.686,
+              "decode_s": 1.939107,
+              "decode_tps": 85.09,
+              "e2e_tps": 45.04,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=12.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 12.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 2,
+          "wall_s": 27.49882849599817,
+          "aggregate_e2e_tps": 12.073241594576114,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 23517.39,
+              "itl_ms": 24.1,
+              "e2e_s": 27.4947,
+              "decode_s": 3.977296,
+              "decode_tps": 41.49,
+              "e2e_tps": 6.04,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=17.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 17.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1875.85,
+              "itl_ms": 153.9,
+              "e2e_s": 27.2701,
+              "decode_s": 25.394224,
+              "decode_tps": 6.5,
+              "e2e_tps": 6.09,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=18.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 18.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 4,
+          "wall_s": 54.967957515997114,
+          "aggregate_e2e_tps": 12.079764830387933,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 36782.76,
+              "itl_ms": 110.15,
+              "e2e_s": 54.9582,
+              "decode_s": 18.17542,
+              "decode_tps": 9.08,
+              "e2e_tps": 3.02,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=22.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 22.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 3528.05,
+              "itl_ms": 309.74,
+              "e2e_s": 54.6346,
+              "decode_s": 51.106566,
+              "decode_tps": 3.23,
+              "e2e_tps": 3.04,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=23.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 23.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 47099.29,
+              "itl_ms": 47.64,
+              "e2e_s": 54.9592,
+              "decode_s": 7.859868,
+              "decode_tps": 20.99,
+              "e2e_tps": 3.02,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=24.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 24.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1894.93,
+              "itl_ms": 318.87,
+              "e2e_s": 54.5083,
+              "decode_s": 52.613335,
+              "decode_tps": 3.14,
+              "e2e_tps": 3.05,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=25.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 25.0,
+              "correct_python_ast": true
+            }
+          ]
+        }
+      ]
+    },
+    "drafted_repeat_after_tool": {
+      "revision": "8b96560",
+      "files": [
+        "crates/ds-config/src/lib.rs",
+        "crates/ds-engine/src/lane.rs",
+        "crates/ds-frontend/src/tokenizer.rs",
+        "crates/ds-server/src/http.rs",
+        "scripts/bench_coding.py"
+      ],
+      "shared_prefix_sha256": "3246a173143d2affa53c32b2a8a66e4bff7451c9a63a597afe6a8d8c896054d3",
+      "batches": [
+        {
+          "c": 1,
+          "wall_s": 3.6005988130054902,
+          "aggregate_e2e_tps": 46.10344240530273,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1668.71,
+              "itl_ms": 11.55,
+              "e2e_s": 3.5741,
+              "decode_s": 1.905402,
+              "decode_tps": 86.6,
+              "e2e_tps": 46.45,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=7.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 7.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 1,
+          "wall_s": 3.543055824993644,
+          "aggregate_e2e_tps": 46.85221125475713,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1654.92,
+              "itl_ms": 11.43,
+              "e2e_s": 3.5403,
+              "decode_s": 1.885372,
+              "decode_tps": 87.52,
+              "e2e_tps": 46.89,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=12.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 12.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 2,
+          "wall_s": 7.017645096988417,
+          "aggregate_e2e_tps": 47.30931750060657,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 3346.78,
+              "itl_ms": 22.22,
+              "e2e_s": 7.0128,
+              "decode_s": 3.666034,
+              "decode_tps": 45.01,
+              "e2e_tps": 23.67,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=17.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 17.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1763.47,
+              "itl_ms": 31.34,
+              "e2e_s": 6.9342,
+              "decode_s": 5.170744,
+              "decode_tps": 31.91,
+              "e2e_tps": 23.94,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=18.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 18.0,
+              "correct_python_ast": true
+            }
+          ]
+        },
+        {
+          "c": 4,
+          "wall_s": 54.44210976900649,
+          "aggregate_e2e_tps": 12.196441372630465,
+          "streams": [
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 1771.17,
+              "itl_ms": 315.76,
+              "e2e_s": 53.8714,
+              "decode_s": 52.100248,
+              "decode_tps": 3.17,
+              "e2e_tps": 3.08,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=22.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 22.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 29170,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 3361.49,
+              "itl_ms": 307.78,
+              "e2e_s": 54.1455,
+              "decode_s": 50.783972,
+              "decode_tps": 3.25,
+              "e2e_tps": 3.07,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=23.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 23.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 36633.75,
+              "itl_ms": 107.88,
+              "e2e_s": 54.4347,
+              "decode_s": 17.800941,
+              "decode_tps": 9.27,
+              "e2e_tps": 3.05,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=24.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 24.0,
+              "correct_python_ast": true
+            },
+            {
+              "status": "completed",
+              "prompt_tokens": 29682,
+              "cached_tokens": 0,
+              "output_tokens": 166,
+              "reasoning_tokens": 0,
+              "ttft_ms": 46800.94,
+              "itl_ms": 46.28,
+              "e2e_s": 54.4378,
+              "decode_s": 7.636835,
+              "decode_tps": 21.61,
+              "e2e_tps": 3.05,
+              "reasoning_text": "",
+              "assistant_text": "```python\ndef fetch_metrics(base_url: str) -> dict[str, float]:\n    out: dict[str, float] = {}\n    try:\n        with urllib.request.urlopen(f\"{base_url}/metrics\", timeout=25.0) as r:\n            for line in r.read().decode(\"utf-8\", errors=\"replace\").splitlines():\n                if line.startswith(\"#\") or not line.strip():\n                    continue\n                parts = line.rsplit(\" \", 1)\n                if len(parts) != 2:\n                    continue\n                k, v = parts\n                base_k = k.split(\"{\", 1)[0]\n                try:\n                    out[base_k] = float(v)\n                except ValueError:\n                    pass\n    except Exception:\n        pass\n    return out\n```",
+              "tool_calls": [],
+              "expected_timeout": 25.0,
+              "correct_python_ast": true
+            }
+          ]
+        }
+      ]
+    }
   }
 }
