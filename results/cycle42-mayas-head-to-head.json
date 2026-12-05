@@ -1,0 +1,4461 @@
+{
+  "cycle": 42,
+  "base": "6a10896",
+  "configuration": "Native DS_GGUF_PREFILL_CHUNKS=16, no neural or suffix drafter. The Maya server used the installed non-abliterated Maya-S pack, native profile in read-only mode, --tp 4 --max-context 1048576 --parallel 4 --dspark none --suffix-draft 0. Both servers ran on private ports on the same 4xRTX3090.",
+  "run_status": {
+    "proof_storage": {
+      "exit": 0,
+      "seconds": 11.053748233010992
+    },
+    "routed_kernel": {
+      "exit": 0,
+      "seconds": 11.31082908299868
+    },
+    "pair_policy": {
+      "exit": 0,
+      "seconds": 612.1007552669907
+    },
+    "maya": {
+      "exit": 0,
+      "seconds": 667.2286724050064
+    },
+    "ear": {
+      "exit": 21,
+      "seconds": 298.2322143499914
+    },
+    "high_context": {
+      "exit": 0,
+      "seconds": 8224.967273071
+    }
+  },
+  "proof_tool_host_memory": {
+    "before": {
+      "MemAvailable": 115448748,
+      "Shmem": 9076204
+    },
+    "after": {
+      "MemAvailable": 122032844,
+      "Shmem": 2507860
+    },
+    "moved": [
+      "TensorLean",
+      "lean-4.34.1-linux",
+      "lean.tar.zst"
+    ],
+    "lean": "Lean (version 4.34.1, x86_64-unknown-linux-gnu, commit 5045d0056413266e57c625dcd7c365b10e377c52, Release)"
+  },
+  "native": {
+    "model_load_s": {
+      "seconds": 157.8985414459894,
+      "stages": 4,
+      "prefill_chunks": 16
+    },
+    "matched": {
+      "fib96_median_tps": 18.42,
+      "fib96_runs": [
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 854.56,
+          "decode_s": 5.2546,
+          "decode_tps": 18.08,
+          "e2e_s": 6.1094,
+          "itl_p50_ms": 55.099,
+          "prefill_tps": 39.79,
+          "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 83,
+          "ttft_ms": 856.34,
+          "decode_s": 4.4522,
+          "decode_tps": 18.42,
+          "e2e_s": 5.3457,
+          "itl_p50_ms": 55.968,
+          "prefill_tps": 39.7,
+          "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 860.0,
+          "decode_s": 5.0893,
+          "decode_tps": 18.67,
+          "e2e_s": 5.9501,
+          "itl_p50_ms": 53.75,
+          "prefill_tps": 39.53,
+          "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+          "reasoning_len": 0
+        }
+      ],
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 1250.68,
+        "decode_s": 12.2499,
+        "decode_tps": 20.82,
+        "e2e_s": 13.5008,
+        "itl_p50_ms": 47.906,
+        "prefill_tps": 43.98,
+        "text_head": "",
+        "reasoning_len": 1089
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 6.235,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 30.8,
+        "per_stream_decode_tps": [
+          17.85,
+          21.09
+        ],
+        "min_stream_tps": 17.85,
+        "max_stream_tps": 21.09,
+        "sum_stream_decode_tps": 38.94,
+        "ttft_ms": [
+          838.65,
+          1714.01
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 8.264,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 46.47,
+        "per_stream_decode_tps": [
+          20.26,
+          13.15,
+          14.86,
+          17.07
+        ],
+        "min_stream_tps": 13.15,
+        "max_stream_tps": 20.26,
+        "sum_stream_decode_tps": 65.34,
+        "ttft_ms": [
+          3573.71,
+          833.28,
+          1741.04,
+          2638.69
+        ]
+      }
+    },
+    "repeated_batches": {
+      "2": [
+        {
+          "concurrency": 2,
+          "wall_s": 30.291,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 6.34,
+          "per_stream_decode_tps": [
+            26.2,
+            25.92
+          ],
+          "min_stream_tps": 25.92,
+          "max_stream_tps": 26.2,
+          "sum_stream_decode_tps": 52.12,
+          "ttft_ms": [
+            11.27,
+            26622.7
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 3.966,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 48.42,
+          "per_stream_decode_tps": [
+            24.3,
+            24.22
+          ],
+          "min_stream_tps": 24.22,
+          "max_stream_tps": 24.3,
+          "sum_stream_decode_tps": 48.52,
+          "ttft_ms": [
+            1.93,
+            41.05
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 3.902,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 49.2,
+          "per_stream_decode_tps": [
+            24.69,
+            24.6
+          ],
+          "min_stream_tps": 24.6,
+          "max_stream_tps": 24.69,
+          "sum_stream_decode_tps": 49.29,
+          "ttft_ms": [
+            1.66,
+            39.99
+          ]
+        }
+      ],
+      "4": [
+        {
+          "concurrency": 4,
+          "wall_s": 4.347,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 88.34,
+          "per_stream_decode_tps": [
+            22.88,
+            22.68,
+            22.63,
+            22.69
+          ],
+          "min_stream_tps": 22.63,
+          "max_stream_tps": 22.88,
+          "sum_stream_decode_tps": 90.88,
+          "ttft_ms": [
+            2.0,
+            157.05,
+            91.55,
+            40.76
+          ]
+        },
+        {
+          "concurrency": 4,
+          "wall_s": 34.316,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 11.19,
+          "per_stream_decode_tps": [
+            24.84,
+            24.69,
+            24.71,
+            28.29
+          ],
+          "min_stream_tps": 24.69,
+          "max_stream_tps": 28.29,
+          "sum_stream_decode_tps": 102.53,
+          "ttft_ms": [
+            2.33,
+            91.62,
+            41.57,
+            30956.11
+          ]
+        },
+        {
+          "concurrency": 4,
+          "wall_s": 4.167,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 92.16,
+          "per_stream_decode_tps": [
+            23.86,
+            23.68,
+            23.62,
+            23.67
+          ],
+          "min_stream_tps": 23.62,
+          "max_stream_tps": 23.86,
+          "sum_stream_decode_tps": 94.83,
+          "ttft_ms": [
+            2.75,
+            152.89,
+            90.67,
+            41.31
+          ]
+        }
+      ]
+    },
+    "cold_16k": {
+      "status": "completed",
+      "input_tokens": 16411,
+      "cached_tokens": 0,
+      "output_tokens": 92,
+      "ttft_ms": 15950.75,
+      "decode_s": 5.0281,
+      "decode_tps": 18.1,
+      "e2e_s": 21.0311,
+      "itl_p50_ms": 56.143,
+      "prefill_tps": 1028.85,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+      "reasoning_len": 0
+    },
+    "cold_131k": {
+      "status": "completed",
+      "input_tokens": 131099,
+      "cached_tokens": 0,
+      "output_tokens": 63,
+      "ttft_ms": 114830.02,
+      "decode_s": 3.4971,
+      "decode_tps": 17.73,
+      "e2e_s": 118.3833,
+      "itl_p50_ms": 58.271,
+      "prefill_tps": 1141.68,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+      "reasoning_len": 0
+    },
+    "tool_first": {
+      "status": "completed",
+      "prompt_tokens": 8287,
+      "cached_tokens": 0,
+      "output_tokens": 67,
+      "reasoning_tokens": 21,
+      "ttft_ms": 22781.26,
+      "itl_ms": 45.76,
+      "e2e_s": 25.8015,
+      "decode_s": 3.020261,
+      "decode_tps": 21.85,
+      "e2e_tps": 2.6,
+      "reasoning_text": "The user wants me to look up the audit code for \"violet coupler\" using the tool.",
+      "assistant_text": "",
+      "tool_calls": [
+        {
+          "arguments": "{\"item\":\"violet coupler\"}",
+          "call_id": "call_1_c49a1e71",
+          "id": "fc_e84c6e8673b04086",
+          "name": "lookup_audit_code",
+          "status": "completed",
+          "type": "function_call"
+        }
+      ]
+    },
+    "tool_second": {
+      "status": "completed",
+      "prompt_tokens": 8104,
+      "cached_tokens": 7990,
+      "output_tokens": 3,
+      "reasoning_tokens": 0,
+      "ttft_ms": 2071.1,
+      "itl_ms": 17.76,
+      "e2e_s": 2.1066,
+      "decode_s": 0.03552,
+      "decode_tps": 56.31,
+      "e2e_tps": 1.42,
+      "reasoning_text": "",
+      "assistant_text": "47",
+      "tool_calls": []
+    },
+    "shutdown": 0,
+    "repeated_c1": {
+      "decode_tps": 21.617891228831006,
+      "ttft_ms": 1.6881194896996021,
+      "itl_ms": 46.257981212624514
+    },
+    "native_capacity": {},
+    "minimum_host_available_kib": 7262792
+  },
+  "maya": {
+    "model_load_s": null,
+    "matched": {
+      "fib96_median_tps": 21.24,
+      "fib96_runs": [
+        {
+          "status": "completed",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 83,
+          "ttft_ms": 1893.54,
+          "decode_s": 8.8694,
+          "decode_tps": 9.25,
+          "e2e_s": 10.7643,
+          "itl_p50_ms": 117.506,
+          "prefill_tps": 17.96,
+          "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iteratively).\"\"\"\n    if n < 0:\n        raise ValueError(\"n",
+          "reasoning_len": 0
+        },
+        {
+          "status": "completed",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 83,
+          "ttft_ms": 1175.77,
+          "decode_s": 3.3021,
+          "decode_tps": 24.83,
+          "e2e_s": 4.4779,
+          "itl_p50_ms": 40.655,
+          "prefill_tps": 28.92,
+          "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+          "reasoning_len": 0
+        },
+        {
+          "status": "incomplete",
+          "input_tokens": 34,
+          "cached_tokens": 0,
+          "output_tokens": 96,
+          "ttft_ms": 1229.64,
+          "decode_s": 4.4725,
+          "decode_tps": 21.24,
+          "e2e_s": 5.7029,
+          "itl_p50_ms": 39.619,
+          "prefill_tps": 27.65,
+          "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+          "reasoning_len": 0
+        }
+      ],
+      "code_reason_256": {
+        "status": "incomplete",
+        "input_tokens": 55,
+        "cached_tokens": 0,
+        "output_tokens": 256,
+        "ttft_ms": 2310.15,
+        "decode_s": 18.4564,
+        "decode_tps": 13.82,
+        "e2e_s": 20.7686,
+        "itl_p50_ms": 65.681,
+        "prefill_tps": 23.81,
+        "text_head": "",
+        "reasoning_len": 1128
+      },
+      "c2": {
+        "concurrency": 2,
+        "wall_s": 10.772,
+        "total_output_tokens": 192,
+        "agg_e2e_tps": 17.82,
+        "per_stream_decode_tps": [
+          10.03,
+          11.78
+        ],
+        "min_stream_tps": 10.03,
+        "max_stream_tps": 11.78,
+        "sum_stream_decode_tps": 21.81,
+        "ttft_ms": [
+          1279.93,
+          2690.74
+        ]
+      },
+      "c4": {
+        "concurrency": 4,
+        "wall_s": 10.106,
+        "total_output_tokens": 384,
+        "agg_e2e_tps": 38.0,
+        "per_stream_decode_tps": [
+          11.96,
+          10.62,
+          16.66,
+          13.76
+        ],
+        "min_stream_tps": 10.62,
+        "max_stream_tps": 16.66,
+        "sum_stream_decode_tps": 53.0,
+        "ttft_ms": [
+          2135.77,
+          1082.68,
+          4401.03,
+          3201.38
+        ]
+      }
+    },
+    "repeated_batches": {
+      "2": [
+        {
+          "concurrency": 2,
+          "wall_s": 5.209,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 36.86,
+          "per_stream_decode_tps": [
+            22.8,
+            30.47
+          ],
+          "min_stream_tps": 22.8,
+          "max_stream_tps": 30.47,
+          "sum_stream_decode_tps": 53.27,
+          "ttft_ms": [
+            1038.49,
+            2087.77
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 3.24,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 59.26,
+          "per_stream_decode_tps": [
+            30.01,
+            30.76
+          ],
+          "min_stream_tps": 30.01,
+          "max_stream_tps": 30.76,
+          "sum_stream_decode_tps": 60.77,
+          "ttft_ms": [
+            72.01,
+            148.79
+          ]
+        },
+        {
+          "concurrency": 2,
+          "wall_s": 3.06,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 62.74,
+          "per_stream_decode_tps": [
+            31.49,
+            32.05
+          ],
+          "min_stream_tps": 31.49,
+          "max_stream_tps": 32.05,
+          "sum_stream_decode_tps": 63.54,
+          "ttft_ms": [
+            40.63,
+            93.81
+          ]
+        }
+      ],
+      "4": [
+        {
+          "concurrency": 4,
+          "wall_s": 8.354,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 45.96,
+          "per_stream_decode_tps": [
+            13.08,
+            15.13,
+            18.11,
+            22.45
+          ],
+          "min_stream_tps": 13.08,
+          "max_stream_tps": 22.45,
+          "sum_stream_decode_tps": 68.77,
+          "ttft_ms": [
+            1032.98,
+            2053.36,
+            3105.27,
+            4120.06
+          ]
+        },
+        {
+          "concurrency": 4,
+          "wall_s": 4.216,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 91.09,
+          "per_stream_decode_tps": [
+            23.07,
+            23.39,
+            23.8,
+            23.2
+          ],
+          "min_stream_tps": 23.07,
+          "max_stream_tps": 23.8,
+          "sum_stream_decode_tps": 93.46,
+          "ttft_ms": [
+            40.02,
+            153.18,
+            222.14,
+            95.65
+          ]
+        },
+        {
+          "concurrency": 4,
+          "wall_s": 4.195,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 91.54,
+          "per_stream_decode_tps": [
+            23.2,
+            23.26,
+            23.42,
+            23.77
+          ],
+          "min_stream_tps": 23.2,
+          "max_stream_tps": 23.77,
+          "sum_stream_decode_tps": 93.65,
+          "ttft_ms": [
+            38.03,
+            85.33,
+            136.37,
+            194.59
+          ]
+        }
+      ]
+    },
+    "cold_16k": {
+      "status": "completed",
+      "input_tokens": 16411,
+      "cached_tokens": 0,
+      "output_tokens": 72,
+      "ttft_ms": 14724.57,
+      "decode_s": 16.0306,
+      "decode_tps": 4.43,
+      "e2e_s": 30.7557,
+      "itl_p50_ms": 210.023,
+      "prefill_tps": 1114.53,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the reference ",
+      "reasoning_len": 0
+    },
+    "cold_131k": {
+      "status": "completed",
+      "input_tokens": 131099,
+      "cached_tokens": 0,
+      "output_tokens": 92,
+      "ttft_ms": 69093.46,
+      "decode_s": 6.1234,
+      "decode_tps": 14.86,
+      "e2e_s": 75.2181,
+      "itl_p50_ms": 64.339,
+      "prefill_tps": 1897.42,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, use only the facts explicitly stated in the ledger: each item\u2019s verified",
+      "reasoning_len": 0
+    },
+    "tool_first": {
+      "status": "completed",
+      "prompt_tokens": 8285,
+      "cached_tokens": 0,
+      "output_tokens": 28,
+      "reasoning_tokens": 0,
+      "ttft_ms": 17483.08,
+      "itl_ms": 144.85,
+      "e2e_s": 21.394,
+      "decode_s": 3.910886,
+      "decode_tps": 6.9,
+      "e2e_tps": 1.31,
+      "reasoning_text": "",
+      "assistant_text": "",
+      "tool_calls": [
+        {
+          "id": "fc_6b17ac280c8742fdb8e657d6",
+          "type": "function_call",
+          "status": "completed",
+          "call_id": "call_8d5e5dcc3a4249b9a9f7988c",
+          "name": "lookup_audit_code",
+          "arguments": "{\"item\":\"violet coupler\"}"
+        }
+      ]
+    },
+    "tool_second": {
+      "status": "completed",
+      "prompt_tokens": 8083,
+      "cached_tokens": 0,
+      "output_tokens": 16,
+      "reasoning_tokens": 14,
+      "ttft_ms": 14699.01,
+      "itl_ms": 59.59,
+      "e2e_s": 15.5929,
+      "decode_s": 0.893912,
+      "decode_tps": 16.78,
+      "e2e_tps": 1.03,
+      "reasoning_text": "The tool returned code 47. Reply with just the number.",
+      "assistant_text": "47",
+      "tool_calls": []
+    },
+    "shutdown": 0
+  },
+  "dspark": {
+    "native": {
+      "matched": null,
+      "short": null,
+      "repeated_batches": null,
+      "cold_16k": null,
+      "cold_131k": null,
+      "tool_first": null,
+      "tool_second": null,
+      "native_binary": "/tmp/ds-kernel-verification/cycle32/release40-bin",
+      "shutdown": -9
+    },
+    "native_reduced_host_staging": {
+      "matched": {
+        "fib96_median_tps": 36.82,
+        "fib96_runs": [
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 926.32,
+            "decode_s": 2.5798,
+            "decode_tps": 36.82,
+            "e2e_s": 3.5063,
+            "itl_p50_ms": 0.026,
+            "prefill_tps": 36.7,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          },
+          {
+            "status": "completed",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 83,
+            "ttft_ms": 925.31,
+            "decode_s": 2.3042,
+            "decode_tps": 35.59,
+            "e2e_s": 3.308,
+            "itl_p50_ms": 0.031,
+            "prefill_tps": 36.74,
+            "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iterative).\"\"\"\n    if n < 0:\n        raise ValueError(\"n m",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 928.27,
+            "decode_s": 2.5198,
+            "decode_tps": 37.7,
+            "e2e_s": 3.4483,
+            "itl_p50_ms": 0.03,
+            "prefill_tps": 36.63,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          }
+        ],
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 1345.17,
+          "decode_s": 7.9008,
+          "decode_tps": 32.28,
+          "e2e_s": 9.2462,
+          "itl_p50_ms": 0.043,
+          "prefill_tps": 40.89,
+          "text_head": "",
+          "reasoning_len": 1089
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 5.17,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 37.14,
+          "per_stream_decode_tps": [
+            22.86,
+            29.15
+          ],
+          "min_stream_tps": 22.86,
+          "max_stream_tps": 29.15,
+          "sum_stream_decode_tps": 52.01,
+          "ttft_ms": [
+            899.02,
+            1907.08
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 9.121,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 42.1,
+          "per_stream_decode_tps": [
+            12.3,
+            18.23,
+            13.54,
+            15.5
+          ],
+          "min_stream_tps": 12.3,
+          "max_stream_tps": 18.23,
+          "sum_stream_decode_tps": 59.57,
+          "ttft_ms": [
+            926.7,
+            3907.88,
+            1971.95,
+            2933.83
+          ]
+        }
+      },
+      "short": [
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 0
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1384.5331380143762,
+          "itl_ms": 28.000761952808524,
+          "decode_tps": 35.71331386215004,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.844698010245338,
+          "itl_ms": 26.57731999203152,
+          "decode_tps": 37.62606614586507,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.1159320129081607,
+          "itl_ms": 26.5205158660918,
+          "decode_tps": 37.706657180019825,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.4272330154199153,
+          "itl_ms": 26.54221680315072,
+          "decode_tps": 37.67582818784353,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        },
+        {
+          "temperature": 0,
+          "seed": 29,
+          "usage": {
+            "input_tokens": 48,
+            "input_tokens_details": {
+              "cached_tokens": 48
+            },
+            "output_tokens": 128,
+            "output_tokens_details": {
+              "reasoning_tokens": 128
+            },
+            "total_tokens": 176
+          },
+          "ttft_ms": 1.1196690029464662,
+          "itl_ms": 26.533483354352768,
+          "decode_tps": 37.68822911960227,
+          "text": "The user wants a thread-safe LRU cache in Python with type hints and a usage example. Let me implement this properly.\n\nI'll use `OrderedDict` for O(1) operations and `threading.RLock` for thread safety. I'll make it generic with TypeVar.\n\nKey operations:\n- `get(key)` - returns value or None, moves to end\n- `put(key, value)` - inserts/updates, evicts LRU if over capacity\n- `__contains__`, `__len__`, `__repr__`\n- Maybe `peek` (get without updating order)\n-"
+        }
+      ],
+      "repeated_batches": {
+        "2": [
+          {
+            "concurrency": 2,
+            "wall_s": 3.083,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 62.28,
+            "per_stream_decode_tps": [
+              32.13,
+              32.08
+            ],
+            "min_stream_tps": 32.08,
+            "max_stream_tps": 32.13,
+            "sum_stream_decode_tps": 64.21,
+            "ttft_ms": [
+              123.71,
+              11.39
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 2.985,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 64.32,
+            "per_stream_decode_tps": [
+              32.92,
+              33.02
+            ],
+            "min_stream_tps": 32.92,
+            "max_stream_tps": 33.02,
+            "sum_stream_decode_tps": 65.94,
+            "ttft_ms": [
+              1.73,
+              107.14
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 2.94,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 65.3,
+            "per_stream_decode_tps": [
+              33.42,
+              33.53
+            ],
+            "min_stream_tps": 33.42,
+            "max_stream_tps": 33.53,
+            "sum_stream_decode_tps": 66.95,
+            "ttft_ms": [
+              1.84,
+              105.89
+            ]
+          }
+        ],
+        "4": [
+          {
+            "concurrency": 4,
+            "wall_s": 4.795,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 80.09,
+            "per_stream_decode_tps": [
+              21.58,
+              20.95,
+              20.49,
+              20.59
+            ],
+            "min_stream_tps": 20.49,
+            "max_stream_tps": 21.58,
+            "sum_stream_decode_tps": 83.61,
+            "ttft_ms": [
+              2.17,
+              216.32,
+              155.45,
+              106.7
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 4.648,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 82.62,
+            "per_stream_decode_tps": [
+              22.47,
+              21.4,
+              21.46,
+              21.37
+            ],
+            "min_stream_tps": 21.37,
+            "max_stream_tps": 22.47,
+            "sum_stream_decode_tps": 86.7,
+            "ttft_ms": [
+              1.96,
+              208.29,
+              102.57,
+              148.51
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 4.578,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 83.88,
+            "per_stream_decode_tps": [
+              22.81,
+              21.73,
+              21.7,
+              21.79
+            ],
+            "min_stream_tps": 21.7,
+            "max_stream_tps": 22.81,
+            "sum_stream_decode_tps": 88.03,
+            "ttft_ms": [
+              2.33,
+              205.64,
+              147.33,
+              100.8
+            ]
+          }
+        ]
+      },
+      "cold_16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 92,
+        "ttft_ms": 17035.47,
+        "decode_s": 3.2792,
+        "decode_tps": 27.75,
+        "e2e_s": 20.3148,
+        "itl_p50_ms": 0.042,
+        "prefill_tps": 963.34,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the itemized list, us",
+        "reasoning_len": 0
+      },
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 63,
+        "ttft_ms": 121948.05,
+        "decode_s": 2.3002,
+        "decode_tps": 26.95,
+        "e2e_s": 124.2485,
+        "itl_p50_ms": 0.036,
+        "prefill_tps": 1075.04,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item number to its stated verified capacity in the ledger\u2014Ite",
+        "reasoning_len": 0
+      },
+      "tool_first": {
+        "status": "completed",
+        "prompt_tokens": 8287,
+        "cached_tokens": 0,
+        "output_tokens": 67,
+        "reasoning_tokens": 21,
+        "ttft_ms": 24984.29,
+        "itl_ms": 25.01,
+        "e2e_s": 26.6351,
+        "decode_s": 1.650858,
+        "decode_tps": 39.98,
+        "e2e_tps": 2.52,
+        "reasoning_text": "The user wants me to look up the audit code for \"violet coupler\" using the tool.",
+        "assistant_text": "",
+        "tool_calls": [
+          {
+            "arguments": "{\"item\":\"violet coupler\"}",
+            "call_id": "call_1_202e1157",
+            "id": "fc_c8c20b5acc924439",
+            "name": "lookup_audit_code",
+            "status": "completed",
+            "type": "function_call"
+          }
+        ]
+      },
+      "tool_second": {
+        "status": "completed",
+        "prompt_tokens": 8104,
+        "cached_tokens": 7990,
+        "output_tokens": 3,
+        "reasoning_tokens": 0,
+        "ttft_ms": 2200.45,
+        "itl_ms": 16.97,
+        "e2e_s": 2.2344,
+        "decode_s": 0.033949,
+        "decode_tps": 58.91,
+        "e2e_tps": 1.34,
+        "reasoning_text": "",
+        "assistant_text": "47",
+        "tool_calls": []
+      },
+      "native_binary": "/tmp/ds-kernel-verification/cycle32/index-staging-bin",
+      "shutdown": 0
+    },
+    "maya": {
+      "matched": {
+        "fib96_median_tps": 18.55,
+        "fib96_runs": [
+          {
+            "status": "completed",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 83,
+            "ttft_ms": 1503.73,
+            "decode_s": 6.1541,
+            "decode_tps": 13.32,
+            "e2e_s": 7.6588,
+            "itl_p50_ms": 0.08,
+            "prefill_tps": 22.61,
+            "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iteratively).\"\"\"\n    if n < 0:\n        raise ValueError(\"n",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 1084.67,
+            "decode_s": 5.1206,
+            "decode_tps": 18.55,
+            "e2e_s": 6.2063,
+            "itl_p50_ms": 0.074,
+            "prefill_tps": 31.35,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          },
+          {
+            "status": "incomplete",
+            "input_tokens": 34,
+            "cached_tokens": 0,
+            "output_tokens": 96,
+            "ttft_ms": 1030.58,
+            "decode_s": 3.8426,
+            "decode_tps": 24.72,
+            "e2e_s": 4.8738,
+            "itl_p50_ms": 0.075,
+            "prefill_tps": 32.99,
+            "text_head": "Here's a clean iterative implementation of the Fibonacci function:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacc",
+            "reasoning_len": 0
+          }
+        ],
+        "code_reason_256": {
+          "status": "incomplete",
+          "input_tokens": 55,
+          "cached_tokens": 0,
+          "output_tokens": 256,
+          "ttft_ms": 1648.2,
+          "decode_s": 15.1434,
+          "decode_tps": 16.84,
+          "e2e_s": 16.7918,
+          "itl_p50_ms": 0.092,
+          "prefill_tps": 33.37,
+          "text_head": "",
+          "reasoning_len": 1059
+        },
+        "c2": {
+          "concurrency": 2,
+          "wall_s": 6.842,
+          "total_output_tokens": 192,
+          "agg_e2e_tps": 28.06,
+          "per_stream_decode_tps": [
+            16.55,
+            22.37
+          ],
+          "min_stream_tps": 16.55,
+          "max_stream_tps": 22.37,
+          "sum_stream_decode_tps": 38.92,
+          "ttft_ms": [
+            1081.01,
+            2576.64
+          ]
+        },
+        "c4": {
+          "concurrency": 4,
+          "wall_s": 10.324,
+          "total_output_tokens": 384,
+          "agg_e2e_tps": 37.19,
+          "per_stream_decode_tps": [
+            10.47,
+            13.92,
+            11.84,
+            16.78
+          ],
+          "min_stream_tps": 10.47,
+          "max_stream_tps": 16.78,
+          "sum_stream_decode_tps": 53.01,
+          "ttft_ms": [
+            1082.67,
+            3498.49,
+            2253.81,
+            4660.93
+          ]
+        }
+      },
+      "short": null,
+      "repeated_batches": {
+        "2": [
+          {
+            "concurrency": 2,
+            "wall_s": 3.675,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 52.24,
+            "per_stream_decode_tps": [
+              35.79,
+              60.14
+            ],
+            "min_stream_tps": 35.79,
+            "max_stream_tps": 60.14,
+            "sum_stream_decode_tps": 95.93,
+            "ttft_ms": [
+              1015.34,
+              2090.76
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 1.721,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 111.54,
+            "per_stream_decode_tps": [
+              57.35,
+              61.5
+            ],
+            "min_stream_tps": 57.35,
+            "max_stream_tps": 61.5,
+            "sum_stream_decode_tps": 118.85,
+            "ttft_ms": [
+              62.1,
+              174.8
+            ]
+          },
+          {
+            "concurrency": 2,
+            "wall_s": 1.654,
+            "total_output_tokens": 192,
+            "agg_e2e_tps": 116.11,
+            "per_stream_decode_tps": [
+              62.8,
+              59.01
+            ],
+            "min_stream_tps": 59.01,
+            "max_stream_tps": 62.8,
+            "sum_stream_decode_tps": 121.81,
+            "ttft_ms": [
+              138.88,
+              40.4
+            ]
+          }
+        ],
+        "4": [
+          {
+            "concurrency": 4,
+            "wall_s": 7.931,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 48.42,
+            "per_stream_decode_tps": [
+              14.12,
+              16.41,
+              19.87,
+              25.58
+            ],
+            "min_stream_tps": 14.12,
+            "max_stream_tps": 25.58,
+            "sum_stream_decode_tps": 75.98,
+            "ttft_ms": [
+              1044.61,
+              2088.08,
+              3148.1,
+              4215.22
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 4.102,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 93.62,
+            "per_stream_decode_tps": [
+              24.26,
+              24.77,
+              24.25,
+              25.72
+            ],
+            "min_stream_tps": 24.25,
+            "max_stream_tps": 25.72,
+            "sum_stream_decode_tps": 99.0,
+            "ttft_ms": [
+              49.56,
+              263.96,
+              139.03,
+              405.33
+            ]
+          },
+          {
+            "concurrency": 4,
+            "wall_s": 3.991,
+            "total_output_tokens": 384,
+            "agg_e2e_tps": 96.21,
+            "per_stream_decode_tps": [
+              24.95,
+              25.31,
+              26.21,
+              24.88
+            ],
+            "min_stream_tps": 24.88,
+            "max_stream_tps": 26.21,
+            "sum_stream_decode_tps": 101.35,
+            "ttft_ms": [
+              38.73,
+              234.35,
+              363.68,
+              118.86
+            ]
+          }
+        ]
+      },
+      "cold_16k": {
+        "status": "completed",
+        "input_tokens": 16411,
+        "cached_tokens": 0,
+        "output_tokens": 87,
+        "ttft_ms": 14913.86,
+        "decode_s": 8.4023,
+        "decode_tps": 10.24,
+        "e2e_s": 23.3172,
+        "itl_p50_ms": 0.138,
+        "prefill_tps": 1100.39,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, locate the specific item in the numbered list and read its stated verifi",
+        "reasoning_len": 0
+      },
+      "cold_131k": {
+        "status": "completed",
+        "input_tokens": 131099,
+        "cached_tokens": 0,
+        "output_tokens": 51,
+        "ttft_ms": 70397.31,
+        "decode_s": 2.9377,
+        "decode_tps": 17.02,
+        "e2e_s": 73.3362,
+        "itl_p50_ms": 22.449,
+        "prefill_tps": 1862.27,
+        "text_head": "47\n\nTo verify entries in this inventory ledger, match each item to its stated verified capacity in the ledger\u2014Item 05 is",
+        "reasoning_len": 0
+      },
+      "tool_first": {
+        "status": "completed",
+        "prompt_tokens": 8285,
+        "cached_tokens": 0,
+        "output_tokens": 28,
+        "reasoning_tokens": 0,
+        "ttft_ms": 14640.01,
+        "itl_ms": 113.44,
+        "e2e_s": 17.7029,
+        "decode_s": 3.062879,
+        "decode_tps": 8.82,
+        "e2e_tps": 1.58,
+        "reasoning_text": "",
+        "assistant_text": "",
+        "tool_calls": [
+          {
+            "id": "fc_4ab6b87a9c6f421ca264f072",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "call_c627b80129754d438fe0204c",
+            "name": "lookup_audit_code",
+            "arguments": "{\"item\":\"violet coupler\"}"
+          }
+        ]
+      },
+      "tool_second": {
+        "status": "completed",
+        "prompt_tokens": 8083,
+        "cached_tokens": 0,
+        "output_tokens": 3,
+        "reasoning_tokens": 1,
+        "ttft_ms": 14287.21,
+        "itl_ms": 0.48,
+        "e2e_s": 14.2882,
+        "decode_s": 0.000969,
+        "decode_tps": 2064.43,
+        "e2e_tps": 0.21,
+        "reasoning_text": "",
+        "assistant_text": "47",
+        "tool_calls": []
+      },
+      "native_binary": null,
+      "shutdown": 0
+    }
+  },
+  "on_rig_expert_counters_through_short_and_retrieval": {
+    "native": {
+      "vram_hits_total": [
+        30693,
+        28258,
+        31574,
+        30555
+      ],
+      "routes_total": [
+        38160,
+        38160,
+        38160,
+        38160
+      ],
+      "promotions_total": [
+        50,
+        58,
+        49,
+        48
+      ],
+      "upload_bytes_total": [
+        574525440,
+        614707200,
+        519321600,
+        549273600
+      ],
+      "resident_fraction": 0.7932389937106918
+    },
+    "single_mapped_expert": {
+      "vram_hits_total": [
+        30693,
+        28258,
+        31569,
+        30555
+      ],
+      "routes_total": [
+        38160,
+        38160,
+        38160,
+        38160
+      ],
+      "promotions_total": [
+        50,
+        58,
+        49,
+        48
+      ],
+      "upload_bytes_total": [
+        574525440,
+        614707200,
+        519321600,
+        549273600
+      ],
+      "resident_fraction": 0.7932062368972747
+    },
+    "native_reduced_host_staging": {
+      "vram_hits_total": [
+        44713,
+        37044,
+        36505,
+        30383
+      ],
+      "routes_total": [
+        57540,
+        51780,
+        45420,
+        38160
+      ],
+      "promotions_total": [
+        64,
+        62,
+        54,
+        52
+      ],
+      "upload_bytes_total": [
+        728985600,
+        657100800,
+        572313600,
+        595722240
+      ],
+      "resident_fraction": 0.770580611715915
+    }
+  },
+  "supplement": {
+    "confidence": 1,
+    "release_plain": 0,
+    "single_plain": 0,
+    "release_audit": 0
+  },
+  "reference_capture_notes": "The reference command reached its cycle limit after all five domains completed. The byte counts after each header matched the complete 640 x 129280 FP32 outputs and all routed ID/weight records. Subsequent fixed-route reads validate the header and refuse trailing or incomplete data.",
+  "ear10": {
+    "fixed_router": {
+      "ear10_mean": 0.9994290741352145,
+      "ear10_median": 1.0,
+      "ear10_min": 0.9911441536784791,
+      "ear10_p5": 0.9952438561825614,
+      "full_vocab_ear_mean": 0.9993715530390513,
+      "kl_mean": 1.1394207001775094e-05,
+      "max_abs_logit_diff": 5.721582889556885,
+      "positions": 640,
+      "top1_agreement": 0.996875,
+      "top5_agreement": 0.9987499999999997
+    },
+    "free_router": {
+      "ear10_mean": 0.9947577500927778,
+      "ear10_median": 1.0,
+      "ear10_min": 0.9105579747917762,
+      "ear10_p5": 0.9598435480720731,
+      "full_vocab_ear_mean": 0.994166805327648,
+      "kl_mean": 0.00101143513528535,
+      "max_abs_logit_diff": 6.760871410369873,
+      "positions": 640,
+      "top1_agreement": 0.9890625,
+      "top5_agreement": 0.991249999999998
+    }
+  },
+  "production_maya_s_ear10": {
+    "fixed": {
+      "ear10_mean": 0.9994290741352145,
+      "ear10_median": 1.0,
+      "ear10_min": 0.9911441536784791,
+      "ear10_p5": 0.9952438561825614,
+      "full_vocab_ear_mean": 0.9993715530390513,
+      "kl_mean": 1.1394207001775094e-05,
+      "max_abs_logit_diff": 5.721582889556885,
+      "positions": 640,
+      "top1_agreement": 0.996875,
+      "top5_agreement": 0.9987499999999997
+    },
+    "free": {
+      "ear10_mean": 0.9947577500927778,
+      "ear10_median": 1.0,
+      "ear10_min": 0.9105579747917762,
+      "ear10_p5": 0.9598435480720731,
+      "full_vocab_ear_mean": 0.994166805327648,
+      "kl_mean": 0.00101143513528535,
+      "max_abs_logit_diff": 6.760871410369873,
+      "positions": 640,
+      "top1_agreement": 0.9890625,
+      "top5_agreement": 0.991249999999998
+    },
+    "score_exit": 0,
+    "combined_wrapper_exit": 137
+  },
+  "live_policy_replay": {
+    "mix": {
+      "checkpoint": "/mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G",
+      "live_slots": [
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15,
+        15
+      ],
+      "method": "Independent fresh cache per one of five 128-position teacher-forced scalar traces. Replays the existing six IDs per layer, installed profile prior, fixed owners, rotating spare, 1.25\u00d7 hysteresis and maximum two uploads per GPU per step. Every queued copy becomes available for publication after one full decode step. Prompt variant observes the entire preceding prompt to seed heat only; no swaps are free. No measured device time or transfer overlap. Actual co-serving and sustained warm state can differ.",
+      "domains": {
+        "rust": {
+          "shipped": {
+            "routes": 30720,
+            "misses": 748,
+            "multi_miss_layers": 76,
+            "mapped_weight_MiB": 5010.205078125,
+            "queued_swaps": 225,
+            "uploaded_MiB": 1507.939453125,
+            "hit_fraction": 0.9756510416666667
+          },
+          "prompt_seeded": {
+            "routes": 30720,
+            "misses": 705,
+            "multi_miss_layers": 64,
+            "mapped_weight_MiB": 4726.494140625,
+            "queued_swaps": 248,
+            "uploaded_MiB": 1661.484375,
+            "hit_fraction": 0.97705078125
+          }
+        },
+        "python": {
+          "shipped": {
+            "routes": 30720,
+            "misses": 472,
+            "multi_miss_layers": 23,
+            "mapped_weight_MiB": 3153.427734375,
+            "queued_swaps": 127,
+            "uploaded_MiB": 846.826171875,
+            "hit_fraction": 0.9846354166666667
+          },
+          "prompt_seeded": {
+            "routes": 30720,
+            "misses": 447,
+            "multi_miss_layers": 22,
+            "mapped_weight_MiB": 2984.765625,
+            "queued_swaps": 147,
+            "uploaded_MiB": 981.38671875,
+            "hit_fraction": 0.98544921875
+          }
+        },
+        "math": {
+          "shipped": {
+            "routes": 30720,
+            "misses": 774,
+            "multi_miss_layers": 77,
+            "mapped_weight_MiB": 5206.81640625,
+            "queued_swaps": 244,
+            "uploaded_MiB": 1639.51171875,
+            "hit_fraction": 0.9748046875
+          },
+          "prompt_seeded": {
+            "routes": 30720,
+            "misses": 726,
+            "multi_miss_layers": 76,
+            "mapped_weight_MiB": 4896.298828125,
+            "queued_swaps": 253,
+            "uploaded_MiB": 1698.3984375,
+            "hit_fraction": 0.9763671875
+          }
+        },
+        "technical": {
+          "shipped": {
+            "routes": 30720,
+            "misses": 574,
+            "multi_miss_layers": 54,
+            "mapped_weight_MiB": 3858.310546875,
+            "queued_swaps": 165,
+            "uploaded_MiB": 1109.267578125,
+            "hit_fraction": 0.9813151041666667
+          },
+          "prompt_seeded": {
+            "routes": 30720,
+            "misses": 537,
+            "multi_miss_layers": 51,
+            "mapped_weight_MiB": 3613.095703125,
+            "queued_swaps": 190,
+            "uploaded_MiB": 1278.28125,
+            "hit_fraction": 0.98251953125
+          }
+        },
+        "needle": {
+          "shipped": {
+            "routes": 30720,
+            "misses": 609,
+            "multi_miss_layers": 52,
+            "mapped_weight_MiB": 4088.84765625,
+            "queued_swaps": 187,
+            "uploaded_MiB": 1255.60546875,
+            "hit_fraction": 0.98017578125
+          },
+          "prompt_seeded": {
+            "routes": 30720,
+            "misses": 525,
+            "multi_miss_layers": 33,
+            "mapped_weight_MiB": 3526.259765625,
+            "queued_swaps": 251,
+            "uploaded_MiB": 1686.796875,
+            "hit_fraction": 0.98291015625
+          }
+        }
+      }
+    },
+    "mayas": {
+      "checkpoint": "/mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-GGUF/Maya-S",
+      "live_slots": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "method": "Independent fresh cache per one of five 128-position teacher-forced scalar traces. Replays the existing six IDs per layer, installed profile prior, fixed owners, rotating spare, 1.25\u00d7 hysteresis and maximum two uploads per GPU per step. Every queued copy becomes available for publication after one full decode step. Prompt variant observes the entire preceding prompt to seed heat only; no swaps are free. No measured device time or transfer overlap. Actual co-serving and sustained warm state can differ.",
+      "domains": {
+        "rust": {
+          "shipped": {
+            "routes": 30720,
+            "misses": 10270,
+            "multi_miss_layers": 3280,
+            "mapped_weight_MiB": 107190.87890625,
+            "queued_swaps": 216,
+            "uploaded_MiB": 2266.34765625,
+            "hit_fraction": 0.6656901041666667
+          },
+          "prompt_seeded": {
+            "routes": 30720,
+            "misses": 10578,
+            "multi_miss_layers": 3388,
+            "mapped_weight_MiB": 110466.38671875,
+            "queued_swaps": 228,
+            "uploaded_MiB": 2379.90234375,
+            "hit_fraction": 0.6556640625
+          }
+        },
+        "python": {
+          "shipped": {
+            "routes": 30720,
+            "misses": 9513,
+            "multi_miss_layers": 3056,
+            "mapped_weight_MiB": 99446.748046875,
+            "queued_swaps": 242,
+            "uploaded_MiB": 2544.609375,
+            "hit_fraction": 0.69033203125
+          },
+          "prompt_seeded": {
+            "routes": 30720,
+            "misses": 9705,
+            "multi_miss_layers": 3133,
+            "mapped_weight_MiB": 101474.384765625,
+            "queued_swaps": 224,
+            "uploaded_MiB": 2349.140625,
+            "hit_fraction": 0.68408203125
+          }
+        },
+        "math": {
+          "shipped": {
+            "routes": 30720,
+            "misses": 9722,
+            "multi_miss_layers": 3098,
+            "mapped_weight_MiB": 100737.421875,
+            "queued_swaps": 202,
+            "uploaded_MiB": 2107.44140625,
+            "hit_fraction": 0.6835286458333334
+          },
+          "prompt_seeded": {
+            "routes": 30720,
+            "misses": 9919,
+            "multi_miss_layers": 3149,
+            "mapped_weight_MiB": 102796.259765625,
+            "queued_swaps": 203,
+            "uploaded_MiB": 2119.482421875,
+            "hit_fraction": 0.6771158854166667
+          }
+        },
+        "technical": {
+          "shipped": {
+            "routes": 30720,
+            "misses": 6478,
+            "multi_miss_layers": 1930,
+            "mapped_weight_MiB": 67964.4140625,
+            "queued_swaps": 199,
+            "uploaded_MiB": 2086.787109375,
+            "hit_fraction": 0.7891276041666666
+          },
+          "prompt_seeded": {
+            "routes": 30720,
+            "misses": 6611,
+            "multi_miss_layers": 1969,
+            "mapped_weight_MiB": 69304.833984375,
+            "queued_swaps": 190,
+            "uploaded_MiB": 1984.21875,
+            "hit_fraction": 0.7847981770833333
+          }
+        },
+        "needle": {
+          "shipped": {
+            "routes": 30720,
+            "misses": 6862,
+            "multi_miss_layers": 2007,
+            "mapped_weight_MiB": 72319.39453125,
+            "queued_swaps": 202,
+            "uploaded_MiB": 2128.7109375,
+            "hit_fraction": 0.7766276041666667
+          },
+          "prompt_seeded": {
+            "routes": 30720,
+            "misses": 8109,
+            "multi_miss_layers": 2468,
+            "mapped_weight_MiB": 85408.681640625,
+            "queued_swaps": 222,
+            "uploaded_MiB": 2334.7265625,
+            "hit_fraction": 0.73603515625
+          }
+        }
+      }
+    }
+  },
+  "reference_files": {
+    "all.logits": "c6eba328d5add4c9b9903c428129a2770d021684265b44d719b781c5a850099d",
+    "all.routes": "41ceeec7ea2af64f51bd0863f2c2b5b73a95ec683ac44c6940d5e32d0fdb6426"
+  },
+  "more_mobile_owners_counterfactual": {
+    "0": {
+      "extra_host_bytes": 0,
+      "domains": {
+        "rust": {
+          "routes": 30720,
+          "misses": 10270,
+          "multi_miss_layers": 3280,
+          "mapped_weight_MiB": 107190.87890625,
+          "queued_swaps": 216,
+          "uploaded_MiB": 2266.34765625,
+          "hit_fraction": 0.6656901041666667
+        },
+        "python": {
+          "routes": 30720,
+          "misses": 9513,
+          "multi_miss_layers": 3056,
+          "mapped_weight_MiB": 99446.748046875,
+          "queued_swaps": 242,
+          "uploaded_MiB": 2544.609375,
+          "hit_fraction": 0.69033203125
+        },
+        "math": {
+          "routes": 30720,
+          "misses": 9722,
+          "multi_miss_layers": 3098,
+          "mapped_weight_MiB": 100737.421875,
+          "queued_swaps": 202,
+          "uploaded_MiB": 2107.44140625,
+          "hit_fraction": 0.6835286458333334
+        },
+        "technical": {
+          "routes": 30720,
+          "misses": 6478,
+          "multi_miss_layers": 1930,
+          "mapped_weight_MiB": 67964.4140625,
+          "queued_swaps": 199,
+          "uploaded_MiB": 2086.787109375,
+          "hit_fraction": 0.7891276041666666
+        },
+        "needle": {
+          "routes": 30720,
+          "misses": 6862,
+          "multi_miss_layers": 2007,
+          "mapped_weight_MiB": 72319.39453125,
+          "queued_swaps": 202,
+          "uploaded_MiB": 2128.7109375,
+          "hit_fraction": 0.7766276041666667
+        }
+      }
+    },
+    "2": {
+      "extra_host_bytes": 880312320,
+      "domains": {
+        "rust": {
+          "routes": 30720,
+          "misses": 9236,
+          "multi_miss_layers": 2943,
+          "mapped_weight_MiB": 96324.08203125,
+          "queued_swaps": 350,
+          "uploaded_MiB": 3659.4140625,
+          "hit_fraction": 0.6993489583333333
+        },
+        "python": {
+          "routes": 30720,
+          "misses": 8555,
+          "multi_miss_layers": 2715,
+          "mapped_weight_MiB": 89498.935546875,
+          "queued_swaps": 378,
+          "uploaded_MiB": 3965.625,
+          "hit_fraction": 0.7215169270833333
+        },
+        "math": {
+          "routes": 30720,
+          "misses": 8276,
+          "multi_miss_layers": 2594,
+          "mapped_weight_MiB": 85955.80078125,
+          "queued_swaps": 313,
+          "uploaded_MiB": 3271.904296875,
+          "hit_fraction": 0.7305989583333333
+        },
+        "technical": {
+          "routes": 30720,
+          "misses": 5894,
+          "multi_miss_layers": 1694,
+          "mapped_weight_MiB": 61835.44921875,
+          "queued_swaps": 295,
+          "uploaded_MiB": 3088.037109375,
+          "hit_fraction": 0.8081380208333333
+        },
+        "needle": {
+          "routes": 30720,
+          "misses": 6354,
+          "multi_miss_layers": 1830,
+          "mapped_weight_MiB": 66989.53125,
+          "queued_swaps": 310,
+          "uploaded_MiB": 3258.984375,
+          "hit_fraction": 0.7931640625
+        }
+      }
+    },
+    "4": {
+      "extra_host_bytes": 1760624640,
+      "domains": {
+        "rust": {
+          "routes": 30720,
+          "misses": 8598,
+          "multi_miss_layers": 2710,
+          "mapped_weight_MiB": 89637.71484375,
+          "queued_swaps": 464,
+          "uploaded_MiB": 4850.33203125,
+          "hit_fraction": 0.7201171875
+        },
+        "python": {
+          "routes": 30720,
+          "misses": 7862,
+          "multi_miss_layers": 2425,
+          "mapped_weight_MiB": 82268.26171875,
+          "queued_swaps": 476,
+          "uploaded_MiB": 4990.95703125,
+          "hit_fraction": 0.7440755208333334
+        },
+        "math": {
+          "routes": 30720,
+          "misses": 7319,
+          "multi_miss_layers": 2203,
+          "mapped_weight_MiB": 76103.173828125,
+          "queued_swaps": 398,
+          "uploaded_MiB": 4158.10546875,
+          "hit_fraction": 0.7617513020833333
+        },
+        "technical": {
+          "routes": 30720,
+          "misses": 5526,
+          "multi_miss_layers": 1571,
+          "mapped_weight_MiB": 57997.96875,
+          "queued_swaps": 379,
+          "uploaded_MiB": 3989.267578125,
+          "hit_fraction": 0.8201171875
+        },
+        "needle": {
+          "routes": 30720,
+          "misses": 6054,
+          "multi_miss_layers": 1725,
+          "mapped_weight_MiB": 63831.62109375,
+          "queued_swaps": 407,
+          "uploaded_MiB": 4276.142578125,
+          "hit_fraction": 0.8029296875
+        }
+      }
+    },
+    "8": {
+      "extra_host_bytes": 3521249280,
+      "domains": {
+        "rust": {
+          "routes": 30720,
+          "misses": 7894,
+          "multi_miss_layers": 2439,
+          "mapped_weight_MiB": 82276.5234375,
+          "queued_swaps": 649,
+          "uploaded_MiB": 6784.013671875,
+          "hit_fraction": 0.7430338541666667
+        },
+        "python": {
+          "routes": 30720,
+          "misses": 7120,
+          "multi_miss_layers": 2141,
+          "mapped_weight_MiB": 74635.13671875,
+          "queued_swaps": 643,
+          "uploaded_MiB": 6740.771484375,
+          "hit_fraction": 0.7682291666666666
+        },
+        "math": {
+          "routes": 30720,
+          "misses": 6628,
+          "multi_miss_layers": 1904,
+          "mapped_weight_MiB": 69122.8125,
+          "queued_swaps": 561,
+          "uploaded_MiB": 5871.357421875,
+          "hit_fraction": 0.7842447916666666
+        },
+        "technical": {
+          "routes": 30720,
+          "misses": 5098,
+          "multi_miss_layers": 1373,
+          "mapped_weight_MiB": 53490.234375,
+          "queued_swaps": 533,
+          "uploaded_MiB": 5596.083984375,
+          "hit_fraction": 0.8340494791666666
+        },
+        "needle": {
+          "routes": 30720,
+          "misses": 5555,
+          "multi_miss_layers": 1519,
+          "mapped_weight_MiB": 58546.318359375,
+          "queued_swaps": 544,
+          "uploaded_MiB": 5718.8671875,
+          "hit_fraction": 0.8191731770833334
+        }
+      }
+    }
+  },
+  "routed_peer_replica_fit": {
+    "description": "Half of each mirrored expert\u2019s original W1/W3/W2 bytes are charged to the peer. Causal selection uses only the installed heat profile. Scoring uses five saved 128-step exact-router traces. An eligible row has all six routes mirrored. Extra allocations would displace other resident experts; no timing or policy recommendation follows from coverage alone.",
+    "Mix": {
+      "256": {
+        "per_stage_bytes": [
+          268323840,
+          266803200,
+          267448320,
+          266434560
+        ],
+        "per_layer_mirrors": [
+          5,
+          4,
+          7,
+          8,
+          7,
+          8,
+          11,
+          7,
+          8,
+          12,
+          7,
+          9,
+          8,
+          7,
+          9,
+          9,
+          11,
+          7,
+          5,
+          5,
+          9,
+          3,
+          9,
+          6,
+          9,
+          7,
+          7,
+          8,
+          6,
+          11,
+          6,
+          10,
+          7,
+          8,
+          7,
+          7,
+          7,
+          5,
+          10,
+          8
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4770,
+              323,
+              26,
+              1,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "python": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4662,
+              428,
+              29,
+              1,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "math": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4612,
+              484,
+              23,
+              1,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "technical": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4371,
+              714,
+              34,
+              1,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "needle": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4078,
+              910,
+              130,
+              2,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          }
+        }
+      },
+      "512": {
+        "per_stage_bytes": [
+          534021120,
+          533744640,
+          536647680,
+          535080960
+        ],
+        "per_layer_mirrors": [
+          9,
+          13,
+          14,
+          12,
+          13,
+          16,
+          18,
+          19,
+          19,
+          20,
+          15,
+          17,
+          16,
+          15,
+          16,
+          15,
+          21,
+          16,
+          12,
+          11,
+          12,
+          15,
+          15,
+          13,
+          17,
+          16,
+          19,
+          14,
+          14,
+          14,
+          12,
+          15,
+          19,
+          16,
+          14,
+          18,
+          15,
+          11,
+          17,
+          14
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4335,
+              685,
+              93,
+              6,
+              1,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "python": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              3797,
+              1140,
+              171,
+              11,
+              1,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "math": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4141,
+              876,
+              93,
+              9,
+              1,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "technical": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              3102,
+              1506,
+              456,
+              54,
+              2,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "needle": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              3063,
+              1483,
+              491,
+              77,
+              6,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          }
+        }
+      },
+      "1024": {
+        "per_stage_bytes": [
+          1070392320,
+          1072742400,
+          1072097280,
+          1070438400
+        ],
+        "per_layer_mirrors": [
+          25,
+          32,
+          29,
+          30,
+          29,
+          30,
+          32,
+          31,
+          34,
+          35,
+          37,
+          33,
+          30,
+          26,
+          29,
+          30,
+          33,
+          32,
+          24,
+          35,
+          22,
+          32,
+          28,
+          32,
+          35,
+          32,
+          30,
+          32,
+          27,
+          28,
+          29,
+          29,
+          33,
+          29,
+          26,
+          29,
+          25,
+          29,
+          40,
+          33
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              3299,
+              1342,
+              377,
+              88,
+              14,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "python": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              2426,
+              1763,
+              729,
+              171,
+              27,
+              4,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "math": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              3252,
+              1419,
+              361,
+              72,
+              12,
+              4,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "technical": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              1539,
+              1902,
+              1097,
+              432,
+              132,
+              18,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "needle": {
+            "six_expert_coverage": 0.0001953125,
+            "number_mirrored_histogram": [
+              1586,
+              1965,
+              1144,
+              360,
+              62,
+              2,
+              1
+            ],
+            "eligible_layers_per_token": 0.0078125
+          }
+        }
+      },
+      "2048": {
+        "per_stage_bytes": [
+          2145208320,
+          2144655360,
+          2144424960,
+          2144194560
+        ],
+        "per_layer_mirrors": [
+          69,
+          62,
+          57,
+          60,
+          59,
+          63,
+          60,
+          64,
+          59,
+          63,
+          63,
+          67,
+          64,
+          52,
+          58,
+          56,
+          59,
+          55,
+          54,
+          89,
+          49,
+          63,
+          67,
+          71,
+          66,
+          56,
+          57,
+          52,
+          60,
+          55,
+          66,
+          46,
+          67,
+          52,
+          58,
+          60,
+          56,
+          64,
+          69,
+          68
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.000390625,
+            "number_mirrored_histogram": [
+              1546,
+              1876,
+              1113,
+              427,
+              140,
+              16,
+              2
+            ],
+            "eligible_layers_per_token": 0.015625
+          },
+          "python": {
+            "six_expert_coverage": 0.00078125,
+            "number_mirrored_histogram": [
+              807,
+              1513,
+              1570,
+              819,
+              321,
+              86,
+              4
+            ],
+            "eligible_layers_per_token": 0.03125
+          },
+          "math": {
+            "six_expert_coverage": 0.0005859375,
+            "number_mirrored_histogram": [
+              1554,
+              1901,
+              1092,
+              418,
+              125,
+              27,
+              3
+            ],
+            "eligible_layers_per_token": 0.0234375
+          },
+          "technical": {
+            "six_expert_coverage": 0.0025390625,
+            "number_mirrored_histogram": [
+              420,
+              1140,
+              1570,
+              1176,
+              620,
+              181,
+              13
+            ],
+            "eligible_layers_per_token": 0.1015625
+          },
+          "needle": {
+            "six_expert_coverage": 0.0029296875,
+            "number_mirrored_histogram": [
+              481,
+              1207,
+              1556,
+              1212,
+              513,
+              136,
+              15
+            ],
+            "eligible_layers_per_token": 0.1171875
+          }
+        }
+      }
+    },
+    "MayaS": {
+      "256": {
+        "per_stage_bytes": [
+          265512960,
+          264960000,
+          264960000,
+          264268800
+        ],
+        "per_layer_mirrors": [
+          0,
+          2,
+          2,
+          7,
+          6,
+          5,
+          7,
+          6,
+          7,
+          6,
+          6,
+          4,
+          5,
+          5,
+          7,
+          5,
+          6,
+          5,
+          5,
+          2,
+          8,
+          7,
+          6,
+          5,
+          6,
+          4,
+          7,
+          3,
+          2,
+          2,
+          7,
+          4,
+          7,
+          4,
+          6,
+          4,
+          4,
+          6,
+          4,
+          1
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4689,
+              393,
+              33,
+              5,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "python": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4669,
+              437,
+              14,
+              0,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "math": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4658,
+              431,
+              31,
+              0,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "technical": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4838,
+              275,
+              7,
+              0,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "needle": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4096,
+              918,
+              101,
+              5,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          }
+        }
+      },
+      "512": {
+        "per_stage_bytes": [
+          536325120,
+          535219200,
+          535219200,
+          534297600
+        ],
+        "per_layer_mirrors": [
+          4,
+          4,
+          6,
+          8,
+          11,
+          11,
+          13,
+          12,
+          18,
+          10,
+          10,
+          12,
+          7,
+          8,
+          16,
+          8,
+          12,
+          12,
+          9,
+          7,
+          13,
+          12,
+          11,
+          9,
+          13,
+          10,
+          10,
+          6,
+          8,
+          9,
+          10,
+          16,
+          13,
+          12,
+          14,
+          12,
+          6,
+          6,
+          5,
+          3
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4202,
+              775,
+              125,
+              14,
+              3,
+              1,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "python": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4051,
+              962,
+              94,
+              11,
+              2,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "math": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4068,
+              959,
+              88,
+              5,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "technical": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              3818,
+              1138,
+              161,
+              3,
+              0,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "needle": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              3370,
+              1392,
+              315,
+              39,
+              4,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          }
+        }
+      },
+      "1024": {
+        "per_stage_bytes": [
+          1072972800,
+          1070438400,
+          1070438400,
+          1069148160
+        ],
+        "per_layer_mirrors": [
+          11,
+          14,
+          17,
+          18,
+          19,
+          22,
+          21,
+          21,
+          26,
+          22,
+          16,
+          24,
+          19,
+          15,
+          25,
+          16,
+          24,
+          23,
+          26,
+          14,
+          23,
+          19,
+          18,
+          15,
+          19,
+          21,
+          19,
+          23,
+          20,
+          25,
+          22,
+          24,
+          25,
+          22,
+          23,
+          25,
+          14,
+          12,
+          14,
+          11
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              3422,
+              1271,
+              362,
+              52,
+              11,
+              2,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "python": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              3235,
+              1460,
+              348,
+              67,
+              10,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "math": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              3233,
+              1553,
+              299,
+              32,
+              3,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "technical": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              2718,
+              1639,
+              614,
+              138,
+              10,
+              1,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "needle": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              2322,
+              1837,
+              738,
+              200,
+              23,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          }
+        }
+      },
+      "2048": {
+        "per_stage_bytes": [
+          2144471040,
+          2146176000,
+          2146176000,
+          2146728960
+        ],
+        "per_layer_mirrors": [
+          26,
+          41,
+          35,
+          27,
+          45,
+          44,
+          45,
+          41,
+          37,
+          39,
+          35,
+          42,
+          45,
+          36,
+          39,
+          43,
+          43,
+          40,
+          44,
+          38,
+          35,
+          44,
+          39,
+          32,
+          42,
+          45,
+          39,
+          42,
+          42,
+          45,
+          44,
+          48,
+          43,
+          36,
+          40,
+          44,
+          29,
+          30,
+          30,
+          37
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              2473,
+              1680,
+              701,
+              200,
+              56,
+              10,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "python": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              2004,
+              1884,
+              898,
+              267,
+              62,
+              5,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "math": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              2043,
+              1990,
+              854,
+              206,
+              25,
+              2,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "technical": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              1561,
+              1993,
+              1126,
+              360,
+              71,
+              9,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "needle": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              1241,
+              1841,
+              1294,
+              588,
+              133,
+              23,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          }
+        }
+      }
+    },
+    "MixFocused": {
+      "256": {
+        "per_stage_bytes": [
+          266112000,
+          266112000,
+          266112000,
+          266112000
+        ],
+        "per_layer_mirrors": [
+          77,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          77,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          77,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          77,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4715,
+              188,
+              150,
+              52,
+              13,
+              2,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "python": {
+            "six_expert_coverage": 0.0001953125,
+            "number_mirrored_histogram": [
+              4648,
+              109,
+              181,
+              118,
+              54,
+              9,
+              1
+            ],
+            "eligible_layers_per_token": 0.0078125
+          },
+          "math": {
+            "six_expert_coverage": 0.0001953125,
+            "number_mirrored_histogram": [
+              4716,
+              200,
+              111,
+              70,
+              18,
+              4,
+              1
+            ],
+            "eligible_layers_per_token": 0.0078125
+          },
+          "technical": {
+            "six_expert_coverage": 0.000390625,
+            "number_mirrored_histogram": [
+              4625,
+              70,
+              113,
+              157,
+              112,
+              41,
+              2
+            ],
+            "eligible_layers_per_token": 0.015625
+          },
+          "needle": {
+            "six_expert_coverage": 0.00078125,
+            "number_mirrored_histogram": [
+              4622,
+              38,
+              114,
+              167,
+              129,
+              46,
+              4
+            ],
+            "eligible_layers_per_token": 0.03125
+          }
+        }
+      },
+      "512": {
+        "per_stage_bytes": [
+          535680000,
+          535680000,
+          535680000,
+          535680000
+        ],
+        "per_layer_mirrors": [
+          155,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          155,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          155,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          155,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.005859375,
+            "number_mirrored_histogram": [
+              4615,
+              31,
+              89,
+              134,
+              130,
+              91,
+              30
+            ],
+            "eligible_layers_per_token": 0.234375
+          },
+          "python": {
+            "six_expert_coverage": 0.0130859375,
+            "number_mirrored_histogram": [
+              4610,
+              11,
+              27,
+              86,
+              169,
+              150,
+              67
+            ],
+            "eligible_layers_per_token": 0.5234375
+          },
+          "math": {
+            "six_expert_coverage": 0.001171875,
+            "number_mirrored_histogram": [
+              4621,
+              83,
+              164,
+              155,
+              61,
+              30,
+              6
+            ],
+            "eligible_layers_per_token": 0.046875
+          },
+          "technical": {
+            "six_expert_coverage": 0.012109375,
+            "number_mirrored_histogram": [
+              4608,
+              1,
+              13,
+              63,
+              174,
+              199,
+              62
+            ],
+            "eligible_layers_per_token": 0.484375
+          },
+          "needle": {
+            "six_expert_coverage": 0.01640625,
+            "number_mirrored_histogram": [
+              4611,
+              6,
+              26,
+              74,
+              137,
+              182,
+              84
+            ],
+            "eligible_layers_per_token": 0.65625
+          }
+        }
+      },
+      "1024": {
+        "per_stage_bytes": [
+          1071360000,
+          1071360000,
+          1071360000,
+          1071360000
+        ],
+        "per_layer_mirrors": [
+          310,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          310,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          310,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          310,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0779296875,
+            "number_mirrored_histogram": [
+              4608,
+              0,
+              0,
+              1,
+              6,
+              106,
+              399
+            ],
+            "eligible_layers_per_token": 3.1171875
+          },
+          "python": {
+            "six_expert_coverage": 0.08984375,
+            "number_mirrored_histogram": [
+              4608,
+              0,
+              0,
+              0,
+              1,
+              51,
+              460
+            ],
+            "eligible_layers_per_token": 3.59375
+          },
+          "math": {
+            "six_expert_coverage": 0.0515625,
+            "number_mirrored_histogram": [
+              4608,
+              0,
+              0,
+              4,
+              45,
+              199,
+              264
+            ],
+            "eligible_layers_per_token": 2.0625
+          },
+          "technical": {
+            "six_expert_coverage": 0.0701171875,
+            "number_mirrored_histogram": [
+              4608,
+              0,
+              0,
+              1,
+              29,
+              123,
+              359
+            ],
+            "eligible_layers_per_token": 2.8046875
+          },
+          "needle": {
+            "six_expert_coverage": 0.0927734375,
+            "number_mirrored_histogram": [
+              4608,
+              0,
+              0,
+              0,
+              1,
+              36,
+              475
+            ],
+            "eligible_layers_per_token": 3.7109375
+          }
+        }
+      },
+      "2048": {
+        "per_stage_bytes": [
+          2146176000,
+          2146176000,
+          2146176000,
+          2146176000
+        ],
+        "per_layer_mirrors": [
+          384,
+          237,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          384,
+          237,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          384,
+          0,
+          237,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          384,
+          0,
+          237,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.129296875,
+            "number_mirrored_histogram": [
+              4097,
+              3,
+              20,
+              46,
+              121,
+              171,
+              662
+            ],
+            "eligible_layers_per_token": 5.171875
+          },
+          "python": {
+            "six_expert_coverage": 0.154296875,
+            "number_mirrored_histogram": [
+              4096,
+              0,
+              1,
+              7,
+              68,
+              158,
+              790
+            ],
+            "eligible_layers_per_token": 6.171875
+          },
+          "math": {
+            "six_expert_coverage": 0.1087890625,
+            "number_mirrored_histogram": [
+              4096,
+              12,
+              40,
+              120,
+              172,
+              123,
+              557
+            ],
+            "eligible_layers_per_token": 4.3515625
+          },
+          "technical": {
+            "six_expert_coverage": 0.155859375,
+            "number_mirrored_histogram": [
+              4096,
+              0,
+              3,
+              25,
+              62,
+              136,
+              798
+            ],
+            "eligible_layers_per_token": 6.234375
+          },
+          "needle": {
+            "six_expert_coverage": 0.13671875,
+            "number_mirrored_histogram": [
+              4096,
+              0,
+              1,
+              12,
+              82,
+              229,
+              700
+            ],
+            "eligible_layers_per_token": 5.46875
+          }
+        }
+      }
+    },
+    "MayaSFocused": {
+      "256": {
+        "per_stage_bytes": [
+          264960000,
+          264960000,
+          264960000,
+          264960000
+        ],
+        "per_layer_mirrors": [
+          0,
+          0,
+          0,
+          0,
+          50,
+          0,
+          0,
+          0,
+          0,
+          0,
+          50,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          50,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          50,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4816,
+              182,
+              97,
+              21,
+              4,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "python": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4739,
+              222,
+              126,
+              29,
+              4,
+              0,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "math": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4700,
+              214,
+              156,
+              43,
+              6,
+              1,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "technical": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4651,
+              233,
+              169,
+              49,
+              17,
+              1,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          },
+          "needle": {
+            "six_expert_coverage": 0.0,
+            "number_mirrored_histogram": [
+              4675,
+              149,
+              162,
+              100,
+              27,
+              7,
+              0
+            ],
+            "eligible_layers_per_token": 0.0
+          }
+        }
+      },
+      "512": {
+        "per_stage_bytes": [
+          535219200,
+          535219200,
+          535219200,
+          535219200
+        ],
+        "per_layer_mirrors": [
+          0,
+          0,
+          0,
+          0,
+          101,
+          0,
+          0,
+          0,
+          0,
+          0,
+          101,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          101,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          101,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0001953125,
+            "number_mirrored_histogram": [
+              4652,
+              134,
+              196,
+              92,
+              26,
+              19,
+              1
+            ],
+            "eligible_layers_per_token": 0.0078125
+          },
+          "python": {
+            "six_expert_coverage": 0.0001953125,
+            "number_mirrored_histogram": [
+              4631,
+              76,
+              164,
+              158,
+              69,
+              21,
+              1
+            ],
+            "eligible_layers_per_token": 0.0078125
+          },
+          "math": {
+            "six_expert_coverage": 0.0001953125,
+            "number_mirrored_histogram": [
+              4634,
+              129,
+              182,
+              115,
+              52,
+              7,
+              1
+            ],
+            "eligible_layers_per_token": 0.0078125
+          },
+          "technical": {
+            "six_expert_coverage": 0.00078125,
+            "number_mirrored_histogram": [
+              4625,
+              77,
+              157,
+              167,
+              74,
+              16,
+              4
+            ],
+            "eligible_layers_per_token": 0.03125
+          },
+          "needle": {
+            "six_expert_coverage": 0.00234375,
+            "number_mirrored_histogram": [
+              4622,
+              62,
+              127,
+              160,
+              99,
+              38,
+              12
+            ],
+            "eligible_layers_per_token": 0.09375
+          }
+        }
+      },
+      "1024": {
+        "per_stage_bytes": [
+          1070438400,
+          1070438400,
+          1070438400,
+          1070438400
+        ],
+        "per_layer_mirrors": [
+          0,
+          0,
+          0,
+          0,
+          202,
+          0,
+          0,
+          0,
+          0,
+          0,
+          202,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          202,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          202,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.0029296875,
+            "number_mirrored_histogram": [
+              4619,
+              53,
+              144,
+              143,
+              80,
+              66,
+              15
+            ],
+            "eligible_layers_per_token": 0.1171875
+          },
+          "python": {
+            "six_expert_coverage": 0.0052734375,
+            "number_mirrored_histogram": [
+              4610,
+              23,
+              59,
+              124,
+              179,
+              98,
+              27
+            ],
+            "eligible_layers_per_token": 0.2109375
+          },
+          "math": {
+            "six_expert_coverage": 0.00546875,
+            "number_mirrored_histogram": [
+              4612,
+              33,
+              85,
+              150,
+              132,
+              80,
+              28
+            ],
+            "eligible_layers_per_token": 0.21875
+          },
+          "technical": {
+            "six_expert_coverage": 0.016796875,
+            "number_mirrored_histogram": [
+              4608,
+              5,
+              17,
+              84,
+              158,
+              162,
+              86
+            ],
+            "eligible_layers_per_token": 0.671875
+          },
+          "needle": {
+            "six_expert_coverage": 0.0232421875,
+            "number_mirrored_histogram": [
+              4608,
+              1,
+              10,
+              41,
+              144,
+              197,
+              119
+            ],
+            "eligible_layers_per_token": 0.9296875
+          }
+        }
+      },
+      "2048": {
+        "per_stage_bytes": [
+          2146176000,
+          2146176000,
+          2146176000,
+          2146176000
+        ],
+        "per_layer_mirrors": [
+          0,
+          0,
+          0,
+          0,
+          384,
+          21,
+          0,
+          0,
+          0,
+          0,
+          384,
+          21,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          384,
+          21,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          384,
+          21,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "domains": {
+          "rust": {
+            "six_expert_coverage": 0.1,
+            "number_mirrored_histogram": [
+              4429,
+              132,
+              42,
+              4,
+              0,
+              1,
+              512
+            ],
+            "eligible_layers_per_token": 4.0
+          },
+          "python": {
+            "six_expert_coverage": 0.1,
+            "number_mirrored_histogram": [
+              4417,
+              130,
+              46,
+              12,
+              3,
+              0,
+              512
+            ],
+            "eligible_layers_per_token": 4.0
+          },
+          "math": {
+            "six_expert_coverage": 0.1,
+            "number_mirrored_histogram": [
+              4419,
+              154,
+              32,
+              3,
+              0,
+              0,
+              512
+            ],
+            "eligible_layers_per_token": 4.0
+          },
+          "technical": {
+            "six_expert_coverage": 0.1,
+            "number_mirrored_histogram": [
+              4278,
+              211,
+              98,
+              20,
+              1,
+              0,
+              512
+            ],
+            "eligible_layers_per_token": 4.0
+          },
+          "needle": {
+            "six_expert_coverage": 0.1,
+            "number_mirrored_histogram": [
+              4310,
+              193,
+              86,
+              17,
+              2,
+              0,
+              512
+            ],
+            "eligible_layers_per_token": 4.0
+          }
+        }
+      }
+    }
+  },
+  "placement_replay": {
+    "mix": {
+      "checkpoint": "/mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G",
+      "route_file": "reference-decode.routes",
+      "per_layer_resident_slots": [
+        344,
+        336,
+        298,
+        278,
+        302,
+        297,
+        284,
+        291,
+        299,
+        297,
+        333,
+        312,
+        326,
+        312,
+        295,
+        309,
+        300,
+        320,
+        296,
+        314,
+        274,
+        304,
+        310,
+        311,
+        284,
+        274,
+        302,
+        296,
+        293,
+        296,
+        308,
+        291,
+        310,
+        306,
+        307,
+        297,
+        292,
+        317,
+        296,
+        300
+      ],
+      "modes": {
+        "installed": "Top installed profile experts at each observed layer capacity. Excludes runtime promotions.",
+        "own_prompt_three": "Up to three replacements per layer selected using only this request prefill routes and the installed profile. This estimate permits changing any three owners.",
+        "three_lowest_slots": "Only the three lowest installed experts can be replaced. This approximates the three occupied live slots of a large Maya-S layer; transfer costs are excluded.",
+        "own_prompt_unlimited": "Same earlier-only scores, unrestricted swaps within fixed capacity.",
+        "hindsight_static": "An optimistic fixed set chosen using the same 128 decode tokens being scored. Cannot be used online."
+      },
+      "domains": {
+        "rust": {
+          "installed": {
+            "hit_rate": 0.9133463541666667,
+            "fraction_calls_two_plus_misses": 0.1001953125,
+            "total_expert_replacements": 0,
+            "calls": 5120
+          },
+          "own_prompt_three": {
+            "hit_rate": 0.964453125,
+            "fraction_calls_two_plus_misses": 0.0265625,
+            "total_expert_replacements": 117,
+            "calls": 5120
+          },
+          "three_lowest_slots": {
+            "hit_rate": 0.96279296875,
+            "fraction_calls_two_plus_misses": 0.0275390625,
+            "total_expert_replacements": 108,
+            "calls": 5120
+          },
+          "own_prompt_unlimited": {
+            "hit_rate": 0.966015625,
+            "fraction_calls_two_plus_misses": 0.020703125,
+            "total_expert_replacements": 263,
+            "calls": 5120
+          },
+          "hindsight_static": {
+            "hit_rate": 1.0,
+            "fraction_calls_two_plus_misses": 0.0,
+            "total_expert_replacements": 2300,
+            "calls": 5120
+          }
+        },
+        "python": {
+          "installed": {
+            "hit_rate": 0.9727864583333333,
+            "fraction_calls_two_plus_misses": 0.0115234375,
+            "total_expert_replacements": 0,
+            "calls": 5120
+          },
+          "own_prompt_three": {
+            "hit_rate": 0.9803059895833334,
+            "fraction_calls_two_plus_misses": 0.0056640625,
+            "total_expert_replacements": 106,
+            "calls": 5120
+          },
+          "three_lowest_slots": {
+            "hit_rate": 0.9791015625,
+            "fraction_calls_two_plus_misses": 0.006640625,
+            "total_expert_replacements": 95,
+            "calls": 5120
+          },
+          "own_prompt_unlimited": {
+            "hit_rate": 0.98125,
+            "fraction_calls_two_plus_misses": 0.005859375,
+            "total_expert_replacements": 202,
+            "calls": 5120
+          },
+          "hindsight_static": {
+            "hit_rate": 1.0,
+            "fraction_calls_two_plus_misses": 0.0,
+            "total_expert_replacements": 2273,
+            "calls": 5120
+          }
+        },
+        "math": {
+          "installed": {
+            "hit_rate": 0.8397135416666667,
+            "fraction_calls_two_plus_misses": 0.251953125,
+            "total_expert_replacements": 0,
+            "calls": 5120
+          },
+          "own_prompt_three": {
+            "hit_rate": 0.9290690104166667,
+            "fraction_calls_two_plus_misses": 0.0630859375,
+            "total_expert_replacements": 119,
+            "calls": 5120
+          },
+          "three_lowest_slots": {
+            "hit_rate": 0.92861328125,
+            "fraction_calls_two_plus_misses": 0.064453125,
+            "total_expert_replacements": 115,
+            "calls": 5120
+          },
+          "own_prompt_unlimited": {
+            "hit_rate": 0.9471028645833334,
+            "fraction_calls_two_plus_misses": 0.0373046875,
+            "total_expert_replacements": 299,
+            "calls": 5120
+          },
+          "hindsight_static": {
+            "hit_rate": 1.0,
+            "fraction_calls_two_plus_misses": 0.0,
+            "total_expert_replacements": 2345,
+            "calls": 5120
+          }
+        },
+        "technical": {
+          "installed": {
+            "hit_rate": 0.94873046875,
+            "fraction_calls_two_plus_misses": 0.04296875,
+            "total_expert_replacements": 0,
+            "calls": 5120
+          },
+          "own_prompt_three": {
+            "hit_rate": 0.9754557291666667,
+            "fraction_calls_two_plus_misses": 0.012109375,
+            "total_expert_replacements": 119,
+            "calls": 5120
+          },
+          "three_lowest_slots": {
+            "hit_rate": 0.9751627604166667,
+            "fraction_calls_two_plus_misses": 0.01328125,
+            "total_expert_replacements": 110,
+            "calls": 5120
+          },
+          "own_prompt_unlimited": {
+            "hit_rate": 0.9805989583333333,
+            "fraction_calls_two_plus_misses": 0.0060546875,
+            "total_expert_replacements": 292,
+            "calls": 5120
+          },
+          "hindsight_static": {
+            "hit_rate": 1.0,
+            "fraction_calls_two_plus_misses": 0.0,
+            "total_expert_replacements": 2368,
+            "calls": 5120
+          }
+        },
+        "needle": {
+          "installed": {
+            "hit_rate": 0.9580078125,
+            "fraction_calls_two_plus_misses": 0.0296875,
+            "total_expert_replacements": 0,
+            "calls": 5120
+          },
+          "own_prompt_three": {
+            "hit_rate": 0.9663736979166667,
+            "fraction_calls_two_plus_misses": 0.021484375,
+            "total_expert_replacements": 120,
+            "calls": 5120
+          },
+          "three_lowest_slots": {
+            "hit_rate": 0.96494140625,
+            "fraction_calls_two_plus_misses": 0.0224609375,
+            "total_expert_replacements": 116,
+            "calls": 5120
+          },
+          "own_prompt_unlimited": {
+            "hit_rate": 0.96494140625,
+            "fraction_calls_two_plus_misses": 0.021484375,
+            "total_expert_replacements": 1148,
+            "calls": 5120
+          },
+          "hindsight_static": {
+            "hit_rate": 1.0,
+            "fraction_calls_two_plus_misses": 0.0,
+            "total_expert_replacements": 2287,
+            "calls": 5120
+          }
+        }
+      },
+      "scope": "Five teacher-forced 128-position domains on the same checkpoint. Counterfactual static hit estimates exclude copy costs, queuing, live promotions and change-of-domain effects. These rates are not measured throughput."
+    },
+    "mayas": {
+      "checkpoint": "/mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-GGUF/Maya-S",
+      "route_file": "all.routes",
+      "per_layer_resident_slots": [
+        238,
+        194,
+        181,
+        170,
+        193,
+        173,
+        168,
+        160,
+        163,
+        147,
+        174,
+        189,
+        188,
+        227,
+        167,
+        229,
+        177,
+        205,
+        188,
+        245,
+        161,
+        179,
+        184,
+        196,
+        179,
+        212,
+        185,
+        231,
+        218,
+        208,
+        181,
+        177,
+        175,
+        168,
+        148,
+        183,
+        176,
+        189,
+        203,
+        214
+      ],
+      "modes": {
+        "installed": "Top installed profile experts at each observed layer capacity. Excludes runtime promotions.",
+        "own_prompt_three": "Up to three replacements per layer selected using only this request prefill routes and the installed profile. This estimate permits changing any three owners.",
+        "three_lowest_slots": "Only the three lowest installed experts can be replaced. This approximates the three occupied live slots of a large Maya-S layer; transfer costs are excluded.",
+        "own_prompt_unlimited": "Same earlier-only scores, unrestricted swaps within fixed capacity.",
+        "hindsight_static": "An optimistic fixed set chosen using the same 128 decode tokens being scored. Cannot be used online."
+      },
+      "domains": {
+        "rust": {
+          "installed": {
+            "hit_rate": 0.5078450520833333,
+            "fraction_calls_two_plus_misses": 0.8517578125,
+            "total_expert_replacements": 0,
+            "calls": 5120
+          },
+          "own_prompt_three": {
+            "hit_rate": 0.628515625,
+            "fraction_calls_two_plus_misses": 0.6998046875,
+            "total_expert_replacements": 120,
+            "calls": 5120
+          },
+          "three_lowest_slots": {
+            "hit_rate": 0.62705078125,
+            "fraction_calls_two_plus_misses": 0.70390625,
+            "total_expert_replacements": 115,
+            "calls": 5120
+          },
+          "own_prompt_unlimited": {
+            "hit_rate": 0.7057291666666667,
+            "fraction_calls_two_plus_misses": 0.5416015625,
+            "total_expert_replacements": 1006,
+            "calls": 5120
+          },
+          "hindsight_static": {
+            "hit_rate": 0.9995768229166667,
+            "fraction_calls_two_plus_misses": 0.0,
+            "total_expert_replacements": 3334,
+            "calls": 5120
+          }
+        },
+        "python": {
+          "installed": {
+            "hit_rate": 0.5897786458333334,
+            "fraction_calls_two_plus_misses": 0.7728515625,
+            "total_expert_replacements": 0,
+            "calls": 5120
+          },
+          "own_prompt_three": {
+            "hit_rate": 0.6461588541666667,
+            "fraction_calls_two_plus_misses": 0.67265625,
+            "total_expert_replacements": 120,
+            "calls": 5120
+          },
+          "three_lowest_slots": {
+            "hit_rate": 0.6444986979166667,
+            "fraction_calls_two_plus_misses": 0.6767578125,
+            "total_expert_replacements": 116,
+            "calls": 5120
+          },
+          "own_prompt_unlimited": {
+            "hit_rate": 0.6866536458333333,
+            "fraction_calls_two_plus_misses": 0.5681640625,
+            "total_expert_replacements": 875,
+            "calls": 5120
+          },
+          "hindsight_static": {
+            "hit_rate": 0.9998697916666667,
+            "fraction_calls_two_plus_misses": 0.0,
+            "total_expert_replacements": 3312,
+            "calls": 5120
+          }
+        },
+        "math": {
+          "installed": {
+            "hit_rate": 0.5047526041666667,
+            "fraction_calls_two_plus_misses": 0.84765625,
+            "total_expert_replacements": 0,
+            "calls": 5120
+          },
+          "own_prompt_three": {
+            "hit_rate": 0.6421549479166666,
+            "fraction_calls_two_plus_misses": 0.666015625,
+            "total_expert_replacements": 120,
+            "calls": 5120
+          },
+          "three_lowest_slots": {
+            "hit_rate": 0.6384440104166667,
+            "fraction_calls_two_plus_misses": 0.6755859375,
+            "total_expert_replacements": 119,
+            "calls": 5120
+          },
+          "own_prompt_unlimited": {
+            "hit_rate": 0.7501953125,
+            "fraction_calls_two_plus_misses": 0.4544921875,
+            "total_expert_replacements": 872,
+            "calls": 5120
+          },
+          "hindsight_static": {
+            "hit_rate": 1.0,
+            "fraction_calls_two_plus_misses": 0.0,
+            "total_expert_replacements": 3394,
+            "calls": 5120
+          }
+        },
+        "technical": {
+          "installed": {
+            "hit_rate": 0.6769856770833333,
+            "fraction_calls_two_plus_misses": 0.6205078125,
+            "total_expert_replacements": 0,
+            "calls": 5120
+          },
+          "own_prompt_three": {
+            "hit_rate": 0.7664713541666667,
+            "fraction_calls_two_plus_misses": 0.4306640625,
+            "total_expert_replacements": 120,
+            "calls": 5120
+          },
+          "three_lowest_slots": {
+            "hit_rate": 0.7628255208333333,
+            "fraction_calls_two_plus_misses": 0.4373046875,
+            "total_expert_replacements": 115,
+            "calls": 5120
+          },
+          "own_prompt_unlimited": {
+            "hit_rate": 0.8180338541666666,
+            "fraction_calls_two_plus_misses": 0.2947265625,
+            "total_expert_replacements": 940,
+            "calls": 5120
+          },
+          "hindsight_static": {
+            "hit_rate": 1.0,
+            "fraction_calls_two_plus_misses": 0.0,
+            "total_expert_replacements": 3450,
+            "calls": 5120
+          }
+        },
+        "needle": {
+          "installed": {
+            "hit_rate": 0.70263671875,
+            "fraction_calls_two_plus_misses": 0.558203125,
+            "total_expert_replacements": 0,
+            "calls": 5120
+          },
+          "own_prompt_three": {
+            "hit_rate": 0.7251953125,
+            "fraction_calls_two_plus_misses": 0.506640625,
+            "total_expert_replacements": 120,
+            "calls": 5120
+          },
+          "three_lowest_slots": {
+            "hit_rate": 0.7196940104166667,
+            "fraction_calls_two_plus_misses": 0.5189453125,
+            "total_expert_replacements": 118,
+            "calls": 5120
+          },
+          "own_prompt_unlimited": {
+            "hit_rate": 0.7589192708333333,
+            "fraction_calls_two_plus_misses": 0.43125,
+            "total_expert_replacements": 2175,
+            "calls": 5120
+          },
+          "hindsight_static": {
+            "hit_rate": 1.0,
+            "fraction_calls_two_plus_misses": 0.0,
+            "total_expert_replacements": 3230,
+            "calls": 5120
+          }
+        }
+      },
+      "scope": "Five teacher-forced 128-position domains on the same checkpoint. Counterfactual static hit estimates exclude copy costs, queuing, live promotions and change-of-domain effects. These rates are not measured throughput."
+    }
+  },
+  "Mix_high_effort_history": {
+    "high-final-code": {
+      "elapsed_seconds": 9.05177325301338,
+      "response": {
+        "id": "resp_125ce092482e4ba9acf0cec1437a393e",
+        "object": "response",
+        "created_at": 1796431996,
+        "status": "completed",
+        "model": "current",
+        "output": [
+          {
+            "type": "reasoning",
+            "id": "rs_1d67248650ac4759",
+            "status": "completed",
+            "content": [
+              {
+                "type": "reasoning_text",
+                "text": "We need answer. Need parse request. They want Python function available(reserved) that returns verified capacity of ledger item 05 minus its integer argument. Use facts in ledger. Item 05 verified capacity 47. So function def available(reserved): return 47 - reserved. Need only function, direct subtraction. Ensure integer argument? \"its integer argument\" means reserved. Return only function. No extra. Need maybe name available. Use Python."
+              }
+            ],
+            "summary": []
+          },
+          {
+            "type": "message",
+            "id": "msg_3d0c074fc5614fbd",
+            "status": "completed",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "```python\ndef available(reserved):\n    return 47 - reserved\n```",
+                "annotations": []
+              }
+            ]
+          }
+        ],
+        "output_text": "```python\ndef available(reserved):\n    return 47 - reserved\n```",
+        "usage": {
+          "input_tokens": 1047970,
+          "input_tokens_details": {
+            "cached_tokens": 1047926
+          },
+          "output_tokens": 108,
+          "output_tokens_details": {
+            "reasoning_tokens": 90
+          },
+          "total_tokens": 1048078
+        },
+        "reasoning": {
+          "effort": "high"
+        }
+      },
+      "text": "```python\ndef available(reserved):\n    return 47 - reserved\n```",
+      "arguments": [
+        0,
+        8,
+        21,
+        47
+      ],
+      "expected": [
+        47,
+        39,
+        26,
+        0
+      ],
+      "values": [
+        47,
+        39,
+        26,
+        0
+      ],
+      "correct": true
+    },
+    "high-1047922": {
+      "status": "completed",
+      "input_tokens": 1047960,
+      "cached_tokens": 983000,
+      "output_tokens": 56,
+      "ttft_ms": 54822.14,
+      "decode_s": 1.6003,
+      "decode_tps": 34.37,
+      "e2e_s": 56.452,
+      "itl_p50_ms": 29.335,
+      "prefill_tps": null,
+      "text_head": "39",
+      "reasoning_len": 232
+    },
+    "high-982992": {
+      "status": "incomplete",
+      "input_tokens": 983030,
+      "cached_tokens": 786410,
+      "output_tokens": 4,
+      "ttft_ms": 149820.55,
+      "decode_s": 0.0828,
+      "decode_tps": 36.25,
+      "e2e_s": 149.9105,
+      "itl_p50_ms": 27.267,
+      "prefill_tps": null,
+      "text_head": "",
+      "reasoning_len": 15
+    },
+    "high-786402": {
+      "status": "incomplete",
+      "input_tokens": 786440,
+      "cached_tokens": 589820,
+      "output_tokens": 4,
+      "ttft_ms": 141494.63,
+      "decode_s": 0.0782,
+      "decode_tps": 38.35,
+      "e2e_s": 141.5735,
+      "itl_p50_ms": 25.98,
+      "prefill_tps": null,
+      "text_head": "",
+      "reasoning_len": 15
+    },
+    "high-589812": {
+      "status": "incomplete",
+      "input_tokens": 589850,
+      "cached_tokens": 393200,
+      "output_tokens": 4,
+      "ttft_ms": 132320.24,
+      "decode_s": 0.0753,
+      "decode_tps": 39.86,
+      "e2e_s": 132.396,
+      "itl_p50_ms": 24.966,
+      "prefill_tps": null,
+      "text_head": "",
+      "reasoning_len": 15
+    },
+    "high-393192": {
+      "status": "incomplete",
+      "input_tokens": 393230,
+      "cached_tokens": 196610,
+      "output_tokens": 4,
+      "ttft_ms": 121595.43,
+      "decode_s": 0.0751,
+      "decode_tps": 39.95,
+      "e2e_s": 121.6709,
+      "itl_p50_ms": 24.632,
+      "prefill_tps": null,
+      "text_head": "",
+      "reasoning_len": 22
+    },
+    "high-196602": {
+      "status": "incomplete",
+      "input_tokens": 196640,
+      "cached_tokens": 0,
+      "output_tokens": 4,
+      "ttft_ms": 93324.62,
+      "decode_s": 2.1242,
+      "decode_tps": 1.41,
+      "e2e_s": 95.4492,
+      "itl_p50_ms": 27.945,
+      "prefill_tps": 2107.05,
+      "text_head": "",
+      "reasoning_len": 15
+    }
+  },
+  "archive_sha256": "7dc7e3e667e0a5dcf1db6118970ec09567ed70e07d382f71ec8d14b3d48943eb"
+}
