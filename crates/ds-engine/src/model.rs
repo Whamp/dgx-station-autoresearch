@@ -13874,7 +13874,7 @@ impl RigModelRunner {
         }
 
         let want_blocks = len / PREFIX_WIN_BLOCK;
-        let mut window_blocks: Vec<Arc<WindowBlock>> =
+        let window_blocks: Vec<Arc<WindowBlock>> =
             self.slot_win_blocks.get(seq_slot).map_or_default(|v| {
                 if v.len() >= want_blocks {
                     v[..want_blocks].to_vec()
@@ -13887,27 +13887,24 @@ impl RigModelRunner {
         }
 
         self.prefix_cache_clock += 1;
-        prefix_budget::make_snapshot_space(
-            &mut self.prefix_cache,
-            prefix_tokens,
-            &mut window_blocks,
-            &mut approx_bytes,
-        );
+        let mut incoming = PrefixSnapshot {
+            logits,
+            prefix_tokens: prefix_tokens.to_vec(),
+            engram_hist,
+            window_kv,
+            mtp_window_kv,
+            window_blocks,
+            compress_kv,
+            index_k,
+            comp_kv_state,
+            comp_sc_state,
+            approx_bytes,
+            last_used: self.prefix_cache_clock,
+        };
+        prefix_budget::make_snapshot_space(&mut self.prefix_cache, &mut incoming);
+        let approx_bytes = incoming.approx_bytes;
         if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
-            self.prefix_cache.push(PrefixSnapshot {
-                logits,
-                prefix_tokens: prefix_tokens.to_vec(),
-                engram_hist,
-                window_kv,
-                mtp_window_kv,
-                window_blocks,
-                compress_kv,
-                index_k,
-                comp_kv_state,
-                comp_sc_state,
-                approx_bytes,
-                last_used: self.prefix_cache_clock,
-            });
+            self.prefix_cache.push(incoming);
         }
         tracing::debug!(
             prefix_tokens = len,

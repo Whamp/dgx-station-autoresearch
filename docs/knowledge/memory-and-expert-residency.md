@@ -110,7 +110,9 @@ On the 166 GiB Maya-S checkpoint, the original cache crossed the private test's 
 When two saved continuations have matching compressed KV or index data, their
 host snapshots share the equal 512 KiB chunks. The comparison checks every BF16
 word, including its sign and payload bits. A partial restoration reads only the
-requested rows. Evicting a snapshot releases its references, and the prefix
-budget still charges each snapshot its full logical size. Four first-use
+requested rows. The 16 GiB host cache budget charges each shared KV or index allocation once.
+Evicting one snapshot keeps that allocation charged while another still owns it.
+Private data and optional sliding-window copies retain their conservative charges.
+The engine still checks available Linux RAM before allocating a snapshot. Four first-use
 branches of one 524K prefix finished in 4.08 seconds, down from 7.21 seconds
 with independent copies. [Branch measurements](../../results/cycle44-prefix-branches.json)
