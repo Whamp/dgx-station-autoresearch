@@ -120,8 +120,7 @@ tokens. Project Maya's 1,821 tok/s reference uses a 131K prompt.
 
 The dense FP16 cuBLASLt trial reached 587.72 tok/s at 4K and failed
 the serial-versus-pipeline logit gate. The default uses native BF16
-and 1,024-row stages. `DS_EXACT_FP32_PREFILL=1` selects the exact
-path when testing FP16 options. `DS_GGUF_PREFILL_STAGE_ROWS=adaptive`
+and 1,024-row stages. See the [retired experiments](docs/knowledge/retired-experiments.md) for the FP16 results. `DS_GGUF_PREFILL_STAGE_ROWS=adaptive`
 enables 1,024–4,096 rows for benchmarks. See the
 [Cycle 11 receipt](results/cycle11-evidence/cycle11.md) for parity, concurrency, and
 the kernel results.
@@ -169,9 +168,7 @@ prefill rows per scheduler turn.
 
 Native BF16/FP32 is the reference and default. `DS_GGUF_Q8_ACT=1` enables
 q8_1 INT8 Tensor Core prefill and DP4A decode/verification for supported
-backbone projections. Override either phase with `DS_GGUF_Q8_PREFILL` or
-`DS_GGUF_Q8_DECODE`. Set `DS_GGUF_Q8_ATTENTION`, `DS_GGUF_Q8_SHARED`, or
-`DS_GGUF_Q8_ROUTED` to `0` to retain native arithmetic for that group.
+backbone projections. The teacher-forced benchmark can isolate prefill and decode.
 The LM head, router, compressed MLA, and draft model keep native precision.
 
 With an approved GPU window, run the teacher-forced benchmarks:

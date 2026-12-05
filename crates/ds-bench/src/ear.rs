@@ -622,9 +622,9 @@ pub(crate) fn run(
         "draft": "none",
         "cache": "cold",
         "q8_projections": {
-            "attention": std::env::var("DS_GGUF_Q8_ATTENTION").as_deref() != Ok("0"),
-            "shared": std::env::var("DS_GGUF_Q8_SHARED").as_deref() != Ok("0"),
-            "routed": std::env::var("DS_GGUF_Q8_ROUTED").as_deref() != Ok("0"),
+            "attention": true,
+            "shared": true,
+            "routed": true,
         },
         "concurrency": 1,
         "gate_preferred": 0.99,
