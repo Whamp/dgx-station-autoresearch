@@ -105,9 +105,10 @@ def fetch_metrics(base_url: str) -> dict[str, float]:
                 try:
                     out[base_k] = float(v)
                 except ValueError:
-                    pass
+                    continue
     except (OSError, http.client.HTTPException) as error:
         print(f"Metrics unavailable at {base_url}: {error}", file=sys.stderr)
+        return {}
     return out
 
 
