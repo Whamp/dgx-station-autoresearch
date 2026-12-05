@@ -1,6 +1,6 @@
 # Agent coding eval
 
-Six small coding tasks that a coding agent (pi, OpenCode, or another harness) solves on its own, then hidden tests score. Use it to compare model servers, checkpoints or model changes on real agent work: multi-turn tool use, file edits and test runs, not single prompts.
+Nine small coding tasks that a coding agent (pi, OpenCode, or another harness) solves on its own, then hidden tests score. Use it to compare model servers, checkpoints or model changes on real agent work: multi-turn tool use, file edits and test runs, not single prompts.
 
 | Task | Kind | Hidden tests |
 | --- | --- | ---: |
@@ -10,8 +10,11 @@ Six small coding tasks that a coding agent (pi, OpenCode, or another harness) so
 | `shop_pricing` | Multi-file feature: discount rules with `Decimal` rounding | 10 |
 | `wordfreq` | CLI tool: word counts with flags, stdin and errors | 8 |
 | `semver` | Spec work: SemVer 2.0.0 validation and precedence | 23 |
+| `cron_next` | Harder spec work: next cron run time, day-field rules, shortcuts | 47 |
+| `json_patch` | Harder spec work: RFC 6902 JSON Patch with JSON Pointer escapes | 38 |
+| `expr_eval` | Harder parser: precedence, unary and `**` rules, exact error positions | 53 |
 
-Each task folder in `tasks/` has `TASK.md`, starting code and a few visible tests. `hidden/` holds the scoring tests and `reference/` holds solutions that pass all of them. Keep agents away from `hidden/` and `reference/`: always run them in a folder outside this repository.
+Each task folder in `tasks/` has `TASK.md`, starting code and a few visible tests. `hidden/` holds the scoring tests and `reference/` holds solutions that pass all of them. The last three tasks were added after the first comparison, where both servers solved all of the first six; they have many more edge cases. Keep agents away from `hidden/` and `reference/`: always run them in a folder outside this repository.
 
 ## Run
 
