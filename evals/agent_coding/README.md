@@ -39,4 +39,4 @@ After changing a task or its hidden tests, run `python3 evals/agent_coding/check
 
 ## Results
 
-See [results.md](results.md).
+See [results.md](results.md). Raw score files are in `runs/`.

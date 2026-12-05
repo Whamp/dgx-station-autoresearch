@@ -1,0 +1,32 @@
+{
+  "csv_fix": {
+    "passed": 12,
+    "total": 12,
+    "failed": []
+  },
+  "intervals": {
+    "passed": 12,
+    "total": 12,
+    "failed": []
+  },
+  "semver": {
+    "passed": 23,
+    "total": 23,
+    "failed": []
+  },
+  "shop_pricing": {
+    "passed": 10,
+    "total": 10,
+    "failed": []
+  },
+  "ttl_lru": {
+    "passed": 12,
+    "total": 12,
+    "failed": []
+  },
+  "wordfreq": {
+    "passed": 8,
+    "total": 8,
+    "failed": []
+  }
+}
