@@ -2293,5 +2293,5 @@
     }
   },
   "decision": "Retained the alternating selector. Undrafted short-client time to first token fell from 59.20 s to 6.40 and 6.38 s; DSpark fell from 62.36 s to 6.85 and 6.74 s. The cold long client reached its first token in 60.14\u201361.24 s plain and 63.21\u201363.71 s drafted. Live Maya took 4.28/4.26 s for the short client and 65.45/69.53 s for the long client. Both native modes returned 42 and 47, passed all eight exact-repository edits and the tool-result check, and completed the three-turn C=1/C=2/C=4 sessions. The four independent plain slots restored their own values in both reorderings. Both mixed comparisons ran without a build in progress. A lower-priority CPU compile overlapped the plain matched short benchmark and part of its repository test, so the previous isolated run remains the throughput baseline for those workloads.",
-  "archive_sha256": "1899859644463bc3280fd3f87764ec8d6e68499ee4ac2c1c0b0dd94b1b6ece51"
+  "archive_sha256": "9fc44f75da5221320f9c9e83c289fcda36ba114fc9f0648793ee28dfea0fba3b"
 }
