@@ -17,6 +17,10 @@ on this rig.
    undrafted C=1 as a reference. Historical Maya drafted rates on Mix-128G
    were 83.0 tok/s on short code, 68.4 on reasoning plus code, and 44.2 and
    52.4 at 16K and 131K. Prefill reached 1,755 and 2,141 tok/s at 16K and 131K.
+   The matched short-workload results already favor this engine on both checkpoints.
+   Preserve those rates as regression benchmarks during cleanup. Give measured
+   gaps in time to first token, long context, or concurrency priority over
+   further short-prompt tuning. [Matched comparisons](docs/knowledge/project-maya-decode.md#drafted-single-user-results)
 2. Optimize concurrency for **C=1, C=2, and C=4** (dropping the C=8 target so
    host RAM and device scratch go toward faster C=1/C=2/C=4 serving). Preserve
    Maya's 512K–1,048,576-token per-request KV capacity (`4 × 1M` native BF16

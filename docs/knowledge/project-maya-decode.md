@@ -69,3 +69,28 @@ The three C=1 requests were iterative Fibonacci (greedy, 96 tokens), a TTL cache
 Both engines allocated four slots. Maya stores compressed MLA KV in FP4 with E4M3 scales, its index keys in FP4 with power-of-two scales, and the sliding window in FP8. Its low-bit expert kernels normally quantize activations to Q8_K. Our engine reserves 12.50 GiB of native BF16 compressed KV for four 1,048,576-token slots. Equal token limits still leave different VRAM budgets for expert weights. Maya also closes reasoning at 127 or 63 tokens on these short high-effort requests, reserving the rest for an answer. Identical prompts and output counts do not ensure identical reasoning traces or expert routes. Standalone prefill speed, full-context retrieval, numerical parity, and C=4 throughput were outside this study. [Maya KV layout](https://github.com/mw00/project-maya/blob/e89b9bcce3948c933ac330e9511f708fba5c43be/src/ds4/ds4_model.cu#L5233) · [Expert activation conversion](https://github.com/mw00/project-maya/blob/e89b9bcce3948c933ac330e9511f708fba5c43be/src/ds4/ds4_gguf.cu#L343) · [Maya thinking budget](https://github.com/mw00/project-maya/blob/e89b9bcce3948c933ac330e9511f708fba5c43be/serve/server.py#L4706)
 
 All serving runs used the isolated loopback port 18099 and finished within the 300-second cycle cap. The Maya server read a temporary config and used `--profile-readonly`. Maya maintains a separate VRAM calibration file, `vram-late.txt`, which it updated during the early runs. The replay client seeds temporary calibration files from the installed pack. The [measurement receipt](../../results/cycle24-maya-study.json) includes individual timings, output hashes, engine counters and binary checksums. The [replay bundle](../../results/cycle24-maya-workload.zip) contains the prompts and run commands.
+
+## Drafted single-user results
+
+Both engines used DSpark on the same four RTX 3090s. Rates are generated
+tokens per second after the first token. Each pair compares the same GGUF and
+workload. The Maya-S and Mix-128G runs were separate.
+
+| Checkpoint and workload | This engine | Project Maya |
+| --- | ---: | ---: |
+| Mix-128G Fibonacci | 79.90 | 77.23 |
+| Mix-128G reasoning plus code | 61.04 | 56.41 |
+| Maya-S Fibonacci | 36.82 | 18.55 |
+| Maya-S reasoning plus code | 32.28 | 16.84 |
+| Maya-S 131K retrieval and explanation | 26.95 | 17.02 |
+
+Mix-128G's short decode leads were 3.5% and 8.2%. The release with the
+first-token stall fix measured 80.05 and 60.99 tok/s on those same native
+workloads. Use these as regression checks during maintenance.
+[Four-slot comparison](../../results/cycle55-shared-cache-budget.json) ·
+[Release after the latency fix](../../results/cycle56-first-token.json)
+
+On Maya-S the cold 131K request took 121.95 seconds to its first token here
+and 70.40 seconds on Project Maya. The faster native decode rate applies once
+that prefill finishes. This leaves a measured target for improving long coding
+sessions. [Maya-S comparison](../../results/cycle42-mayas-head-to-head.json)
