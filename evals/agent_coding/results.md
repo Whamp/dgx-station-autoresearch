@@ -2,6 +2,24 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-06: same agent prompt, many replies (is the token gap the engine?)
+
+The one-agent run below left a question: Maya's agents wrote 1.8× as many tokens. To separate the engine from chance, four real agent sessions from that run were cut just before their first long reply, the first implementation turn, and each cut was sent 4 times to each server, 4 requests at a time. Cuts: `cron_next` and `expr_eval` from native sessions, `json_patch` and `semver` from Maya sessions (`replay/cut.py` rebuilds Pi's request from the Pi session file). Native: `931686b` (with the three prompt fixes below). Maya 1.1.85 by two routes: its chat path, whose prompt tokens are identical to native's (checked id by id), and its Responses path, which Pi uses and which adds `"type": "function"` to each tool definition (78 tokens).
+
+| Cut | Native mean output tokens | Maya chat mean | Maya Responses mean |
+| --- | ---: | ---: | ---: |
+| `cron_next` | 20,294 | 20,066 | 23,237 |
+| `json_patch` | 25,281 | 21,749 | 25,033 |
+| `expr_eval` | 11,853 | 12,861 | 8,853 |
+| `semver` | 6,886 | 12,359 | 10,266 |
+| **All 16 replies** | **16,078** | **16,759** | **16,847** |
+
+The engines write the same amount on the same prompt: native minus Maya chat is −680 tokens a reply, p = 0.81 (permutation test within cuts); the Responses-path tool format makes no difference either (p = 0.97). Single replies to one prompt ranged from 129 to 36,853 tokens. The token gap in the one-agent run is therefore chance in how the sessions unfolded, not the engine. One Maya chat reply (1 of 32 Maya replies, 0 of 16 native) wrote its tool call as plain text instead of DSML. With four requests generating together, native generated 30.9 tok/s per reply against Maya's 17.7–18.9 (replies over 3,000 tokens; time includes reading the 22K-token prompt).
+
+Prompt fixes found while checking that both engines see the same tokens (each now matches DeepSeek's reference encoder and Maya's chat path): tool-definition keys kept in the client's order (`0505ad5`); a kept turn with no reasoning written as `<think></think>`, and a reasoning item with both content and summary written once (`b9dc244`); control-token text inside request data encoded as plain text (`931686b`).
+
+Raw replies: `runs/2026-12-06-cut-replay.jsonl`.
+
 ## 2026-12-05: one agent at a time (C=1), nine tasks
 
 Same servers, GGUF, harness and sampling as the four-agent run below, plus the three harder tasks (`cron_next`, `json_patch`, `expr_eval`). Each engine ran the nine tasks one after another, so only one agent used the server at a time. Minutes are exact T3 run times, from the run's start to its completion.
