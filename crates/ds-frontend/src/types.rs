@@ -156,30 +156,6 @@ pub enum ResponseMessageContent {
     Parts(Vec<ResponseContentPart>),
 }
 
-impl ResponseMessageContent {
-    pub fn write_text(&self, out: &mut impl fmt::Write) -> fmt::Result {
-        match self {
-            Self::Text(s) => out.write_str(s),
-            Self::Parts(parts) => {
-                let mut wrote = false;
-                for p in parts {
-                    if p.image_url_str().is_some() {
-                        out.write_str("<｜deepseek_image｜>")?;
-                        wrote = true;
-                    } else if let Some(t) = p.text() {
-                        if wrote {
-                            out.write_str("\n")?;
-                        }
-                        out.write_str(t)?;
-                        wrote = true;
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponseContentPart {
     #[serde(rename = "type")]
@@ -209,25 +185,6 @@ impl ResponseContentPart {
 pub enum ResponseToolOutput {
     Text(String),
     Parts(Vec<ResponseContentPart>),
-}
-
-impl ResponseToolOutput {
-    pub fn write_text(&self, out: &mut impl fmt::Write) -> fmt::Result {
-        match self {
-            Self::Text(s) => out.write_str(s),
-            Self::Parts(parts) => {
-                for (i, p) in parts.iter().enumerate() {
-                    if i > 0 {
-                        out.write_str("\n")?;
-                    }
-                    if let Some(t) = p.text() {
-                        out.write_str(t)?;
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

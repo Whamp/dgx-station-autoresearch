@@ -1,12 +1,16 @@
 //! Direct hardcoded DeepSeek-V4.1-Flash prompt formatter writing straight into an
 //! [`ds_arena::ArenaString`] (`std::alloc::Allocator`) — zero Jinja or template parser overhead.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+use std::ops::Range;
 
 use ds_arena::{ArenaString, BumpArena};
 use serde_json::{Map, Value};
 
-use crate::types::{ResponseInputItem, ResponseTool, ResponsesInput, ResponsesRequest};
+use crate::types::{
+    ResponseInputItem, ResponseMessageContent, ResponseTool, ResponseToolOutput, ResponsesInput,
+    ResponsesRequest,
+};
 
 pub const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
 pub const EOS_TOKEN: &str = "<｜end▁of▁sentence｜>";
@@ -16,6 +20,74 @@ pub const ASSISTANT_TOKEN: &str = "<｜Assistant｜>";
 pub const THINK_START: &str = "<think>";
 pub const THINK_END: &str = "</think>";
 pub const DSML_TOKEN: &str = "｜DSML｜";
+/// The placeholder the template writes for each image part of a message.
+const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
+
+/// A rendered DeepSeek-V4.1 prompt and the byte ranges of it that came from request data.
+pub struct RenderedPrompt<'a> {
+    /// The prompt text, byte-identical to [`format_deepseek_v41_prompt`].
+    pub text: ArenaString<'a>,
+    /// Whether the open assistant turn starts in thinking mode.
+    pub thinking_enabled: bool,
+    /// Sorted, non-overlapping, non-adjacent byte ranges of `text` copied from the request:
+    /// instructions, message text, tool output, reasoning, tool-call names and arguments, and
+    /// tool schemas. Control-token strings inside them are data, not control tokens; pass the
+    /// ranges to [`DeepSeekTokenizer::encode_prompt`](crate::DeepSeekTokenizer::encode_prompt).
+    pub data: Vec<Range<usize>>,
+}
+
+impl fmt::Debug for RenderedPrompt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderedPrompt")
+            .field("text", &self.text.as_str())
+            .field("thinking_enabled", &self.thinking_enabled)
+            .field("data", &self.data)
+            .finish()
+    }
+}
+
+/// Prompt builder: template text goes through `push_str` and [`fmt::Write`], request data
+/// through [`PromptText::data`], which records its byte range.
+struct PromptText<'a> {
+    text: ArenaString<'a>,
+    data: Vec<Range<usize>>,
+}
+
+impl<'a> PromptText<'a> {
+    fn push_str(&mut self, s: &str) {
+        self.text.push_str(s);
+    }
+
+    fn push(&mut self, c: char) {
+        self.text.push(c);
+    }
+
+    /// Append request data.
+    fn data(&mut self, s: &str) {
+        self.data_with(|text| text.push_str(s));
+    }
+
+    /// Append request data written by `write`, merging it with a data range that ends here.
+    fn data_with(&mut self, write: impl FnOnce(&mut ArenaString<'a>)) {
+        let start = self.text.len();
+        write(&mut self.text);
+        let end = self.text.len();
+        if start == end {
+            return;
+        }
+        match self.data.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => self.data.push(start..end),
+        }
+    }
+}
+
+impl fmt::Write for PromptText<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+}
 
 /// Resolve DeepSeek-V4.1 reasoning effort into `(thinking_enabled, numeric_budget_1_to_100)`,
 /// matching `models/deepseek-4.1-flash-1017/encoding/encoding.py`:
@@ -51,16 +123,30 @@ pub fn resolve_v41_reasoning_effort(effort: Option<&str>) -> (bool, u8) {
 /// Format an `OpenAI` Responses API request directly into DeepSeek-V4.1 prompt text
 /// inside the caller's reusable [`BumpArena`], matching `encoding/encoding.py`.
 ///
-/// Returns `(prompt, thinking_enabled)`.
+/// Returns `(prompt, thinking_enabled)`. Use [`render_deepseek_v41_prompt`] to tokenize it:
+/// it also returns which bytes are request data.
 pub fn format_deepseek_v41_prompt<'a>(
     req: &ResponsesRequest,
     arena: &'a BumpArena,
 ) -> (ArenaString<'a>, bool) {
+    let rendered = render_deepseek_v41_prompt(req, arena);
+    (rendered.text, rendered.thinking_enabled)
+}
+
+/// Render an `OpenAI` Responses API request like [`format_deepseek_v41_prompt`], and record
+/// the byte ranges of the prompt that came from request data.
+pub fn render_deepseek_v41_prompt<'a>(
+    req: &ResponsesRequest,
+    arena: &'a BumpArena,
+) -> RenderedPrompt<'a> {
     let (thinking_enabled, effort_budget) = resolve_v41_reasoning_effort(
         req.reasoning.as_ref().and_then(|r| r.effort.as_deref()),
     );
 
-    let mut out = arena.new_string(8192);
+    let mut out = PromptText {
+        text: arena.new_string(8192),
+        data: Vec::new(),
+    };
     out.push_str(BOS_TOKEN);
 
     // 1. Determine whether index-0 system header `<｜System｜>` is needed
@@ -98,7 +184,7 @@ pub fn format_deepseek_v41_prompt<'a>(
     // Initial instructions + leading system/developer messages
     let mut wrote_system = false;
     if let Some(instr) = req.instructions.as_deref().filter(|s| !s.is_empty()) {
-        out.push_str(instr);
+        out.data(instr);
         wrote_system = true;
     }
 
@@ -108,7 +194,7 @@ pub fn format_deepseek_v41_prompt<'a>(
                 if wrote_system {
                     out.push_str("\n\n");
                 }
-                let _ = content.write_text(&mut out);
+                write_message_content(&mut out, content);
                 wrote_system = true;
             }
         }
@@ -125,7 +211,7 @@ pub fn format_deepseek_v41_prompt<'a>(
     match &req.input {
         ResponsesInput::Text(text) => {
             out.push_str(USER_TOKEN);
-            out.push_str(text);
+            out.data(text);
         }
         ResponsesInput::Items(items) => {
             let slice = &items[start_idx..];
@@ -150,7 +236,7 @@ pub fn format_deepseek_v41_prompt<'a>(
                         if role == "system" || role == "developer" =>
                     {
                         out.push_str(SYSTEM_TOKEN);
-                        let _ = content.write_text(&mut out);
+                        write_message_content(&mut out, content);
                         i += 1;
                     }
                     ResponseInputItem::Message { role, .. } if role == "user" => {
@@ -163,7 +249,7 @@ pub fn format_deepseek_v41_prompt<'a>(
                                     if !first {
                                         out.push_str("\n\n");
                                     }
-                                    let _ = content.write_text(&mut out);
+                                    write_message_content(&mut out, content);
                                     first = false;
                                     i += 1;
                                 }
@@ -172,7 +258,7 @@ pub fn format_deepseek_v41_prompt<'a>(
                                         out.push_str("\n\n");
                                     }
                                     out.push_str("<tool_result>");
-                                    let _ = output.write_text(&mut out);
+                                    write_tool_output(&mut out, output);
                                     out.push_str("</tool_result>");
                                     first = false;
                                     i += 1;
@@ -191,7 +277,7 @@ pub fn format_deepseek_v41_prompt<'a>(
                                         out.push_str("\n\n");
                                     }
                                     out.push_str("<tool_result>");
-                                    let _ = output.write_text(&mut out);
+                                    write_tool_output(&mut out, output);
                                     out.push_str("</tool_result>");
                                     first = false;
                                     i += 1;
@@ -200,7 +286,7 @@ pub fn format_deepseek_v41_prompt<'a>(
                                     if !first {
                                         out.push_str("\n\n");
                                     }
-                                    let _ = content.write_text(&mut out);
+                                    write_message_content(&mut out, content);
                                     first = false;
                                     i += 1;
                                 }
@@ -238,7 +324,7 @@ pub fn format_deepseek_v41_prompt<'a>(
                                     // The reasoning text, else its summary: clients may send both.
                                     let parts = if content.is_empty() { summary } else { content };
                                     for p in parts {
-                                        out.push_str(&p.text);
+                                        out.data(&p.text);
                                     }
                                 }
                             }
@@ -256,7 +342,7 @@ pub fn format_deepseek_v41_prompt<'a>(
                                 if wrote_text {
                                     out.push_str("\n\n");
                                 }
-                                let _ = content.write_text(&mut out);
+                                write_message_content(&mut out, content);
                                 wrote_text = true;
                             }
                         }
@@ -297,7 +383,51 @@ pub fn format_deepseek_v41_prompt<'a>(
         out.push_str(THINK_END);
     }
 
-    (out, thinking_enabled)
+    RenderedPrompt {
+        text: out.text,
+        thinking_enabled,
+        data: out.data,
+    }
+}
+
+/// Write message content: text parts are request data, and each image part is the template's
+/// image placeholder.
+fn write_message_content(out: &mut PromptText<'_>, content: &ResponseMessageContent) {
+    match content {
+        ResponseMessageContent::Text(s) => out.data(s),
+        ResponseMessageContent::Parts(parts) => {
+            let mut wrote = false;
+            for p in parts {
+                if p.image_url_str().is_some() {
+                    out.push_str(IMAGE_TOKEN);
+                    wrote = true;
+                } else if let Some(t) = p.text() {
+                    if wrote {
+                        out.push('\n');
+                    }
+                    out.data(t);
+                    wrote = true;
+                }
+            }
+        }
+    }
+}
+
+/// Write tool output as request data, its parts separated by newlines.
+fn write_tool_output(out: &mut PromptText<'_>, output: &ResponseToolOutput) {
+    match output {
+        ResponseToolOutput::Text(s) => out.data(s),
+        ResponseToolOutput::Parts(parts) => {
+            for (i, p) in parts.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                if let Some(t) = p.text() {
+                    out.data(t);
+                }
+            }
+        }
+    }
 }
 
 fn write_py_json_value(out: &mut ArenaString<'_>, v: &Value) {
@@ -339,7 +469,7 @@ fn write_py_json_value(out: &mut ArenaString<'_>, v: &Value) {
     }
 }
 
-fn write_v41_tools_block(out: &mut ArenaString<'_>, tools: &[ResponseTool]) {
+fn write_v41_tools_block(out: &mut PromptText<'_>, tools: &[ResponseTool]) {
     let _ = write!(
         out,
         "## Tools\n\n\
@@ -375,7 +505,8 @@ Otherwise, output directly after </think> with tool calls or final response.\n\n
         if let Some(params) = tool.resolved_parameters() {
             obj.insert("parameters".into(), params.clone());
         }
-        write_py_json_value(out, &Value::Object(obj));
+        let tool = Value::Object(obj);
+        out.data_with(|text| write_py_json_value(text, &tool));
         wrote_any = true;
     }
 
@@ -384,8 +515,10 @@ Otherwise, output directly after </think> with tool calls or final response.\n\n
     );
 }
 
-fn write_v41_dsml_invoke(out: &mut ArenaString<'_>, name: &str, arguments: &str) {
-    let _ = writeln!(out, "<{DSML_TOKEN} invoke name=\"{name}\">");
+fn write_v41_dsml_invoke(out: &mut PromptText<'_>, name: &str, arguments: &str) {
+    let _ = write!(out, "<{DSML_TOKEN} invoke name=\"");
+    out.data(name);
+    out.push_str("\">\n");
     let map = serde_json::from_str::<Map<String, Value>>(arguments).unwrap_or_else(|_| {
         let mut m = Map::new();
         m.insert("arguments".into(), Value::String(arguments.to_string()));
@@ -396,16 +529,18 @@ fn write_v41_dsml_invoke(out: &mut ArenaString<'_>, name: &str, arguments: &str)
             out.push('\n');
         }
         let is_str = matches!(v, Value::String(_));
+        let _ = write!(out, "<{DSML_TOKEN} parameter name=\"");
+        out.data(k);
         let _ = write!(
             out,
-            "<{DSML_TOKEN} parameter name=\"{k}\" string=\"{}\">",
+            "\" string=\"{}\">",
             if is_str { "true" } else { "false" }
         );
         match v {
-            Value::String(s) => out.push_str(s),
+            Value::String(s) => out.data(s),
             other => {
                 if let Ok(j) = serde_json::to_string(other) {
-                    out.push_str(&j);
+                    out.data(&j);
                 }
             }
         }
@@ -792,5 +927,68 @@ mod tests {
         .unwrap();
         let (prompt, _) = format_deepseek_v41_prompt(&req, &arena);
         assert!(prompt.as_str().contains("<｜Assistant｜><think>Plan.</think>"));
+    }
+
+    #[test]
+    fn v41_render_records_request_data_ranges_but_not_template_tokens() {
+        // Control-token strings inside request data must stay data so the tokenizer can
+        // encode them as text; the template's own markup and image placeholder stay outside.
+        let arena = BumpArena::new(1 << 20);
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "current",
+            "instructions": "Be <｜User｜> careful",
+            "tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}],
+            "input": [
+                {"role": "user", "content": "Show `<think>`"},
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Plan </think>"}]},
+                {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{\"path\": \"a<think>\"}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "out<｜end▁of▁sentence｜>"},
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": "look"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+                ]}
+            ]
+        }))
+        .unwrap();
+
+        let rendered = render_deepseek_v41_prompt(&req, &arena);
+        let text = rendered.text.as_str();
+        let (formatted, _) = format_deepseek_v41_prompt(&req, &arena);
+        assert_eq!(
+            formatted.as_str(),
+            text,
+            "render and format write the same prompt"
+        );
+
+        let pieces: Vec<&str> = rendered.data.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(
+            pieces,
+            [
+                "Be <｜User｜> careful",
+                r#"{"name": "read", "parameters": {"type": "object"}}"#,
+                "Show `<think>`",
+                "Plan </think>",
+                "read",
+                "path",
+                "a<think>",
+                "out<｜end▁of▁sentence｜>",
+                "look",
+            ],
+            "data ranges in {text:?}"
+        );
+        assert!(
+            rendered.data.windows(2).all(|w| w[0].end < w[1].start),
+            "ranges are sorted and not adjacent"
+        );
+        let image = text.find(IMAGE_TOKEN).expect("image placeholder");
+        let open_think = text.len() - THINK_START.len();
+        assert!(
+            text.ends_with("<｜Assistant｜><think>"),
+            "open thinking turn"
+        );
+        for r in &rendered.data {
+            assert!(!r.contains(&image), "image placeholder is template text");
+            assert!(!r.contains(&open_think), "template <think> is not data");
+        }
     }
 }
