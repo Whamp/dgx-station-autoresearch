@@ -214,14 +214,10 @@ pub fn format_deepseek_v41_prompt<'a>(
                     | ResponseInputItem::Message { .. } => {
                         out.push_str(ASSISTANT_TOKEN);
                         let turn_start = i;
-                        let mut has_reasoning = false;
                         while i < slice.len() {
                             match &slice[i] {
                                 ResponseInputItem::Reasoning { .. }
                                 | ResponseInputItem::FunctionCall { .. } => {
-                                    if matches!(slice[i], ResponseInputItem::Reasoning { .. }) {
-                                        has_reasoning = true;
-                                    }
                                     i += 1;
                                 }
                                 ResponseInputItem::Message { role, .. } if role == "assistant" => {
@@ -231,13 +227,17 @@ pub fn format_deepseek_v41_prompt<'a>(
                             }
                         }
                         let turn = &slice[turn_start..i];
+                        // encoding.py writes <think>{reasoning}</think> for every kept turn, an empty
+                        // reasoning included; only a dropped turn gets the bare </think>.
                         let keep_turn_thinking =
-                            thinking_enabled && has_reasoning && (!drop_thinking || turn_start > last_user_idx);
+                            thinking_enabled && (!drop_thinking || turn_start > last_user_idx);
                         if keep_turn_thinking {
                             out.push_str(THINK_START);
                             for item in turn {
                                 if let ResponseInputItem::Reasoning { content, summary, .. } = item {
-                                    for p in content.iter().chain(summary.iter()) {
+                                    // The reasoning text, else its summary: clients may send both.
+                                    let parts = if content.is_empty() { summary } else { content };
+                                    for p in parts {
                                         out.push_str(&p.text);
                                     }
                                 }
@@ -760,5 +760,37 @@ mod tests {
         assert!(prompt.as_str().contains(
             r#"{"name": "read", "description": "Read a file", "parameters": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}, "offset": {"type": "number"}}}}"#
         ));
+    }
+
+    #[test]
+    fn v41_kept_turn_without_reasoning_gets_empty_think_block_like_encoding_py() {
+        // With tools, encoding.py keeps every turn's thinking: a turn that had no reasoning is
+        // <think></think>. A bare </think> is how a dropped or non-thinking turn looks.
+        let arena = BumpArena::new(1 << 20);
+        let req: ResponsesRequest = serde_json::from_str(
+            r#"{"model": "current", "tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}],
+                "input": [{"role": "user", "content": "Go"},
+                          {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+                          {"type": "function_call_output", "call_id": "c1", "output": "ok"}]}"#,
+        )
+        .unwrap();
+        let (prompt, _) = format_deepseek_v41_prompt(&req, &arena);
+        assert!(prompt.as_str().contains("<｜User｜>Go<｜Assistant｜><think></think>\n\n<｜DSML｜ calls>"));
+    }
+
+    #[test]
+    fn v41_reasoning_item_with_content_and_summary_is_written_once() {
+        let arena = BumpArena::new(1 << 20);
+        let req: ResponsesRequest = serde_json::from_str(
+            r#"{"model": "current", "tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}],
+                "input": [{"role": "user", "content": "Go"},
+                          {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Plan."}],
+                           "content": [{"type": "reasoning_text", "text": "Plan."}]},
+                          {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+                          {"type": "function_call_output", "call_id": "c1", "output": "ok"}]}"#,
+        )
+        .unwrap();
+        let (prompt, _) = format_deepseek_v41_prompt(&req, &arena);
+        assert!(prompt.as_str().contains("<｜Assistant｜><think>Plan.</think>"));
     }
 }
