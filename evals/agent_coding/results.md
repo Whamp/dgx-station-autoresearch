@@ -2,6 +2,46 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-06: two agents at a time (C=2), nine tasks
+
+Same servers, GGUF, harness and sampling as the C=1 run below, with our engine rebuilt at `931686b` (including all three prompt fixes) and Project Maya 1.1.85 on `maya-ds4-abl-512-p4`. Both servers started with `ttl_lru` and `csv_fix` and launched the next task in order as each slot finished, keeping at most two agents running at once. Minutes are exact Pi session times from first prompt to final reply.
+
+| Task | Native score | Native min | Native output tokens | Native tok/s | Maya score | Maya min | Maya output tokens | Maya tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ttl_lru` | 12/12 | 9.7 | 13,666 | 23.4 | 12/12 | 39.4 | 69,206 | 29.3 |
+| `csv_fix` | 12/12 | 20.9 | 33,083 | 26.3 | 12/12 | 13.5 | 22,804 | 28.2 |
+| `intervals` | 12/12 | 4.8 | 6,626 | 22.8 | 12/12 | 7.9 | 13,917 | 29.3 |
+| `shop_pricing` | 10/10 | 12.1 | 20,509 | 28.2 | 10/10 | 15.6 | 29,138 | 31.2 |
+| `wordfreq` | 8/8 | 17.8 | 26,501 | 24.8 | 8/8 | 25.6 | 47,254 | 30.8 |
+| `semver` | 23/23 | 19.0 | 39,796 | 34.9 | 23/23 | 9.8 | 18,734 | 31.9 |
+| `cron_next` | 47/47 | 96.4 | 154,269 | 26.7 | 47/47 | 36.9 | 64,316 | 29.1 |
+| `json_patch` | 38/38 | 45.9 | 70,618 | 25.6 | 36/38 | 44.6 | 79,999 | 29.9 |
+| `expr_eval` | 53/53 | 46.6 | 68,269 | 24.4 | 53/53 | 64.1 | 186,457 | 48.5 |
+| **Total** | **215/215** | **143.0 active wall (273.3 task-min)** | **433,337** | **26.4** | **213/215** | **150.7 wall (257.3 task-min)** | **531,825** | **34.5** |
+
+"tok/s" is a task's output tokens divided by its minutes, so it includes prompt processing and tool time.
+
+| Serving counters | Native | Maya |
+| --- | ---: | ---: |
+| Requests | 116 | 139 |
+| Input tokens (cached) | 5.18M (92.0%) | 8.45M (98.0%) |
+| Output tokens | 433,337 | 531,825 |
+| Largest single output | 36,372 | 33,122 |
+| Output tok/s per request, outputs over 3,000 tokens (all) | 28.7 | 34.7 |
+| Output tok/s per request, outputs over 3,000 tokens (concurrent C=2 only) | 28.1 | 29.9 |
+
+Native passed every hidden test (**215/215**); Maya passed **213/215**, missing two `json_patch` edge cases (`test_rfc_examples`, `test_move_same_path_and_copy`). Under true two-agent concurrency (requests over 3,000 tokens overlapping another active agent for at least half their duration), per-stream decode speed was close: **28.1 tok/s** on native vs **29.9 tok/s** on Maya (~6% gap). Maya's unweighted 9-task average (`34.7 tok/s`) is pulled up by a 43-minute solo tail on `expr_eval` (`134,905` tokens at `57.8 tok/s` after `json_patch` finished).
+
+The main end-to-end difference at C=2 is prefix-cache reuse after decode. Our engine cached **92.0%** of input tokens against Maya's **98.0%**, because `ds-rig` currently caches only the prefilled prompt prefix and not the tokens generated during decode. After a long reply (e.g. `in=22,412`, `out=16,930`), the next turn (`in=39,384`) hit only `22,411` cached tokens and spent 116 s re-prefilling its own output; adding post-decode KV caching is the clearest single win for multi-turn coding throughput on the rig.
+
+Notes:
+
+- Native ran in two bursts (tasks 1–6 in 46.1 min, then tasks 7–9 in 96.9 min; 143.0 min active wall time) because the orchestrator hit a provider rate limit between `semver` and `cron_next`.
+- Native's first `cron_next` attempt ended on turn 1 after 227 tokens because the model wrote tool-call tags (`<bash_k2_INPUT>`) as plain text; the table uses the retry, matching how Maya's identical turn-1 failure was handled in C=1.
+- Maya enforces a 32,768-token thinking budget per turn (observed closing `expr_eval`'s final long thought at 32,780 tokens); native has no thinking cap (largest single reply 36,372 tokens).
+
+Raw per-request data: `runs/2026-12-06-c2-native-931686b.json` and `runs/2026-12-06-c2-maya-1.1.85.json`.
+
 ## 2026-12-06: same agent prompt, many replies (is the token gap the engine?)
 
 The one-agent run below left a question: Maya's agents wrote 1.8× as many tokens. To separate the engine from chance, four real agent sessions from that run were cut just before their first long reply, the first implementation turn, and each cut was sent 4 times to each server, 4 requests at a time. Cuts: `cron_next` and `expr_eval` from native sessions, `json_patch` and `semver` from Maya sessions (`replay/cut.py` rebuilds Pi's request from the Pi session file). Native: `931686b` (with the three prompt fixes below). Maya 1.1.85 by two routes: its chat path, whose prompt tokens are identical to native's (checked id by id), and its Responses path, which Pi uses and which adds `"type": "function"` to each tool definition (78 tokens).
