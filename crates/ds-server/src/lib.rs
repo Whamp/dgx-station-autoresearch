@@ -16,7 +16,7 @@ use ds_engine::{EngineHandle, GenerationRequest, StreamEvent};
 use ds_frontend::{
     DeepSeekTokenizer, DeepSeekV41OutputParser, IncompleteDetails, InputTokensDetails,
     OutputTextPart, OutputTokensDetails, ParsedEvent, ReasoningTextPart, ResponseOutputItem,
-    ResponseUsage, ResponsesRequest, ResponsesResponse, format_deepseek_v41_prompt,
+    ResponseUsage, ResponsesRequest, ResponsesResponse, render_deepseek_v41_prompt,
 };
 use serde_json::{Value, json};
 use sse_fsm::{SequencedSsePayload, SseEffect, SseInput, SseMachine, TerminalStatus};
@@ -139,9 +139,9 @@ pub(crate) fn prepare_generation(
     // Keep typical prompts in the reusable arena. Large prompts can grow on the host heap.
     let (mut prompt_tokens, thinking_enabled) = {
         let arena = state.arenas.checkout();
-        let (prompt, thinking) = format_deepseek_v41_prompt(req, &arena);
-        match state.tokenizer.encode(prompt.as_str()) {
-            Ok(ids) => (ids, thinking),
+        let prompt = render_deepseek_v41_prompt(req, &arena);
+        match state.tokenizer.encode_prompt(prompt.text.as_str(), &prompt.data) {
+            Ok(ids) => (ids, prompt.thinking_enabled),
             Err(e) => {
                 return Err(error_response(
                     500,
