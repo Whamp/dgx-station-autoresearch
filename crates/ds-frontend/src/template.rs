@@ -743,4 +743,22 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn v41_tool_schemas_keep_client_key_order_like_encoding_py() {
+        // encoding.py writes each tool with json.dumps, which keeps the client's key order.
+        // Sorted keys (serde_json without preserve_order) put "description" before "name"
+        // and reorder parameters, so the prompt no longer matches the reference tokens.
+        let arena = BumpArena::new(1 << 20);
+        let req: ResponsesRequest = serde_json::from_str(
+            r#"{"model": "current", "input": "Hi", "tools": [{"type": "function", "name": "read",
+                "description": "Read a file", "parameters": {"type": "object", "required": ["path"],
+                "properties": {"path": {"type": "string"}, "offset": {"type": "number"}}}}]}"#,
+        )
+        .unwrap();
+        let (prompt, _) = format_deepseek_v41_prompt(&req, &arena);
+        assert!(prompt.as_str().contains(
+            r#"{"name": "read", "description": "Read a file", "parameters": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}, "offset": {"type": "number"}}}}"#
+        ));
+    }
 }
