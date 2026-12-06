@@ -1,0 +1,941 @@
+{
+ "concurrency": 1,
+ "engine": "maya",
+ "totals": {
+  "min": 164.8,
+  "req": 127,
+  "out": 546478,
+  "in": 6620197,
+  "cached": 6474261,
+  "largest": 35092,
+  "decode": 56.032137273463995,
+  "pass": 215,
+  "total": 215
+ },
+ "tasks": {
+  "ttl_lru": {
+   "startedAt": "2026-12-05T21:13:43.866Z",
+   "completedAt": "2026-12-05T21:25:21.060Z",
+   "stuckMinutesRemoved": 0,
+   "minutes": 11.62,
+   "requests": 9,
+   "outputTokens": 36006,
+   "inputTokens": 289153,
+   "cachedTokens": 266218,
+   "largest": 16396,
+   "requestsDetail": [
+    {
+     "in": 21143,
+     "cached": 0,
+     "out": 132,
+     "lat": 19613
+    },
+    {
+     "in": 21734,
+     "cached": 21275,
+     "out": 158,
+     "lat": 3815
+    },
+    {
+     "in": 22123,
+     "cached": 21892,
+     "out": 8226,
+     "lat": 155069
+    },
+    {
+     "in": 30392,
+     "cached": 30349,
+     "out": 304,
+     "lat": 5619
+    },
+    {
+     "in": 30723,
+     "cached": 30696,
+     "out": 3534,
+     "lat": 56638
+    },
+    {
+     "in": 34463,
+     "cached": 34257,
+     "out": 503,
+     "lat": 8726
+    },
+    {
+     "in": 35038,
+     "cached": 34966,
+     "out": 3146,
+     "lat": 60854
+    },
+    {
+     "in": 38203,
+     "cached": 38184,
+     "out": 16396,
+     "lat": 314481
+    },
+    {
+     "in": 55334,
+     "cached": 54599,
+     "out": 3607,
+     "lat": 70865
+    }
+   ],
+   "score": {
+    "passed": 12,
+    "total": 12,
+    "failed": []
+   }
+  },
+  "csv_fix": {
+   "startedAt": "2026-12-05T21:25:34.968Z",
+   "completedAt": "2026-12-05T21:32:51.022Z",
+   "stuckMinutesRemoved": 0,
+   "minutes": 7.27,
+   "requests": 17,
+   "outputTokens": 23675,
+   "inputTokens": 581612,
+   "cachedTokens": 569955,
+   "largest": 9275,
+   "requestsDetail": [
+    {
+     "in": 21140,
+     "cached": 20855,
+     "out": 106,
+     "lat": 2594
+    },
+    {
+     "in": 21600,
+     "cached": 21246,
+     "out": 93,
+     "lat": 2544
+    },
+    {
+     "in": 21952,
+     "cached": 21693,
+     "out": 9275,
+     "lat": 166026
+    },
+    {
+     "in": 31269,
+     "cached": 21952,
+     "out": 97,
+     "lat": 9028
+    },
+    {
+     "in": 31393,
+     "cached": 31366,
+     "out": 1342,
+     "lat": 20969
+    },
+    {
+     "in": 32780,
+     "cached": 32734,
+     "out": 245,
+     "lat": 3792
+    },
+    {
+     "in": 33693,
+     "cached": 33025,
+     "out": 447,
+     "lat": 8974
+    },
+    {
+     "in": 34202,
+     "cached": 34139,
+     "out": 90,
+     "lat": 1806
+    },
+    {
+     "in": 34359,
+     "cached": 34292,
+     "out": 250,
+     "lat": 4502
+    },
+    {
+     "in": 34671,
+     "cached": 34609,
+     "out": 823,
+     "lat": 12355
+    },
+    {
+     "in": 35539,
+     "cached": 35494,
+     "out": 96,
+     "lat": 1440
+    },
+    {
+     "in": 35663,
+     "cached": 35635,
+     "out": 1337,
+     "lat": 24318
+    },
+    {
+     "in": 37070,
+     "cached": 37000,
+     "out": 4587,
+     "lat": 88397
+    },
+    {
+     "in": 41885,
+     "cached": 41657,
+     "out": 2302,
+     "lat": 40901
+    },
+    {
+     "in": 44233,
+     "cached": 44187,
+     "out": 616,
+     "lat": 10902
+    },
+    {
+     "in": 44909,
+     "cached": 44848,
+     "out": 314,
+     "lat": 5440
+    },
+    {
+     "in": 45254,
+     "cached": 45223,
+     "out": 1655,
+     "lat": 30681
+    }
+   ],
+   "score": {
+    "passed": 12,
+    "total": 12,
+    "failed": []
+   }
+  },
+  "intervals": {
+   "startedAt": "2026-12-05T21:32:57.324Z",
+   "completedAt": "2026-12-05T21:34:50.538Z",
+   "stuckMinutesRemoved": 0,
+   "minutes": 1.89,
+   "requests": 6,
+   "outputTokens": 5580,
+   "inputTokens": 143266,
+   "cachedTokens": 120804,
+   "largest": 4358,
+   "requestsDetail": [
+    {
+     "in": 21246,
+     "cached": 0,
+     "out": 207,
+     "lat": 18479
+    },
+    {
+     "in": 21808,
+     "cached": 21453,
+     "out": 162,
+     "lat": 3275
+    },
+    {
+     "in": 22438,
+     "cached": 21970,
+     "out": 202,
+     "lat": 4148
+    },
+    {
+     "in": 22925,
+     "cached": 22640,
+     "out": 4358,
+     "lat": 73955
+    },
+    {
+     "in": 27363,
+     "cached": 27283,
+     "out": 95,
+     "lat": 1647
+    },
+    {
+     "in": 27486,
+     "cached": 27458,
+     "out": 556,
+     "lat": 10622
+    }
+   ],
+   "score": {
+    "passed": 12,
+    "total": 12,
+    "failed": []
+   }
+  },
+  "shop_pricing": {
+   "startedAt": "2026-12-05T21:34:52.801Z",
+   "completedAt": "2026-12-05T21:39:47.315Z",
+   "stuckMinutesRemoved": 0,
+   "minutes": 4.91,
+   "requests": 8,
+   "outputTokens": 15544,
+   "inputTokens": 225047,
+   "cachedTokens": 222908,
+   "largest": 6309,
+   "requestsDetail": [
+    {
+     "in": 21252,
+     "cached": 20967,
+     "out": 113,
+     "lat": 2633
+    },
+    {
+     "in": 21847,
+     "cached": 21365,
+     "out": 94,
+     "lat": 2797
+    },
+    {
+     "in": 22390,
+     "cached": 21941,
+     "out": 6309,
+     "lat": 118197
+    },
+    {
+     "in": 28748,
+     "cached": 28699,
+     "out": 464,
+     "lat": 9372
+    },
+    {
+     "in": 29239,
+     "cached": 29212,
+     "out": 3185,
+     "lat": 54222
+    },
+    {
+     "in": 32515,
+     "cached": 32424,
+     "out": 228,
+     "lat": 4007
+    },
+    {
+     "in": 32771,
+     "cached": 32743,
+     "out": 2786,
+     "lat": 54889
+    },
+    {
+     "in": 36285,
+     "cached": 35557,
+     "out": 2365,
+     "lat": 47433
+    }
+   ],
+   "score": {
+    "passed": 10,
+    "total": 10,
+    "failed": []
+   }
+  },
+  "wordfreq": {
+   "startedAt": "2026-12-05T21:39:58.829Z",
+   "completedAt": "2026-12-05T21:44:31.141Z",
+   "stuckMinutesRemoved": 0,
+   "minutes": 4.54,
+   "requests": 12,
+   "outputTokens": 14526,
+   "inputTokens": 349789,
+   "cachedTokens": 348304,
+   "largest": 4674,
+   "requestsDetail": [
+    {
+     "in": 21252,
+     "cached": 20967,
+     "out": 197,
+     "lat": 4039
+    },
+    {
+     "in": 21874,
+     "cached": 21449,
+     "out": 145,
+     "lat": 3250
+    },
+    {
+     "in": 22371,
+     "cached": 22018,
+     "out": 4674,
+     "lat": 89521
+    },
+    {
+     "in": 27089,
+     "cached": 27045,
+     "out": 114,
+     "lat": 1836
+    },
+    {
+     "in": 27229,
+     "cached": 27203,
+     "out": 952,
+     "lat": 17390
+    },
+    {
+     "in": 28310,
+     "cached": 28181,
+     "out": 3034,
+     "lat": 51652
+    },
+    {
+     "in": 31389,
+     "cached": 31344,
+     "out": 779,
+     "lat": 12773
+    },
+    {
+     "in": 32218,
+     "cached": 32168,
+     "out": 97,
+     "lat": 1500
+    },
+    {
+     "in": 32341,
+     "cached": 32314,
+     "out": 817,
+     "lat": 15231
+    },
+    {
+     "in": 33182,
+     "cached": 33158,
+     "out": 2614,
+     "lat": 51174
+    },
+    {
+     "in": 35847,
+     "cached": 35796,
+     "out": 814,
+     "lat": 16317
+    },
+    {
+     "in": 36687,
+     "cached": 36661,
+     "out": 289,
+     "lat": 5072
+    }
+   ],
+   "score": {
+    "passed": 8,
+    "total": 8,
+    "failed": []
+   }
+  },
+  "semver": {
+   "startedAt": "2026-12-05T21:44:40.651Z",
+   "completedAt": "2026-12-05T22:02:02.850Z",
+   "stuckMinutesRemoved": 0,
+   "minutes": 17.37,
+   "requests": 13,
+   "outputTokens": 59214,
+   "inputTokens": 661058,
+   "cachedTokens": 649612,
+   "largest": 20842,
+   "requestsDetail": [
+    {
+     "in": 21249,
+     "cached": 20967,
+     "out": 104,
+     "lat": 2590
+    },
+    {
+     "in": 21526,
+     "cached": 21353,
+     "out": 230,
+     "lat": 3477
+    },
+    {
+     "in": 22169,
+     "cached": 21756,
+     "out": 20842,
+     "lat": 372401
+    },
+    {
+     "in": 43053,
+     "cached": 43011,
+     "out": 1008,
+     "lat": 14300
+    },
+    {
+     "in": 44341,
+     "cached": 44061,
+     "out": 8410,
+     "lat": 143733
+    },
+    {
+     "in": 52795,
+     "cached": 44341,
+     "out": 260,
+     "lat": 11420
+    },
+    {
+     "in": 53082,
+     "cached": 53055,
+     "out": 8810,
+     "lat": 152675
+    },
+    {
+     "in": 61939,
+     "cached": 61891,
+     "out": 92,
+     "lat": 1965
+    },
+    {
+     "in": 63580,
+     "cached": 62031,
+     "out": 213,
+     "lat": 6446
+    },
+    {
+     "in": 63820,
+     "cached": 63792,
+     "out": 378,
+     "lat": 5763
+    },
+    {
+     "in": 64274,
+     "cached": 64198,
+     "out": 1819,
+     "lat": 35594
+    },
+    {
+     "in": 66140,
+     "cached": 66093,
+     "out": 16923,
+     "lat": 287657
+    },
+    {
+     "in": 83090,
+     "cached": 83063,
+     "out": 125,
+     "lat": 2559
+    }
+   ],
+   "score": {
+    "passed": 23,
+    "total": 23,
+    "failed": []
+   }
+  },
+  "cron_next": {
+   "startedAt": "2026-12-05T22:02:33.698Z",
+   "completedAt": "2026-12-05T22:49:50.244Z",
+   "stuckMinutesRemoved": 0,
+   "minutes": 47.28,
+   "requests": 23,
+   "outputTokens": 159717,
+   "inputTokens": 1925630,
+   "cachedTokens": 1896885,
+   "largest": 34792,
+   "requestsDetail": [
+    {
+     "in": 21249,
+     "cached": 21248,
+     "out": 115,
+     "lat": 1514
+    },
+    {
+     "in": 22155,
+     "cached": 21364,
+     "out": 115,
+     "lat": 3655
+    },
+    {
+     "in": 22502,
+     "cached": 22501,
+     "out": 34792,
+     "lat": 632536
+    },
+    {
+     "in": 57335,
+     "cached": 57294,
+     "out": 278,
+     "lat": 5245
+    },
+    {
+     "in": 57640,
+     "cached": 57613,
+     "out": 3871,
+     "lat": 59326
+    },
+    {
+     "in": 61554,
+     "cached": 61511,
+     "out": 2282,
+     "lat": 39011
+    },
+    {
+     "in": 63935,
+     "cached": 63836,
+     "out": 156,
+     "lat": 2924
+    },
+    {
+     "in": 64139,
+     "cached": 64091,
+     "out": 133,
+     "lat": 2515
+    },
+    {
+     "in": 64299,
+     "cached": 64271,
+     "out": 5915,
+     "lat": 112503
+    },
+    {
+     "in": 70678,
+     "cached": 70214,
+     "out": 2255,
+     "lat": 42855
+    },
+    {
+     "in": 73180,
+     "cached": 72933,
+     "out": 285,
+     "lat": 4995
+    },
+    {
+     "in": 73586,
+     "cached": 73465,
+     "out": 6723,
+     "lat": 125850
+    },
+    {
+     "in": 80449,
+     "cached": 80309,
+     "out": 8052,
+     "lat": 153509
+    },
+    {
+     "in": 88641,
+     "cached": 88501,
+     "out": 2651,
+     "lat": 52235
+    },
+    {
+     "in": 91338,
+     "cached": 91292,
+     "out": 324,
+     "lat": 5280
+    },
+    {
+     "in": 91746,
+     "cached": 91662,
+     "out": 18582,
+     "lat": 348113
+    },
+    {
+     "in": 110373,
+     "cached": 91746,
+     "out": 348,
+     "lat": 20711
+    },
+    {
+     "in": 110748,
+     "cached": 110721,
+     "out": 7619,
+     "lat": 138278
+    },
+    {
+     "in": 118401,
+     "cached": 110748,
+     "out": 3093,
+     "lat": 65146
+    },
+    {
+     "in": 121542,
+     "cached": 121494,
+     "out": 96,
+     "lat": 1756
+    },
+    {
+     "in": 121672,
+     "cached": 121638,
+     "out": 32630,
+     "lat": 549270
+    },
+    {
+     "in": 154558,
+     "cached": 154557,
+     "out": 29318,
+     "lat": 460872
+    },
+    {
+     "in": 183910,
+     "cached": 183876,
+     "out": 84,
+     "lat": 2116
+    }
+   ],
+   "score": {
+    "passed": 47,
+    "total": 47,
+    "failed": []
+   }
+  },
+  "json_patch": {
+   "startedAt": "2026-12-05T22:50:00.155Z",
+   "completedAt": "2026-12-05T23:24:05.304Z",
+   "stuckMinutesRemoved": 0,
+   "minutes": 34.09,
+   "requests": 17,
+   "outputTokens": 116661,
+   "inputTokens": 1149582,
+   "cachedTokens": 1142314,
+   "largest": 35092,
+   "requestsDetail": [
+    {
+     "in": 21249,
+     "cached": 20967,
+     "out": 110,
+     "lat": 2877
+    },
+    {
+     "in": 22268,
+     "cached": 21359,
+     "out": 94,
+     "lat": 3361
+    },
+    {
+     "in": 22586,
+     "cached": 22585,
+     "out": 35092,
+     "lat": 654413
+    },
+    {
+     "in": 57719,
+     "cached": 57678,
+     "out": 116,
+     "lat": 2277
+    },
+    {
+     "in": 57862,
+     "cached": 57835,
+     "out": 16156,
+     "lat": 264254
+    },
+    {
+     "in": 74061,
+     "cached": 74018,
+     "out": 156,
+     "lat": 3092
+    },
+    {
+     "in": 74739,
+     "cached": 74217,
+     "out": 95,
+     "lat": 3222
+    },
+    {
+     "in": 75298,
+     "cached": 74834,
+     "out": 649,
+     "lat": 10626
+    },
+    {
+     "in": 76008,
+     "cached": 75947,
+     "out": 137,
+     "lat": 2456
+    },
+    {
+     "in": 76731,
+     "cached": 76145,
+     "out": 451,
+     "lat": 6855
+    },
+    {
+     "in": 77230,
+     "cached": 77182,
+     "out": 176,
+     "lat": 2740
+    },
+    {
+     "in": 78185,
+     "cached": 77406,
+     "out": 210,
+     "lat": 4323
+    },
+    {
+     "in": 78443,
+     "cached": 78395,
+     "out": 109,
+     "lat": 1604
+    },
+    {
+     "in": 79760,
+     "cached": 78551,
+     "out": 839,
+     "lat": 14187
+    },
+    {
+     "in": 80647,
+     "cached": 80599,
+     "out": 189,
+     "lat": 3106
+    },
+    {
+     "in": 80871,
+     "cached": 80870,
+     "out": 32855,
+     "lat": 602346
+    },
+    {
+     "in": 115925,
+     "cached": 113726,
+     "out": 29227,
+     "lat": 461283
+    }
+   ],
+   "score": {
+    "passed": 38,
+    "total": 38,
+    "failed": []
+   }
+  },
+  "expr_eval": {
+   "startedAt": "2026-12-05T23:24:18.413Z",
+   "completedAt": "2026-12-06T03:35:55.661Z",
+   "stuckMinutesRemoved": 215.79,
+   "minutes": 35.83,
+   "requests": 22,
+   "outputTokens": 115555,
+   "inputTokens": 1295060,
+   "cachedTokens": 1257261,
+   "largest": 31104,
+   "requestsDetail": [
+    {
+     "in": 21252,
+     "cached": 20967,
+     "out": 150,
+     "lat": 3436
+    },
+    {
+     "in": 22227,
+     "cached": 21402,
+     "out": 172,
+     "lat": 4178
+    },
+    {
+     "in": 22634,
+     "cached": 22399,
+     "out": 17844,
+     "lat": 324750
+    },
+    {
+     "in": 40520,
+     "cached": 40478,
+     "out": 805,
+     "lat": 13377
+    },
+    {
+     "in": 41372,
+     "cached": 41325,
+     "out": 408,
+     "lat": 6514
+    },
+    {
+     "in": 42008,
+     "cached": 41780,
+     "out": 5052,
+     "lat": 94617
+    },
+    {
+     "in": 47260,
+     "cached": 47060,
+     "out": 436,
+     "lat": 7476
+    },
+    {
+     "in": 47937,
+     "cached": 47696,
+     "out": 489,
+     "lat": 8109
+    },
+    {
+     "in": 48619,
+     "cached": 48426,
+     "out": 307,
+     "lat": 5548
+    },
+    {
+     "in": 49098,
+     "cached": 48926,
+     "out": 3309,
+     "lat": 63476
+    },
+    {
+     "in": 52515,
+     "cached": 52407,
+     "out": 5967,
+     "lat": 110918
+    },
+    {
+     "in": 58504,
+     "cached": 58482,
+     "out": 784,
+     "lat": 11960
+    },
+    {
+     "in": 59869,
+     "cached": 59288,
+     "out": 10253,
+     "lat": 171726
+    },
+    {
+     "in": 70167,
+     "cached": 70122,
+     "out": 97,
+     "lat": 1649
+    },
+    {
+     "in": 70939,
+     "cached": 70264,
+     "out": 759,
+     "lat": 13493
+    },
+    {
+     "in": 71741,
+     "cached": 71698,
+     "out": 172,
+     "lat": 2563
+    },
+    {
+     "in": 71963,
+     "cached": 71913,
+     "out": 97,
+     "lat": 1508
+    },
+    {
+     "in": 72087,
+     "cached": 72059,
+     "out": 11560,
+     "lat": 213893
+    },
+    {
+     "in": 85665,
+     "cached": 83647,
+     "out": 91,
+     "lat": 5355
+    },
+    {
+     "in": 85910,
+     "cached": 85756,
+     "out": 4477,
+     "lat": 80736
+    },
+    {
+     "in": 90779,
+     "cached": 90387,
+     "out": 31104,
+     "lat": 582425
+    },
+    {
+     "in": 121994,
+     "cached": 90779,
+     "out": 21222,
+     "lat": 397385
+    }
+   ],
+   "score": {
+    "passed": 53,
+    "total": 53,
+    "failed": []
+   }
+  }
+ }
+}
