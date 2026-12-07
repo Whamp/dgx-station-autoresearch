@@ -2,6 +2,43 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-07: Tier-1 real-Pi replay + Tier-2 Pack A (C=2) — pipelined `B=2` DSpark drafting, C=2 prompt lookup, and coalesced `M=2` PCIe indexer (`f041c01`)
+
+Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `f041c01`:
+- **Pipelined `B=2` DSpark-5 drafting** across GPUs `0 → 1 → 2 → 3` with double-banked pinned inputs and `ev_prefill_received` backpressure (`draft_p50`: `~9.8 ms → 6.0–6.6 ms`, one final sync).
+- **Per-stream C=2 prompt & decoded-output lookup** with exact one-hot rejection (`0.0 ms` draft when both hit, `~4.8 ms` when one hits; up to `150 tok/s` agg / `75 tok/s/stream` on verbatim copies).
+- **Coalesced SMEM `M=2` indexer fix** in `ds_norm_rope.cu` (`n_tokens == 2` now routes through `indexer_score_tc_32x128_kernel` and `indexer_score_tc_32x128_candidates_kernel` instead of falling back to uncoalesced 16-byte direct `__ldg` PCIe reads when two slots differ), cutting 22K `M=2` verification `verify_p50` from **`111.1 ms → 69.5 ms`** (`-37.5%`, marginal wave cost `21.7 ms → 11.3 ms/wave`) and lowering `pair_draft_pays` break-even from `50%` to `40%`.
+
+### Tier 1: Fixed-budget real-Pi 22K-token session cut replay (`tier1_bench.py`, `max_output_tokens=1024`)
+
+| Wave | C | Cuts | Cache % | Mean TTFT (ms) | `f041c01` Decode TPS | Prior `5d4f5ad` Decode TPS | Agg E2E TPS | Wall (s) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `C1_cold_semver` | 1 | `semver` | 0.0% | 18,427.3 | **69.21** | 68.81 | 30.82 | 33.23 |
+| `C1_warm_cron` | 1 | `cron_next` | 100.0% | 77.0 | **71.50** | 71.30 | 71.18 | 14.39 |
+| `C1_warm_patch` | 1 | `json_patch` | 100.0% | 80.6 | **72.83** | 72.89 | 72.48 | 14.13 |
+| `C2_warm_pair1` | 2 | `cron_next`, `json_patch` | 100.0% | 131.7 | **60.93** | 47.68 | 73.73 | 15.94 |
+| `C2_warm_pair2` | 2 | `expr_eval`, `semver` | 100.0% | 126.2 | **41.41** | 41.28 | 82.30 | 24.88 |
+| `C4_warm_all4` | 4 | all 4 cuts | 100.0% | 210.8 | **35.39** | 32.95 | 110.35 | 28.55 |
+
+- `C2_warm` mean per-stream decode jumped from **44.48 → 51.17 tok/s/stream (+15.0%)**; inside `C2_warm_pair1`, fully concurrent 22K `cron_next` jumped from **33.34 → 57.30 tok/s (+71.9%)**.
+- Raw Tier-1 receipt: `runs/2026-12-07-tier1-native-f041c01.json` (`228.0s` total including `69.8s` boot).
+
+### Tier 2: Pack A live Pi eval at C=2 (`json_patch`, `intervals`, `semver`)
+
+| Task | `f041c01` score | `f041c01` min | `f041c01` out tok | `f041c01` tok/s | `f041c01` cache | Prior `00f7408` tok/s | Maya `1.1.85` tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `intervals` | 12/12 | 6.7 | 15,056 | **37.5** | 97.8% | 35.3 | 29.3 |
+| `semver` | 23/23 | 20.4 | 50,019 | **40.9** | 98.6% | 35.4 | 31.9 |
+| `json_patch` | 38/38 | 36.7 | 105,183 | **47.7** | 98.0% | 34.0 | 29.9 |
+| **Pack A total** | **73/73** | **37.0 wall (63.8 task-min)** | **170,258** | **44.5 (76.6 agg)** | **98.2%** | — | — |
+
+- Output tok/s per request (>3,000 tokens, all 16 requests): **48.6 tok/s** mean (vs **42.6** on `5d4f5ad`, **36.8** on `00f7408`, **34.7** on Maya `1.1.85`).
+- Output tok/s per request (>3,000 tokens, concurrent C=2 99.4%–100.0% overlap, 12 requests up to 61.2K ctx): **41.5 tok/s** mean (vs **38.8** on `5d4f5ad` **[+7.0%]**, **35.7** on `00f7408` **[+16.2%]**, **29.9** on Maya `1.1.85` **[+38.8%]**).
+- Pure solo tail (`json_patch`, 94.1K–112.8K input / 99%–100% cached / 25,422 output across 3 turns): **73.2 tok/s** mean (**71.6 / 74.9 / 73.0 tok/s**).
+- Watchdog kills: **0** (`42/42` requests clean).
+
+Raw Pack A receipt: `runs/2026-12-07-c2-packa-native-f041c01.json`.
+
 ## 2026-12-07: Tier-1 real-Pi replay + Tier-2 Pack C (C=2) — stochastic early-abort, SM86 `Q4_K`/`Q5_K`/`MXFP4`/`M=2`, and C=2 paired `M=2` DSpark-5 (`5d4f5ad`)
 
 Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `5d4f5ad` (`7b2f253`..`5d4f5ad`: row-by-row exact stochastic early abort, SM86 vectorized `MXFP4` DSpark MoE + staged `Q6_K` head, `Q4_K`/`Q5_K` bias-128 `M=1` and `M=2` GEMVs, direct `M=2` `IQ` MoE decode, and exact stochastic + greedy C=2 paired `M=2` DSpark-5 speculation).
