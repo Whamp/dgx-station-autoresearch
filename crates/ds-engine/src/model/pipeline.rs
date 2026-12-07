@@ -488,6 +488,43 @@ impl RigModelRunner {
         )
     }
 
+    fn flush_gguf_dspark_seeds(
+        &mut self,
+        seed_base: usize,
+        seed_meta: &mut Vec<(i32, i32)>,
+    ) -> Result<()> {
+        if seed_meta.is_empty() {
+            return Ok(());
+        }
+        {
+            let pos_slice = self.scratch.d_pos_ids.as_mut_slice();
+            let slot_slice = self.scratch.d_seq_slots.as_mut_slice();
+            for (i, &(pos, slot)) in seed_meta.iter().enumerate() {
+                pos_slice[seed_base + i] = pos;
+                slot_slice[seed_base + i] = slot;
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        let n_tokens = seed_meta.len();
+        seed_meta.clear();
+        self.device.set_device(GGUF_HEAD_GPU)?;
+        let pipeline = self
+            .gguf_pipeline
+            .as_ref()
+            .context("native GGUF pipeline missing")?;
+        let stage = &pipeline.gpus[GGUF_HEAD_GPU];
+        self.record_dspark_seed_rows(
+            seed_base,
+            n_tokens,
+            self.scratch.d_pos_ids.as_ptr(),
+            self.scratch.d_seq_slots.as_ptr(),
+            Some(&stage.dequant_bf16_scratch),
+            &stage.stream,
+        )?;
+        stage.stream.sync()?;
+        Ok(())
+    }
+
     fn run_gguf_microbatches(
         &mut self,
         rows: Vec<GgufDecodeRow>,
@@ -526,10 +563,22 @@ impl RigModelRunner {
             );
             last_position[row.slot] = Some(row.position);
         }
-        let verify_draft = self.dspark.as_ref().filter(|_| verify);
         let feature_width = ds41::NUM_MTP_LAYERS * ds41::HIDDEN_SIZE;
-        let seed_base = if pair_verify { GGUF_MICROBATCH_ROWS } else { 1 };
-        if let Some(draft) = verify_draft {
+        let seed_base = if verify && !pair_verify {
+            1
+        } else {
+            GGUF_MICROBATCH_ROWS
+        };
+        let decode_seed_cap = self.dspark.as_ref().map_or(0, |draft| {
+            (draft.main_hidden.len() / feature_width)
+                .min(self.scratch.d_pos_ids.len())
+                .min(self.scratch.d_seq_slots.len())
+                .saturating_sub(seed_base)
+                .min(WINDOW_RING_CAP)
+        });
+        let defer_dspark_seed = self.dspark.is_some()
+            && (verify || decode_seed_cap >= GGUF_MICROBATCH_ROWS);
+        if verify && let Some(draft) = self.dspark.as_ref() {
             ensure!(
                 (seed_base + count) * feature_width <= draft.main_hidden.len()
                     && seed_base + count <= self.scratch.d_pos_ids.len()
@@ -537,16 +586,18 @@ impl RigModelRunner {
                 "insufficient DSpark verification seed scratch"
             );
         }
-        let pipeline = self
+        let num_gpus = self
             .gguf_pipeline
             .as_ref()
-            .context("native GGUF pipeline missing")?;
+            .context("native GGUF pipeline missing")?
+            .gpus
+            .len();
         let _flight = (!verify)
             .then(|| FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, count));
         let num_groups = match pass {
             GgufMicrobatchPass::Verify => count,
             GgufMicrobatchPass::VerifyPair => count / 2,
-            GgufMicrobatchPass::Decode => count.min(pipeline.gpus.len()),
+            GgufMicrobatchPass::Decode => count.min(num_gpus),
         };
         let mut rows = rows.into_iter();
         let mut ready = (0..num_groups)
@@ -563,9 +614,10 @@ impl RigModelRunner {
         let last_gpu = stages.len() - 1;
         let mut epoch = self.engram_epoch;
         let mut pruned = vec![false; self.scratch.max_batch];
-        let result = (|| -> Result<Vec<(i32, i32)>> {
+        let mut seed_meta: Vec<(i32, i32)> =
+            Vec::with_capacity(if verify { count } else { decode_seed_cap });
+        let result = (|| -> Result<()> {
             let mut draining = false;
-            let mut seed_meta: Vec<(i32, i32)> = Vec::with_capacity(count);
             loop {
                 stages[0] = ready.pop_front();
                 if stages.iter().all(Option::is_none) {
@@ -584,12 +636,20 @@ impl RigModelRunner {
                         histories[i] = row.history;
                     }
                     epoch = epoch.wrapping_add(1).max(1);
+                    let pipeline = self
+                        .gguf_pipeline
+                        .as_ref()
+                        .context("native GGUF pipeline missing")?;
                     pipeline
                         .engram
                         .submit(epoch, &tokens[..rows], &histories[..rows], None)?;
                     gather_pending = true;
                 }
                 let launch = (|| -> Result<()> {
+                    let pipeline = self
+                        .gguf_pipeline
+                        .as_ref()
+                        .context("native GGUF pipeline missing")?;
                     for gpu in (0..stages.len()).rev() {
                         let Some(batch) = &mut stages[gpu] else {
                             continue;
@@ -632,6 +692,10 @@ impl RigModelRunner {
                     Ok(())
                 })();
                 if gather_pending {
+                    let pipeline = self
+                        .gguf_pipeline
+                        .as_ref()
+                        .context("native GGUF pipeline missing")?;
                     pipeline.engram.finish()?;
                 }
                 launch?;
@@ -639,17 +703,21 @@ impl RigModelRunner {
                 if let Some(mut batch) = stages[last_gpu].take() {
                     self.device.set_device(last_gpu)?;
                     let rows = batch.rows.len();
+                    let pipeline = self
+                        .gguf_pipeline
+                        .as_ref()
+                        .context("native GGUF pipeline missing")?;
                     let stage = &pipeline.gpus[last_gpu];
-                    if let Some(draft) = verify_draft {
+                    if defer_dspark_seed && let Some(draft) = self.dspark.as_ref() {
                         let features = draft.main_hidden.as_ptr();
                         for (local_i, row) in batch.rows.iter().enumerate() {
                             if pruned[row.slot] {
                                 continue;
                             }
                             let dst_row = seed_base + seed_meta.len();
-                            // SAFETY: The shape check reserves rows `seed_base..seed_base + count`.
-                            // The final stage writes rows `0..rows` (`rows <= seed_base`) and
-                            // copies each unpruned row on this same stream before reuse.
+                            // SAFETY: `seed_base..seed_base + cap` is disjoint from the
+                            // active stage rows `0..rows` (`rows <= seed_base`) and flushed
+                            // before `seed_meta` reaches `decode_seed_cap`.
                             unsafe {
                                 check_cuda(
                                     ffi::ds_cuda_memcpy_d2d(
@@ -663,7 +731,7 @@ impl RigModelRunner {
                                         feature_width * size_of::<u16>(),
                                         stage.stream.raw(),
                                     ),
-                                    "save DSpark verification features",
+                                    "save DSpark deferred seed features",
                                 )?;
                             }
                             seed_meta.push((row.position, i32::try_from(row.slot)?));
@@ -726,93 +794,80 @@ impl RigModelRunner {
                     }
                 }
                 // Graphs fork into auxiliary streams and join before completion.
-                for (gpu, batch) in stages.iter().enumerate() {
-                    if batch.is_some() {
-                        self.device.set_device(gpu)?;
-                        pipeline.gpus[gpu].stream.sync()?;
+                {
+                    let pipeline = self
+                        .gguf_pipeline
+                        .as_ref()
+                        .context("native GGUF pipeline missing")?;
+                    for (gpu, batch) in stages.iter().enumerate() {
+                        if batch.is_some() {
+                            self.device.set_device(gpu)?;
+                            pipeline.gpus[gpu].stream.sync()?;
+                        }
+                    }
+                    for (gpu, rows) in wave_rows.into_iter().enumerate() {
+                        self.update_live_experts(gpu, &pipeline.gpus[gpu], rows)?;
                     }
                 }
-                for (gpu, rows) in wave_rows.into_iter().enumerate() {
-                    self.update_live_experts(gpu, &pipeline.gpus[gpu], rows)?;
+                if !verify
+                    && defer_dspark_seed
+                    && seed_meta.len() + GGUF_MICROBATCH_ROWS > decode_seed_cap
+                {
+                    self.flush_gguf_dspark_seeds(seed_base, &mut seed_meta)?;
                 }
                 // After a mismatch, already-launched stages have now joined. No later
                 // proposal can commit, and the next pass overwrites its speculative KV.
                 if verify && draining {
                     break;
                 }
-                for gpu in 1..stages.len() {
-                    if let Some(batch) = &stages[gpu - 1] {
-                        self.device.set_device(gpu)?;
-                        self.transfer_gguf_microbatch(pipeline, gpu, batch.rows.len(), false)?;
-                        let stage = &pipeline.gpus[gpu];
-                        stage.ev_handoff.record(&stage.stream)?;
+                {
+                    let pipeline = self
+                        .gguf_pipeline
+                        .as_ref()
+                        .context("native GGUF pipeline missing")?;
+                    for gpu in 1..stages.len() {
+                        if let Some(batch) = &stages[gpu - 1] {
+                            self.device.set_device(gpu)?;
+                            self.transfer_gguf_microbatch(pipeline, gpu, batch.rows.len(), false)?;
+                            let stage = &pipeline.gpus[gpu];
+                            stage.ev_handoff.record(&stage.stream)?;
+                        }
                     }
-                }
-                for (gpu, batch) in stages[..last_gpu].iter().enumerate() {
-                    if batch.is_some() {
-                        self.device.set_device(gpu)?;
-                        // Hold the source scratch until the downstream DMA finishes.
-                        pipeline.gpus[gpu + 1]
-                            .ev_handoff
-                            .wait_on(&pipeline.gpus[gpu].stream)?;
+                    for (gpu, batch) in stages[..last_gpu].iter().enumerate() {
+                        if batch.is_some() {
+                            self.device.set_device(gpu)?;
+                            // Hold the source scratch until the downstream DMA finishes.
+                            pipeline.gpus[gpu + 1]
+                                .ev_handoff
+                                .wait_on(&pipeline.gpus[gpu].stream)?;
+                        }
                     }
                 }
                 stages.rotate_right(1);
             }
-            Ok(seed_meta)
+            Ok(())
         })();
         if result.is_err() {
-            for (gpu, stage) in pipeline.gpus.iter().enumerate() {
-                if self.device.set_device(gpu).is_ok() {
-                    let _ = stage.aux_stream.sync();
-                    let _ = stage.stream.sync();
-                    if let Some(slabs) = &stage.cold_expert_slabs {
-                        let _ = slabs.transfer.sync();
+            if let Some(pipeline) = self.gguf_pipeline.as_ref() {
+                for (gpu, stage) in pipeline.gpus.iter().enumerate() {
+                    if self.device.set_device(gpu).is_ok() {
+                        let _ = stage.aux_stream.sync();
+                        let _ = stage.stream.sync();
+                        if let Some(slabs) = &stage.cold_expert_slabs {
+                            let _ = slabs.transfer.sync();
+                        }
                     }
                 }
             }
         }
         self.engram_epoch = epoch;
-        let seed_meta = match result {
-            Ok(meta) => meta,
-            Err(err) => {
-                self.device.set_device(0)?;
-                return Err(err);
-            }
-        };
-        if !seed_meta.is_empty() {
-            {
-                let pos_slice = self.scratch.d_pos_ids.as_mut_slice();
-                let slot_slice = self.scratch.d_seq_slots.as_mut_slice();
-                for (i, &(pos, slot)) in seed_meta.iter().enumerate() {
-                    pos_slice[seed_base + i] = pos;
-                    slot_slice[seed_base + i] = slot;
-                }
-            }
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            let seed_res = (|| -> Result<()> {
-                self.device.set_device(last_gpu)?;
-                let pipeline = self
-                    .gguf_pipeline
-                    .as_ref()
-                    .context("native GGUF pipeline missing")?;
-                let stage = &pipeline.gpus[last_gpu];
-                self.record_dspark_seed_rows(
-                    seed_base,
-                    seed_meta.len(),
-                    self.scratch.d_pos_ids.as_ptr(),
-                    self.scratch.d_seq_slots.as_ptr(),
-                    Some(&stage.dequant_bf16_scratch),
-                    &stage.stream,
-                )?;
-                stage.stream.sync()?;
-                Ok(())
-            })();
+        if let Err(err) = result {
             self.device.set_device(0)?;
-            seed_res?;
-        } else {
-            self.device.set_device(0)?;
+            return Err(err);
         }
+        let seed_res = self.flush_gguf_dspark_seeds(seed_base, &mut seed_meta);
+        self.device.set_device(0)?;
+        seed_res?;
         Ok(())
     }
 
