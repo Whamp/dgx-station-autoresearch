@@ -5,7 +5,8 @@ use super::{
     Context, CudaGraphExec, CudaStream, DSPARK_GPU, DSPARK_STAGE_GPUS, DType, DeviceBuf,
     DsparkBatchItem, DsparkLayerWeights, DsparkState, EngramFlagGuard, EngramHasher,
     EngramTableView, EngramTables, FlightGuard, FlightPhase, FlightSubop, GGUF_HEAD_GPU,
-    GgufForwardPass, GgufWeightStore, GpuExecCtx, HashMap, Instant, PinnedHostBuf, Result,
+    GgufDecodeRow, GgufForwardPass, GgufWeightStore, GpuExecCtx, HashMap, Instant, PinnedHostBuf,
+    Result,
     RigCluster, RigModelRunner, WINDOW_RING_CAP, bail, bf16, check_cuda, dfly2, ds41, ensure,
     ffi, gguf_bool_env, load_f32_vram, load_grouped_projection, load_projection,
     load_stacked_projections, load_u16_vram, next_uniform_f32, tensor_meta, uva_store_release,
@@ -124,7 +125,7 @@ impl DsparkState {
             d_prob_temp: PinnedHostBuf::alloc(1)?,
             d_prob_top_p: PinnedHostBuf::alloc(1)?,
             d_prob_rng_u: PinnedHostBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_reject_params: PinnedHostBuf::alloc(6 * 8)?,
+            d_reject_params: PinnedHostBuf::alloc(12 * 8)?,
             d_reject_tokens: PinnedHostBuf::alloc(6 * (ds41::DSPARK_BLOCK_SIZE + 1))?,
             d_reject_count: PinnedHostBuf::alloc(6)?,
             draft_stage_graphs: std::array::from_fn(|_| None),
@@ -1859,9 +1860,7 @@ impl RigModelRunner {
             (2..=6).contains(&nb),
             "dspark batch size {nb} must be in 2..=6"
         );
-        let pair_wave = self
-            .gguf_verify_proposals()
-            .filter(|_| nb == 2 && items.iter().all(|it| it.temperature <= 1e-4));
+        let pair_wave = self.gguf_verify_proposals().filter(|_| nb == 2);
         let k_drafts: usize = match nb {
             2 => pair_wave.unwrap_or(5),
             3 => 4,
@@ -1937,25 +1936,223 @@ impl RigModelRunner {
             }
             after_hists.push(seq_after);
         }
-        let target_preds = if pair_wave.is_some() {
-            self.verify_gguf_microbatches(
-                &verify_tids,
-                &verify_pos,
-                &verify_slots,
-                &hists,
-                |_, _, _| Ok(true),
-            )?
-        } else {
-            self.forward_real_step(
-                &verify_tids,
-                &verify_pos,
-                &verify_slots,
-                &hists,
-                &vec![0.0; total_toks],
-                &vec![1.0; total_toks],
-                &mut 0,
-            )?
-        };
+        if pair_wave.is_some() {
+            // Prepare per-stream, per-proposal rejection parameters (layout: 2 * 6 * 8 floats)
+            // for any stochastic stream before starting paired M=2 microbatch verification.
+            let any_stochastic = items.iter().any(|it| it.temperature > 1e-4);
+            if any_stochastic {
+                let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+                let params = dsp.d_reject_params.as_mut_slice();
+                for (s_idx, it) in items.iter_mut().enumerate() {
+                    if it.temperature > 1e-4 {
+                        let u_acc = [
+                            next_uniform_f32(&mut it.rng_state),
+                            next_uniform_f32(&mut it.rng_state),
+                            next_uniform_f32(&mut it.rng_state),
+                            next_uniform_f32(&mut it.rng_state),
+                            next_uniform_f32(&mut it.rng_state),
+                        ];
+                        let u_tail = next_uniform_f32(&mut it.rng_state);
+                        for j in 0..k_drafts {
+                            let base = (s_idx * 6 + j) * 8;
+                            params[base] = it.temperature;
+                            params[base + 1] = it.top_p;
+                            params[base + 2] = u_acc[j];
+                            params[base + 7] = u_tail;
+                        }
+                        let bonus_base = (s_idx * 6 + 5) * 8;
+                        params[bonus_base] = it.temperature;
+                        params[bonus_base + 1] = it.top_p;
+                        params[bonus_base + 7] = u_tail;
+                    }
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            }
+            // Interleave [s0_j, s1_j] for j in 0..stride so each microbatch starts at M=2
+            // and shrinks dynamically to M=1 as soon as one stream rejects or finishes.
+            let mut pair_rows = Vec::with_capacity(total_toks);
+            for j in 0..stride {
+                for s_idx in 0..2 {
+                    let flat = s_idx * stride + j;
+                    pair_rows.push(GgufDecodeRow {
+                        token: verify_tids[flat],
+                        position: verify_pos[flat],
+                        slot: usize::try_from(verify_slots[flat])
+                            .context("invalid GGUF verification slot")?,
+                        history: hists[flat],
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        rng_state: 0,
+                    });
+                }
+            }
+            let stream_slots = [items[0].seq_slot, items[1].seq_slot];
+            let base_pos = [items[0].pos, items[1].pos];
+            let stream_stochastic = [items[0].temperature > 1e-4, items[1].temperature > 1e-4];
+            let stream_ignore_eos = [items[0].ignore_eos, items[1].ignore_eos];
+            let stream_max_emit = [items[0].max_emit, items[1].max_emit];
+            let mut emitted_pair = [Vec::with_capacity(stride), Vec::with_capacity(stride)];
+            let mut accepted_pair = [0usize; 2];
+
+            self.verify_gguf_pair_microbatches(pair_rows, |runner, batch_rows, greedy_out, pruned| {
+                let pipeline = runner
+                    .gguf_pipeline
+                    .as_ref()
+                    .context("missing verification pipeline")?;
+                let stage = &pipeline.gpus[GGUF_HEAD_GPU];
+                let draft = runner.dspark.as_ref().context("DSpark weights missing")?;
+
+                // Pass 1: launch exact stochastic rejection / bonus kernels for all active
+                // stochastic rows in this wave so both streams share ONE stream.sync().
+                let mut launched_stochastic = [None::<(usize, bool)>; 2];
+                let mut any_launched = false;
+                for (local_i, row) in batch_rows.iter().enumerate() {
+                    if pruned[row.slot] {
+                        continue;
+                    }
+                    let s_idx = usize::from(row.slot as i32 == stream_slots[1]);
+                    if !stream_stochastic[s_idx] {
+                        continue;
+                    }
+                    let step_j = (row.position as usize) - base_pos[s_idx];
+                    let target_row = stage.scratch.logits.as_ptr().wrapping_add(local_i * vocab);
+                    let tok_out = draft
+                        .d_reject_tokens
+                        .as_ptr()
+                        .cast_mut()
+                        .wrapping_add(s_idx * 6 + step_j);
+                    if step_j < k_drafts {
+                        let draft_row = draft
+                            .draft_logits_batch
+                            .as_ptr()
+                            .wrapping_add((s_idx * k_drafts + step_j) * vocab);
+                        let draft_id = draft
+                            .d_batch_draft_ids
+                            .as_ptr()
+                            .wrapping_add(s_idx * k_drafts + step_j);
+                        let params_ptr = draft
+                            .d_reject_params
+                            .as_ptr()
+                            .wrapping_add((s_idx * 6 + step_j) * 8);
+                        let acc_out = draft
+                            .d_reject_count
+                            .as_ptr()
+                            .cast_mut()
+                            .wrapping_add(s_idx);
+                        let draft_meta_slot = (12 + s_idx * k_drafts + step_j) as i32;
+                        // SAFETY: `stage.scratch.logits[local_i]` holds freshly projected
+                        // target logits; `draft_logits_batch` and `ws->meta[12..22]` hold
+                        // disjoint pre-stashed per-stream draft distributions on GPU 3.
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_dspark_reject_one_f32(
+                                    target_row,
+                                    draft_row,
+                                    draft_id,
+                                    params_ptr,
+                                    tok_out,
+                                    acc_out,
+                                    draft_meta_slot,
+                                    vocab as i32,
+                                    stage.stream.raw(),
+                                )
+                            },
+                            "paired row-by-row speculative rejection",
+                        )?;
+                        launched_stochastic[s_idx] = Some((step_j, false));
+                    } else {
+                        let params_ptr = draft
+                            .d_reject_params
+                            .as_ptr()
+                            .wrapping_add((s_idx * 6 + 5) * 8);
+                        check_cuda(
+                            unsafe {
+                                ffi::ds_sample_top_p_f32(
+                                    target_row,
+                                    params_ptr,
+                                    params_ptr.wrapping_add(1),
+                                    params_ptr.wrapping_add(7),
+                                    tok_out,
+                                    1,
+                                    vocab as i32,
+                                    stage.stream.raw(),
+                                )
+                            },
+                            "paired row-by-row speculative bonus sample",
+                        )?;
+                        launched_stochastic[s_idx] = Some((step_j, true));
+                    }
+                    any_launched = true;
+                }
+                if any_launched {
+                    stage.stream.sync()?;
+                }
+
+                // Pass 2: commit emitted tokens and prune any rejected/completed stream.
+                for (local_i, row) in batch_rows.iter().enumerate() {
+                    if pruned[row.slot] {
+                        continue;
+                    }
+                    let s_idx = usize::from(row.slot as i32 == stream_slots[1]);
+                    let step_j = (row.position as usize) - base_pos[s_idx];
+                    if let Some((j, is_bonus)) = launched_stochastic[s_idx] {
+                        let tok = draft.d_reject_tokens.as_slice()[s_idx * 6 + j];
+                        runner.validate_output_tokens("paired row-by-row speculative", &[tok])?;
+                        emitted_pair[s_idx].push(tok);
+                        let is_eos = !stream_ignore_eos[s_idx] && tok == ds41::EOS_TOKEN_ID;
+                        let accepted = !is_bonus && draft.d_reject_count.as_slice()[s_idx] == 1;
+                        if accepted && !is_eos && emitted_pair[s_idx].len() < stream_max_emit[s_idx]
+                        {
+                            accepted_pair[s_idx] += 1;
+                        } else {
+                            pruned[row.slot] = true;
+                        }
+                    } else {
+                        let pred = greedy_out[local_i];
+                        emitted_pair[s_idx].push(pred);
+                        let is_eos = !stream_ignore_eos[s_idx] && pred == ds41::EOS_TOKEN_ID;
+                        let accepted = step_j < k_drafts
+                            && pred == all_drafts[s_idx][step_j]
+                            && !is_eos
+                            && emitted_pair[s_idx].len() < stream_max_emit[s_idx];
+                        if accepted {
+                            accepted_pair[s_idx] += 1;
+                        } else {
+                            pruned[row.slot] = true;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+
+            let verify_us = t1.elapsed().as_micros() as u64;
+            let mut results = Vec::with_capacity(2);
+            for s_idx in 0..2 {
+                let emitted = std::mem::take(&mut emitted_pair[s_idx]);
+                ensure!(
+                    !emitted.is_empty() && emitted.len() <= stride,
+                    "invalid paired speculative emitted count {}",
+                    emitted.len()
+                );
+                let consumed = emitted.len();
+                results.push((
+                    emitted,
+                    after_hists[s_idx][consumed - 1],
+                    accepted_pair[s_idx],
+                    [draft_us, verify_us, 0],
+                ));
+            }
+            return Ok(results);
+        }
+        let target_preds = self.forward_real_step(
+            &verify_tids,
+            &verify_pos,
+            &verify_slots,
+            &hists,
+            &vec![0.0; total_toks],
+            &vec![1.0; total_toks],
+            &mut 0,
+        )?;
 
         // Batch all stochastic rejection-sampling launches with ONE single CPU-GPU sync (was nb syncs!).
         let any_stochastic = items.iter().any(|it| it.temperature > 1e-4);

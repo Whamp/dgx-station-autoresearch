@@ -711,6 +711,7 @@ pub(crate) struct GgufDecodeRow {
 enum GgufMicrobatchPass {
     Decode,
     Verify,
+    VerifyPair,
 }
 
 struct GgufMicrobatch {

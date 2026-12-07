@@ -422,7 +422,7 @@ impl RigModelRunner {
         rows: Vec<GgufDecodeRow>,
         mut complete: impl FnMut(&mut [GgufDecodeRow], &[u32]) -> bool,
     ) -> Result<()> {
-        self.run_gguf_microbatches(rows, GgufMicrobatchPass::Decode, |_, rows, output| {
+        self.run_gguf_microbatches(rows, GgufMicrobatchPass::Decode, |_, rows, output, _| {
             Ok(complete(rows, output))
         })
     }
@@ -457,7 +457,7 @@ impl RigModelRunner {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut predictions = Vec::with_capacity(tokens.len());
-        self.run_gguf_microbatches(rows, GgufMicrobatchPass::Verify, |runner, _, output| {
+        self.run_gguf_microbatches(rows, GgufMicrobatchPass::Verify, |runner, _, output, _| {
             let index = predictions.len();
             let prediction = output[0];
             predictions.push(prediction);
@@ -466,15 +466,41 @@ impl RigModelRunner {
         Ok(predictions)
     }
 
+    /// Verify two independent streams in paired M=2 microbatches (`[s0_j, s1_j]`).
+    /// When one stream finishes or rejects (`pruned[slot] = true`), remaining queued
+    /// microbatches shrink from M=2 to M=1; once both finish, the pipeline stops early.
+    pub(super) fn verify_gguf_pair_microbatches(
+        &mut self,
+        rows: Vec<GgufDecodeRow>,
+        mut on_batch: impl FnMut(&Self, &[GgufDecodeRow], &[u32], &mut [bool]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            rows.len() >= 4 && rows.len().is_multiple_of(2),
+            "paired GGUF verification requires an even number of interleaved rows"
+        );
+        self.run_gguf_microbatches(
+            rows,
+            GgufMicrobatchPass::VerifyPair,
+            |runner, batch_rows, output, pruned| {
+                on_batch(runner, batch_rows, output, pruned)?;
+                Ok(true)
+            },
+        )
+    }
+
     fn run_gguf_microbatches(
         &mut self,
         rows: Vec<GgufDecodeRow>,
         pass: GgufMicrobatchPass,
-        mut complete: impl FnMut(&Self, &mut [GgufDecodeRow], &[u32]) -> Result<bool>,
+        mut complete: impl FnMut(&Self, &mut [GgufDecodeRow], &[u32], &mut [bool]) -> Result<bool>,
     ) -> Result<()> {
         self.flush_async_prefill()?;
         let count = rows.len();
-        let verify = matches!(pass, GgufMicrobatchPass::Verify);
+        let verify = matches!(
+            pass,
+            GgufMicrobatchPass::Verify | GgufMicrobatchPass::VerifyPair
+        );
+        let pair_verify = matches!(pass, GgufMicrobatchPass::VerifyPair);
         let max_count = if verify {
             2 * (ds41::DSPARK_BLOCK_SIZE + 1)
         } else {
@@ -502,19 +528,14 @@ impl RigModelRunner {
         }
         let verify_draft = self.dspark.as_ref().filter(|_| verify);
         let feature_width = ds41::NUM_MTP_LAYERS * ds41::HIDDEN_SIZE;
+        let seed_base = if pair_verify { GGUF_MICROBATCH_ROWS } else { 1 };
         if let Some(draft) = verify_draft {
             ensure!(
-                (count + 1) * feature_width <= draft.main_hidden.len()
-                    && count < self.scratch.d_pos_ids.len()
-                    && count < self.scratch.d_seq_slots.len(),
+                (seed_base + count) * feature_width <= draft.main_hidden.len()
+                    && seed_base + count <= self.scratch.d_pos_ids.len()
+                    && seed_base + count <= self.scratch.d_seq_slots.len(),
                 "insufficient DSpark verification seed scratch"
             );
-            // Row zero stays live for the final stage. Seed metadata uses the same
-            // one-based row offset as the saved feature vectors.
-            for (i, row) in rows.iter().enumerate() {
-                self.scratch.d_pos_ids.as_mut_slice()[i + 1] = row.position;
-                self.scratch.d_seq_slots.as_mut_slice()[i + 1] = i32::try_from(row.slot)?;
-            }
         }
         let pipeline = self
             .gguf_pipeline
@@ -522,10 +543,10 @@ impl RigModelRunner {
             .context("native GGUF pipeline missing")?;
         let _flight = (!verify)
             .then(|| FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, count));
-        let num_groups = if verify {
-            count
-        } else {
-            count.min(pipeline.gpus.len())
+        let num_groups = match pass {
+            GgufMicrobatchPass::Verify => count,
+            GgufMicrobatchPass::VerifyPair => count / 2,
+            GgufMicrobatchPass::Decode => count.min(pipeline.gpus.len()),
         };
         let mut rows = rows.into_iter();
         let mut ready = (0..num_groups)
@@ -541,9 +562,10 @@ impl RigModelRunner {
             std::array::from_fn(|_| None);
         let last_gpu = stages.len() - 1;
         let mut epoch = self.engram_epoch;
-        let result = (|| -> Result<()> {
+        let mut pruned = vec![false; self.scratch.max_batch];
+        let result = (|| -> Result<Vec<(i32, i32)>> {
             let mut draining = false;
-            let mut seed_rows = 0;
+            let mut seed_meta: Vec<(i32, i32)> = Vec::with_capacity(count);
             loop {
                 stages[0] = ready.pop_front();
                 if stages.iter().all(Option::is_none) {
@@ -619,24 +641,32 @@ impl RigModelRunner {
                     let rows = batch.rows.len();
                     let stage = &pipeline.gpus[last_gpu];
                     if let Some(draft) = verify_draft {
-                        seed_rows += 1;
-                        // SAFETY: The shape check reserves rows 1..=count. The final
-                        // stage writes row zero and copies it on this same stream
-                        // before it can process another proposal.
-                        unsafe {
-                            let features = draft.main_hidden.as_ptr();
-                            check_cuda(
-                                ffi::ds_cuda_memcpy_d2d(
-                                    features
-                                        .wrapping_add(seed_rows * feature_width)
-                                        .cast_mut()
-                                        .cast(),
-                                    features.cast(),
-                                    feature_width * size_of::<u16>(),
-                                    stage.stream.raw(),
-                                ),
-                                "save DSpark verification features",
-                            )?;
+                        let features = draft.main_hidden.as_ptr();
+                        for (local_i, row) in batch.rows.iter().enumerate() {
+                            if pruned[row.slot] {
+                                continue;
+                            }
+                            let dst_row = seed_base + seed_meta.len();
+                            // SAFETY: The shape check reserves rows `seed_base..seed_base + count`.
+                            // The final stage writes rows `0..rows` (`rows <= seed_base`) and
+                            // copies each unpruned row on this same stream before reuse.
+                            unsafe {
+                                check_cuda(
+                                    ffi::ds_cuda_memcpy_d2d(
+                                        features
+                                            .wrapping_add(dst_row * feature_width)
+                                            .cast_mut()
+                                            .cast(),
+                                        features
+                                            .wrapping_add(local_i * feature_width)
+                                            .cast(),
+                                        feature_width * size_of::<u16>(),
+                                        stage.stream.raw(),
+                                    ),
+                                    "save DSpark verification features",
+                                )?;
+                            }
+                            seed_meta.push((row.position, i32::try_from(row.slot)?));
                         }
                     } else if self.dspark.is_some() {
                         self.record_dspark_seed_rows(
@@ -671,12 +701,28 @@ impl RigModelRunner {
                     for (row, rng) in batch.rows.iter_mut().zip(rng_states) {
                         row.rng_state = rng;
                     }
-                    let keep_running = complete(self, &mut batch.rows, &output)?;
-                    draining |= !keep_running;
-                    if draining {
-                        ready.clear();
-                    } else if !verify {
-                        ready.push_back(batch);
+                    let keep_running = complete(self, &mut batch.rows, &output, &mut pruned)?;
+                    if pair_verify {
+                        for mb in &mut ready {
+                            mb.rows.retain(|r| !pruned[r.slot]);
+                        }
+                        ready.retain(|mb| !mb.rows.is_empty());
+                        let any_live = !ready.is_empty()
+                            || stages[..last_gpu]
+                                .iter()
+                                .flatten()
+                                .any(|mb| mb.rows.iter().any(|r| !pruned[r.slot]));
+                        if !keep_running || !any_live {
+                            draining = true;
+                            ready.clear();
+                        }
+                    } else {
+                        draining |= !keep_running;
+                        if draining {
+                            ready.clear();
+                        } else if !verify {
+                            ready.push_back(batch);
+                        }
                     }
                 }
                 // Graphs fork into auxiliary streams and join before completion.
@@ -713,20 +759,7 @@ impl RigModelRunner {
                 }
                 stages.rotate_right(1);
             }
-            if seed_rows > 0 {
-                self.device.set_device(last_gpu)?;
-                let stage = &pipeline.gpus[last_gpu];
-                self.record_dspark_seed_rows(
-                    1,
-                    seed_rows,
-                    self.scratch.d_pos_ids.as_ptr(),
-                    self.scratch.d_seq_slots.as_ptr(),
-                    Some(&stage.dequant_bf16_scratch),
-                    &stage.stream,
-                )?;
-                stage.stream.sync()?;
-            }
-            Ok(())
+            Ok(seed_meta)
         })();
         if result.is_err() {
             for (gpu, stage) in pipeline.gpus.iter().enumerate() {
@@ -740,8 +773,47 @@ impl RigModelRunner {
             }
         }
         self.engram_epoch = epoch;
-        self.device.set_device(0)?;
-        result
+        let seed_meta = match result {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.device.set_device(0)?;
+                return Err(err);
+            }
+        };
+        if !seed_meta.is_empty() {
+            {
+                let pos_slice = self.scratch.d_pos_ids.as_mut_slice();
+                let slot_slice = self.scratch.d_seq_slots.as_mut_slice();
+                for (i, &(pos, slot)) in seed_meta.iter().enumerate() {
+                    pos_slice[seed_base + i] = pos;
+                    slot_slice[seed_base + i] = slot;
+                }
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let seed_res = (|| -> Result<()> {
+                self.device.set_device(last_gpu)?;
+                let pipeline = self
+                    .gguf_pipeline
+                    .as_ref()
+                    .context("native GGUF pipeline missing")?;
+                let stage = &pipeline.gpus[last_gpu];
+                self.record_dspark_seed_rows(
+                    seed_base,
+                    seed_meta.len(),
+                    self.scratch.d_pos_ids.as_ptr(),
+                    self.scratch.d_seq_slots.as_ptr(),
+                    Some(&stage.dequant_bf16_scratch),
+                    &stage.stream,
+                )?;
+                stage.stream.sync()?;
+                Ok(())
+            })();
+            self.device.set_device(0)?;
+            seed_res?;
+        } else {
+            self.device.set_device(0)?;
+        }
+        Ok(())
     }
 
     pub(super) fn forward_gguf_rows(

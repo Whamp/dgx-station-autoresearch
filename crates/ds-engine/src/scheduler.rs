@@ -1222,8 +1222,7 @@ impl EngineHandle {
                                         r.gguf_pair_verify_enabled(proposals, history)
                                             && decode_indices.iter().all(|&idx| {
                                                 let seq = &active[idx];
-                                                seq.req.temperature <= 1e-4
-                                                    && slot_dspark_synced[seq.seq_slot]
+                                                slot_dspark_synced[seq.seq_slot]
                                                     && seq.req.max_output_tokens.saturating_sub(seq.generated) >= 2
                                                     && seq.pos > 0
                                                     && seq.pos + proposals + 1 < RIG_ACTUAL_MAX_CONTEXT_TOKENS
