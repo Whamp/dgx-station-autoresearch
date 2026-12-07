@@ -7,6 +7,237 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use parking_lot::Mutex;
+
+/// Rolling concurrency telemetry windows exposed on `GET /health` and `GET /metrics`.
+pub const LOAD_WINDOW_SPECS: [(&str, u64); 5] = [
+    ("1m", 60),
+    ("5m", 300),
+    ("15m", 900),
+    ("30m", 1_800),
+    ("60m", 3_600),
+];
+
+const LOAD_RING_SECS: usize = 3_600;
+
+/// Rolling server concurrency statistics for one lookback window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoadWindowSnapshot {
+    pub label: &'static str,
+    pub window_seconds: u64,
+    pub observed_seconds: f64,
+    pub avg_concurrency: f64,
+    pub peak_concurrency: usize,
+    pub peak_running: usize,
+    pub busy_pct: f64,
+    pub requests_completed: u64,
+}
+
+/// Instantaneous and rolling (`1m`, `5m`, `15m`, `30m`, `60m`) server concurrency snapshot
+/// used by orchestrator agents to size concurrent requests across tool-execution pauses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadSnapshot {
+    pub max_slots: usize,
+    pub uptime_seconds: f64,
+    pub running: usize,
+    pub waiting: usize,
+    pub available_slots_estimate: usize,
+    pub windows: [LoadWindowSnapshot; 5],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoadBucket {
+    sec: u64,
+    busy_ms: u32,
+    concurrency_ms: u32,
+    peak_concurrency: u16,
+    peak_running: u16,
+    requests_completed: u32,
+}
+
+impl Default for LoadBucket {
+    fn default() -> Self {
+        Self {
+            sec: u64::MAX,
+            busy_ms: 0,
+            concurrency_ms: 0,
+            peak_concurrency: 0,
+            peak_running: 0,
+            requests_completed: 0,
+        }
+    }
+}
+
+struct LoadRing {
+    buckets: Box<[LoadBucket; LOAD_RING_SECS]>,
+    last_ms: u64,
+    cur_running: usize,
+    cur_waiting: usize,
+}
+
+impl LoadRing {
+    fn new() -> Self {
+        let vec = vec![LoadBucket::default(); LOAD_RING_SECS];
+        let buckets: Box<[LoadBucket; LOAD_RING_SECS]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed ring buffer length matches LOAD_RING_SECS");
+        Self {
+            buckets,
+            last_ms: 0,
+            cur_running: 0,
+            cur_waiting: 0,
+        }
+    }
+
+    fn bucket_mut(&mut self, sec: u64) -> &mut LoadBucket {
+        let slot = &mut self.buckets[(sec as usize) % LOAD_RING_SECS];
+        if slot.sec != sec {
+            *slot = LoadBucket {
+                sec,
+                ..LoadBucket::default()
+            };
+        }
+        slot
+    }
+
+    fn record_instant_peak(&mut self, sec: u64) {
+        let total = self.cur_running.saturating_add(self.cur_waiting);
+        let total_u16 = total.min(u16::MAX as usize) as u16;
+        let run_u16 = self.cur_running.min(u16::MAX as usize) as u16;
+        let b = self.bucket_mut(sec);
+        if total_u16 > b.peak_concurrency {
+            b.peak_concurrency = total_u16;
+        }
+        if run_u16 > b.peak_running {
+            b.peak_running = run_u16;
+        }
+    }
+
+    fn advance_to(&mut self, now_ms: u64) {
+        if now_ms <= self.last_ms {
+            self.record_instant_peak(now_ms / 1_000);
+            return;
+        }
+        let total = self.cur_running.saturating_add(self.cur_waiting);
+        let ring_ms = (LOAD_RING_SECS as u64) * 1_000;
+        let mut t = self.last_ms;
+        if now_ms.saturating_sub(t) > ring_ms {
+            // Fast-forward past stale buckets older than the 1-hour ring window.
+            t = now_ms - ring_ms;
+            if total == 0 {
+                self.last_ms = now_ms;
+                let _ = self.bucket_mut(now_ms / 1_000);
+                return;
+            }
+        }
+        if total == 0 {
+            self.last_ms = now_ms;
+            let _ = self.bucket_mut(now_ms / 1_000);
+            return;
+        }
+        let total_u32 = total.min(u32::MAX as usize) as u32;
+        let total_u16 = total.min(u16::MAX as usize) as u16;
+        let run_u16 = self.cur_running.min(u16::MAX as usize) as u16;
+        while t < now_ms {
+            let sec = t / 1_000;
+            let next_t = ((sec + 1) * 1_000).min(now_ms);
+            let dt = (next_t - t) as u32;
+            let b = self.bucket_mut(sec);
+            b.busy_ms = b.busy_ms.saturating_add(dt).min(1_000);
+            b.concurrency_ms = b.concurrency_ms.saturating_add(total_u32.saturating_mul(dt));
+            if total_u16 > b.peak_concurrency {
+                b.peak_concurrency = total_u16;
+            }
+            if run_u16 > b.peak_running {
+                b.peak_running = run_u16;
+            }
+            t = next_t;
+        }
+        self.last_ms = now_ms;
+    }
+
+    fn record_state(&mut self, now_ms: u64, running: usize, waiting: usize) {
+        self.advance_to(now_ms);
+        self.cur_running = running;
+        self.cur_waiting = waiting;
+        self.record_instant_peak(now_ms / 1_000);
+    }
+
+    fn record_completion(&mut self, now_ms: u64) {
+        self.advance_to(now_ms);
+        let b = self.bucket_mut(now_ms / 1_000);
+        b.requests_completed = b.requests_completed.saturating_add(1);
+    }
+
+    fn snapshot(&mut self, now_ms: u64, max_slots: usize) -> LoadSnapshot {
+        self.advance_to(now_ms);
+        self.record_instant_peak(now_ms / 1_000);
+
+        let cur_sec = now_ms / 1_000;
+        let partial_ms = now_ms % 1_000;
+        let windows = LOAD_WINDOW_SPECS.map(|(label, window_secs)| {
+            let n_prior = window_secs.saturating_sub(1).min(cur_sec);
+            let start_sec = cur_sec - n_prior;
+            let span_ms = n_prior * 1_000 + partial_ms;
+
+            let mut busy_ms: u64 = 0;
+            let mut conc_ms: u64 = 0;
+            let mut peak_concurrency: usize = 0;
+            let mut peak_running: usize = 0;
+            let mut requests_completed: u64 = 0;
+
+            for sec in start_sec..=cur_sec {
+                let b = &self.buckets[(sec as usize) % LOAD_RING_SECS];
+                if b.sec == sec {
+                    busy_ms += u64::from(b.busy_ms);
+                    conc_ms += u64::from(b.concurrency_ms);
+                    peak_concurrency = peak_concurrency.max(usize::from(b.peak_concurrency));
+                    peak_running = peak_running.max(usize::from(b.peak_running));
+                    requests_completed += u64::from(b.requests_completed);
+                }
+            }
+
+            let (avg_concurrency, busy_pct) = if span_ms > 0 {
+                let denom = span_ms as f64;
+                (
+                    conc_ms as f64 / denom,
+                    (busy_ms as f64 / denom * 100.0).min(100.0),
+                )
+            } else {
+                let now_total = self.cur_running.saturating_add(self.cur_waiting);
+                (now_total as f64, if now_total > 0 { 100.0 } else { 0.0 })
+            };
+
+            LoadWindowSnapshot {
+                label,
+                window_seconds: window_secs,
+                observed_seconds: span_ms as f64 / 1_000.0,
+                avg_concurrency,
+                peak_concurrency,
+                peak_running,
+                busy_pct,
+                requests_completed,
+            }
+        });
+
+        let now_total = self.cur_running.saturating_add(self.cur_waiting);
+        let peak_1m = windows[0].peak_concurrency;
+        let avg_5m_ceil = windows[1].avg_concurrency.ceil() as usize;
+        let estimated_busy = now_total.max(peak_1m).max(avg_5m_ceil);
+        let available_slots_estimate = max_slots.saturating_sub(estimated_busy);
+
+        LoadSnapshot {
+            max_slots,
+            uptime_seconds: now_ms as f64 / 1_000.0,
+            running: self.cur_running,
+            waiting: self.cur_waiting,
+            available_slots_estimate,
+            windows,
+        }
+    }
+}
+
 /// Coarse engine step phase tracked in lock-free atomics for live `/health`, `/metrics`,
 /// and watchdog stall diagnostics even when `ds-engine-core` is blocked inside CUDA.
 #[repr(u8)]
@@ -265,6 +496,8 @@ pub struct EngineMetrics {
     pub flight_started_ms: AtomicU64,
     pub watchdog_stalls_total: AtomicU64,
     rig_vram_free_mib: AtomicU64,
+    max_slots: AtomicUsize,
+    load_ring: Mutex<LoadRing>,
 }
 
 impl EngineMetrics {
@@ -321,7 +554,21 @@ impl EngineMetrics {
             flight_started_ms: AtomicU64::new(0),
             watchdog_stalls_total: AtomicU64::new(0),
             rig_vram_free_mib: AtomicU64::new(u64::MAX),
+            max_slots: AtomicUsize::new(0),
+            load_ring: Mutex::new(LoadRing::new()),
         }
+    }
+
+    pub fn set_max_slots(&self, max_slots: usize) {
+        self.max_slots.store(max_slots, Ordering::Relaxed);
+    }
+
+    /// Snapshot instantaneous and rolling (`1m`, `5m`, `15m`, `30m`, `60m`) server load.
+    pub fn load_snapshot(&self, max_slots_override: Option<usize>) -> LoadSnapshot {
+        let max_slots =
+            max_slots_override.unwrap_or_else(|| self.max_slots.load(Ordering::Relaxed));
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        self.load_ring.lock().snapshot(now_ms, max_slots)
     }
 
     #[inline]
@@ -412,12 +659,16 @@ impl EngineMetrics {
         kv_total: usize,
         prefix_snapshots: usize,
     ) {
-        self.requests_running.store(running, Ordering::Relaxed);
-        self.requests_waiting.store(waiting, Ordering::Relaxed);
+        let prev_running = self.requests_running.swap(running, Ordering::Relaxed);
+        let prev_waiting = self.requests_waiting.swap(waiting, Ordering::Relaxed);
         self.kv_blocks_used.store(kv_used, Ordering::Relaxed);
         self.kv_blocks_total.store(kv_total, Ordering::Relaxed);
         self.prefix_cache_snapshots
             .store(prefix_snapshots, Ordering::Relaxed);
+        if prev_running != running || prev_waiting != waiting {
+            let now_ms = self.started_at.elapsed().as_millis() as u64;
+            self.load_ring.lock().record_state(now_ms, running, waiting);
+        }
     }
 
     #[inline]
@@ -533,6 +784,8 @@ impl EngineMetrics {
         self.tpot_seconds.observe(tpot);
         self.request_prompt_tokens.observe(prompt_tokens as f64);
         self.request_generation_tokens.observe(output_tokens as f64);
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        self.load_ring.lock().record_completion(now_ms);
     }
 
     /// Render all metrics in Prometheus text exposition format (0.0.4), matching vLLM V1 names.
@@ -1026,6 +1279,56 @@ impl EngineMetrics {
             let _ = writeln!(out, "ds_host_ram_available_bytes{{{labels}}} {ram_free}");
         }
 
+        // --- Rolling concurrency load telemetry (1m, 5m, 15m, 30m, 60m) ---
+        let load = self.load_snapshot(None);
+        let _ = writeln!(
+            out,
+            "# HELP ds_server_available_slots_estimate Conservative estimate of free concurrent request slots considering recent load."
+        );
+        let _ = writeln!(out, "# TYPE ds_server_available_slots_estimate gauge");
+        let _ = writeln!(
+            out,
+            "ds_server_available_slots_estimate{{{labels}}} {}",
+            load.available_slots_estimate
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ds_server_load_avg_concurrency Time-weighted average running+waiting concurrency over rolling lookback windows."
+        );
+        let _ = writeln!(out, "# TYPE ds_server_load_avg_concurrency gauge");
+        for w in &load.windows {
+            let _ = writeln!(
+                out,
+                "ds_server_load_avg_concurrency{{{labels},window=\"{}\"}} {:.4}",
+                w.label, w.avg_concurrency
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ds_server_load_peak_concurrency Peak running+waiting concurrency observed over rolling lookback windows."
+        );
+        let _ = writeln!(out, "# TYPE ds_server_load_peak_concurrency gauge");
+        for w in &load.windows {
+            let _ = writeln!(
+                out,
+                "ds_server_load_peak_concurrency{{{labels},window=\"{}\"}} {}",
+                w.label, w.peak_concurrency
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ds_server_load_busy_ratio Fraction of window time with at least one running or waiting request (0.0-1.0)."
+        );
+        let _ = writeln!(out, "# TYPE ds_server_load_busy_ratio gauge");
+        for w in &load.windows {
+            let _ = writeln!(
+                out,
+                "ds_server_load_busy_ratio{{{labels},window=\"{}\"}} {:.4}",
+                w.label,
+                w.busy_pct / 100.0
+            );
+        }
+
         out
     }
 }
@@ -1117,19 +1420,80 @@ mod tests {
     #[test]
     fn prometheus_preserves_serving_metrics_and_adds_passive_memory_gauges() {
         let metrics = EngineMetrics::new();
+        metrics.set_max_slots(4);
         metrics.rig_vram_free_mib.store(2, Ordering::Relaxed);
         let rendered = metrics.render_prometheus("current");
         for name in [
             "ds_rig_vram_free_bytes",
             "ds_host_ram_available_bytes",
+            "ds_server_available_slots_estimate",
+            "ds_server_load_avg_concurrency",
+            "ds_server_load_peak_concurrency",
+            "ds_server_load_busy_ratio",
             "vllm:prefix_cache_queries_total",
             "vllm:prefix_cache_hits_total",
             "vllm:prefix_cache_hit_rate",
             "vllm:kv_cache_usage_perc",
             "vllm:spec_decode_num_drafts_total",
         ] {
-            assert!(rendered.lines().any(|line| line.starts_with(&format!("{name}{{"))), "{name}");
+            assert!(
+                rendered.lines().any(|line| line.starts_with(&format!("{name}{{"))),
+                "{name}"
+            );
         }
+        for w in ["1m", "5m", "15m", "30m", "60m"] {
+            assert!(
+                rendered.contains(&format!("window=\"{w}\"")),
+                "missing load window {w}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_ring_integrates_exact_windows_across_tool_pauses_and_hour_rollover() {
+        let mut ring = LoadRing::new();
+        // Idle at startup (t=0): all 4 slots available.
+        let s0 = ring.snapshot(0, 4);
+        assert_eq!(s0.available_slots_estimate, 4);
+        assert_eq!(s0.windows.len(), 5);
+
+        // Two agents run for 120s (t=0..120s), then one pauses for a 20s pytest run
+        // (running=1 from t=120s..140s), then both go idle at t=140s.
+        ring.record_state(0, 2, 0);
+        ring.record_completion(60_000);
+        ring.record_state(120_000, 1, 0);
+        ring.record_completion(120_000);
+        let during_pause = ring.snapshot(135_000, 4);
+        assert_eq!(during_pause.running, 1);
+        // 1m window still sees peak=2 (tool pause must not fool orchestrator into spawning 3 more!).
+        assert_eq!(during_pause.windows[0].label, "1m");
+        assert_eq!(during_pause.windows[0].peak_concurrency, 2);
+        assert_eq!(during_pause.available_slots_estimate, 2);
+        // 5m observed_seconds is capped to uptime (135s), not diluted to 300s!
+        assert!((during_pause.windows[1].observed_seconds - 135.0).abs() < 1.0);
+        assert!(during_pause.windows[1].avg_concurrency > 1.85);
+        assert_eq!(during_pause.windows[1].requests_completed, 2);
+
+        // Both go idle at t=140s. After 6 minutes idle (t=500s), 1m and 5m are 0 while
+        // 15m / 30m / 60m still remember the earlier C=2 burst.
+        ring.record_state(140_000, 0, 0);
+        let after_6m = ring.snapshot(500_000, 4);
+        assert_eq!(after_6m.windows[0].peak_concurrency, 0);
+        assert_eq!(after_6m.windows[1].peak_concurrency, 0);
+        assert_eq!(after_6m.windows[2].peak_concurrency, 2);
+        assert_eq!(after_6m.available_slots_estimate, 4);
+
+        // After 2 hours (ring wrap-around), old buckets are overwritten and a new burst of
+        // 4 running + 2 waiting reports 0 available slots and peak=6 on all windows.
+        let t_late = 7_500_000;
+        ring.record_state(t_late, 4, 2);
+        let overloaded = ring.snapshot(t_late + 30_000, 4);
+        assert_eq!(overloaded.available_slots_estimate, 0);
+        assert_eq!(overloaded.windows[0].peak_concurrency, 6);
+        assert_eq!(overloaded.windows[0].peak_running, 4);
+        assert_eq!(overloaded.windows[4].label, "60m");
+        assert_eq!(overloaded.windows[4].peak_concurrency, 6);
+        assert!(overloaded.windows[4].busy_pct < 2.0);
     }
 
     #[test]

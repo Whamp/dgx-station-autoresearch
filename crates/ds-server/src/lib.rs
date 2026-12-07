@@ -259,6 +259,25 @@ pub(crate) fn prepare_generation(
 
 fn health(state: &AppState) -> HttpResponse {
     let flight = state.engine.metrics().flight_snapshot();
+    let load = state
+        .engine
+        .metrics()
+        .load_snapshot(Some(state.engine.max_num_seqs));
+    let mut windows = serde_json::Map::with_capacity(load.windows.len());
+    for w in &load.windows {
+        windows.insert(
+            w.label.to_string(),
+            json!({
+                "window_seconds": w.window_seconds,
+                "observed_seconds": (w.observed_seconds * 10.0).round() / 10.0,
+                "avg_concurrency": (w.avg_concurrency * 100.0).round() / 100.0,
+                "peak_concurrency": w.peak_concurrency,
+                "peak_running": w.peak_running,
+                "busy_pct": (w.busy_pct * 10.0).round() / 10.0,
+                "requests_completed": w.requests_completed,
+            }),
+        );
+    }
     HttpResponse::json(
         200,
         &json!({
@@ -279,6 +298,17 @@ fn health(state: &AppState) -> HttpResponse {
                 "waiting": flight.waiting,
                 "rig_vram_free_mib": flight.rig_vram_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0),
                 "host_ram_available_gib": flight.host_ram_available_bytes.map(|b| (b as f64 / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
+            },
+            "load": {
+                "max_slots": load.max_slots,
+                "uptime_seconds": (load.uptime_seconds * 10.0).round() / 10.0,
+                "now": {
+                    "running": load.running,
+                    "waiting": load.waiting,
+                    "total": load.running.saturating_add(load.waiting),
+                },
+                "available_slots_estimate": load.available_slots_estimate,
+                "windows": windows,
             }
         }),
     )
@@ -1591,6 +1621,74 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        srv.shutdown_and_join();
+    }
+
+    #[test]
+    fn health_exposes_rolling_load_windows_and_tracks_completed_requests() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let addr = srv.local_addr();
+
+        let before: Value = agent
+            .get(&format!("http://{addr}/health"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let load0 = &before["load"];
+        assert_eq!(load0["max_slots"].as_u64(), before["max_num_seqs"].as_u64());
+        assert_eq!(
+            load0["available_slots_estimate"].as_u64(),
+            load0["max_slots"].as_u64()
+        );
+        for (label, secs) in [
+            ("1m", 60),
+            ("5m", 300),
+            ("15m", 900),
+            ("30m", 1800),
+            ("60m", 3600),
+        ] {
+            let w = &load0["windows"][label];
+            assert_eq!(w["window_seconds"].as_u64(), Some(secs), "window {label}");
+            assert!(w["avg_concurrency"].is_f64());
+            assert!(w["busy_pct"].is_f64());
+        }
+
+        // Complete one request and verify the 1m..60m windows record it cleanly.
+        let r = agent
+            .post(&format!("http://{addr}/v1/responses"))
+            .send_json(json!({"model": "current", "input": "hello load", "stream": false}))
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
+        let after: Value = agent
+            .get(&format!("http://{addr}/health"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        for label in ["1m", "5m", "15m", "30m", "60m"] {
+            let w = &after["load"]["windows"][label];
+            assert!(
+                w["requests_completed"].as_u64().unwrap() >= 1,
+                "window {label} did not record completion: {w}"
+            );
+            assert!(
+                w["peak_concurrency"].as_u64().unwrap() >= 1,
+                "window {label} did not record peak concurrency: {w}"
+            );
+        }
+
+        let prom = agent
+            .get(&format!("http://{addr}/metrics"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert!(prom.contains("ds_server_available_slots_estimate{"));
+        assert!(prom.contains("ds_server_load_peak_concurrency{"));
+        assert!(prom.contains("window=\"60m\""));
+
         srv.shutdown_and_join();
     }
 }

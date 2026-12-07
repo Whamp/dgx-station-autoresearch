@@ -457,6 +457,7 @@ impl EngineHandle {
         let metrics = Arc::new(EngineMetrics::new());
         let metrics_thread = Arc::clone(&metrics);
         let max_batch = max_num_seqs.max(1);
+        metrics.set_max_slots(max_batch);
         if matches!(mode, EngineMode::RigFull | EngineMode::RigProbe) {
             ensure!(
                 max_batch <= ds_config::hw::MAX_CONCURRENT_SLOTS,
