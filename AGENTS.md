@@ -1,12 +1,16 @@
-# AGENTS.md — server60-autoresearch (4× RTX 3090 GGUF Inference)
+# AGENTS.md — gargantua-autoresearch (4× RTX 3090 GGUF Inference)
 
 ## Mission
 
 Build and autoresearch a Rust + native CUDA inference engine for Project Maya's
-`DeepSeek-V4.1-Flash-1017` GGUFs on `server60`. Keep the existing `ds-*` crate
-names and `ds` commands. Optimize persistent and fused Ampere `sm_86` kernels
-together with the four-GPU pipeline and batched execution. Measure every step
-on this rig.
+`DeepSeek-V4.1-Flash-1017` GGUFs on Will's **Gargantua** workstation (formerly
+`server60`, 4× RTX 3090). Follow the rigorous hardware-specialized autoresearch
+discipline established by Tobi's `dgx-station-autoresearch`: hypothesis first,
+one controlled change at a time, strict quality and full-context gates, bounded
+300-second measurement cycles, and preserved receipts. Keep the existing `ds-*`
+crate names and `ds` commands. Optimize persistent and fused Ampere `sm_86`
+kernels together with the four-GPU pipeline and batched execution. Measure every
+step on this rig.
 
 ## Performance priorities
 
@@ -58,9 +62,9 @@ on this rig.
 
 ## Hardware contract and Project Maya safety
 
-Specialize for `server60`, x86_64 Linux. Fix the GPU order by UUID before CUDA
-initialization. Reject conflicting device state. Keep placement and kernel
-selection in code.
+Specialize for **Gargantua** (formerly `server60`), x86_64 Linux. Fix the GPU
+order by UUID before CUDA initialization. Reject conflicting device state. Keep
+placement and kernel selection in code.
 
 | GPU | UUID | PCIe address | Link and measured bandwidth |
 | --- | --- | --- | --- |
@@ -161,17 +165,22 @@ token capacity, prefix allowance, and safety headroom. See
 ## Serving contract
 
 - Keep `POST /v1/responses` streaming SSE and non-streaming JSON as the primary
-  coding-agent API, with `GET /v1/models` and `GET /health`. Preserve current
-  clients and compatibility routes.
+  coding-agent API, with `GET /v1/models`, `GET /health`, and `GET /metrics`.
+  Preserve current clients and compatibility routes.
 - Support instructions, string and item-list input, messages, reasoning items,
   function calls and results, tool choice, reasoning effort, output limits,
   stop sequences, temperature, and top-p.
 - Preserve lifecycle ordering for response creation and progress, output items,
   reasoning and text deltas, tool arguments, completion, and `[DONE]`.
   Cancel requests on client disconnect.
-- Keep reference-counted paged KV, exact prefix reuse with `cached_tokens`,
-  bounded eviction, and continuous batching. Chunk long prefills so decodes
-  can continue.
+- Keep reference-counted paged KV, exact prefix reuse with `cached_tokens`
+  (both prefill and post-decode snapshots, including 128-token `WindowBlock`
+  capture during decode), bounded eviction, and continuous batching. Chunk long
+  prefills so decodes can continue.
+- Expose live and rolling concurrency load telemetry (`1m`, `5m`, `15m`, `30m`,
+  `60m` windows plus `available_slots_estimate`) on `GET /health` and
+  `GET /metrics` so orchestrator agents can size concurrency safely across
+  tool-execution pauses.
 - Keep automatic healthy-localhost reuse and explicit local loading. Explicit
   unreachable URLs fail. A Pi session shuts down its own bridge and leaves
   reused servers running.
@@ -207,22 +216,37 @@ parity, transfer behavior, and production-scale capacity have separate gates.
 
 ## Roadmap against Project Maya
 
+Recent wins on Gargantua (`Mix-128G`, four 1M-token BF16 KV slots):
+- Live GGUF expert cache (`95–98%+` decode/verify VRAM hit rate).
+- Post-decode KV prefix caching with decode-time 128-token `WindowBlock`
+  capture and speculative dirty-tail tracking (closed the multi-turn agent
+  cache-hit gap from 92% to ~98%).
+- Exact one-hot non-greedy prompt and decoded-output lookup (`temperature > 0`
+  support via `draft_logits == nullptr` residual sampling, searching decoded
+  output first and a 32K prompt tail).
+
+Remaining high-leverage work:
+
 1. Reduce DSpark verification time on reasoning and improve proposal acceptance
    at 16K/131K. Compare each change with plain decoding on the same prompts.
-2. Maintain the live GGUF expert cache’s `95–98%+` decode/verify VRAM hit rate,
+2. Extend speculative decoding and prompt/decoded lookup cleanly to concurrent
+   `C=2` sampled decoding (`temperature > 0`) without regressing C=2/C=4
+   throughput.
+3. Maintain the live GGUF expert cache's `95–98%+` decode/verify VRAM hit rate,
    keep the default four full-context slots, and optimize the decode and verify
    kernels that limit end-to-end drafted throughput on 4× Gen4 ×16.
-3. Improve verified prompt lookup on repository edits and confidence-gated
-   drafting on reasoning workloads. Revisit `DFly2` at 16K–131K with long-context oracle verification and
-   dead-expert pruning.
-4. Extend the measured 512K and 1M shared-prefix lookups to four unrelated
+4. Gate major serving/speculation changes on both bounded cycles
+   (`results/latest.md`) and real multi-turn agent coding benchmarks
+   (`evals/agent_coding/`, 9 Pi tasks / 215 hidden tests at `C=1`, `C=2`, `C=4`).
+5. Extend the measured 512K and 1M shared-prefix lookups to four unrelated
    histories in the native `4 × 1M` allocation (`12.50 GiB`). Exercise 16-token
    prefix reuse on multi-turn reasoning and tool calls at `C=1`, `C=2`, and `C=4`.
-5. Keep scope exclusively on `DeepSeek-V4.1-Flash-1017` Project Maya GGUFs
+6. Keep scope exclusively on `DeepSeek-V4.1-Flash-1017` Project Maya GGUFs
    (`Mix-128G`, `Maya-S`). Do not add other model families unless requested.
 
 See [results/latest.md](results/latest.md) for the current cycle receipt and
-matched live Project Maya head-to-head results on 4× Gen4 ×16.
+[evals/agent_coding/results.md](evals/agent_coding/results.md) for matched
+multi-turn Pi agent coding benchmarks against Project Maya on Gargantua.
 
 ## Workspace commands
 

@@ -1,9 +1,10 @@
-# server60-autoresearch
+# gargantua-autoresearch
 
 Rust inference for DeepSeek-V4.1-Flash-1017 Project Maya GGUFs on Will's four
-RTX 3090s (`gargantua`, formerly `server60`). The target is lower single-stream
-decode latency than Maya and higher throughput at two and four concurrent
-requests, with the same checkpoint and full per-request KV capacity.
+RTX 3090s (`gargantua`, formerly `server60`), built using the hardware-specialized
+autoresearch methodology from Tobi's `dgx-station-autoresearch`. The target is
+lower single-stream decode latency than Maya and higher throughput at two and
+four concurrent requests, with the same checkpoint and full per-request KV capacity.
 
 Check GPU ownership and Maya gateway traffic before using the rig. Run comparison
 servers on an isolated loopback port during idle windows. Use a temporary,
