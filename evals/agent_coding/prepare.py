@@ -22,6 +22,11 @@ PACKS: dict[str, list[str]] = {
     "b": ["cron_next", "shop_pricing", "ttl_lru"],
     "c": ["expr_eval", "wordfreq", "csv_fix"],
     "fast4": ["ttl_lru", "wordfreq", "shop_pricing", "intervals"],
+    # All 9 tasks ordered heaviest-first (LPT) to minimize straggler tail at C=4..8.
+    "bundle9": [
+        "json_patch", "cron_next", "expr_eval", "semver", "csv_fix",
+        "ttl_lru", "shop_pricing", "wordfreq", "intervals",
+    ],
 }
 
 

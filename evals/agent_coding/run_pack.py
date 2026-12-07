@@ -217,7 +217,7 @@ def run_task(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pack", choices=["a", "b", "c", "fast4", "all"], default="c")
+    parser.add_argument("--pack", choices=["a", "b", "c", "fast4", "bundle9", "all"], default="c")
     parser.add_argument("--label", required=True, help="Run label (folder under ~/tmp/agent-coding/<label>)")
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -248,8 +248,11 @@ def main():
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = GARGANTUA_GPUS
         log_fp = open(run_dir / "_ds_serve.log", "w")
+        serve_cmd = [args.spawn, "serve", "--host", "127.0.0.1", "--port", str(args.port)]
+        if args.concurrency > 4:
+            serve_cmd.extend(["--max-num-seqs", str(min(8, args.concurrency))])
         proc = subprocess.Popen(
-            [args.spawn, "serve", "--host", "127.0.0.1", "--port", str(args.port)],
+            serve_cmd,
             env=env, stdout=log_fp, stderr=subprocess.STDOUT,
         )
 

@@ -2,6 +2,41 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-07: Full 9-task real-Pi bundle head-to-head (C=4 vs C=6) — VRAM-mirrored `<=1024` prefill + 8K pipelined mixed prefill (`9305661`)
+
+Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `9305661`:
+- **VRAM KV mirroring for single-segment prefills (`32..=1,024` tokens)** in `pipeline.rs`: previously `prefill_chunk = None` skipped `prefill_index_keys` and `prefill_compressed_kv` VRAM mirrors for every chunk `<= 1,024` tokens, forcing repeated host PCIe KV reads across all 40 layers.
+- **8,192-row pipelined mixed prefill** in `prefill.rs`: raised `scheduled_prefill_chunk(has_decode = true)` from `1,024` (serialized 1-GPU segment, `~139–144 tok/s`) to `8,192` (`8 × 1,024` segments pipelined across all 4 GPUs), cutting mixed `1,424`-token prefill from **`10.22s → 2.80s` (`3.65×`)** and mixed `22,410`-token cold prefill at C=4 from **`~150s → 20.36s` (`1,101 tok/s`, `~7.5×`)**.
+
+### Full 9-task `bundle9` head-to-head scoreboard (all 9 tasks, heaviest-first LPT order, 215 hidden tests)
+
+| Run | Concurrency | Hidden tests | Wall time | Output tokens | Cache % | Mean task tok/s | Sustained agg tok/s | Watchdog / OOM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Maya `1.1.85` | C=2 | 213/215 | 150.7 min | 531,825 | 98.0% | 34.5 | 58.8 | 1 OOM |
+| Native `931686b` | C=2 | 215/215 | 143.0 min | 433,337 | 92.0% | 26.4 | 50.5 | 1 retry |
+| Native `00f7408` | C=2 | 215/215 | 93.8 min | 370,689 | 98.0% | 34.8 | 65.9 | 1 OOM |
+| **Native `9305661` (C=4)** | **C=4** | **215/215** | **50.0 min** | **356,699** | **97.6%** | **32.6** | **118.8** | **0** |
+| **Native `9305661` (C=6)** | **C=6** | **215/215** | **44.0 min** | **333,453** | **97.8%** | **24.4** | **126.3** | **0** |
+
+### Per-task breakdown (`9305661` C=4 vs C=6)
+
+| Task | C=4 score | C=4 min | C=4 out tok | C=4 tok/s | C=4 cache | C=6 score | C=6 min | C=6 out tok | C=6 tok/s | C=6 cache |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `json_patch` | 38/38 | 33.0 | 61,695 | 31.2 | 98.5% | 38/38 | 42.5 | 64,367 | 25.2 | 97.2% |
+| `cron_next` | 47/47 | 28.7 | 53,762 | 31.3 | 95.2% | 47/47 | 43.7 | 68,993 | 26.3 | 98.5% |
+| `expr_eval` | 53/53 | 45.9 | 86,721 | 31.5 | 97.8% | 53/53 | 42.2 | 63,691 | 25.1 | 97.6% |
+| `semver` | 23/23 | 15.2 | 27,959 | 30.7 | 96.8% | 23/23 | 30.0 | 40,378 | 22.4 | 97.6% |
+| `csv_fix` | 12/12 | 9.8 | 18,752 | 31.7 | 97.7% | 12/12 | 26.9 | 36,166 | 22.4 | 98.1% |
+| `ttl_lru` | 12/12 | 15.3 | 28,331 | 30.9 | 98.6% | 12/12 | 10.8 | 14,234 | 21.9 | 97.7% |
+| `shop_pricing` | 10/10 | 12.6 | 23,125 | 30.7 | 97.6% | 10/10 | 9.2 | 12,251 | 22.1 | 96.5% |
+| `wordfreq` | 8/8 | 16.8 | 45,317 | 45.0 | 98.2% | 8/8 | 15.9 | 23,434 | 24.6 | 98.5% |
+| `intervals` | 12/12 | 5.5 | 11,037 | 33.7 | 98.0% | 12/12 | 6.9 | 9,939 | 24.1 | 97.3% |
+| **Total** | **215/215** | **50.0 wall** | **356,699** | **32.6 (118.8 agg)** | **97.6%** | **215/215** | **44.0 wall** | **333,453** | **24.4 (126.3 agg)** | **97.8%** |
+
+- **C=6 beat C=4 on sustained aggregate throughput (`126.3` vs `118.8 tok/s`, `+6.3%`) and wall time (`44.0` vs `50.0 min`) with zero prefix-cache thrashing (`97.8%` vs `97.6%`).** Starting the three heaviest tasks first (`json_patch`, `cron_next`, `expr_eval`) kept all three finishing within 90s of each other (`42.2m / 42.5m / 43.7m`), while 6 slots absorbed Pi tool/pytest slack so all 4 GPUs stayed saturated.
+- **Mixed prefill cliff eliminated in live runs:** `10,058` uncached tokens at `86.2K` context (C=4) + `277` output tokens completed in `18.6s`; `8,120` uncached tokens at `32.1K` context (C=6) + `107` output tokens completed in `11.9s` (vs `101.1s` for `14.6K` uncached pre-fix).
+- Raw receipts: `runs/2026-12-07-c4-bundle9-native-9305661.json` and `runs/2026-12-07-c6-bundle9-native-9305661.json`.
+
 ## 2026-12-07: Tier-1 real-Pi replay + C=8 22K + Tier-2 Pack B (C=2) — windowed C=2 re-probing and deferred batched DSpark seeding (`69a7b69`)
 
 Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `69a7b69` (`35eab23` + `69a7b69`):
