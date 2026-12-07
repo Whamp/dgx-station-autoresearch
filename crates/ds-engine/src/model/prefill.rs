@@ -1317,7 +1317,7 @@ impl RigModelRunner {
                             )?;
                             check_cuda(
                                 unsafe {
-                                    ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                                    ffi::ds_indexer_append_k_and_rope_latent_mirrored_bf16(
                                         prefill.idx_k_raw_f32.as_ptr(),
                                         kn.as_ptr(),
                                         prefill.comp_latent.as_ptr(),
@@ -1325,6 +1325,7 @@ impl RigModelRunner {
                                         pos_s,
                                         slot_s,
                                         self.scratch.index_key_ptr(comp.kv_src_idx).cast_mut(),
+                                        self.scratch.index_key_mirror_ptr(comp.kv_src_idx),
                                         self.scratch.compress_kv[comp.kv_src_idx]
                                             .as_ptr()
                                             .cast_mut(),
@@ -1432,7 +1433,10 @@ impl RigModelRunner {
                                     ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
                                         prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
                                         prefill.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
-                                        self.scratch.index_key_ptr(idx.kv_src_idx),
+                                        self.scratch.index_key_ptr_for_gpu(
+                                            idx.kv_src_idx,
+                                            ds_config::hw::layer_gpu_index(lid),
+                                        ),
                                         pos_s.add(off),
                                         slot_s.add(off),
                                         self.scratch.idx_score_scratch.as_ptr().cast_mut(),

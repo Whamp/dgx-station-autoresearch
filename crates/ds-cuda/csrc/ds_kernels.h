@@ -469,6 +469,25 @@ int ds_compressor_pool_norm_bf16(
     float eps,
     ds_stream_t stream);
 
+int ds_indexer_append_k_and_rope_latent_mirrored_bf16(
+    const float* idx_k_raw_f32,     // [N, 128] F32
+    const uint16_t* idx_k_norm_w,   // [128] BF16
+    const uint16_t* comp_latent,    // [N, 512] BF16 (pre-RoPE)
+    const float* cos_sin,           // [max_pos, rope_dim]
+    const int32_t* pos_ids,         // [N]
+    const int32_t* seq_slots,       // [N]
+    uint16_t* index_k_cache,        // [max_batch, max_comp_len, 128] BF16
+    uint16_t* index_k_mirror,       // optional peer GPU replica [max_batch, max_comp_len, 128] BF16
+    uint16_t* compress_kv_cache,    // [max_batch, max_comp_len, 512] BF16
+    int max_comp_len,
+    int n_tokens,
+    int compress_ratio,
+    int head_dim,
+    int index_head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
 int ds_indexer_append_k_and_rope_latent_bf16(
     const float* idx_k_raw_f32,     // [N, 128] F32
     const uint16_t* idx_k_norm_w,   // [128] BF16

@@ -1961,6 +1961,7 @@ __global__ void indexer_append_k_and_rope_latent_bf16_kernel(
     const int32_t* __restrict__ pos_ids,
     const int32_t* __restrict__ seq_slots,
     uint16_t* __restrict__ index_k_cache,
+    uint16_t* __restrict__ index_k_mirror,
     uint16_t* __restrict__ compress_kv_cache,
     int max_comp_len,
     int compress_ratio,
@@ -2005,9 +2006,12 @@ __global__ void indexer_append_k_and_rope_latent_bf16_kernel(
             float2 nf = __bfloat1622float2(kn);
             kn = __floats2bfloat162_rn(nf.x * c - nf.y * s, nf.x * s + nf.y * c);
         }
-        __nv_bfloat162* kdst = reinterpret_cast<__nv_bfloat162*>(
-            index_k_cache + (static_cast<size_t>(seq_slot) * max_comp_len + comp_slot) * index_head_dim);
+        size_t k_off = (static_cast<size_t>(seq_slot) * max_comp_len + comp_slot) * index_head_dim;
+        __nv_bfloat162* kdst = reinterpret_cast<__nv_bfloat162*>(index_k_cache + k_off);
         kdst[tid] = kn;
+        if (index_k_mirror != nullptr) {
+            reinterpret_cast<__nv_bfloat162*>(index_k_mirror + k_off)[tid] = kn;
+        }
     }
 
     // 2. Compressed KV latent: 512 dims = 256 pairs (threads 0..255)
@@ -4768,6 +4772,32 @@ int ds_compressor_pool_norm_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+int ds_indexer_append_k_and_rope_latent_mirrored_bf16(
+    const float* idx_k_raw_f32,
+    const uint16_t* idx_k_norm_w,
+    const uint16_t* comp_latent,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    uint16_t* index_k_cache,
+    uint16_t* index_k_mirror,
+    uint16_t* compress_kv_cache,
+    int max_comp_len,
+    int n_tokens,
+    int compress_ratio,
+    int head_dim,
+    int index_head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream) {
+    if (n_tokens <= 0) return 0;
+    indexer_append_k_and_rope_latent_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        idx_k_raw_f32, idx_k_norm_w, comp_latent, cos_sin, pos_ids, seq_slots,
+        index_k_cache, index_k_mirror, compress_kv_cache, max_comp_len, compress_ratio,
+        head_dim, index_head_dim, rope_dim, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
 int ds_indexer_append_k_and_rope_latent_bf16(
     const float* idx_k_raw_f32,
     const uint16_t* idx_k_norm_w,
@@ -4785,12 +4815,10 @@ int ds_indexer_append_k_and_rope_latent_bf16(
     int rope_dim,
     float eps,
     ds_stream_t stream) {
-    if (n_tokens <= 0) return 0;
-    indexer_append_k_and_rope_latent_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    return ds_indexer_append_k_and_rope_latent_mirrored_bf16(
         idx_k_raw_f32, idx_k_norm_w, comp_latent, cos_sin, pos_ids, seq_slots,
-        index_k_cache, compress_kv_cache, max_comp_len, compress_ratio,
-        head_dim, index_head_dim, rope_dim, eps);
-    return static_cast<int>(cudaGetLastError());
+        index_k_cache, nullptr, compress_kv_cache, max_comp_len, n_tokens, compress_ratio,
+        head_dim, index_head_dim, rope_dim, eps, stream);
 }
 
 int ds_build_window_topk_idxs_ring(

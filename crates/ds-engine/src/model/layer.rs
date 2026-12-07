@@ -549,7 +549,7 @@ impl LayerExecution<'_> {
                     )?;
                     check_cuda(
                         unsafe {
-                            ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                            ffi::ds_indexer_append_k_and_rope_latent_mirrored_bf16(
                                 scratch.idx_k_raw_f32.as_ptr(),
                                 kn.as_ptr(),
                                 scratch.comp_latent.as_ptr(),
@@ -557,6 +557,7 @@ impl LayerExecution<'_> {
                                 positions,
                                 slots,
                                 self.scratch.index_key_ptr(comp.kv_src_idx).cast_mut(),
+                                self.scratch.index_key_mirror_ptr(comp.kv_src_idx),
                                 self.scratch.compress_kv[comp.kv_src_idx]
                                     .as_ptr()
                                     .cast_mut(),
@@ -710,7 +711,9 @@ impl LayerExecution<'_> {
             let active_stride = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
             let cand_stride = ds41::CANDIDATE_TOPK_BLOCKS;
             let indexer_start = GgufStepProfile::start(profile, stream)?;
-            let index_base = self.scratch.index_key_ptr(idx.kv_src_idx);
+            let index_base = self
+                .scratch
+                .index_key_ptr_for_gpu(idx.kv_src_idx, ds_config::hw::layer_gpu_index(lid));
             let max_comp_len = self.scratch.compress_max_lens[idx.kv_src_idx];
             let (index_keys, index_slots) = if let Some((stage, first)) =
                 stage.zip(pipelined_row_offset)

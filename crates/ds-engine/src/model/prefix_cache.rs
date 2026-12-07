@@ -977,6 +977,31 @@ impl RigModelRunner {
                     "restore device index keys",
                 )?;
             }
+            if let Some((mirror_gpu, mirror_keys)) = self
+                .scratch
+                .device_index_keys_mirrors
+                .get(src)
+                .and_then(Option::as_ref)
+            {
+                let (_, stream) = Self::cache_gpu(
+                    self.gguf_pipeline.as_ref(),
+                    &self.device,
+                    &self.scratch,
+                    &self.stream,
+                    *mirror_gpu,
+                )?;
+                check_cuda(
+                    unsafe {
+                        ffi::ds_cuda_memcpy_h2d(
+                            mirror_keys.as_ptr().cast_mut().add(index_start).cast(),
+                            self.scratch.index_k[src].as_ptr().cast(),
+                            i_elems * size_of::<u16>(),
+                            stream,
+                        )
+                    },
+                    "restore mirrored device index keys",
+                )?;
+            }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 

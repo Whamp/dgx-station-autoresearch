@@ -515,6 +515,9 @@ pub struct ScratchBuffers {
     pub compress_max_lens: [usize; 4],        // [524288, 524288, 524288, 1048576]
     // When present these hold the live index. The pinned arrays below stage snapshots.
     device_index_keys: Vec<DeviceBuf<u16>>,
+    // Optional peer-GPU full replicas for cross-GPU index consumers (e.g. source 3
+    // owned by GPU 2 and consumed by layers 32/36 on GPU 3) to eliminate PCIe P2P reads.
+    device_index_keys_mirrors: [Option<(usize, DeviceBuf<u16>)>; 4],
     pub index_k: Vec<PinnedHostBuf<u16>>, // 4 owners in mapped pinned DDR4: [B, max_comp_len[src], 128]
     pub comp_kv_state: Vec<DeviceBuf<f32>>, // 3 ratio=2 sources: [B, 32, 512]
     pub comp_sc_state: Vec<DeviceBuf<f32>>, // 3 ratio=2 sources: [B, 32, 512]
@@ -1777,6 +1780,40 @@ impl ScratchBuffers {
             .map_or_else(|| self.index_k[source].as_ptr(), DeviceBuf::as_ptr)
     }
 
+    fn index_key_ptr_for_gpu(&self, source: usize, gpu: usize) -> *const u16 {
+        if let Some((mirror_gpu, buf)) = self.device_index_keys_mirrors.get(source).and_then(Option::as_ref)
+            && *mirror_gpu == gpu
+        {
+            return buf.as_ptr();
+        }
+        self.index_key_ptr(source)
+    }
+
+    fn index_key_mirror_ptr(&self, source: usize) -> *mut u16 {
+        self.device_index_keys_mirrors
+            .get(source)
+            .and_then(Option::as_ref)
+            .map_or(std::ptr::null_mut(), |(_, buf)| buf.as_ptr().cast_mut())
+    }
+
+    fn has_local_index_keys_for_gpu(&self, gpu: usize) -> bool {
+        if self.device_index_keys.is_empty() {
+            return false;
+        }
+        ds41::INDEX_SOURCE_LAYER_IDS
+            .into_iter()
+            .filter(|&layer| ds_config::hw::layer_gpu_index(layer) == gpu)
+            .filter_map(kv_source_for_layer)
+            .all(|source| {
+                compressor_gpu(source) == gpu
+                    || self
+                        .device_index_keys_mirrors
+                        .get(source)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|(mgpu, _)| *mgpu == gpu)
+            })
+    }
+
     fn host_index_range(&self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
         if self.device_index_keys.is_empty() {
             range
@@ -2012,6 +2049,7 @@ impl ScratchBuffers {
             compress_max_lens,
             index_k,
             device_index_keys: Vec::new(),
+            device_index_keys_mirrors: std::array::from_fn(|_| None),
             comp_kv_state,
             comp_sc_state,
         })

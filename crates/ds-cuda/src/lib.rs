@@ -814,6 +814,25 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_indexer_append_k_and_rope_latent_mirrored_bf16(
+            idx_k_raw_f32: *const f32,
+            idx_k_norm_w: *const u16,
+            comp_latent: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            index_k_cache: *mut u16,
+            index_k_mirror: *mut u16,
+            compress_kv_cache: *mut u16,
+            max_comp_len: i32,
+            n_tokens: i32,
+            compress_ratio: i32,
+            head_dim: i32,
+            index_head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_indexer_append_k_and_rope_latent_bf16(
             idx_k_raw_f32: *const f32,
             idx_k_norm_w: *const u16,

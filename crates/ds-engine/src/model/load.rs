@@ -1153,13 +1153,32 @@ impl RigModelRunner {
             },
         )?;
 
-        // Reserve the canonical BF16 index on each compressor owner before placing experts.
+        // Reserve the canonical BF16 index on each compressor owner before placing experts,
+        // plus a local peer replica for cross-GPU index consumers (source 3 on GPU 3 for
+        // layers 32/36) so decode scoring stays in local VRAM instead of ~4 GB/s PCIe P2P.
         if device_index {
             for (source, &rows) in scratch.compress_max_lens.iter().enumerate() {
-                device.set_device(compressor_gpu(source))?;
+                let owner_gpu = compressor_gpu(source);
+                device.set_device(owner_gpu)?;
                 scratch
                     .device_index_keys
                     .push(DeviceBuf::alloc(max_batch * rows * ds41::INDEX_HEAD_DIM)?);
+                let remote_consumer = ds41::INDEX_SOURCE_LAYER_IDS
+                    .into_iter()
+                    .filter_map(|layer| {
+                        (kv_source_for_layer(layer) == Some(source))
+                            .then_some(ds_config::hw::layer_gpu_index(layer))
+                    })
+                    .find(|&gpu| gpu != owner_gpu);
+                if let Some(consumer_gpu) = remote_consumer
+                    && device.peer_access_enabled(owner_gpu, consumer_gpu)
+                {
+                    device.set_device(consumer_gpu)?;
+                    scratch.device_index_keys_mirrors[source] = Some((
+                        consumer_gpu,
+                        DeviceBuf::alloc(max_batch * rows * ds41::INDEX_HEAD_DIM)?,
+                    ));
+                }
             }
             device.set_device(0)?;
         }
@@ -1167,6 +1186,9 @@ impl RigModelRunner {
         on_phase("Loading native GGUF weights across the four GPUs");
         if mirror_index_keys {
             for (gpu, stage) in gpus.iter_mut().enumerate() {
+                if scratch.has_local_index_keys_for_gpu(gpu) {
+                    continue;
+                }
                 let device_lens =
                     (!scratch.device_index_keys.is_empty()).then_some(&scratch.compress_max_lens);
                 let rows = prefill.index_mirror_rows(gpu, device_lens);
@@ -1335,7 +1357,17 @@ impl RigModelRunner {
             .map(|cache| cache.len() * size_of::<u16>())
             .sum::<usize>();
         let host_index_bytes = scratch.index_k.iter().map(|b| b.len() * size_of::<u16>()).sum::<usize>();
-        let device_index_bytes = scratch.device_index_keys.iter().map(|b| b.len() * size_of::<u16>()).sum::<usize>();
+        let device_index_bytes = scratch
+            .device_index_keys
+            .iter()
+            .map(|b| b.len() * size_of::<u16>())
+            .sum::<usize>()
+            + scratch
+                .device_index_keys_mirrors
+                .iter()
+                .flatten()
+                .map(|(_, b)| b.len() * size_of::<u16>())
+                .sum::<usize>();
         info!(
             slots = max_batch,
             context_tokens = scratch.max_seq_len,
