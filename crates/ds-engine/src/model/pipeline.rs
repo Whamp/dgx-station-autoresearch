@@ -5,8 +5,9 @@ use super::{
     GGUF_DECODE_ROWS, GGUF_HEAD_GPU, GGUF_MICROBATCH_ROWS, GgufActivationMode, GgufDecodeGraph,
     GgufDecodeRow, GgufForwardPass, GgufMicrobatch, GgufMicrobatchPass, GgufPipeline,
     GgufProfilePhase, GgufRouterAudit, GgufSampling, GgufStageBuffers, GgufStepProfile,
-    GgufVisionInput, GpuExecCtx, MAX_RUNNER_TOKENS, Ordering, PeerTransfer,
-    PrefillWindowCapture, RefMut, Result, RigCluster, RigModelRunner, ScratchBuffers, VecDeque,
+    GgufVisionInput, GpuExecCtx, MAX_RUNNER_TOKENS, Ordering, PeerTransfer, PrefillChunk,
+    PrefillKvViews, PrefillWindowCapture, RefMut, Result, RigCluster, RigModelRunner,
+    ScratchBuffers, VecDeque,
     WINDOW_RING_CAP, check_cuda, ds41, ensure, ffi, gguf_bool_env, next_uniform_f32,
     prefill_chunk_for_stage, thread, uva_store_release,
 };
@@ -288,10 +289,17 @@ impl RigModelRunner {
                 .cold_expert_slabs
                 .as_ref()
                 .filter(|_| prefill && rows >= GGUF_COLD_SLAB_MIN_ROWS);
+            let mirror_kv =
+                prefill && input.is_none() && rows >= 32 && rows <= stage.scratch.d_token_ids.len();
+            let mut kv_views = PrefillKvViews::default();
             for lid in first..end {
                 let bank = slabs
                     .map(|slabs| slabs.enqueue_next(lid, first, end, work.layers))
                     .transpose()?;
+                let prefill_chunk = mirror_kv.then(|| PrefillChunk {
+                    offset: 0,
+                    kv_views: &mut kv_views,
+                });
                 work.record_layer_pre_moe_with_images(
                     lid,
                     rows,
@@ -300,7 +308,7 @@ impl RigModelRunner {
                     images,
                     profile,
                     input,
-                    None,
+                    prefill_chunk,
                     self.vision.as_ref(),
                     bank,
                 )
@@ -908,7 +916,13 @@ impl RigModelRunner {
             .as_mut()
             .context("native GGUF pipeline missing")?;
         let pipelined_prefill = !decode && rows > pipeline.prefill.segment_rows(rows);
-        if pipelined_prefill {
+        let mirror_prefill_kv = !decode
+            && rows >= 32
+            && pipeline
+                .gpus
+                .iter()
+                .all(|stage| rows <= stage.scratch.d_token_ids.len());
+        if pipelined_prefill || mirror_prefill_kv {
             for stage in &mut pipeline.gpus {
                 stage.scratch.d_token_ids.as_mut_slice()[..rows].copy_from_slice(token_ids);
                 stage.scratch.d_pos_ids.as_mut_slice()[..rows].copy_from_slice(pos_ids);

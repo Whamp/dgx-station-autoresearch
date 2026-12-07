@@ -361,11 +361,13 @@ impl RigModelRunner {
             .map_or_else(|| self.scratch.max_batch.min(16), |p| p.max_m)
     }
 
-    /// Bound each mixed prefill/decode turn to the original 1,024-row budget.
+    /// Allow mixed prefill/decode turns to pipeline up to 8,192 rows (8 × 1,024
+    /// stage segments across all four GPUs) so cold expert transfers amortize
+    /// across 4 GPUs instead of serializing 1,024 rows on one GPU at a time.
     pub(crate) fn scheduled_prefill_chunk(&self, has_decode: bool) -> usize {
         let rows = self.max_prefill_chunk();
         if has_decode && self.gguf_pipeline.is_some() {
-            rows.min(1024)
+            rows.min(8192)
         } else {
             rows
         }
