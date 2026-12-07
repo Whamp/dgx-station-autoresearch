@@ -6,6 +6,13 @@ Keep accumulation, activations, and native BF16 KV at the reference precision.
 
 ## Kernel experiments
 
+Follow the counter-driven 10-strategy SM86 workflow in
+[Hawkeye hardware-aware kernel optimization](hawkeye-hardware-aware-kernel-opt.md)
+when selecting, profiling, and stacking primitives: diagnose bottlenecks from
+static SASS and single-launch NCU counters, reuse verified repo exemplars
+rather than raw PTX dumps, and verify that the targeted hardware counter moved
+before keeping an edit.
+
 - Fuse GGUF block unpacking and scaling with decode GEMV. Compare grouped
   GEMM for mixed prefill and batched routes. Check the CPU and GPU
   reference outputs before timing.

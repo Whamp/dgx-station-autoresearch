@@ -126,6 +126,13 @@ leave all four GPUs idle at handback.
   stalls. Check compiler resources, SASS, local-memory activity, scoreboard
   and barrier stalls, and measured occupancy. Require a gain on a representative
   workload before keeping a larger fused stage.
+- Apply the counter-driven 10-strategy SM86 workflow in
+  [Hawkeye hardware-aware kernel optimization](docs/knowledge/hawkeye-hardware-aware-kernel-opt.md):
+  start from static SASS (`scripts/sm86_static_audit.ts`) and single-launch
+  `ncu` profiles (`--launch-skip 3 --launch-count 1`) in idle GPU windows,
+  consult verified `crates/ds-cuda/csrc/` exemplars and concise protocol guides
+  rather than raw PTX manuals, verify the targeted hardware counter moved, and
+  revert regressions from partial optimization stacks.
 - Keep cancellation, chunked prefill, continuous batching, fairness, and
   prefix reuse intact. A persistent scheduler must only wait for work that
   can become resident.
