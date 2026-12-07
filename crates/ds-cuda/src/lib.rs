@@ -6484,4 +6484,167 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_dspark_reject_sample_k_deterministic_one_hot_preserves_target_distribution() {
+        // Verify exact one-hot rejection sampling (draft_logits == nullptr) for BOTH the
+        // single-block small-vocab path (vocab < 4096) and the multi-block large-vocab path
+        // (vocab = 129280), including out-of-nucleus proposals (u_acc == 0.0), deterministic
+        // all-accept bonus draws, and the 2+3 pipelined split used by GGUF verification.
+        let dev = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = dev.create_stream().expect("stream");
+
+        let mut rng: u64 = 0xD15E_A5E0_9876_5432u64;
+        let mut next_u = || -> f32 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        for &vocab in &[1024usize, 129_280usize] {
+            let p_true = [0.55f64, 0.30, 0.15];
+            let mut h_target = vec![-40.0f32; 6 * vocab];
+            for k in 0..6 {
+                for i in 0..3 {
+                    h_target[k * vocab + i] = (p_true[i].ln()) as f32;
+                }
+            }
+            let d_target = DeviceBuf::from_slice(&h_target, &stream).unwrap();
+            let mut d_ids = PinnedHostBuf::<u32>::alloc(5).unwrap();
+            let mut d_params = PinnedHostBuf::<f32>::alloc(8).unwrap();
+            let mut d_out_toks = PinnedHostBuf::<u32>::alloc(6).unwrap();
+            let mut d_out_cnt = PinnedHostBuf::<u32>::alloc(1).unwrap();
+
+            // 1. Fixed deterministic proposal [1, 2, 0, 1, 2]: token 0 must still follow p_true,
+            // and acceptance of proposal[0] == 1 must match p_true[1] == 0.30.
+            d_ids.as_mut_slice().copy_from_slice(&[1, 2, 0, 1, 2]);
+            let mut counts0 = [0usize; 3];
+            let mut accepted0 = 0usize;
+            let n_trials = 2000usize;
+            for _ in 0..n_trials {
+                let p = d_params.as_mut_slice();
+                p[0] = 1.0;
+                p[1] = 1.0;
+                for k in 0..5 {
+                    p[2 + k] = next_u();
+                }
+                p[7] = next_u();
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                check_cuda(
+                    unsafe {
+                        ffi::ds_dspark_reject_sample_k_f32(
+                            d_target.as_ptr(),
+                            std::ptr::null(),
+                            d_ids.as_ptr(),
+                            d_params.as_ptr(),
+                            d_out_toks.as_mut_ptr(),
+                            d_out_cnt.as_mut_ptr(),
+                            5,
+                            vocab as i32,
+                            stream.raw(),
+                        )
+                    },
+                    "ds_dspark_reject_sample_k_f32 deterministic",
+                )
+                .unwrap();
+                stream.sync().unwrap();
+                let cnt = d_out_cnt.as_slice()[0] as usize;
+                assert!((1..=6).contains(&cnt));
+                let tok0 = d_out_toks.as_slice()[0] as usize;
+                assert!(tok0 < 3, "vocab={vocab}: sampled out of support: {tok0}");
+                counts0[tok0] += 1;
+                if cnt >= 2 {
+                    assert_eq!(tok0, 1, "vocab={vocab}: accepted token 0 must equal draft[0]");
+                    accepted0 += 1;
+                }
+            }
+            for i in 0..3 {
+                let emp = counts0[i] as f64 / n_trials as f64;
+                assert!(
+                    (emp - p_true[i]).abs() < 0.035,
+                    "vocab={vocab}: token {i} empirical freq {emp:.4} deviated from {:.4} (counts={counts0:?})",
+                    p_true[i]
+                );
+            }
+            let emp_acc = accepted0 as f64 / n_trials as f64;
+            assert!(
+                (emp_acc - p_true[1]).abs() < 0.035,
+                "vocab={vocab}: accept rate {emp_acc:.4} deviated from {:.4}",
+                p_true[1]
+            );
+
+            // 2. Out-of-nucleus proposal with u_acc == 0.0 MUST reject (never accept 0-prob token).
+            d_ids.as_mut_slice().copy_from_slice(&[999, 999, 999, 999, 999]);
+            let p = d_params.as_mut_slice();
+            p[0] = 1.0;
+            p[1] = 0.90; // excludes token 999 (logit -40)
+            for k in 0..5 {
+                p[2 + k] = 0.0;
+            }
+            p[7] = 0.25;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            check_cuda(
+                unsafe {
+                    ffi::ds_dspark_reject_sample_k_f32(
+                        d_target.as_ptr(),
+                        std::ptr::null(),
+                        d_ids.as_ptr(),
+                        d_params.as_ptr(),
+                        d_out_toks.as_mut_ptr(),
+                        d_out_cnt.as_mut_ptr(),
+                        2,
+                        vocab as i32,
+                        stream.raw(),
+                    )
+                },
+                "ds_dspark_reject_sample_k_f32 zero-prob reject",
+            )
+            .unwrap();
+            stream.sync().unwrap();
+            assert_eq!(d_out_cnt.as_slice()[0], 1, "vocab={vocab}: zero-prob draft must reject");
+            assert!(
+                d_out_toks.as_slice()[0] < 3,
+                "vocab={vocab}: resampled token must be in support"
+            );
+
+            // 3. Deterministic all-accept path (mass 1.0 on token 7 -> accepts all 5 + bonus 7).
+            let mut h_det = vec![-80.0f32; 6 * vocab];
+            for k in 0..6 {
+                h_det[k * vocab + 7] = 0.0;
+            }
+            let d_det = DeviceBuf::from_slice(&h_det, &stream).unwrap();
+            d_ids.as_mut_slice().copy_from_slice(&[7, 7, 7, 7, 7]);
+            let p = d_params.as_mut_slice();
+            p[0] = 1.0;
+            p[1] = 0.95;
+            for k in 0..5 {
+                p[2 + k] = 0.999999;
+            }
+            p[7] = 0.5;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            check_cuda(
+                unsafe {
+                    ffi::ds_dspark_reject_sample_k_f32(
+                        d_det.as_ptr(),
+                        std::ptr::null(),
+                        d_ids.as_ptr(),
+                        d_params.as_ptr(),
+                        d_out_toks.as_mut_ptr(),
+                        d_out_cnt.as_mut_ptr(),
+                        5,
+                        vocab as i32,
+                        stream.raw(),
+                    )
+                },
+                "ds_dspark_reject_sample_k_f32 all-accept",
+            )
+            .unwrap();
+            stream.sync().unwrap();
+            assert_eq!(d_out_cnt.as_slice()[0], 6, "vocab={vocab}: all 5 drafts + bonus must emit");
+            assert_eq!(&d_out_toks.as_slice()[..6], &[7, 7, 7, 7, 7, 7]);
+        }
+    }
 }

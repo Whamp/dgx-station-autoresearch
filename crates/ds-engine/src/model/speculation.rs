@@ -190,31 +190,36 @@ impl RigModelRunner {
     }
 
     /// Apply the native rejection sampler to consecutive target and draft distributions.
+    /// When `deterministic_draft` is true, `draft_logits` is passed as null so the kernel
+    /// performs exact one-hot rejection sampling (`q_k(y) = 1[y == proposal_k]`), preserving
+    /// the target distribution without running a draft model.
     fn sample_gguf_verified_rows(
         &self,
         stage: &GpuExecCtx,
         first_target: usize,
         draft_range: std::ops::Range<usize>,
         params_offset: usize,
+        deterministic_draft: bool,
     ) -> Result<(usize, [u32; 6])> {
-        let (draft_logits, proposals, params, tokens, count) = if let Some(draft) = &self.dfly2 {
-            (
-                &draft.logits,
-                draft.proposals(),
-                &draft.reject_params,
-                &draft.reject_tokens,
-                &draft.reject_count,
-            )
-        } else {
-            let draft = self.dspark.as_ref().context("DSpark weights missing")?;
-            (
-                &draft.draft_logits,
-                draft.d_out_ids.as_ptr().wrapping_add(1),
-                &draft.d_reject_params,
-                &draft.d_reject_tokens,
-                &draft.d_reject_count,
-            )
-        };
+        let (draft_logits_ptr, proposals, params, tokens, count) =
+            if let Some(draft) = &self.dfly2 {
+                (
+                    draft.logits.as_ptr(),
+                    draft.proposals(),
+                    &draft.reject_params,
+                    &draft.reject_tokens,
+                    &draft.reject_count,
+                )
+            } else {
+                let draft = self.dspark.as_ref().context("DSpark weights missing")?;
+                (
+                    draft.draft_logits.as_ptr(),
+                    draft.d_out_ids.as_ptr().wrapping_add(1),
+                    &draft.d_reject_params,
+                    &draft.d_reject_tokens,
+                    &draft.d_reject_count,
+                )
+            };
         let vocab = ds41::VOCAB_SIZE;
         let k = draft_range.len();
         ensure!(
@@ -224,6 +229,11 @@ impl RigModelRunner {
                 && params_offset + 8 <= params.len(),
             "invalid GGUF rejection-sampling rows"
         );
+        let draft_ptr = if deterministic_draft {
+            std::ptr::null()
+        } else {
+            draft_logits_ptr.wrapping_add(draft_range.start * vocab)
+        };
         // SAFETY: These rows were produced in order on the head stream. The native
         // sampler is the only writer of the mapped result until the stream joins.
         check_cuda(
@@ -234,9 +244,7 @@ impl RigModelRunner {
                         .logits
                         .as_ptr()
                         .wrapping_add(first_target * vocab),
-                    draft_logits
-                        .as_ptr()
-                        .wrapping_add(draft_range.start * vocab),
+                    draft_ptr,
                     proposals.wrapping_add(draft_range.start),
                     params.as_ptr().wrapping_add(params_offset),
                     tokens.as_ptr().cast_mut(),
@@ -270,6 +278,7 @@ impl RigModelRunner {
         temperature: f32,
         top_p: f32,
         rng_state: &mut u64,
+        deterministic_draft: bool,
     ) -> Result<(usize, [u32; 6])> {
         let pipelined = self.dfly2.is_none() && self.gguf_verify_proposals().is_some();
         let params = if let Some(draft) = &mut self.dfly2 {
@@ -303,7 +312,13 @@ impl RigModelRunner {
                 histories,
                 |runner, stage, rows| {
                     if rows == 3 {
-                        let first = runner.sample_gguf_verified_rows(stage, 1, 0..2, 0)?;
+                        let first = runner.sample_gguf_verified_rows(
+                            stage,
+                            1,
+                            0..2,
+                            0,
+                            deterministic_draft,
+                        )?;
                         let both_accepted = first.0 == 3;
                         prefix = Some(first);
                         return Ok(both_accepted);
@@ -337,7 +352,8 @@ impl RigModelRunner {
             if let Some((_, mut accepted)) = prefix {
                 // Discard the two-proposal sampler's unused bonus. Target row 3
                 // verifies proposal index 2. Rows 3..=6 contain its whole suffix.
-                let (count, tail) = self.sample_gguf_verified_rows(stage, 3, 2..5, 8)?;
+                let (count, tail) =
+                    self.sample_gguf_verified_rows(stage, 3, 2..5, 8, deterministic_draft)?;
                 accepted[2..2 + count].copy_from_slice(&tail[..count]);
                 return Ok((2 + count, accepted));
             }
@@ -350,7 +366,7 @@ impl RigModelRunner {
                     &stage.stream,
                 )
             }?;
-            self.sample_gguf_verified_rows(stage, 0, 0..5, 0)
+            self.sample_gguf_verified_rows(stage, 0, 0..5, 0, deterministic_draft)
         })();
         self.device.set_device(0)?;
         result
@@ -371,6 +387,7 @@ impl RigModelRunner {
         temperature: f32,
         top_p: f32,
         rng_state: &mut u64,
+        deterministic_draft: bool,
     ) -> Result<(usize, [u32; 6])> {
         if self.gguf_pipeline.is_some() {
             return self.verify_gguf_speculation(
@@ -381,8 +398,13 @@ impl RigModelRunner {
                 temperature,
                 top_p,
                 rng_state,
+                deterministic_draft,
             );
         }
+        ensure!(
+            !deterministic_draft,
+            "deterministic one-hot rejection sampling is only wired on the GGUF verify path"
+        );
         let b = 6usize;
         let dummy_temps = [0.0f32; 6];
         let dummy_top_ps = [1.0f32; 6];
@@ -1624,8 +1646,18 @@ impl RigModelRunner {
                 .engram
                 .submit(self.engram_epoch, &[tok_cur], &[init_hist], None)?;
         }
+        let deterministic_draft = prompt_draft.is_some();
         let draft = if let Some(tokens) = prompt_draft {
-            ensure!(!dfly2 && !stochastic, "prompt proposals require greedy DSpark");
+            ensure!(!dfly2, "prompt proposals require DSpark");
+            if stochastic {
+                ensure!(
+                    self.gguf_pipeline.is_some(),
+                    "stochastic prompt proposals require the GGUF pipeline"
+                );
+                let dsp = self.dspark.as_mut().context("DSpark weights missing")?;
+                dsp.d_out_ids.as_mut_slice()[1..=5].copy_from_slice(&tokens);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            }
             Ok(tokens)
         } else if dfly2 {
             self.dfly2_propose(seq_slot as usize, pos, tok_cur, temperature, top_p, rng_state)
@@ -1689,6 +1721,7 @@ impl RigModelRunner {
                 temperature,
                 top_p,
                 rng_state,
+                deterministic_draft,
             )?;
             for k in 0..raw_count {
                 let tok = raw_tokens[k];
@@ -1970,7 +2003,9 @@ impl RigModelRunner {
     }
 
     pub(crate) fn dspark_uses_prompt_lookup(&self) -> bool {
-        self.dspark.as_ref().is_some_and(|d| d.prompt_lookup)
+        !self.has_dfly2()
+            && self.gguf_pipeline.is_some()
+            && self.dspark.as_ref().is_some_and(|d| d.prompt_lookup)
     }
 
     pub fn has_dspark(&self) -> bool {

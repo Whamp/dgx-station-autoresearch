@@ -241,11 +241,25 @@ struct ActiveSeq {
     encoded_images: Vec<crate::vision::EncodedImage>,
 }
 
-/// A complete five-token continuation after the newest matching eight-token prompt suffix.
-fn prompt_continuation(prompt: &[u32], recent: &[u32; 8]) -> Option<[u32; 5]> {
-    let tail = &prompt[prompt.len().saturating_sub(8192)..];
-    let found = tail.windows(13).rfind(|w| w[..8] == recent[..])?;
+const PROMPT_LOOKUP_PROMPT_TAIL: usize = 32_768;
+const PROMPT_LOOKUP_DECODED_TAIL: usize = 16_384;
+
+/// A complete five-token continuation after the newest matching eight-token suffix
+/// inside the last `max_tail` tokens of `haystack`.
+fn tail_continuation(haystack: &[u32], recent: &[u32; 8], max_tail: usize) -> Option<[u32; 5]> {
+    let tail = &haystack[haystack.len().saturating_sub(max_tail)..];
+    let last = recent[7];
+    let found = tail
+        .windows(13)
+        .rfind(|w| w[7] == last && w[..8] == recent[..])?;
     found[8..].try_into().ok()
+}
+
+/// Search the sequence's own decoded output first (capturing `<think>` -> tool/answer
+/// copies), then fall back to the prompt tail (capturing read-file -> edit copies).
+fn prompt_continuation(prompt: &[u32], decoded: &[u32], recent: &[u32; 8]) -> Option<[u32; 5]> {
+    tail_continuation(decoded, recent, PROMPT_LOOKUP_DECODED_TAIL)
+        .or_else(|| tail_continuation(prompt, recent, PROMPT_LOOKUP_PROMPT_TAIL))
 }
 
 /// Completed decode state queued for post-decode prefix snapshot persistence once the
@@ -1070,8 +1084,14 @@ impl EngineHandle {
                                         let trace_temp = seq.req.temperature;
                                         let mut seq_rng = seq.rng_state;
                                         let lookup = (r.dspark_uses_prompt_lookup()
-                                            && seq.req.temperature <= 1e-4 && seq.generated >= 8)
-                                            .then(|| prompt_continuation(&seq.req.prompt_tokens, &seq.recent_output))
+                                            && seq.generated >= 8)
+                                            .then(|| {
+                                                prompt_continuation(
+                                                    &seq.req.prompt_tokens,
+                                                    &seq.decoded_kv_tokens,
+                                                    &seq.recent_output,
+                                                )
+                                            })
                                             .flatten();
                                         let res = r.forward_dspark_with_prompt_proposal(
                                             slot_u as i32,
@@ -2601,11 +2621,35 @@ mod tests {
         prompt.extend(anchor);
         prompt.extend([30; 4]);
 
-        assert_eq!(prompt_continuation(&prompt, &anchor), Some([20; 5]));
-        assert_eq!(prompt_continuation(&anchor, &anchor), None);
-        assert_eq!(prompt_continuation(&prompt, &[9; 8]), None);
-        prompt.extend([0; 8192]);
-        assert_eq!(prompt_continuation(&prompt, &anchor), None);
+        assert_eq!(prompt_continuation(&prompt, &[], &anchor), Some([20; 5]));
+        assert_eq!(prompt_continuation(&anchor, &[], &anchor), None);
+        assert_eq!(prompt_continuation(&prompt, &[], &[9; 8]), None);
+
+        // Decoded output takes priority over prompt matches (e.g. <think> -> write_file copy),
+        // while a trailing incomplete anchor in decoded output falls back cleanly to prompt.
+        let mut decoded = anchor.to_vec();
+        decoded.extend([40; 5]);
+        decoded.extend([99; 8]);
+        assert_eq!(
+            prompt_continuation(&prompt, &decoded, &anchor),
+            Some([40; 5])
+        );
+        let short_decoded = anchor[..7].to_vec();
+        assert_eq!(
+            prompt_continuation(&prompt, &short_decoded, &anchor),
+            Some([20; 5])
+        );
+
+        // Matches beyond 8,192 tokens (up to 32,768) still hit in the widened prompt tail
+        // (appending zeros completes the trailing [30; 4] continuation into [30, 30, 30, 30, 0]),
+        // while matches older than 32,768 tokens are outside the bounded scan window.
+        prompt.extend([0; 12_000]);
+        assert_eq!(
+            prompt_continuation(&prompt, &[], &anchor),
+            Some([30, 30, 30, 30, 0])
+        );
+        prompt.extend([0; PROMPT_LOOKUP_PROMPT_TAIL]);
+        assert_eq!(prompt_continuation(&prompt, &[], &anchor), None);
     }
 
     #[test]
