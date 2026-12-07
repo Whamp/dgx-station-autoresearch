@@ -2,6 +2,43 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-07: Tier-1 real-Pi replay + C=8 22K + Tier-2 Pack B (C=2) — windowed C=2 re-probing and deferred batched DSpark seeding (`69a7b69`)
+
+Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `69a7b69` (`35eab23` + `69a7b69`):
+- **Sliding-window C=2 `PairDraftWindow` with `</think>` wake-up and periodic re-probe** (`35eab23`): replaces frozen lifetime acceptance counters with a 6-step sliding window, `128 → 256` AR-token cooldown backoff, 2-step lightweight mini-probes, and immediate fresh 6-step wake-up on `</think>`.
+- **Deferred batched DSpark KV seeding in `run_gguf_decode_microbatches`** (`69a7b69`): removes per-token `record_dspark_seed_rows` (88 MB/token `main_proj`/`wkv` reads + mid-wave 4-GPU cross-device barrier before `HeadShards`) across C=2..8, buffering up to 256 rows in `main_hidden` for one batched flush.
+
+### Tier 1: Fixed-budget real-Pi 22K-token session cut replay (`tier1_bench.py`, `max_output_tokens=1024`) + C=8 22K
+
+| Wave | C | Cuts | Cache % | Mean TTFT (ms) | `69a7b69` Decode TPS | Prior `f041c01` Decode TPS | Agg E2E TPS | Wall (s) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `C1_cold_semver` | 1 | `semver` | 0.0% | 18,393.2 | **69.33** | 69.21 | 30.87 | 33.17 |
+| `C1_warm_cron` | 1 | `cron_next` | 100.0% | 74.5 | **71.66** | 71.50 | 71.35 | 14.35 |
+| `C1_warm_patch` | 1 | `json_patch` | 100.0% | 82.8 | **72.92** | 72.83 | 72.55 | 14.11 |
+| `C2_warm_pair1` | 2 | `cron_next`, `json_patch` | 100.0% | 117.8 | **60.16** | 60.93 | 72.71 | 16.16 |
+| `C2_warm_pair2` | 2 | `expr_eval`, `semver` | 100.0% | 133.4 | **42.03** | 41.41 | **83.50** | 24.53 |
+| `C4_warm_all4` | 4 | all 4 cuts | 100.0% | 198.9 | **36.10** | 35.39 | 112.54 | 27.99 |
+| `C8_22K_warm_pi` | 8 | 2× all 4 cuts (`--max-num-seqs 8`, 384 out) | 100.0% | 420.4 | **21.21** | — | **163.54** | 18.78 |
+
+- Raw Tier-1 receipt: `runs/2026-12-07-tier1-native-69a7b69.json` (`226.7s` total including `69.5s` boot).
+
+### Tier 2: Pack B live Pi eval at C=2 (`cron_next`, `shop_pricing`, `ttl_lru`)
+
+| Task | `69a7b69` score | `69a7b69` min | `69a7b69` out tok | `69a7b69` tok/s | `69a7b69` cache | Prior `00f7408` tok/s | Maya `1.1.85` tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cron_next` | 47/47 | 23.5 | 56,290 | **39.9** | 96.7% | 33.6 | 29.1 |
+| `shop_pricing` | 10/10 | 8.5 | 19,680 | **38.5** | 94.4% | 32.6 | 31.2 |
+| `ttl_lru` | 12/12 | 11.1 | 21,004 | 31.5 | 96.8% | 32.5 | 29.3 |
+| **Pack B total** | **69/69** | **23.8 wall (43.2 task-min)** | **96,974** | **37.4 (67.8 agg)** | **96.3%** | — | — |
+
+- Across the full 3-pack disjoint rotation (`Pack C` `73/73` + `Pack A` `73/73` + `Pack B` `69/69`), native `ds` passed **215/215 (100%) hidden tests** with `0` failures.
+- Output tok/s per request (>3,000 tokens, all 10 requests): **42.0 tok/s** mean.
+- Output tok/s per request (>3,000 tokens, concurrent C=2 99.4%–100.0% overlap, 9 requests): **39.1 tok/s** mean (**40.7 tok/s** across the 8 turns without a sibling 14.6K-token prefill; `ttl_lru` turn 1 ran at `26.2 tok/s` wall while interleaved with `cron_next`'s `14,569`-token uncached prefill). Shorter concurrent code turns reached **44.9–47.5 tok/s**.
+- Solo tail (`cron_next`, `56,167` input / `100%` cached / `11,752` output): **67.7 tok/s** sustained.
+- Watchdog kills: **0** (`43/43` requests clean).
+
+Raw Pack B receipt: `runs/2026-12-07-c2-packb-native-69a7b69.json`.
+
 ## 2026-12-07: Tier-1 real-Pi replay + Tier-2 Pack A (C=2) — pipelined `B=2` DSpark drafting, C=2 prompt lookup, and coalesced `M=2` PCIe indexer (`f041c01`)
 
 Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `f041c01`:
