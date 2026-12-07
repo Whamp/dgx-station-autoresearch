@@ -41,8 +41,9 @@ use crate::kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
 use crate::lane::{self, Lane, SeqPhase, seq_phase};
 use crate::metrics::EngineMetrics;
 use crate::model::{
-    DsparkBatchItem, GgufDecodeRow, MAX_RUNNER_TOKENS, RIG_ACTUAL_MAX_CONTEXT_TOKENS,
-    RigModelRunner, WINDOW_RING_CAP, init_rng_state, prefill_block_has_dspark_seed,
+    DsparkBatchItem, GgufDecodeRow, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_RUNNER_TOKENS,
+    PREFIX_WIN_BLOCK, RIG_ACTUAL_MAX_CONTEXT_TOKENS, RigModelRunner, WINDOW_RING_CAP,
+    init_rng_state, prefill_block_has_dspark_seed,
 };
 
 static NEXT_UNSEEDED_RNG: AtomicU64 = AtomicU64::new(0xD1B5_4A32_D192_ED03u64);
@@ -224,6 +225,9 @@ struct ActiveSeq {
     prefill_idx: usize,
     engram_hist: [i64; 3],
     pos: usize,
+    decoded_kv_tokens: Vec<u32>,
+    kv_dirty_end: usize,
+    captured_win_blocks: usize,
     generated: usize,
     last_token: u32,
     recent_output: [u32; 8],
@@ -242,6 +246,127 @@ fn prompt_continuation(prompt: &[u32], recent: &[u32; 8]) -> Option<[u32; 5]> {
     let tail = &prompt[prompt.len().saturating_sub(8192)..];
     let found = tail.windows(13).rfind(|w| w[..8] == recent[..])?;
     found[8..].try_into().ok()
+}
+
+/// Completed decode state queued for post-decode prefix snapshot persistence once the
+/// runner borrow ends (e.g. immediately after `run_gguf_decode_microbatches` drains).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PostDecodeSnapshot {
+    seq_slot: usize,
+    tokens: Vec<u32>,
+    engram_hist: [i64; 3],
+    ring_written_end: usize,
+    save_mtp: bool,
+}
+
+/// Record the exact tokens fed into GPU KV during a speculative decode step:
+/// `tok_cur` plus every accepted draft (`emitted[..emitted.len() - 1]`).
+/// The final emitted token was sampled from the last accepted row and has not
+/// been fed into KV yet.
+#[inline]
+fn record_speculative_kv_tokens(
+    decoded_kv_tokens: &mut Vec<u32>,
+    tok_cur: u32,
+    emitted: &[u32],
+) {
+    if emitted.is_empty() {
+        return;
+    }
+    decoded_kv_tokens.push(tok_cur);
+    decoded_kv_tokens.extend_from_slice(&emitted[..emitted.len() - 1]);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure helper taking the retired sequence fields directly for unit testing"
+)]
+fn build_post_decode_snapshot(
+    reason: &'static str,
+    seq_slot: usize,
+    prompt_tokens: Vec<u32>,
+    decoded_kv_tokens: &[u32],
+    pos: usize,
+    kv_dirty_end: usize,
+    engram_hist: [i64; 3],
+    has_images: bool,
+    save_mtp: bool,
+) -> Option<PostDecodeSnapshot> {
+    if reason == "cancelled" || has_images {
+        return None;
+    }
+    let prompt_len = prompt_tokens.len();
+    if pos <= prompt_len || pos < 64 || prompt_len + decoded_kv_tokens.len() != pos {
+        return None;
+    }
+    let mut tokens = prompt_tokens;
+    tokens.extend_from_slice(decoded_kv_tokens);
+    Some(PostDecodeSnapshot {
+        seq_slot,
+        tokens,
+        engram_hist,
+        ring_written_end: pos.max(kv_dirty_end),
+        save_mtp,
+    })
+}
+
+/// Whether `run_gguf_decode_microbatches` should briefly drain to capture two newly
+/// completed 128-token `WindowBlock`s before the 256-token `DSpark` ring wraps over them.
+#[inline]
+fn pipeline_needs_window_capture(pos: usize, captured_win_blocks: usize) -> bool {
+    if captured_win_blocks >= MAX_PREFIX_WIN_BLOCKS_PER_SNAP {
+        return false;
+    }
+    let next_start = captured_win_blocks * PREFIX_WIN_BLOCK;
+    pos >= next_start + 2 * PREFIX_WIN_BLOCK && next_start >= pos.saturating_sub(WINDOW_RING_CAP)
+}
+
+fn save_completed_decode_snapshot(
+    r: &mut RigModelRunner,
+    snap: PostDecodeSnapshot,
+    active_len: usize,
+    waiting_len: usize,
+) {
+    let trace_t0 = if crate::trace_dump::is_trace_active() {
+        Some(Instant::now())
+    } else {
+        None
+    };
+    let snap_len = snap.tokens.len();
+    let _ = r.capture_decode_window_blocks(
+        snap.seq_slot,
+        snap_len,
+        snap.ring_written_end,
+        snap.save_mtp,
+    );
+    let _ = r.save_post_decode_snapshot(
+        snap.seq_slot,
+        &snap.tokens,
+        snap.engram_hist,
+        snap.save_mtp,
+        snap.ring_written_end,
+    );
+    if let Some(t0) = trace_t0 {
+        crate::trace_dump::record_engine_step(crate::trace_dump::StepTraceEvent {
+            dur_us: t0.elapsed().as_micros() as u64,
+            kind: "prefix_save_decode",
+            active: active_len,
+            waiting: waiting_len,
+            decode_ready: 0,
+            prefill_ready: 0,
+            batch: snap_len,
+            pos_max: snap_len,
+            prompt_tokens: snap_len,
+            cached_tokens: 0,
+            temps: Vec::new(),
+            dspark_synced: usize::from(snap.save_mtp),
+            dspark_emitted: 0,
+            dspark_accepted: 0,
+            dspark_skip_reason: None,
+            draft_us: 0,
+            verify_us: 0,
+            rig_vram_free_mib: None,
+        });
+    }
 }
 
 struct EngineCore {
@@ -566,6 +691,9 @@ impl EngineHandle {
                                     {
                                         seq.prefill_idx = restored_len;
                                         seq.pos = restored_len;
+                                        seq.kv_dirty_end = restored_len;
+                                        seq.captured_win_blocks =
+                                            r.slot_total_win_blocks(seq.seq_slot);
                                         seq.engram_hist = hist;
                                         seq.cached_tokens = restored_len;
                                         slot_dspark_synced[seq.seq_slot] = dspark_restored;
@@ -758,6 +886,8 @@ impl EngineHandle {
                                         let new_pos = cur + k;
                                         active[p_idx].prefill_idx = new_pos;
                                         active[p_idx].pos = new_pos;
+                                        active[p_idx].kv_dirty_end =
+                                            active[p_idx].kv_dirty_end.max(new_pos);
                                         active[p_idx].engram_hist = new_hist;
                                         if reused_logits {
                                             active[p_idx].cached_tokens = plen;
@@ -836,6 +966,9 @@ impl EngineHandle {
                                                     {
                                                         active[j].prefill_idx = rlen;
                                                         active[j].pos = rlen;
+                                                        active[j].kv_dirty_end = rlen;
+                                                        active[j].captured_win_blocks =
+                                                            r.slot_total_win_blocks(o_slot);
                                                         active[j].engram_hist = rhist;
                                                         active[j].cached_tokens = rlen;
                                                         slot_dspark_synced[o_slot] = dspark_ok;
@@ -852,16 +985,27 @@ impl EngineHandle {
                                                 || active[p_idx].cached_tokens == 0
                                                 || plen.saturating_sub(active[p_idx].cached_tokens)
                                                     >= ds41::SLIDING_WINDOW;
+                                            // Capture a trailing block ending exactly at `plen` when
+                                            // `plen % 128 == 0` so decode-time WindowBlocks stay contiguous.
+                                            let _ = r.capture_decode_window_blocks(
+                                                slot_u,
+                                                plen,
+                                                plen,
+                                                slot_dspark_synced[slot_u],
+                                            );
+                                            active[p_idx].captured_win_blocks =
+                                                r.slot_total_win_blocks(slot_u);
                                             let save_tokens = (cache_prompt && !reused_logits
                                                 && (!r.has_dspark() || slot_dspark_synced[slot_u]))
                                                 .then(|| active[p_idx].req.prompt_tokens.clone());
-                                            emit_rig_tokens_and_retire(
+                                            let _ = emit_rig_tokens_and_retire(
                                                 &mut active,
                                                 p_idx,
                                                 &[pred_tok],
                                                 &mut kv,
                                                 &mut free_slots,
                                                 &mut reserved_decode_blocks,
+                                                &slot_dspark_synced,
                                                 &slot_dspark_steps,
                                                 &slot_dspark_accepted,
                                                 &slot_dspark_us,
@@ -974,7 +1118,17 @@ impl EngineHandle {
                                                         },
                                                     );
                                                 }
-                                                active[d_idx].pos += emitted.len();
+                                                let prev_pos = active[d_idx].pos;
+                                                let tok_cur = active[d_idx].last_token;
+                                                record_speculative_kv_tokens(
+                                                    &mut active[d_idx].decoded_kv_tokens,
+                                                    tok_cur,
+                                                    &emitted,
+                                                );
+                                                active[d_idx].pos = prev_pos + emitted.len();
+                                                active[d_idx].kv_dirty_end = active[d_idx]
+                                                    .kv_dirty_end
+                                                    .max(prev_pos + 1 + ds41::DSPARK_BLOCK_SIZE);
                                                 active[d_idx].engram_hist = new_hist;
                                                 if lookup.is_some() {
                                                     tracing::debug!(target: "ds_prompt_lookup", accepted = n_acc, emitted = emitted.len(), "verified prompt continuation");
@@ -985,19 +1139,41 @@ impl EngineHandle {
                                                     slot_dspark_us[slot_u][1] += step_us[1];
                                                     slot_dspark_us[slot_u][2] += step_us[2];
                                                 }
-                                                emit_rig_tokens_and_retire(
+                                                let post_snap = emit_rig_tokens_and_retire(
                                                     &mut active,
                                                     d_idx,
                                                     &emitted,
                                                     &mut kv,
                                                     &mut free_slots,
                                                     &mut reserved_decode_blocks,
+                                                    &slot_dspark_synced,
                                                     &slot_dspark_steps,
                                                     &slot_dspark_accepted,
                                                     &slot_dspark_us,
                                                     &stats_tx_thread,
                                                     &metrics_thread,
                                                 );
+                                                if let Some(snap) = post_snap {
+                                                    save_completed_decode_snapshot(
+                                                        r,
+                                                        snap,
+                                                        active.len(),
+                                                        waiting.len(),
+                                                    );
+                                                } else if active
+                                                    .get(d_idx)
+                                                    .is_some_and(|s| s.seq_slot == slot_u)
+                                                {
+                                                    let seq = &mut active[d_idx];
+                                                    let _ = r.capture_decode_window_blocks(
+                                                        slot_u,
+                                                        seq.pos,
+                                                        seq.kv_dirty_end,
+                                                        slot_dspark_synced[slot_u],
+                                                    );
+                                                    seq.captured_win_blocks =
+                                                        r.slot_total_win_blocks(slot_u);
+                                                }
                                             }
                                             Err(e) => {
                                                 let msg = format!("{e:#}");
@@ -1047,7 +1223,9 @@ impl EngineHandle {
                                         }
                                     }).collect();
                                     let trace_on = crate::trace_dump::is_trace_active();
+                                    let r_has_dspark = r.has_dspark();
                                     let mut last_completion = Instant::now();
+                                    let mut finished_snaps: Vec<PostDecodeSnapshot> = Vec::new();
                                     let result = r.run_gguf_decode_microbatches(rows, |batch, output| {
                                         if trace_on {
                                             crate::trace_dump::record_engine_step(
@@ -1075,11 +1253,13 @@ impl EngineHandle {
                                             last_completion = Instant::now();
                                         }
                                         let before = active.len();
+                                        let mut need_win_capture = false;
                                         for (row, &token) in batch.iter_mut().zip(output) {
                                             let idx = active.iter().position(|seq| seq.seq_slot == row.slot)
                                                 .expect("decode slot remains active until its microbatch finishes");
+                                            let consumed_tok = row.token;
                                             let cid = engram_hasher_for_thread.as_deref()
-                                                .map_or(pad_cid, |hasher| hasher.compress_id(row.token));
+                                                .map_or(pad_cid, |hasher| hasher.compress_id(consumed_tok));
                                             row.history.rotate_left(1);
                                             row.history[2] = cid;
                                             row.position += 1;
@@ -1087,36 +1267,86 @@ impl EngineHandle {
                                             let seq = &mut active[idx];
                                             seq.engram_hist = row.history;
                                             seq.pos = row.position as usize;
+                                            seq.decoded_kv_tokens.push(consumed_tok);
+                                            seq.kv_dirty_end = seq.kv_dirty_end.max(seq.pos);
                                             seq.rng_state = row.rng_state;
-                                            emit_rig_tokens_and_retire(
+                                            if r_has_dspark
+                                                && !slot_dspark_synced[row.slot]
+                                                && seq.pos.saturating_sub(seq.cached_tokens)
+                                                    >= WINDOW_RING_CAP
+                                            {
+                                                slot_dspark_synced[row.slot] = true;
+                                            }
+                                            if let Some(snap) = emit_rig_tokens_and_retire(
                                                 &mut active,
                                                 idx,
                                                 &[token],
                                                 &mut kv,
                                                 &mut free_slots,
                                                 &mut reserved_decode_blocks,
+                                                &slot_dspark_synced,
                                                 &slot_dspark_steps,
                                                 &slot_dspark_accepted,
                                                 &slot_dspark_us,
                                                 &stats_tx_thread,
                                                 &metrics_thread,
-                                            );
+                                            ) {
+                                                finished_snaps.push(snap);
+                                            } else if active
+                                                .get(idx)
+                                                .is_some_and(|s| s.seq_slot == row.slot)
+                                                && pipeline_needs_window_capture(
+                                                    active[idx].pos,
+                                                    active[idx].captured_win_blocks,
+                                                )
+                                            {
+                                                need_win_capture = true;
+                                            }
                                         }
-                                        !has_prefill
+                                        !need_win_capture
+                                            && !has_prefill
                                             && active.len() == before
                                             && submit_rx.is_empty()
                                             && !submit_rx.is_disconnected()
                                             && active.iter().all(|seq| !seq.tx.is_disconnected())
                                     });
-                                    if let Err(err) = result {
-                                        let msg = format!("{err:#}");
-                                        error!(error = %msg, "GPU pipelined decode failed");
-                                        for seq in active.drain(..) {
-                                            kv.release_blocks(&seq.kv_blocks);
-                                            reserved_decode_blocks = reserved_decode_blocks
-                                                .saturating_sub(seq.reserved_decode_blocks);
-                                            free_slots.push_back(seq.seq_slot);
-                                            let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                    match result {
+                                        Ok(()) => {
+                                            for seq in &mut active {
+                                                if seq_phase(
+                                                    seq.prefill_idx,
+                                                    seq.req.prompt_tokens.len(),
+                                                ) == SeqPhase::Decoding
+                                                {
+                                                    let _ = r.capture_decode_window_blocks(
+                                                        seq.seq_slot,
+                                                        seq.pos,
+                                                        seq.kv_dirty_end,
+                                                        slot_dspark_synced[seq.seq_slot],
+                                                    );
+                                                    seq.captured_win_blocks =
+                                                        r.slot_total_win_blocks(seq.seq_slot);
+                                                }
+                                            }
+                                            for snap in finished_snaps {
+                                                save_completed_decode_snapshot(
+                                                    r,
+                                                    snap,
+                                                    active.len(),
+                                                    waiting.len(),
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let msg = format!("{err:#}");
+                                            error!(error = %msg, "GPU pipelined decode failed");
+                                            for seq in active.drain(..) {
+                                                kv.release_blocks(&seq.kv_blocks);
+                                                reserved_decode_blocks = reserved_decode_blocks
+                                                    .saturating_sub(seq.reserved_decode_blocks);
+                                                free_slots.push_back(seq.seq_slot);
+                                                let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                            }
                                         }
                                     }
                                     continue;
@@ -1193,30 +1423,73 @@ impl EngineHandle {
                                                 );
                                             }
                                             // Retire in descending index order so removals never shift lower indices!
+                                            let mut finished_snaps: Vec<PostDecodeSnapshot> =
+                                                Vec::new();
+                                            let mut surviving_slots: Vec<usize> = Vec::new();
                                             for bi in (0..nb).rev() {
                                                 let d_idx = decode_indices[bi];
                                                 let slot_u = active[d_idx].seq_slot;
                                                 let (ref emitted, new_hist, n_acc, step_us) =
                                                     batch_out[bi];
-                                                active[d_idx].pos += emitted.len();
+                                                let prev_pos = active[d_idx].pos;
+                                                let tok_cur = active[d_idx].last_token;
+                                                record_speculative_kv_tokens(
+                                                    &mut active[d_idx].decoded_kv_tokens,
+                                                    tok_cur,
+                                                    emitted,
+                                                );
+                                                active[d_idx].pos = prev_pos + emitted.len();
+                                                active[d_idx].kv_dirty_end = active[d_idx]
+                                                    .kv_dirty_end
+                                                    .max(prev_pos + 1 + ds41::DSPARK_BLOCK_SIZE);
                                                 active[d_idx].engram_hist = new_hist;
                                                 slot_dspark_steps[slot_u] += 1;
                                                 slot_dspark_accepted[slot_u] += n_acc;
                                                 slot_dspark_us[slot_u][0] += step_us[0];
                                                 slot_dspark_us[slot_u][1] += step_us[1];
                                                 slot_dspark_us[slot_u][2] += step_us[2];
-                                                emit_rig_tokens_and_retire(
+                                                if let Some(snap) = emit_rig_tokens_and_retire(
                                                     &mut active,
                                                     d_idx,
                                                     emitted,
                                                     &mut kv,
                                                     &mut free_slots,
                                                     &mut reserved_decode_blocks,
+                                                    &slot_dspark_synced,
                                                     &slot_dspark_steps,
                                                     &slot_dspark_accepted,
                                                     &slot_dspark_us,
                                                     &stats_tx_thread,
                                                     &metrics_thread,
+                                                ) {
+                                                    finished_snaps.push(snap);
+                                                } else if active
+                                                    .get(d_idx)
+                                                    .is_some_and(|s| s.seq_slot == slot_u)
+                                                {
+                                                    surviving_slots.push(slot_u);
+                                                }
+                                            }
+                                            for slot_u in surviving_slots {
+                                                if let Some(seq) =
+                                                    active.iter_mut().find(|s| s.seq_slot == slot_u)
+                                                {
+                                                    let _ = r.capture_decode_window_blocks(
+                                                        slot_u,
+                                                        seq.pos,
+                                                        seq.kv_dirty_end,
+                                                        slot_dspark_synced[slot_u],
+                                                    );
+                                                    seq.captured_win_blocks =
+                                                        r.slot_total_win_blocks(slot_u);
+                                                }
+                                            }
+                                            for snap in finished_snaps {
+                                                save_completed_decode_snapshot(
+                                                    r,
+                                                    snap,
+                                                    active.len(),
+                                                    waiting.len(),
                                                 );
                                             }
                                         }
@@ -1325,7 +1598,17 @@ impl EngineHandle {
                                             seq.engram_hist[1] = seq.engram_hist[2];
                                             seq.engram_hist[2] = cid;
                                             seq.pos += 1;
+                                            seq.decoded_kv_tokens.push(consumed_tok);
+                                            seq.kv_dirty_end = seq.kv_dirty_end.max(seq.pos);
                                             seq.rng_state = batch_rngs[bi];
+                                            if r.has_dspark()
+                                                && nb <= 4
+                                                && !slot_dspark_synced[seq.seq_slot]
+                                                && seq.pos.saturating_sub(seq.cached_tokens)
+                                                    >= WINDOW_RING_CAP
+                                            {
+                                                slot_dspark_synced[seq.seq_slot] = true;
+                                            }
                                         }
                                         drop(batch_tids);
                                         drop(batch_pos);
@@ -1336,19 +1619,53 @@ impl EngineHandle {
                                         drop(batch_rngs);
                                         step_arena.reset();
                                         // Emit & retire in reverse active index order so swap_remove is safe!
+                                        let mut finished_snaps: Vec<PostDecodeSnapshot> =
+                                            Vec::new();
+                                        let mut surviving_slots: Vec<usize> = Vec::new();
                                         for (bi, &idx) in decode_indices.iter().enumerate().rev() {
-                                            emit_rig_tokens_and_retire(
+                                            let slot_u = active[idx].seq_slot;
+                                            if let Some(snap) = emit_rig_tokens_and_retire(
                                                 &mut active,
                                                 idx,
                                                 &[toks[bi]],
                                                 &mut kv,
                                                 &mut free_slots,
                                                 &mut reserved_decode_blocks,
+                                                &slot_dspark_synced,
                                                 &slot_dspark_steps,
                                                 &slot_dspark_accepted,
                                                 &slot_dspark_us,
                                                 &stats_tx_thread,
                                                 &metrics_thread,
+                                            ) {
+                                                finished_snaps.push(snap);
+                                            } else if active
+                                                .get(idx)
+                                                .is_some_and(|s| s.seq_slot == slot_u)
+                                            {
+                                                surviving_slots.push(slot_u);
+                                            }
+                                        }
+                                        for slot_u in surviving_slots {
+                                            if let Some(seq) =
+                                                active.iter_mut().find(|s| s.seq_slot == slot_u)
+                                            {
+                                                let _ = r.capture_decode_window_blocks(
+                                                    slot_u,
+                                                    seq.pos,
+                                                    seq.kv_dirty_end,
+                                                    slot_dspark_synced[slot_u],
+                                                );
+                                                seq.captured_win_blocks =
+                                                    r.slot_total_win_blocks(slot_u);
+                                            }
+                                        }
+                                        for snap in finished_snaps {
+                                            save_completed_decode_snapshot(
+                                                r,
+                                                snap,
+                                                active.len(),
+                                                waiting.len(),
                                             );
                                         }
                                     }
@@ -1755,6 +2072,9 @@ fn admit_waiting_sequences(
         let seq_rng = seed_sequence_rng(job.req.seed);
         active.push(ActiveSeq {
             pos: init_pos,
+            decoded_kv_tokens: Vec::new(),
+            kv_dirty_end: init_pos,
+            captured_win_blocks: 0,
             prefill_idx: 0,
             seq_slot,
             engram_hist: [pad_cid; 3],
@@ -2080,12 +2400,13 @@ fn emit_rig_tokens_and_retire(
     kv: &mut PagedKvAllocator,
     free_slots: &mut VecDeque<usize>,
     reserved_decode_blocks: &mut usize,
+    slot_dspark_synced: &[bool; MAX_RUNNER_TOKENS],
     slot_dspark_steps: &[usize; MAX_RUNNER_TOKENS],
     slot_dspark_accepted: &[usize; MAX_RUNNER_TOKENS],
     slot_dspark_us: &[[u64; 3]; MAX_RUNNER_TOKENS],
     stats_tx: &StatsBus,
     metrics: &EngineMetrics,
-) {
+) -> Option<PostDecodeSnapshot> {
     let now = Instant::now();
     let seq = &mut active[idx];
     if seq.cached_tokens > 0 && !seq.prompt_stats_sent {
@@ -2186,8 +2507,9 @@ fn emit_rig_tokens_and_retire(
         let ds_steps = slot_dspark_steps[done.seq_slot];
         let ds_acc = slot_dspark_accepted[done.seq_slot];
         let ds_draft_tokens = ds_steps * 5;
+        let prompt_len = done.req.prompt_tokens.len();
         metrics.record_request_finished(
-            done.req.prompt_tokens.len(),
+            prompt_len,
             done.cached_tokens,
             done.generated,
             reason,
@@ -2227,7 +2549,7 @@ fn emit_rig_tokens_and_retire(
         }
         stats_tx.send(RequestStats {
             request_id: done.req.request_id.clone(),
-            prompt_tokens: done.req.prompt_tokens.len(),
+            prompt_tokens: prompt_len,
             cached_tokens: done.cached_tokens,
             output_tokens: done.generated,
             finish_reason: reason,
@@ -2245,11 +2567,23 @@ fn emit_rig_tokens_and_retire(
         free_slots.push_back(done.seq_slot);
         let _ = done.tx.send(StreamEvent::Finished {
             finish_reason: reason,
-            prompt_tokens: done.req.prompt_tokens.len(),
+            prompt_tokens: prompt_len,
             cached_tokens: done.cached_tokens,
             output_tokens: done.generated,
         });
+        return build_post_decode_snapshot(
+            reason,
+            done.seq_slot,
+            done.req.prompt_tokens,
+            &done.decoded_kv_tokens,
+            done.pos,
+            done.kv_dirty_end,
+            done.engram_hist,
+            !done.req.images.is_empty(),
+            slot_dspark_synced[done.seq_slot],
+        );
     }
+    None
 }
 
 #[cfg(test)]
@@ -2272,6 +2606,234 @@ mod tests {
         assert_eq!(prompt_continuation(&prompt, &[9; 8]), None);
         prompt.extend([0; 8192]);
         assert_eq!(prompt_continuation(&prompt, &anchor), None);
+    }
+
+    #[test]
+    fn post_decode_snapshot_tracks_consumed_kv_tokens_and_eligibility() {
+        // Speculative steps feed tok_cur + accepted drafts (emitted[..len-1]); the last
+        // emitted token (bonus or EOS) was sampled from the last accepted row and is not in KV.
+        let mut decoded = Vec::new();
+        record_speculative_kv_tokens(&mut decoded, 100, &[101, 102, 103]);
+        assert_eq!(decoded, vec![100, 101, 102]);
+        // Final step emits EOS (2) after accepting draft 104: KV gets [103, 104], NOT EOS.
+        record_speculative_kv_tokens(&mut decoded, 103, &[104, ds41::EOS_TOKEN_ID]);
+        assert_eq!(decoded, vec![100, 101, 102, 103, 104]);
+
+        let prompt: Vec<u32> = (1..=64).collect();
+        let snap = build_post_decode_snapshot(
+            "stop",
+            2,
+            prompt.clone(),
+            &decoded,
+            prompt.len() + decoded.len(),
+            prompt.len() + decoded.len() + 4,
+            [11, 22, 33],
+            false,
+            true,
+        )
+        .expect("completed multi-token decode should build a post-decode snapshot");
+        assert_eq!(snap.seq_slot, 2);
+        assert_eq!(snap.tokens.len(), 69);
+        assert_eq!(&snap.tokens[..64], prompt.as_slice());
+        assert_eq!(&snap.tokens[64..], decoded.as_slice());
+        assert_eq!(snap.ring_written_end, 73);
+        assert_eq!(snap.engram_hist, [11, 22, 33]);
+        assert!(snap.save_mtp);
+
+        // Cancelled, multimodal, zero-decoded-in-KV, short (<64), or mismatched-len retirements skip.
+        assert!(
+            build_post_decode_snapshot("cancelled", 0, prompt.clone(), &decoded, 69, 69, [0; 3], false, true)
+                .is_none()
+        );
+        assert!(
+            build_post_decode_snapshot("stop", 0, prompt.clone(), &decoded, 69, 69, [0; 3], true, true)
+                .is_none()
+        );
+        assert!(
+            build_post_decode_snapshot("stop", 0, prompt.clone(), &[], 64, 64, [0; 3], false, true)
+                .is_none()
+        );
+        assert!(
+            build_post_decode_snapshot("length", 0, vec![1; 30], &[2; 10], 40, 40, [0; 3], false, true)
+                .is_none()
+        );
+        assert!(
+            build_post_decode_snapshot("stop", 0, prompt, &decoded, 70, 70, [0; 3], false, true)
+                .is_none()
+        );
+
+        // Pipelined window-capture yield fires once two complete blocks accumulate and never
+        // spins when optional window blocks were evicted or hit the cap.
+        assert!(!pipeline_needs_window_capture(175 * 128 + 255, 175));
+        assert!(pipeline_needs_window_capture(175 * 128 + 256, 175));
+        assert!(!pipeline_needs_window_capture(175 * 128 + 257, 175));
+        assert!(!pipeline_needs_window_capture(30_000, 0));
+        assert!(!pipeline_needs_window_capture(
+            (MAX_PREFIX_WIN_BLOCKS_PER_SNAP + 2) * PREFIX_WIN_BLOCK,
+            MAX_PREFIX_WIN_BLOCKS_PER_SNAP
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires an operator-approved four-GPU window and the Maya checkpoint"]
+    fn rig_post_decode_prefix_cache_exact_partial_and_drop_thinking_parity() -> Result<()> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(ds_config::DEFAULT_MODEL_DIR);
+        let tokenizer = DeepSeekTokenizer::from_model_dir(&dir)?;
+
+        let run_req = |engine: &EngineHandle,
+                       id: &str,
+                       tokens: Vec<u32>,
+                       max_out: usize|
+         -> Result<(Vec<u32>, usize)> {
+            let rx = engine.submit(GenerationRequest {
+                request_id: id.to_string(),
+                prompt_tokens: tokens,
+                max_output_tokens: max_out,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: Some(0),
+                ignore_eos: true,
+                has_tools: true,
+                thinking_enabled: true,
+                images: Vec::new(),
+            })?;
+            let mut ids = Vec::with_capacity(max_out);
+            let mut cached = 0usize;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(120))? {
+                    StreamEvent::PromptStats { cached_tokens, .. } => cached = cached_tokens,
+                    StreamEvent::Token { token_id, .. } => ids.push(token_id),
+                    StreamEvent::Finished { cached_tokens, .. } => {
+                        cached = cached.max(cached_tokens);
+                        return Ok((ids, cached));
+                    }
+                    event => anyhow::bail!("unexpected stream event in {id}: {event:?}"),
+                }
+            }
+        };
+
+        let base_text = format!(
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\
+             You are a precise systems engineer implementing a deterministic Python parser. {}\
+             <｜User｜>Write a thorough step-by-step design for an RFC 6902 JSON Patch engine covering add, remove, replace, move, copy, and test with full edge cases.<｜Assistant｜><think>",
+            "Keep functions small, explicit, and well-tested. ".repeat(18),
+        );
+        let turn1_prompt = tokenizer.encode(&base_text)?;
+        assert!(turn1_prompt.len() >= 180, "prompt len={}", turn1_prompt.len());
+
+        // Turn 1: decode 1350 tokens (> 1152-token backbone tail ring!) with DSpark-5 B=1.
+        let engine = EngineHandle::spawn(EngineMode::RigFull, dir.clone(), 4, Some(tokenizer.clone()))?;
+        let (turn1_out, turn1_cached) = run_req(&engine, "t1", turn1_prompt.clone(), 1350)?;
+        assert_eq!(turn1_cached, 0);
+        assert_eq!(turn1_out.len(), 1350);
+
+        let followup = tokenizer.encode(
+            "<｜end▁of▁sentence｜><｜User｜>Summarize the top 3 invariants in 1 sentence.<｜Assistant｜><think>",
+        )?;
+
+        // Turn 2A: exact post-decode continuation (prompt + 1349 consumed KV tokens + followup).
+        let mut turn2_exact_prompt = turn1_prompt.clone();
+        turn2_exact_prompt.extend_from_slice(&turn1_out[..turn1_out.len() - 1]);
+        turn2_exact_prompt.extend_from_slice(&followup);
+        let (out_2a_cached, cached_2a) = run_req(&engine, "t2-exact", turn2_exact_prompt.clone(), 48)?;
+        let expected_exact_cached = turn1_prompt.len() + turn1_out.len() - 1;
+        assert_eq!(
+            cached_2a, expected_exact_cached,
+            "Turn 2A must hit the full post-decode snapshot"
+        );
+
+        // Turn 2B: mid-turn divergence 1150 tokens before end of Turn 1 (outside 1152-token tail ring!),
+        // with the entire 128-token sliding window landing inside pure decode WindowBlocks!
+        let diverge_at = turn1_prompt.len() + 200;
+        let mut turn2_partial_prompt = turn1_prompt.clone();
+        turn2_partial_prompt.extend_from_slice(&turn1_out[..200]);
+        turn2_partial_prompt.extend_from_slice(&followup);
+        let (out_2b_cached, cached_2b) =
+            run_req(&engine, "t2-partial", turn2_partial_prompt.clone(), 48)?;
+        let expected_partial_cached = diverge_at & !1;
+        assert_eq!(
+            cached_2b, expected_partial_cached,
+            "Turn 2B must restore through decode-captured WindowBlocks past prefill"
+        );
+
+        // Turn 2C: drop-thinking turn replaces `<think>` at `plen - 1` with `</think>` — must
+        // still hit the preserved pre-`<think>` snapshot!
+        let drop_suffix = tokenizer.encode("</think>Done.<｜end▁of▁sentence｜><｜User｜>Next?<｜Assistant｜><think>")?;
+        let mut turn2_drop_prompt = turn1_prompt[..turn1_prompt.len() - 1].to_vec();
+        turn2_drop_prompt.extend_from_slice(&drop_suffix);
+        let (_, cached_2c) = run_req(&engine, "t2-drop", turn2_drop_prompt, 16)?;
+        assert_eq!(
+            cached_2c,
+            turn1_prompt.len() - 1,
+            "drop-thinking turn must still hit the pre-<think> prompt snapshot"
+        );
+
+        // C=2 pipelined decode post-decode snapshot check.
+        let p_a = tokenizer.encode(&format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>Count from 1 to 200 by ones.<｜Assistant｜><think>",
+            "Stream A context. ".repeat(30)
+        ))?;
+        let p_b = tokenizer.encode(&format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>Count from 500 to 700 by ones.<｜Assistant｜><think>",
+            "Stream B context. ".repeat(30)
+        ))?;
+        let rx_a = engine.submit(GenerationRequest {
+            request_id: "c2-a".to_string(),
+            prompt_tokens: p_a.clone(),
+            max_output_tokens: 300,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: Some(0),
+            ignore_eos: true,
+            has_tools: true,
+            thinking_enabled: true,
+            images: Vec::new(),
+        })?;
+        let rx_b = engine.submit(GenerationRequest {
+            request_id: "c2-b".to_string(),
+            prompt_tokens: p_b.clone(),
+            max_output_tokens: 300,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: Some(0),
+            ignore_eos: true,
+            has_tools: true,
+            thinking_enabled: true,
+            images: Vec::new(),
+        })?;
+        let collect = |rx: flume::Receiver<StreamEvent>| -> Result<Vec<u32>> {
+            let mut ids = Vec::new();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(120))? {
+                    StreamEvent::Token { token_id, .. } => ids.push(token_id),
+                    StreamEvent::Finished { .. } => return Ok(ids),
+                    StreamEvent::PromptStats { .. } => {}
+                    event => anyhow::bail!("unexpected C=2 event: {event:?}"),
+                }
+            }
+        };
+        let out_a = collect(rx_a)?;
+        let out_b = collect(rx_b)?;
+        let mut p_a_next = p_a.clone();
+        p_a_next.extend_from_slice(&out_a[..out_a.len() - 1]);
+        p_a_next.extend_from_slice(&followup);
+        let (_, cached_a_next) = run_req(&engine, "c2-a-next", p_a_next, 16)?;
+        assert_eq!(cached_a_next, p_a.len() + out_a.len() - 1);
+        let mut p_b_next = p_b.clone();
+        p_b_next.extend_from_slice(&out_b[..out_b.len() - 1]);
+        p_b_next.extend_from_slice(&followup);
+        let (_, cached_b_next) = run_req(&engine, "c2-b-next", p_b_next, 16)?;
+        assert_eq!(cached_b_next, p_b.len() + out_b.len() - 1);
+
+        // Both restored continuations must decode full coherent output cleanly.
+        assert_eq!(out_2a_cached.len(), 48);
+        assert_eq!(out_2b_cached.len(), 48);
+        let text_2a = tokenizer.decode_all(&out_2a_cached, true)?;
+        let text_2b = tokenizer.decode_all(&out_2b_cached, true)?;
+        assert!(!text_2a.trim().is_empty() && !text_2b.trim().is_empty());
+        Ok(())
     }
 
     #[test]
@@ -2490,6 +3052,9 @@ mod tests {
             prefill_idx: 0,
             engram_hist: [2; 3],
             pos: 0,
+            decoded_kv_tokens: Vec::new(),
+            kv_dirty_end: 0,
+            captured_win_blocks: 0,
             generated: 0,
             last_token: 1,
             recent_output: [0; 8],
@@ -2590,6 +3155,9 @@ mod tests {
                 prefill_idx: 0,
                 engram_hist: [2; 3],
                 pos: 0,
+                decoded_kv_tokens: Vec::new(),
+                kv_dirty_end: 0,
+                captured_win_blocks: 0,
                 generated: 0,
                 last_token: 10,
                 recent_output: [0; 8],
@@ -2623,6 +3191,9 @@ mod tests {
                 prefill_idx: 0,
                 engram_hist: [2; 3],
                 pos: 0,
+                decoded_kv_tokens: Vec::new(),
+                kv_dirty_end: 0,
+                captured_win_blocks: 0,
                 generated: 0,
                 last_token: 20,
                 recent_output: [0; 8],
@@ -2862,6 +3433,9 @@ mod tests {
             prefill_idx: 15,
             engram_hist: [2; 3],
             pos: 15,
+            decoded_kv_tokens: Vec::new(),
+            kv_dirty_end: 15,
+            captured_win_blocks: 0,
             generated: 0,
             last_token: 5,
             recent_output: [0; 8],

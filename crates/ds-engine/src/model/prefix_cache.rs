@@ -17,7 +17,7 @@ impl RigModelRunner {
 
     /// Total 128-token `WindowBlock`s already captured or queued in bounce DMA for `seq_slot`.
     #[inline]
-    pub(super) fn slot_total_win_blocks(&self, seq_slot: usize) -> usize {
+    pub(crate) fn slot_total_win_blocks(&self, seq_slot: usize) -> usize {
         let committed = self.slot_win_blocks.get(seq_slot).map_or(0, std::vec::Vec::len);
         let pending = self
             .win_bounce
@@ -229,6 +229,38 @@ impl RigModelRunner {
         Ok(())
     }
 
+    /// Capture any newly completed 128-token `WindowBlock`s during or at the end of decode
+    /// that remain intact in the sliding-window ring buffer.
+    ///
+    /// # Errors
+    /// Returns an error if copying window blocks from GPU memory fails.
+    pub fn capture_decode_window_blocks(
+        &mut self,
+        seq_slot: usize,
+        valid_pos: usize,
+        dirty_end: usize,
+        capture_mtp: bool,
+    ) -> Result<()> {
+        if self.is_probe_mode || seq_slot >= self.slot_win_blocks.len() {
+            return Ok(());
+        }
+        let existing = self.slot_total_win_blocks(seq_slot);
+        let limit = self.window_capture_limit(existing, valid_pos);
+        let blocks = super::decode_completed_window_blocks(
+            existing,
+            valid_pos,
+            dirty_end,
+            self.scratch.window_ring_cap,
+            limit,
+        );
+        let oldest_mtp = dirty_end.saturating_sub(WINDOW_RING_CAP);
+        for blk in blocks {
+            let mtp_intact = capture_mtp && blk * PREFIX_WIN_BLOCK >= oldest_mtp;
+            self.capture_prefill_window_block(seq_slot, (blk + 1) * PREFIX_WIN_BLOCK, mtp_intact)?;
+        }
+        Ok(())
+    }
+
     pub fn save_prefix_snapshot(
         &mut self,
         seq_slot: usize,
@@ -236,7 +268,37 @@ impl RigModelRunner {
         engram_hist: [i64; 3],
         save_mtp: bool,
     ) -> Result<()> {
-        self.save_snapshot(seq_slot, prefix_tokens, engram_hist, save_mtp, None)
+        self.save_snapshot(
+            seq_slot,
+            prefix_tokens,
+            engram_hist,
+            save_mtp,
+            None,
+            prefix_tokens.len(),
+        )
+    }
+
+    /// Save a post-decode KV + `DSpark` + Engram snapshot for a completed sequence, recording
+    /// `ring_written_end` so partial restores never read ring slots overwritten by rejected drafts.
+    ///
+    /// # Errors
+    /// Returns an error if draining pending transfers or copying GPU KV state fails.
+    pub fn save_post_decode_snapshot(
+        &mut self,
+        seq_slot: usize,
+        tokens: &[u32],
+        engram_hist: [i64; 3],
+        save_mtp: bool,
+        ring_written_end: usize,
+    ) -> Result<()> {
+        self.save_snapshot(
+            seq_slot,
+            tokens,
+            engram_hist,
+            save_mtp,
+            None,
+            ring_written_end.max(tokens.len()),
+        )
     }
 
     pub(crate) fn can_cache_prompt_logits(&self, len: usize) -> bool {
@@ -264,7 +326,7 @@ impl RigModelRunner {
             .copy_prefix_to_host(&mut logits, &head.stream);
         self.device.set_device(0)?;
         copied?;
-        self.save_snapshot(slot, tokens, hist, self.has_dspark(), Some(logits))
+        self.save_snapshot(slot, tokens, hist, self.has_dspark(), Some(logits), tokens.len())
     }
 
     pub(crate) fn sample_cached_prompt(
@@ -309,6 +371,7 @@ impl RigModelRunner {
         engram_hist: [i64; 3],
         save_mtp: bool,
         logits: Option<Vec<f32>>,
+        ring_written_end: usize,
     ) -> Result<()> {
         let len = prefix_tokens.len();
         let min_len = if logits.is_some() {
@@ -540,6 +603,7 @@ impl RigModelRunner {
             index_k,
             comp_kv_state,
             comp_sc_state,
+            ring_written_end: ring_written_end.max(len),
             approx_bytes,
             last_used: self.prefix_cache_clock,
         };
@@ -629,7 +693,9 @@ impl RigModelRunner {
                 .take(max_strict)
                 .take_while(|(a, b)| a == b)
                 .count();
-            let (cand_len, is_exact) = if lcp == slen {
+            let (cand_len, is_exact) = if lcp == slen
+                && window_snapshot_covers(slen, snap.ring_written_end, window_ring_cap)
+            {
                 (slen, true)
             } else {
                 // Arbitrary partial prefix must stop on an EVEN position so ratio-2 compressor
@@ -638,7 +704,8 @@ impl RigModelRunner {
                 if even_lcp < 64 {
                     continue;
                 }
-                let in_tail_ring = window_snapshot_covers(even_lcp, slen, window_ring_cap);
+                let in_tail_ring =
+                    window_snapshot_covers(even_lcp, snap.ring_written_end, window_ring_cap);
                 let blk_cov = snap.window_blocks.len() * PREFIX_WIN_BLOCK;
                 if !in_tail_ring && even_lcp > blk_cov {
                     even_lcp = blk_cov;
@@ -689,10 +756,12 @@ impl RigModelRunner {
             h
         };
 
-        let use_tail_ring = best_exact || window_snapshot_covers(best_len, slen, window_ring_cap);
+        let use_tail_ring = best_exact
+            || window_snapshot_covers(best_len, snap.ring_written_end, window_ring_cap);
         let mut dspark_restored = self.dspark.is_some();
         if use_tail_ring {
-            dspark_restored &= window_snapshot_covers(best_len, slen, WINDOW_RING_CAP);
+            dspark_restored &=
+                window_snapshot_covers(best_len, snap.ring_written_end, WINDOW_RING_CAP);
         }
         let saved_win_elems = slen.min(window_ring_cap) * ds41::HEAD_DIM;
         let saved_mtp_elems = slen.min(WINDOW_RING_CAP) * ds41::HEAD_DIM;

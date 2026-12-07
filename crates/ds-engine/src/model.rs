@@ -2433,6 +2433,33 @@ pub(crate) fn prefill_completed_window_blocks(
     blocks
 }
 
+/// Compute which contiguous 128-token `WindowBlock` indices are complete (`<= valid_pos`)
+/// and still intact inside `window_kv` (ring capacity `ring_cap`) given `dirty_end`
+/// (highest position + 1 written to the ring, including any speculative verification tail).
+pub(crate) fn decode_completed_window_blocks(
+    existing_blocks: usize,
+    valid_pos: usize,
+    dirty_end: usize,
+    ring_cap: usize,
+    max_blocks: usize,
+) -> Vec<usize> {
+    let max_end_blk = (valid_pos / PREFIX_WIN_BLOCK).min(max_blocks);
+    if existing_blocks >= max_end_blk {
+        return Vec::new();
+    }
+    let oldest_intact = dirty_end.saturating_sub(ring_cap);
+    let mut blocks = Vec::with_capacity(max_end_blk - existing_blocks);
+    for b_idx in existing_blocks..max_end_blk {
+        let b_start = b_idx * PREFIX_WIN_BLOCK;
+        if b_start < oldest_intact {
+            // Preserve contiguous [0 .. blocks.len() * 128) coverage without gaps.
+            break;
+        }
+        blocks.push(b_idx);
+    }
+    blocks
+}
+
 /// Determine whether a large-chunk prefill step `[start_pos .. start_pos + k)` needs `DSpark` KV seeding.
 /// Needed when capturing 128-token prefix blocks (`mtp_window_kv`), when approaching `prompt_len`
 /// (within `WINDOW_RING_CAP = 256` tokens), when approaching a shared-prefix `target`, or on final chunk.
@@ -2549,8 +2576,8 @@ pub struct DsparkState {
 /// One 128-token block of sliding-window KV (40 backbone + 3 MTP layers) stored in plain DDR4.
 /// `Arc`-shared across derived `PrefixSnapshot`s so multi-turn conversations never duplicate history,
 /// and populated from a pre-allocated 2-bank pinned bounce pool (ZERO per-block `cudaHostAlloc`!).
-const PREFIX_WIN_BLOCK: usize = 128; // matches SLIDING_WINDOW (half of WINDOW_RING_CAP = 256)
-const MAX_PREFIX_WIN_BLOCKS_PER_SNAP: usize = 1024; // up to 131,072 tokens of partial-prefix reuse (0 HBM, host LRU cap)
+pub(crate) const PREFIX_WIN_BLOCK: usize = 128; // matches SLIDING_WINDOW (half of WINDOW_RING_CAP = 256)
+pub(crate) const MAX_PREFIX_WIN_BLOCKS_PER_SNAP: usize = 1024; // up to 131,072 tokens of partial-prefix reuse (0 HBM, host LRU cap)
 const MAX_WIN_BOUNCE_SLOTS: usize = PREFILL_MAX_M / PREFIX_WIN_BLOCK; // 64 blocks per M<=8192 chunk
 const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_DSPARK_TAIL_M / PREFIX_WIN_BLOCK; // 4 blocks in trailing 512
 
@@ -2742,6 +2769,9 @@ struct PrefixSnapshot {
     index_k: Vec<PrefixWords>,       // 4 x [comp_len, 128]
     comp_kv_state: Vec<Vec<f32>>,    // 3 x [32, 512]
     comp_sc_state: Vec<Vec<f32>>,    // 3 x [32, 512]
+    /// Highest position + 1 written into `window_kv` / `mtp_window_kv` when this snapshot was
+    /// taken (`>= prefix_tokens.len()`, accounting for any speculative verification tail).
+    ring_written_end: usize,
     approx_bytes: usize,
     last_used: u64,
 }

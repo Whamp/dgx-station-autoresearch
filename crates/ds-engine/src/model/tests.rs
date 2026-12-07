@@ -638,6 +638,239 @@ fn restoring_backbone_tail_does_not_accept_overwritten_dspark_positions() {
 }
 
 #[test]
+fn decode_window_block_and_speculative_dirty_tail_bounds() {
+    // Speculative verification writes up to +5 rejected draft positions past snapshot_len,
+    // clobbering the oldest 5 slots of each ring buffer.
+    let snapshot_len = 2000;
+    let ring_written_end = snapshot_len + ds41::DSPARK_BLOCK_SIZE; // 2005
+    // Backbone ring (1152): oldest intact position is 2005 - 1152 = 853 -> needs prefix_len >= 981.
+    // Position 976 (976 - 128 = 848 = 2000 - 1152) would have read clobbered slots without ring_written_end!
+    assert!(!window_snapshot_covers(976, ring_written_end, GGUF_WINDOW_RING_CAP));
+    assert!(!window_snapshot_covers(980, ring_written_end, GGUF_WINDOW_RING_CAP));
+    assert!(window_snapshot_covers(981, ring_written_end, GGUF_WINDOW_RING_CAP));
+    assert!(window_snapshot_covers(snapshot_len, ring_written_end, GGUF_WINDOW_RING_CAP));
+    // DSpark ring (256): oldest intact position is 2005 - 256 = 1749 -> needs prefix_len >= 1877.
+    assert!(!window_snapshot_covers(1872, ring_written_end, WINDOW_RING_CAP));
+    assert!(!window_snapshot_covers(1876, ring_written_end, WINDOW_RING_CAP));
+    assert!(window_snapshot_covers(1877, ring_written_end, WINDOW_RING_CAP));
+    assert!(window_snapshot_covers(snapshot_len, ring_written_end, WINDOW_RING_CAP));
+
+    // Exact multiple-of-128 prompt end captures the trailing block skipped by prefill (`new_pos < plen`).
+    assert_eq!(
+        decode_completed_window_blocks(3, 512, 512, GGUF_WINDOW_RING_CAP, MAX_PREFIX_WIN_BLOCKS_PER_SNAP),
+        vec![3]
+    );
+    // Speculative decode jumping across a 128-token boundary captures the crossed block safely.
+    assert_eq!(
+        decode_completed_window_blocks(175, 22531, 22536, GGUF_WINDOW_RING_CAP, MAX_PREFIX_WIN_BLOCKS_PER_SNAP),
+        vec![175]
+    );
+    // Two-block pipelined yield captures both blocks in order while intact in the ring.
+    assert_eq!(
+        decode_completed_window_blocks(175, 22656, 22656, GGUF_WINDOW_RING_CAP, MAX_PREFIX_WIN_BLOCKS_PER_SNAP),
+        vec![175, 176]
+    );
+    // If earlier window_blocks were evicted (existing = 0 at pos = 30000), never create a gapped chain.
+    assert_eq!(
+        decode_completed_window_blocks(0, 30000, 30000, GGUF_WINDOW_RING_CAP, MAX_PREFIX_WIN_BLOCKS_PER_SNAP),
+        Vec::<usize>::new()
+    );
+    // Respects max_blocks cap.
+    assert_eq!(
+        decode_completed_window_blocks(1023, 1025 * 128, 1025 * 128, GGUF_WINDOW_RING_CAP, 1024),
+        vec![1023]
+    );
+}
+
+#[test]
+#[ignore = "requires an operator-approved four-GPU window, DS_GGUF_EXACT_REF=1, and DS_GGUF_PREFILL_STAGE_ROWS=256"]
+fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<()> {
+    ensure!(
+        std::env::var_os("DS_GGUF_EXACT_REF").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("DS_GGUF_PREFILL_STAGE_ROWS").as_deref()
+                == Some(std::ffi::OsStr::new("256")),
+        "run with DS_GGUF_EXACT_REF=1 DS_GGUF_PREFILL_STAGE_ROWS=256"
+    );
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(ds_config::DEFAULT_MODEL_DIR);
+    let tokenizer = ds_frontend::DeepSeekTokenizer::from_model_dir(&dir)?;
+    let store = Arc::new(GgufWeightStore::open(
+        &dir,
+        ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER,
+    )?);
+    let engram_hasher = Some(Arc::new(EngramHasher::from_model_dir(&dir)?));
+    let mut runner = RigModelRunner::load_full_with_engram(store, engram_hasher, 4, |_| {})?;
+    assert_eq!(runner.scratch.window_ring_cap, ds41::SLIDING_WINDOW + 256);
+
+    let read_logits = |runner: &RigModelRunner| -> Result<Vec<f32>> {
+        let gpu = ds_config::hw::NUM_GPUS - 1;
+        let last = &runner
+            .gguf_pipeline
+            .as_ref()
+            .context("missing GGUF pipeline")?
+            .gpus[gpu];
+        runner.device.set_device(gpu)?;
+        let mut logits = vec![0.0; ds41::VOCAB_SIZE];
+        last.scratch
+            .logits
+            .copy_prefix_to_host(&mut logits, &last.stream)?;
+        runner.device.set_device(0)?;
+        Ok(logits)
+    };
+    let prefill_all = |runner: &mut RigModelRunner,
+                       slot: usize,
+                       tokens: &[u32],
+                       start_pos: usize,
+                       mut hist: [i64; 3],
+                       capture_blocks: bool|
+     -> Result<(u32, [i64; 3])> {
+        let mut pos = start_pos;
+        let mut pred = 0u32;
+        let mut rng = 0u64;
+        while pos < tokens.len() {
+            let rem = tokens.len() - pos;
+            let k = rem.min(256);
+            let is_final = pos + k >= tokens.len();
+            let (tok_opt, next_hist) = runner.forward_real_prefill_chunk(
+                slot as i32,
+                pos,
+                &tokens[pos..pos + k],
+                None,
+                hist,
+                0.0,
+                1.0,
+                is_final,
+                tokens.len(),
+                None,
+                None,
+                &mut rng,
+            )?;
+            pos += k;
+            hist = next_hist;
+            if capture_blocks {
+                runner.capture_decode_window_blocks(slot, pos, pos, true)?;
+            }
+            if is_final {
+                pred = tok_opt.context("final prefill chunk missing prediction")?;
+            }
+        }
+        Ok((pred, hist))
+    };
+
+    let pad_cid = runner
+        .engram_hasher
+        .as_deref()
+        .map_or(2, EngramHasher::pad_compressed_id);
+    let base_text = format!(
+        "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\
+         You are a precise systems engineer. {}\
+         <｜User｜>Design a deterministic RFC 6902 JSON Patch engine.<｜Assistant｜><think>",
+        "Keep functions small and explicit. ".repeat(35),
+    );
+    let turn1_prompt = tokenizer.encode(&base_text)?;
+    assert!(turn1_prompt.len() >= 180);
+
+    // Turn 1: prefill + DSpark-5 speculative decode for >= 450 tokens (wrapping 384-token ring).
+    runner.reset_slot_prefix_blocks(0);
+    let (mut last_tok, mut hist) = prefill_all(&mut runner, 0, &turn1_prompt, 0, [pad_cid; 3], true)?;
+    let mut full_tokens = turn1_prompt.clone();
+    let mut pos = turn1_prompt.len();
+    let mut dirty_end = pos;
+    let mut rng = 0u64;
+    while full_tokens.len() < turn1_prompt.len() + 450 {
+        let (emitted, next_hist, _, _) = runner.forward_real_dspark_decode_b1(
+            0, pos, last_tok, hist, 6, true, 0.0, 1.0, &mut rng,
+        )?;
+        full_tokens.push(last_tok);
+        full_tokens.extend_from_slice(&emitted[..emitted.len() - 1]);
+        last_tok = *emitted.last().context("empty speculative emission")?;
+        dirty_end = dirty_end.max(pos + 1 + ds41::DSPARK_BLOCK_SIZE);
+        pos += emitted.len();
+        hist = next_hist;
+        assert_eq!(full_tokens.len(), pos);
+        runner.capture_decode_window_blocks(0, pos, dirty_end, true)?;
+    }
+    runner.save_post_decode_snapshot(0, &full_tokens, hist, true, dirty_end)?;
+
+    let followup = tokenizer.encode(
+        "<｜end▁of▁sentence｜><｜User｜>List the top 3 invariants.<｜Assistant｜><think>",
+    )?;
+
+    // 1. Exact post-decode restore vs LIVE slot 0 (no save/restore) AND fresh prefill from pos=0.
+    let mut turn2_exact = full_tokens.clone();
+    turn2_exact.extend_from_slice(&followup);
+    let (restored_exact, hist_exact, dspark_exact) = runner
+        .restore_prefix_snapshot(1, &turn2_exact)?
+        .context("exact post-decode snapshot miss")?;
+    assert_eq!(restored_exact, full_tokens.len());
+    assert!(dspark_exact, "exact post-decode restore must restore DSpark KV");
+    let (pred_2a_live, _) = prefill_all(&mut runner, 0, &turn2_exact, full_tokens.len(), hist, false)?;
+    let logits_2a_live = read_logits(&runner)?;
+    let (pred_2a_cached, _) = prefill_all(&mut runner, 1, &turn2_exact, restored_exact, hist_exact, false)?;
+    let logits_2a_cached = read_logits(&runner)?;
+    let max_abs_live_vs_cached = logits_2a_live
+        .iter()
+        .zip(&logits_2a_cached)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+
+    runner.reset_slot_prefix_blocks(2);
+    let (pred_2a_fresh, _) = prefill_all(&mut runner, 2, &turn2_exact, 0, [pad_cid; 3], false)?;
+    let logits_2a_fresh = read_logits(&runner)?;
+    let max_abs_2a = logits_2a_cached
+        .iter()
+        .zip(&logits_2a_fresh)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!(
+        "Exact post-decode restore (len={}, dirty_end={}): live_vs_cached={max_abs_live_vs_cached:.9} (pred {pred_2a_live} vs {pred_2a_cached}), cached_vs_fresh={max_abs_2a:.9} (pred {pred_2a_cached} vs {pred_2a_fresh})",
+        full_tokens.len(),
+        dirty_end
+    );
+    assert_eq!(
+        max_abs_live_vs_cached, 0.0,
+        "exact post-decode save+restore must be bit-identical to continuing live slot 0"
+    );
+    assert_eq!(pred_2a_live, pred_2a_cached);
+
+    // 2. Partial mid-decode WindowBlock restore outside 384-token backbone tail ring!
+    let diverge_at = (turn1_prompt.len() + 180) & !1;
+    assert!(
+        !window_snapshot_covers(diverge_at, dirty_end, runner.scratch.window_ring_cap),
+        "diverge_at={diverge_at} must lie outside tail ring for dirty_end={dirty_end}"
+    );
+    let mut turn2_partial = full_tokens[..diverge_at].to_vec();
+    turn2_partial.extend_from_slice(&followup);
+    let (restored_partial, hist_partial, dspark_partial) = runner
+        .restore_prefix_snapshot(1, &turn2_partial)?
+        .context("partial decode WindowBlock snapshot miss")?;
+    assert_eq!(restored_partial, diverge_at);
+    assert!(
+        dspark_partial,
+        "partial decode WindowBlock restore must also restore DSpark MTP KV"
+    );
+    let (pred_2b_cached, _) =
+        prefill_all(&mut runner, 1, &turn2_partial, restored_partial, hist_partial, false)?;
+    let logits_2b_cached = read_logits(&runner)?;
+
+    runner.reset_slot_prefix_blocks(2);
+    let (pred_2b_fresh, _) = prefill_all(&mut runner, 2, &turn2_partial, 0, [pad_cid; 3], false)?;
+    let logits_2b_fresh = read_logits(&runner)?;
+    let max_abs_2b = logits_2b_cached
+        .iter()
+        .zip(&logits_2b_fresh)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!(
+        "Partial decode WindowBlock restore (diverge_at={diverge_at}, full={}): cached_vs_fresh={max_abs_2b:.9} (pred {pred_2b_cached} vs {pred_2b_fresh})",
+        full_tokens.len()
+    );
+    assert_eq!(pred_2b_cached, pred_2b_fresh, "partial decode WindowBlock restore must match fresh argmax");
+    Ok(())
+}
+
+#[test]
 fn prefill_window_block_and_dspark_seed_planning() {
     // Full 512-token chunk starting at 0 captures blocks 0, 1, 2, 3 when prompt_len > 512.
     assert_eq!(

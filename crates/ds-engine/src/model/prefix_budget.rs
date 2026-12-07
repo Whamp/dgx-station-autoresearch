@@ -44,23 +44,29 @@ fn earlier_revision(saved: &[u32], incoming: &[u32]) -> bool {
         && incoming.starts_with(&saved[..shared])
 }
 
-/// Shared BF16 chunks count once while at least one cached snapshot owns them.
+/// Shared BF16 chunks and `Arc<WindowBlock>` pages count once while at least one cached snapshot owns them.
 fn excess_bytes(cache: &[PrefixSnapshot], incoming: &PrefixSnapshot) -> usize {
     let snapshots = cache.iter().chain(std::iter::once(incoming));
     let logical: usize = snapshots.clone().map(|snap| snap.approx_bytes).sum();
     if logical <= MAX_PREFIX_SNAPSHOT_BYTES {
         return 0;
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen_words = std::collections::HashSet::new();
+    let mut seen_blocks = std::collections::HashSet::new();
     let mut duplicate_bytes = 0;
     for snap in snapshots {
         for words in snap.compress_kv.iter().chain(&snap.index_k) {
             if let PrefixWords::Chunks(chunks) = words {
                 for chunk in chunks {
-                    if !seen.insert(chunk.as_ptr()) {
+                    if !seen_words.insert(chunk.as_ptr()) {
                         duplicate_bytes += size_of_val(chunk.as_ref());
                     }
                 }
+            }
+        }
+        for block in &snap.window_blocks {
+            if !seen_blocks.insert(std::sync::Arc::as_ptr(block)) {
+                duplicate_bytes += block.approx_bytes;
             }
         }
     }
@@ -70,25 +76,26 @@ fn excess_bytes(cache: &[PrefixSnapshot], incoming: &PrefixSnapshot) -> usize {
 pub(super) fn make_snapshot_space(cache: &mut Vec<PrefixSnapshot>, incoming: &mut PrefixSnapshot) {
     let mut excess = excess_bytes(cache, incoming);
     if excess > 0 {
-        let mut oldest: Vec<_> = cache
-            .iter_mut()
-            .filter(|s| !s.window_blocks.is_empty())
+        let mut oldest: Vec<usize> = (0..cache.len())
+            .filter(|&i| !cache[i].window_blocks.is_empty())
             .collect();
-        oldest.sort_unstable_by_key(|s| s.last_used);
-        for snap in oldest {
-            let freed =
-                discard_window_tail(&mut snap.window_blocks, &mut snap.approx_bytes, excess);
-            excess = excess.saturating_sub(freed);
+        oldest.sort_unstable_by_key(|&i| cache[i].last_used);
+        for idx in oldest {
+            let snap = &mut cache[idx];
+            discard_window_tail(&mut snap.window_blocks, &mut snap.approx_bytes, excess);
+            excess = excess_bytes(cache, incoming);
             if excess == 0 {
                 break;
             }
         }
-        let freed = discard_window_tail(
-            &mut incoming.window_blocks,
-            &mut incoming.approx_bytes,
-            excess,
-        );
-        excess = excess.saturating_sub(freed);
+        if excess > 0 {
+            discard_window_tail(
+                &mut incoming.window_blocks,
+                &mut incoming.approx_bytes,
+                excess,
+            );
+            excess = excess_bytes(cache, incoming);
+        }
     }
     while !cache.is_empty() && (excess > 0 || cache.len() >= MAX_PREFIX_SNAPSHOTS) {
         let Some((victim, _)) = cache.iter().enumerate().min_by_key(|(_, s)| {
@@ -208,6 +215,7 @@ mod tests {
             index_k: vec![],
             comp_kv_state: vec![],
             comp_sc_state: vec![],
+            ring_written_end: 1024,
             approx_bytes: retained + history,
             last_used,
         }
@@ -323,5 +331,57 @@ mod tests {
             .index_k
             .push(PrefixWords::Chunks(vec![Arc::from([1, 2])]));
         assert_eq!(excess_bytes(&[other], &incoming), 3);
+    }
+
+    #[test]
+    fn shared_window_blocks_count_once_and_recompute_excess_on_trim() {
+        use std::sync::Arc;
+        let shared_blk = Arc::new(WindowBlock {
+            window_kv: vec![],
+            mtp_window_kv: None,
+            approx_bytes: 5 * GIB,
+        });
+        let unique_blk = Arc::new(WindowBlock {
+            window_kv: vec![],
+            mtp_window_kv: None,
+            approx_bytes: 4 * GIB,
+        });
+        let make_shared = |key: u32, last_used: u64| {
+            let mut s = snapshot(key, GIB, 0, last_used);
+            s.window_blocks.push(Arc::clone(&shared_blk));
+            s.approx_bytes += shared_blk.approx_bytes;
+            s
+        };
+        // Four turns sharing one 5 GiB WindowBlock use 4*1 GiB + 5 GiB = 9 GiB physical
+        // (< 16 GiB cap), even though logical approx_bytes sums to 24 GiB.
+        let mut cache: Vec<_> = (1..=3).map(|k| make_shared(k, k.into())).collect();
+        let mut incoming = make_shared(4, 4);
+        assert_eq!(excess_bytes(&cache, &incoming), 0);
+        make_snapshot_space(&mut cache, &mut incoming);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.iter().all(|s| s.window_blocks.len() == 1));
+        assert_eq!(incoming.window_blocks.len(), 1);
+
+        // When physical bytes exceed 16 GiB, trimming a shared block from only the oldest
+        // snapshot does not free its physical bytes; make_snapshot_space must keep trimming
+        // until the remaining shared owners release it too.
+        let mut s1 = snapshot(1, 5 * GIB, 0, 1);
+        s1.window_blocks.push(Arc::clone(&shared_blk));
+        s1.approx_bytes += shared_blk.approx_bytes;
+        let mut s2 = snapshot(2, 5 * GIB, 0, 2);
+        s2.window_blocks.push(Arc::clone(&shared_blk));
+        s2.approx_bytes += shared_blk.approx_bytes;
+        let mut s3 = snapshot(3, 5 * GIB, 0, 3);
+        s3.window_blocks.push(Arc::clone(&unique_blk));
+        s3.approx_bytes += unique_blk.approx_bytes;
+        // Physical total: 3*5 GiB retained + 5 GiB shared + 4 GiB unique = 24 GiB -> excess 8 GiB.
+        let mut cache = vec![s1, s2];
+        assert_eq!(excess_bytes(&cache, &s3), 8 * GIB);
+        make_snapshot_space(&mut cache, &mut s3);
+        assert_eq!(excess_bytes(&cache, &s3), 0);
+        assert_eq!(cache.len(), 2);
+        assert!(cache[0].window_blocks.is_empty());
+        assert!(cache[1].window_blocks.is_empty());
+        assert!(s3.window_blocks.is_empty());
     }
 }
