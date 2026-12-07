@@ -1068,6 +1068,173 @@ __global__ void gguf_kquant_bias128_m2_kernel(
     }
 }
 
+__device__ __forceinline__ void bytes4_to_bf16_bias128(uint32_t bytes, uint32_t& out0, uint32_t& out1) {
+    // 0x4300 is 128.0 in BF16; placing each 4- or 5-bit quant (0..31) in the low byte
+    // yields exact BF16(128.0 + q) for native FP32-accumulated BF16 Tensor Core MMA.
+    const uint32_t bias = 0x43004300u;
+    asm("prmt.b32 %0, %1, %2, 0x5150;" : "=r"(out0) : "r"(bytes), "r"(bias));
+    asm("prmt.b32 %0, %1, %2, 0x5352;" : "=r"(out1) : "r"(bytes), "r"(bias));
+}
+
+// 4-row x 4-K-chunk diagonal BF16 Tensor Core GEMV for Q4_K / Q5_K at M in {1, 2}.
+// Each warp loads 32B-coalesced weight sectors from 4 consecutive rows and evaluates all
+// 64 weights (2 subblocks) x 4 rows x 2 tokens in one mma.m16n8k16.f32.bf16.bf16.f32.
+template <DsGgufType Format, int Warps, bool SplitK, typename Output, typename Slices>
+__global__ void __launch_bounds__(Warps * 32, 8) gguf_kquant_diag4_mma_kernel(
+    const uint16_t* __restrict__ input,
+    const __grid_constant__ Slices slices,
+    Output* __restrict__ output,
+    int m, int n, int k, int groups) {
+    static_assert(Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K);
+    constexpr bool is_q5 = (Format == DS_GGUF_Q5_K);
+    constexpr int bbytes = block_bytes<Format>;
+    constexpr int nib_off = is_q5 ? 48 : 16;
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int group = lane >> 2;
+    const int tid4 = lane & 3;
+    const int row_local = group & 3;
+    const int half16 = group >> 2;
+    const int g = blockIdx.y;
+
+    const int first_row = SplitK ? (blockIdx.x * 4) : ((blockIdx.x * Warps + warp) * 4);
+    if (first_row >= n) return;
+    const int row = min(first_row + row_local, n - 1);
+
+    const uint8_t* weights;
+    if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs>) weights = slices.slices[g];
+    else weights = slices;
+
+    const int n_blocks = k / 256;
+    const size_t row_stride = static_cast<size_t>(n_blocks) * bbytes;
+    const uint8_t* w_row = weights + static_cast<size_t>(row) * row_stride;
+
+    const int blk_start = SplitK ? (n_blocks * warp / Warps) : 0;
+    const int blk_end   = SplitK ? (n_blocks * (warp + 1) / Warps) : n_blocks;
+
+    const int b_kc = group >> 1;
+    const int b_tok = group & 1;
+    const int b_sub_off = (b_kc >> 1) * 32 + (b_kc & 1) * 16 + 4 * tid4;
+    const uint16_t* x_base = (b_tok < m)
+        ? (input + (static_cast<size_t>(b_tok) * groups + g) * k + b_sub_off)
+        : nullptr;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    const bool is_lo = (tid4 == half16);
+    const bool is_hi = (tid4 == half16 + 2);
+
+    for (int blk = blk_start; blk < blk_end; ++blk) {
+        const uint8_t* bp = w_row + static_cast<size_t>(blk) * bbytes;
+        const uint32_t hw = __ldg(reinterpret_cast<const uint32_t*>(bp) + tid4);
+        const int base_l = group * 4;
+        const uint32_t hx = __shfl_sync(0xffffffffu, hw, base_l + 0);
+        const uint32_t hy = __shfl_sync(0xffffffffu, hw, base_l + 1);
+        const uint32_t hz = __shfl_sync(0xffffffffu, hw, base_l + 2);
+        const uint32_t hww = __shfl_sync(0xffffffffu, hw, base_l + 3);
+        const float2 dd = __half22float2(
+            __halves2half2(__ushort_as_half(hx & 0xffffu), __ushort_as_half(hx >> 16)));
+
+        uint32_t high = 0u;
+        if constexpr (is_q5) {
+            high = __ldg(reinterpret_cast<const uint32_t*>(bp + 16 + 16 * half16) + tid4);
+        }
+
+        const int k_base = blk * 256;
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const int sb_lo = 2 * pair;
+            const int sb_hi = 2 * pair + 1;
+
+            const uint32_t low = __ldg(reinterpret_cast<const uint32_t*>(bp + nib_off + 32 * pair + 16 * half16) + tid4);
+            const uint2 xv = x_base
+                ? __ldg(reinterpret_cast<const uint2*>(x_base + k_base + 64 * pair))
+                : make_uint2(0u, 0u);
+
+            float xsum = (__uint_as_float(xv.x << 16) + __uint_as_float(xv.x & 0xffff0000u))
+                       + (__uint_as_float(xv.y << 16) + __uint_as_float(xv.y & 0xffff0000u));
+            xsum += __shfl_xor_sync(0xffffffffu, xsum, 1);
+            xsum += __shfl_xor_sync(0xffffffffu, xsum, 2);
+            const float xsum_t0 = __shfl_sync(0xffffffffu, xsum, (2 * tid4 + 0) * 4);
+            const float xsum_t1 = __shfl_sync(0xffffffffu, xsum, (2 * tid4 + 1) * 4);
+
+            uint32_t a0, a1, a2, a3;
+            const uint32_t q_lo = (low & 0x0f0f0f0fu) | (is_q5 ? (((high >> sb_lo) & 0x01010101u) << 4) : 0u);
+            const uint32_t q_hi = ((low >> 4) & 0x0f0f0f0fu) | (is_q5 ? (((high >> sb_hi) & 0x01010101u) << 4) : 0u);
+            bytes4_to_bf16_bias128(q_lo, a0, a2);
+            bytes4_to_bf16_bias128(q_hi, a1, a3);
+
+            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=f"(c0), "=f"(c1), "=f"(c2), "=f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                  "r"(xv.x), "r"(xv.y),
+                  "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+
+            if (is_lo || is_hi) {
+                const int sb = is_lo ? sb_lo : sb_hi;
+                unsigned sc, mn;
+                if (sb < 4) {
+                    const int sh = 8 * sb;
+                    sc = (hy >> sh) & 63u;
+                    mn = (hz >> sh) & 63u;
+                } else {
+                    const int sh = 8 * (sb - 4);
+                    sc = ((hww >> sh) & 15u) | (((hy >> (sh + 6)) & 3u) << 4);
+                    mn = ((hww >> (sh + 4)) & 15u) | (((hz >> (sh + 6)) & 3u) << 4);
+                }
+                const float d = dd.x * u8_to_f32_fast(sc);
+                const float em = __fmaf_rn(128.0f, d, dd.y * u8_to_f32_fast(mn));
+                const float d0 = is_lo ? c0 : c2;
+                const float d1 = is_lo ? c1 : c3;
+                acc0 = __fmaf_rn(d, d0, __fmaf_rn(-em, xsum_t0, acc0));
+                acc1 = __fmaf_rn(d, d1, __fmaf_rn(-em, xsum_t1, acc1));
+            }
+        }
+    }
+
+    acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
+    acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
+    acc0 += __shfl_xor_sync(0xffffffffu, acc0, 17);
+    acc1 += __shfl_xor_sync(0xffffffffu, acc1, 17);
+
+    if constexpr (SplitK) {
+        __shared__ float smem[Warps][4][2];
+        if (half16 == 0 && tid4 == 0) {
+            smem[warp][row_local][0] = acc0;
+            smem[warp][row_local][1] = acc1;
+        }
+        __syncthreads();
+        if (warp == 0 && half16 == 0 && tid4 == 0 && first_row + row_local < n) {
+            float s0 = smem[0][row_local][0], s1 = smem[0][row_local][1];
+#pragma unroll
+            for (int w = 1; w < Warps; ++w) {
+                s0 += smem[w][row_local][0];
+                s1 += smem[w][row_local][1];
+            }
+            const size_t base0 = static_cast<size_t>(g) * n + first_row + row_local;
+            if constexpr (std::is_same_v<Output, float>) output[base0] = s0;
+            else output[base0] = f32_to_bf16(s0);
+            if (m > 1) {
+                const size_t base1 = static_cast<size_t>(groups + g) * n + first_row + row_local;
+                if constexpr (std::is_same_v<Output, float>) output[base1] = s1;
+                else output[base1] = f32_to_bf16(s1);
+            }
+        }
+    } else if (half16 == 0 && tid4 == 0 && first_row + row_local < n) {
+        const size_t base0 = static_cast<size_t>(g) * n + first_row + row_local;
+        if constexpr (std::is_same_v<Output, float>) output[base0] = acc0;
+        else output[base0] = f32_to_bf16(acc0);
+        if (m > 1) {
+            const size_t base1 = static_cast<size_t>(groups + g) * n + first_row + row_local;
+            if constexpr (std::is_same_v<Output, float>) output[base1] = acc1;
+            else output[base1] = f32_to_bf16(acc1);
+        }
+    }
+}
+
 template <typename Output, int kBatch>
 __global__ void gguf_q6k_staged_gemv(
     const uint16_t* __restrict__ input,
@@ -2040,6 +2207,22 @@ int launch_gemv(
             } else {
                 gguf_reordered_k_gemv<Format, 6, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
                     input, weights, output, n, k, 1);
+            }
+            return cudaGetLastError();
+        }
+    }
+    if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
+        if ((m == 1 || m == 2) && k % 256 == 0 && !gguf_exact_reference() &&
+            reinterpret_cast<uintptr_t>(weights) % align == 0 &&
+            reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0) {
+            if (n <= 2048 && k >= 1024) {
+                const unsigned grid_n = (static_cast<unsigned>(n) + 3u) / 4u;
+                gguf_kquant_diag4_mma_kernel<Format, 4, true, Output, const uint8_t*>
+                    <<<grid_n, kThreads, 0, st>>>(input, weights, output, m, n, k, 1);
+            } else {
+                const unsigned grid_n = (static_cast<unsigned>(n) + 15u) / 16u;
+                gguf_kquant_diag4_mma_kernel<Format, 4, false, Output, const uint8_t*>
+                    <<<grid_n, kThreads, 0, st>>>(input, weights, output, m, n, k, 1);
             }
             return cudaGetLastError();
         }
@@ -4330,12 +4513,10 @@ int launch_grouped(
                             input, slices, output, rank, k, groups);
                     }
                 } else {
-                    if (m == 1) {
-                        gguf_kquant_bias128_m1_kernel<DS_GGUF_Q5_K, 4, 1, uint16_t, Slices>
-                            <<<grid, kThreads, 0, st>>>(input, slices, output, rank, k);
-                    } else if (m == 2) {
-                        gguf_kquant_bias128_m2_kernel<DS_GGUF_Q5_K, 4, uint16_t, Slices>
-                            <<<grid, kThreads, 0, st>>>(input, slices, output, rank, k, groups);
+                    if (m == 1 || m == 2) {
+                        const dim3 diag_grid((static_cast<unsigned>(rank) + 15u) / 16u, groups);
+                        gguf_kquant_diag4_mma_kernel<DS_GGUF_Q5_K, 4, false, uint16_t, Slices>
+                            <<<diag_grid, kThreads, 0, st>>>(input, slices, output, m, rank, k, groups);
                     } else if (m == 4) {
                         gguf_reordered_k_gemv<DS_GGUF_Q5_K, 4, uint16_t, Slices, true><<<grid, kThreads, 0, st>>>(
                             input, slices, output, rank, k, groups);
