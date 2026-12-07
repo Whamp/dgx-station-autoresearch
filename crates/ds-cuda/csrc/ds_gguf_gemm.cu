@@ -685,6 +685,17 @@ __device__ __forceinline__ void accumulate_gguf_block(
     }
 }
 
+struct StagedCompactActivation {
+    const uint16_t* values;
+    int stride;
+
+    __device__ __forceinline__ float4 load4(int token, int col) const {
+        const uint2 pair = *reinterpret_cast<const uint2*>(values + token * stride + col);
+        return make_float4(__uint_as_float(pair.x << 16), __uint_as_float(pair.x & 0xffff0000u),
+                           __uint_as_float(pair.y << 16), __uint_as_float(pair.y & 0xffff0000u));
+    }
+};
+
 // Four adjacent Q8_0 blocks share a warp. Each eight-lane group reads
 // the packed quants in four-byte chunks and keeps its dot in FP32.
 template <int Batch, bool Aligned, bool Exact, typename Read>
@@ -701,14 +712,23 @@ __device__ __forceinline__ void accumulate_q8_blocks(
         else scale_bits = load_le16(block);
     }
     const float scale = half_bits_to_float(__shfl_sync(0xffffffffu, scale_bits, 0, 8));
+    // Signed int8 [-128..127] XOR 0x80 -> unsigned [0..255] with bias 128; hoisted across Batch.
+    const float4 q = expand_quant_bytes<128>(quant ^ 0x80808080u);
 #pragma unroll
     for (int token = 0; token < Batch; ++token) {
         if (Exact || token < batch) {
-            float dot = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float q = static_cast<int8_t>(quant >> (8 * j));
-                dot = __fmaf_rn(read(token, 32 * group + first + j), q, dot);
+            float dot;
+            if constexpr (std::is_same_v<Read, StagedCompactActivation>) {
+                const float4 x = read.load4(token, 32 * group + first);
+                dot = __fmaf_rn(x.x, q.x, 0.0f);
+                dot = __fmaf_rn(x.y, q.y, dot);
+                dot = __fmaf_rn(x.z, q.z, dot);
+                dot = __fmaf_rn(x.w, q.w, dot);
+            } else {
+                dot = __fmaf_rn(read(token, 32 * group + first + 0), q.x, 0.0f);
+                dot = __fmaf_rn(read(token, 32 * group + first + 1), q.y, dot);
+                dot = __fmaf_rn(read(token, 32 * group + first + 2), q.z, dot);
+                dot = __fmaf_rn(read(token, 32 * group + first + 3), q.w, dot);
             }
             sums[token] = __fmaf_rn(scale, dot, sums[token]);
         }
@@ -752,6 +772,91 @@ __device__ __forceinline__ void dot_row(
 #pragma unroll
     for (int token = 0; token < Batch; ++token) {
         sums[token] = reduce_gguf_dot<Format>(sums[token]);
+    }
+}
+
+template <typename Output>
+__global__ void gguf_q6k_staged_m5_gemv(
+    const uint16_t* __restrict__ input,
+    const uint8_t* __restrict__ weights,
+    Output* __restrict__ output,
+    int n, int k) {
+    constexpr int kWarps = 8;
+    constexpr int kBatch = 5;
+    constexpr int kTile = 256;
+    alignas(16) __shared__ uint16_t act[2][kBatch][kTile];
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarps + warp;
+    const int half = lane >> 4;
+    const int parity = (lane >> 3) & 1;
+    const int word = lane & 7;
+    const int num_blocks = k / kTile;
+    const uint8_t* w_base = row < n ? weight_row<DS_GGUF_Q6_K>(weights, row, k) : nullptr;
+
+    auto stage_block = [&](int buf, int blk_idx) {
+        const int first = blk_idx * kTile;
+        // 5 tokens * 32 uint4 = 160 vectors across 256 threads (1 LDG.E.128 on active threads).
+        if (threadIdx.x < kBatch * (kTile / 8)) {
+            const int tok = threadIdx.x >> 5;
+            const int vec = threadIdx.x & 31;
+            reinterpret_cast<uint4*>(act[buf][tok])[vec] =
+                __ldg(reinterpret_cast<const uint4*>(input + static_cast<size_t>(tok) * k + first) + vec);
+        }
+    };
+
+    stage_block(0, 0);
+    __syncthreads();
+
+    float sums[kBatch] = {};
+    for (int b = 0; b < num_blocks; ++b) {
+        const int cur = b & 1;
+        const int nxt = cur ^ 1;
+        if (b + 1 < num_blocks) {
+            stage_block(nxt, b + 1);
+        }
+        if (row < n) {
+            const uint8_t* block = w_base + static_cast<size_t>(b) * block_bytes<DS_GGUF_Q6_K>;
+            const unsigned low = load_packed_halfwords<true>(block + 64 * half + 32 * parity + 4 * word);
+            const unsigned high = load_packed_halfwords<true>(block + 128 + 32 * half + 4 * word);
+            const unsigned tail_hw = lane < 9
+                ? __ldg(reinterpret_cast<const uint16_t*>(block + 192) + lane)
+                : 0u;
+            const float delta = half_bits_to_float(__shfl_sync(0xffffffffu, tail_hw, 8));
+#pragma unroll
+            for (int nibble = 0; nibble < 2; ++nibble) {
+                const int subblock = 4 * half + parity + 2 * nibble;
+                const int scale_index = 2 * subblock + (word >> 2);
+                const unsigned scale_pair = __shfl_sync(0xffffffffu, tail_hw, scale_index >> 1);
+                const int8_t raw_scale = static_cast<int8_t>((scale_pair >> ((scale_index & 1) * 8)) & 0xffu);
+                const float scale = delta * raw_scale;
+                const unsigned quants = ((low >> (4 * nibble)) & 0x0f0f0f0fu) |
+                                        (((high >> (2 * parity + 4 * nibble)) & 0x03030303u) << 4);
+                const float4 q = expand_quant_bytes<32>(quants);
+                const int offset = 32 * subblock + 4 * word;
+#pragma unroll
+                for (int token = 0; token < kBatch; ++token) {
+                    const uint2 pair = *reinterpret_cast<const uint2*>(&act[cur][token][offset]);
+                    float dot = __fmaf_rn(__uint_as_float(pair.x << 16), q.x, 0.0f);
+                    dot = __fmaf_rn(__uint_as_float(pair.x & 0xffff0000u), q.y, dot);
+                    dot = __fmaf_rn(__uint_as_float(pair.y << 16), q.z, dot);
+                    dot = __fmaf_rn(__uint_as_float(pair.y & 0xffff0000u), q.w, dot);
+                    sums[token] = __fmaf_rn(scale, dot, sums[token]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (row >= n) return;
+#pragma unroll
+    for (int token = 0; token < kBatch; ++token) {
+        const float value = reduce_gguf_dot<DS_GGUF_Q6_K>(sums[token]);
+        if (lane == 0) {
+            const size_t dest = static_cast<size_t>(token) * n + row;
+            if constexpr (std::is_same_v<Output, float>) output[dest] = value;
+            else output[dest] = f32_to_bf16(value);
+        }
     }
 }
 
@@ -861,6 +966,22 @@ __device__ __forceinline__ void stage_compact_activation(
     const uint16_t* input, uint16_t* staged, int length, float* sums) {
     constexpr bool k_min = Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K;
     const bool aligned = reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0;
+    if constexpr (Format == DS_GGUF_Q8_0) {
+        // Keep Q8_0 compact BF16 activations contiguous so accumulate_q8_blocks
+        // can issue a single 64-bit LDS.64 (uint2) per token without bank conflicts.
+        for (int first = threadIdx.x * 8; first < length; first += blockDim.x * 8) {
+            if (aligned) {
+                reinterpret_cast<uint4*>(staged + first)[0] =
+                    __ldg(reinterpret_cast<const uint4*>(input + first));
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    staged[first + j] = input[first + j];
+                }
+            }
+        }
+        return;
+    }
     for (int first = threadIdx.x * 8; first < length; first += blockDim.x * 8) {
         uint4 packed{};
         if (aligned) packed = reinterpret_cast<const uint4*>(input + first)[0];
@@ -908,9 +1029,13 @@ __global__ void gguf_tiled_gemv_kernel(
     auto* staged_bf16 = reinterpret_cast<uint16_t*>(activation);
     auto* compact_sums = activation + Batch * TileK / 2;
     const auto read = [&](int token, int col) {
-        const int index = activation_index<Format>(col);
-        if constexpr (compact) return bf16_to_f32(staged_bf16[token * TileK + index]);
-        else return activation[token * stride + index];
+        if constexpr (compact && Format == DS_GGUF_Q8_0) {
+            return bf16_to_f32(staged_bf16[token * TileK + col]);
+        } else {
+            const int index = activation_index<Format>(col);
+            if constexpr (compact) return bf16_to_f32(staged_bf16[token * TileK + index]);
+            else return activation[token * stride + index];
+        }
     };
     const bool aligned = reinterpret_cast<uintptr_t>(weights) % alignment == 0;
     float sums[Batch] = {};
@@ -935,9 +1060,14 @@ __global__ void gguf_tiled_gemv_kernel(
                 int offset = 0;
                 if constexpr (Format == DS_GGUF_Q8_0) {
                     for (; offset + 128 <= length; offset += 128, block += 4 * block_bytes<Format>) {
-                        accumulate_q8_blocks<Batch, Aligned, Exact>(block, lane, batch, [&](int token, int col) {
-                            return read(token, offset + col);
-                        }, sums);
+                        if constexpr (compact) {
+                            accumulate_q8_blocks<Batch, Aligned, Exact>(
+                                block, lane, batch, StagedCompactActivation{staged_bf16 + offset, TileK}, sums);
+                        } else {
+                            accumulate_q8_blocks<Batch, Aligned, Exact>(block, lane, batch, [&](int token, int col) {
+                                return read(token, offset + col);
+                            }, sums);
+                        }
                     }
                 }
                 for (; offset < length; offset += block_values<Format>, block += block_bytes<Format>) {
@@ -1598,8 +1728,14 @@ int launch_gemv(
                 gguf_reordered_k_gemv<Format, 4, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
                     input, weights, output, n, k, 1);
             } else if (m == 5) {
-                gguf_reordered_k_gemv<Format, 5, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
-                    input, weights, output, n, k, 1);
+                if (k % 256 == 0) {
+                    const unsigned rows8 = (static_cast<unsigned>(n) + 7u) / 8u;
+                    gguf_q6k_staged_m5_gemv<Output><<<rows8, 8 * kWarpSize, 0, st>>>(
+                        input, weights, output, n, k);
+                } else {
+                    gguf_reordered_k_gemv<Format, 5, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                        input, weights, output, n, k, 1);
+                }
             } else {
                 gguf_reordered_k_gemv<Format, 6, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
                     input, weights, output, n, k, 1);
