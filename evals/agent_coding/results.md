@@ -2,6 +2,52 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-07: Full 9-task real-Pi `bundle9` at C=8 + `C=1..8` 22K Pi-cut sweep — GPU 3 index mirror, local GPU 3 head, and diagonal BF16 Tensor Core `Q4_K`/`Q5_K` MMA (`942cb1e`)
+
+Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `942cb1e` (`ec7138e` + `cb76b1c` + `942cb1e`):
+- **GPU 3 local mirror of `device_index_keys[3]`** (`ec7138e`): eliminates 42–53× PCIe P2P slowdown (`1,979 µs → ~37 µs`) in Layers 32/36 `indexer_score_tc_32x128_candidates_kernel` on GPU 3, reclaiming GPU 3's 256 MiB prefill index mirror and mirroring Layer 20 writes + prefix-cache restores bit-exactly.
+- **Local GPU 3 `lm_head` projection during active peer waves** (`cb76b1c`): keeps `HeadShards` on GPU 3 whenever peer stages `0..2` are concurrently executing, removing `~730 µs` peer-backbone contention while preserving 4-way `HeadShards` when peers are idle (`C=1`).
+- **4-row × 4-K-chunk diagonal BF16 Tensor Core MMA kernel (`gguf_kquant_diag4_mma_kernel`)** (`942cb1e`): replaces FP32 compute-bound `Q4_K`/`Q5_K` `M=1..2` dense projections with 32B-coalesced `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (plus 4-way SplitK for narrow shapes `n <= 2048`), lifting dense throughput across all 7 projections from `392 → 636 GB/s` (`1.62×` at `M=2`, `1.28×` at `M=1`, zero spills).
+
+### Controlled 22K real-Pi cut sweep (`384` out, `T=1.0`, `100%` warm cache)
+
+| Wave | Baseline (`1dc7ddc`) | `cb76b1c` (+ index mirror & local head) | **`942cb1e` (+ Diag4 BF16 MMA)** | Gain vs `1dc7ddc` |
+| --- | ---: | ---: | ---: | ---: |
+| `C=1` warm (`cron_next`) | 71.66 tok/s | 75.84 tok/s | **86.66 tok/s** | **+20.9%** |
+| `C=1` warm (`json_patch`) | 72.92 tok/s | 79.40 tok/s | **83.22 tok/s** | **+14.1%** |
+| `C=4` warm (`all 4`) | 130.04 agg (33.45/s) | 141.88 agg (36.18/s) | **154.50 agg (39.79/s)** | **+18.8%** |
+| `C=6` warm | 143.18 agg (24.56/s) | 157.11 agg (27.26/s) | **182.37 agg (31.52/s)** | **+27.4%** |
+| `C=8` warm | 162.82 agg (21.18/s) | 189.79 agg (24.71/s) | **217.29 agg (28.32/s)** | **+33.5%** |
+
+### Full 9-task `bundle9` scoreboard (all 9 tasks, heaviest-first order, 215 hidden tests)
+
+| Run | Concurrency | Hidden tests | Wall time | Output tokens | Cache % | Mean task tok/s | Sustained agg tok/s | Watchdog / OOM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Maya `1.1.85` | C=2 | 213/215 | 150.7 min | 531,825 | 98.0% | 34.5 | 58.8 | 1 OOM |
+| Native `00f7408` | C=2 | 215/215 | 93.8 min | 370,689 | 98.0% | 34.8 | 65.9 | 1 OOM |
+| Native `9305661` (C=4) | C=4 | 215/215 | 50.0 min | 356,699 | 97.6% | 32.6 | 118.8 | 0 |
+| Native `9305661` (C=6) | C=6 | 215/215 | 44.0 min | 333,453 | 97.8% | 24.4 | 126.3 | 0 |
+| **Native `942cb1e` (C=8)** | **C=8** | **215/215** | **36.8 min** | **352,681** | **97.6%** | **28.6** | **159.8** | **0** |
+
+### Per-task breakdown (`942cb1e` C=8)
+
+| Task | Score | Min | Reqs | Out tok | Cache % | Tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `json_patch` | 38/38 | 36.1 | 16 | 68,156 | 94.1% | 31.5 |
+| `cron_next` | 47/47 | 36.4 | 16 | 69,504 | 96.9% | 31.8 |
+| `expr_eval` | 53/53 | 34.5 | 16 | 63,700 | 98.8% | 30.7 |
+| `semver` | 23/23 | 26.3 | 22 | 42,708 | 99.1% | 27.1 |
+| `csv_fix` | 12/12 | 18.7 | 13 | 27,794 | 98.7% | 24.8 |
+| `ttl_lru` | 12/12 | 10.4 | 10 | 14,924 | 97.5% | 24.0 |
+| `shop_pricing` | 10/10 | 23.2 | 17 | 36,215 | 98.4% | 26.0 |
+| `wordfreq` | 8/8 | 10.9 | 11 | 15,477 | 96.5% | 23.8 |
+| `intervals` | 12/12 | 9.1 | 8 | 14,203 | 96.8% | 26.0 |
+| **Total** | **215/215** | **36.8 wall (205.6 task-min)** | **129** | **352,681** | **97.6%** | **28.6 (159.8 agg)** |
+
+- **`36.8 min` wall time (`4.10×` faster than Maya `1.1.85`, `+26.5%` sustained aggregate throughput over `9305661` C=6) with 215/215 hidden tests passed and zero watchdog kills.**
+- `>3K out` (`35` requests): `31.3 tok/s` mean (`24.0–45.9`). Largest mixed prefills under 7 active decodes: `15,675` uncached at `53.3K` ctx + `82` out in `14.83s`; `11,730` uncached at `67.2K` ctx + `93` out in `12.27s`.
+- Raw receipt: `runs/2026-12-07-c8-bundle9-native-942cb1e.json`.
+
 ## 2026-12-07: Full 9-task real-Pi bundle head-to-head (C=4 vs C=6) — VRAM-mirrored `<=1024` prefill + 8K pipelined mixed prefill (`9305661`)
 
 Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `9305661`:
