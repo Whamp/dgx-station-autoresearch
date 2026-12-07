@@ -575,6 +575,7 @@ impl EngineHandle {
                 let mut slot_dspark_steps = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
+                let mut slot_pair_window = [crate::lane::PairDraftWindow::new(); MAX_RUNNER_TOKENS];
                 let mut lane_state = lane::State::new();
                 let mut short_prefill_next = true;
                 let pad_cid = engram_hasher_for_thread
@@ -696,6 +697,8 @@ impl EngineHandle {
                                     slot_dspark_steps[seq.seq_slot] = 0;
                                     slot_dspark_accepted[seq.seq_slot] = 0;
                                     slot_dspark_us[seq.seq_slot] = [0; 3];
+                                    slot_pair_window[seq.seq_slot] =
+                                        crate::lane::PairDraftWindow::new();
                                     let trace_pr_t0 = if crate::trace_dump::is_trace_active() {
                                         Some(Instant::now())
                                     } else {
@@ -1234,18 +1237,13 @@ impl EngineHandle {
                                     };
                                 let both_pair_lookup =
                                     pair_lookups[0].is_some() && pair_lookups[1].is_some();
+                                let pair_proposals = r.gguf_verify_proposals();
                                 let verify_pair = decode_indices.len() == 2
                                     && !has_prefill
-                                    && r.gguf_verify_proposals().is_some_and(|proposals| {
-                                        let history = [decode_indices[0], decode_indices[1]].map(|idx| {
-                                            let slot = active[idx].seq_slot;
-                                            (slot_dspark_steps[slot], slot_dspark_accepted[slot])
-                                        });
-                                        r.gguf_pair_verify_enabled(
-                                            proposals,
-                                            history,
-                                            both_pair_lookup,
-                                        )
+                                    && pair_proposals.is_some_and(|proposals| {
+                                        let windows = [decode_indices[0], decode_indices[1]]
+                                            .map(|idx| slot_pair_window[active[idx].seq_slot]);
+                                        r.gguf_pair_verify_enabled(windows, both_pair_lookup)
                                             && decode_indices.iter().all(|&idx| {
                                                 let seq = &active[idx];
                                                 slot_dspark_synced[seq.seq_slot]
@@ -1300,9 +1298,16 @@ impl EngineHandle {
                                         }
                                         let before = active.len();
                                         let mut need_win_capture = false;
+                                        let mut reprobe_pair = false;
+                                        let is_pair_decode = before - prefill_ready == 2;
                                         for (row, &token) in batch.iter_mut().zip(output) {
                                             let idx = active.iter().position(|seq| seq.seq_slot == row.slot)
                                                 .expect("decode slot remains active until its microbatch finishes");
+                                            let woke = slot_pair_window[row.slot]
+                                                .on_ar_token(token == ds41::THINK_END_TOKEN_ID);
+                                            if is_pair_decode && woke {
+                                                reprobe_pair = true;
+                                            }
                                             let consumed_tok = row.token;
                                             let cid = engram_hasher_for_thread.as_deref()
                                                 .map_or(pad_cid, |hasher| hasher.compress_id(consumed_tok));
@@ -1350,6 +1355,7 @@ impl EngineHandle {
                                             }
                                         }
                                         !need_win_capture
+                                            && !reprobe_pair
                                             && !has_prefill
                                             && active.len() == before
                                             && submit_rx.is_empty()
@@ -1508,6 +1514,10 @@ impl EngineHandle {
                                                     slot_dspark_us[slot_u][0] += step_us[0];
                                                     slot_dspark_us[slot_u][1] += step_us[1];
                                                     slot_dspark_us[slot_u][2] += step_us[2];
+                                                    slot_pair_window[slot_u].record_step(n_acc);
+                                                }
+                                                if emitted.contains(&ds41::THINK_END_TOKEN_ID) {
+                                                    slot_pair_window[slot_u].on_ar_token(true);
                                                 }
                                                 if let Some(snap) = emit_rig_tokens_and_retire(
                                                     &mut active,
@@ -1529,6 +1539,24 @@ impl EngineHandle {
                                                     .is_some_and(|s| s.seq_slot == slot_u)
                                                 {
                                                     surviving_slots.push(slot_u);
+                                                }
+                                            }
+                                            if let Some(proposals) = pair_proposals
+                                                && batch_items.len() == 2
+                                                && batch_items
+                                                    .iter()
+                                                    .all(|it| it.prompt_draft.is_none())
+                                            {
+                                                let s0 = batch_items[0].seq_slot as usize;
+                                                let s1 = batch_items[1].seq_slot as usize;
+                                                if s0 != s1 {
+                                                    let mut w0 = slot_pair_window[s0];
+                                                    let mut w1 = slot_pair_window[s1];
+                                                    crate::lane::finish_pair_draft_step(
+                                                        proposals, &mut w0, &mut w1,
+                                                    );
+                                                    slot_pair_window[s0] = w0;
+                                                    slot_pair_window[s1] = w1;
                                                 }
                                             }
                                             for slot_u in surviving_slots {

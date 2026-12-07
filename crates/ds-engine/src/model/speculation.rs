@@ -2569,13 +2569,12 @@ impl RigModelRunner {
 
     pub(crate) fn gguf_pair_verify_enabled(
         &self,
-        proposals: usize,
-        history: [(usize, usize); 2],
+        windows: [crate::lane::PairDraftWindow; 2],
         both_lookup: bool,
     ) -> bool {
         self.gguf_pipeline.as_ref().is_some_and(|p| {
             p.pair_verify
-                .unwrap_or_else(|| both_lookup || crate::lane::pair_draft_pays(proposals, history))
+                .unwrap_or_else(|| both_lookup || crate::lane::pair_draft_pays(windows))
         })
     }
 

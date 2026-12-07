@@ -126,14 +126,132 @@ pub(crate) fn next_prefill_slot(
     Some(index)
 }
 
-/// A paired speculative decode gets six trial rounds per request (past opening
-/// boilerplate/fence tokens). Past that point, keep drafting when at least 40%
-/// of its proposals have been accepted (measured break-even with pipelined B=2
-/// DSpark drafting and coalesced M=2 indexer at 22K+ context), falling back to
-/// AR=1 pipelined decode only for very low-acceptance streams.
-pub(crate) fn pair_draft_pays(proposals: usize, history: [(usize, usize); 2]) -> bool {
-    let [(a_steps, a_hits), (b_steps, b_hits)] = history;
-    a_steps.min(b_steps) < 6 || 5 * (a_hits + b_hits) >= 2 * proposals * (a_steps + b_steps)
+/// Per-slot sliding-window acceptance gate for paired C=2 DSpark speculation.
+///
+/// Tracks the last `WINDOW` (6) paired DSpark steps instead of frozen lifetime
+/// totals. When a pair's recent acceptance dips below the measured 40% break-even,
+/// it pauses for `128` (then `256`) AR tokens before running a 2-step mini-probe,
+/// and wakes immediately with a fresh 6-step trial whenever either stream emits
+/// `</think>` to enter high-acceptance code or tool output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PairDraftWindow {
+    hits: [u8; Self::WINDOW],
+    count: u8,
+    cursor: u8,
+    cooldown: u16,
+    next_cooldown: u16,
+    probe_left: u8,
+}
+
+impl PairDraftWindow {
+    pub(crate) const WINDOW: usize = 6;
+    pub(crate) const INITIAL_TRIAL: u8 = 6;
+    pub(crate) const REPROBE_STEPS: u8 = 2;
+    pub(crate) const BASE_COOLDOWN: u16 = 128;
+    pub(crate) const MAX_COOLDOWN: u16 = 256;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            hits: [0; Self::WINDOW],
+            count: 0,
+            cursor: 0,
+            cooldown: 0,
+            next_cooldown: Self::BASE_COOLDOWN,
+            probe_left: Self::INITIAL_TRIAL,
+        }
+    }
+
+    #[inline]
+    fn reset_window(&mut self) {
+        self.hits = [0; Self::WINDOW];
+        self.count = 0;
+        self.cursor = 0;
+    }
+
+    #[inline]
+    fn window_hits(&self) -> usize {
+        self.hits[..self.count as usize]
+            .iter()
+            .map(|&h| usize::from(h))
+            .sum()
+    }
+
+    /// Record one paired DSpark step's accepted draft count for this slot.
+    pub(crate) fn record_step(&mut self, accepted: usize) {
+        if self.cooldown > 0 {
+            self.cooldown = 0;
+            self.reset_window();
+        }
+        self.hits[self.cursor as usize] = accepted.min(u8::MAX as usize) as u8;
+        self.cursor = (self.cursor + 1) % Self::WINDOW as u8;
+        self.count = (self.count + 1).min(Self::WINDOW as u8);
+        self.probe_left = self.probe_left.saturating_sub(1);
+    }
+
+    fn enter_cooldown(&mut self) {
+        let cd = self.next_cooldown.max(Self::BASE_COOLDOWN);
+        self.cooldown = cd;
+        self.next_cooldown = cd.saturating_mul(2).min(Self::MAX_COOLDOWN);
+    }
+
+    /// Advance AR cooldown on one pipelined decode token. Returns `true` when
+    /// paired speculation should wake immediately (on `</think>` or cooldown expiry).
+    pub(crate) fn on_ar_token(&mut self, is_think_end: bool) -> bool {
+        if is_think_end {
+            let was_paused = self.cooldown > 0;
+            self.reset_window();
+            self.cooldown = 0;
+            self.next_cooldown = Self::BASE_COOLDOWN;
+            self.probe_left = Self::INITIAL_TRIAL;
+            return was_paused;
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            if self.cooldown == 0 {
+                self.reset_window();
+                self.probe_left = Self::REPROBE_STEPS;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Default for PairDraftWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Decide whether two active C=2 slots should run paired `M=2` DSpark speculation.
+pub(crate) fn pair_draft_pays(pair: [PairDraftWindow; 2]) -> bool {
+    pair[0].probe_left > 0
+        || pair[1].probe_left > 0
+        || (pair[0].cooldown == 0 && pair[1].cooldown == 0)
+}
+
+/// Evaluate the two slots' sliding windows after a paired DSpark step and enter
+/// cooldown when neither slot is still probing and combined acceptance is `< 40%`.
+pub(crate) fn finish_pair_draft_step(
+    proposals: usize,
+    a: &mut PairDraftWindow,
+    b: &mut PairDraftWindow,
+) {
+    if a.probe_left > 0 || b.probe_left > 0 {
+        return;
+    }
+    let steps = usize::from(a.count) + usize::from(b.count);
+    if steps == 0 {
+        return;
+    }
+    let hits = a.window_hits() + b.window_hits();
+    if 5 * hits < 2 * proposals * steps {
+        a.enter_cooldown();
+        b.enter_cooldown();
+    } else {
+        a.next_cooldown = PairDraftWindow::BASE_COOLDOWN;
+        b.next_cooldown = PairDraftWindow::BASE_COOLDOWN;
+    }
 }
 
 #[cfg(test)]
@@ -217,11 +335,52 @@ mod tests {
     }
 
     #[test]
-    fn pair_draft_tracks_the_two_current_requests() {
-        assert!(super::pair_draft_pays(5, [(17, 2), (5, 0)]));
-        assert!(!super::pair_draft_pays(5, [(6, 12), (6, 11)]));
-        assert!(super::pair_draft_pays(5, [(6, 12), (6, 12)]));
-        assert!(super::pair_draft_pays(4, [(6, 10), (6, 10)]));
+    fn pair_draft_window_tracks_trials_cooldown_reprobe_and_think_end() {
+        let mut a = super::PairDraftWindow::new();
+        let mut b = super::PairDraftWindow::new();
+        // Initial 6-step trial stays enabled even with 0 hits on steps 0..5.
+        for _ in 0..5 {
+            assert!(super::pair_draft_pays([a, b]));
+            a.record_step(1);
+            b.record_step(1);
+            super::finish_pair_draft_step(5, &mut a, &mut b);
+            assert!(super::pair_draft_pays([a, b]));
+        }
+        // Step 6 finishes with 12/60 = 20% < 40% -> pauses for 128 AR tokens.
+        a.record_step(1);
+        b.record_step(1);
+        super::finish_pair_draft_step(5, &mut a, &mut b);
+        assert!(!super::pair_draft_pays([a, b]));
+
+        // 127 AR tokens keep it paused; token 128 wakes for a 2-step mini-probe.
+        for _ in 0..127 {
+            assert!(!a.on_ar_token(false));
+            assert!(!b.on_ar_token(false));
+            assert!(!super::pair_draft_pays([a, b]));
+        }
+        assert!(a.on_ar_token(false));
+        assert!(b.on_ar_token(false));
+        assert!(super::pair_draft_pays([a, b]));
+
+        // Failing the 2-step mini-probe (2/20 = 10%) backs off to 256 AR tokens.
+        a.record_step(0);
+        b.record_step(1);
+        super::finish_pair_draft_step(5, &mut a, &mut b);
+        assert!(super::pair_draft_pays([a, b]), "second mini-probe step still runs");
+        a.record_step(1);
+        b.record_step(0);
+        super::finish_pair_draft_step(5, &mut a, &mut b);
+        assert!(!super::pair_draft_pays([a, b]));
+
+        // Emitting </think> wakes immediately with a fresh 6-step trial.
+        assert!(a.on_ar_token(true));
+        assert!(super::pair_draft_pays([a, b]));
+        for _ in 0..6 {
+            a.record_step(3);
+            b.record_step(2);
+            super::finish_pair_draft_step(5, &mut a, &mut b);
+        }
+        assert!(super::pair_draft_pays([a, b]), "50% post-think acceptance stays enabled");
     }
 
     #[test]
