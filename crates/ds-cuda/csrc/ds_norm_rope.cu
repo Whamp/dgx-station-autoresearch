@@ -5976,6 +5976,7 @@ struct MbSampleWorkspace {
     int      rej_k;
     int      rej_invalid;
     uint32_t rej_x;
+    uint32_t rej_dummy_count;
 };
 
 static DsDeviceWorkspace<MbSampleWorkspace> mb_sample_workspace;
@@ -6764,6 +6765,155 @@ __global__ void __launch_bounds__(32, 1) mb_reject_decide_scalar_kernel(
     ws->rej_x = rej_x;
 }
 
+// Single-proposal decision for row-by-row pipelined stochastic early abort.
+// Expects target metadata in ws->meta[0] and (when draft_row != nullptr) draft metadata in ws->meta[2].
+__global__ void __launch_bounds__(32, 1) mb_reject_one_decide_kernel(
+    const float* __restrict__ target_row,
+    const float* __restrict__ draft_row,
+    const uint32_t* __restrict__ draft_id,
+    const float* __restrict__ params,
+    MbSampleWorkspace* __restrict__ ws,
+    uint32_t* __restrict__ out_token,
+    uint32_t* __restrict__ out_accepted,
+    int vocab) {
+    if (threadIdx.x != 0) return;
+    const DsDistMeta mp = ws->meta[0];
+    if (mp.argmax_idx == 0xFFFFFFFFu || !isfinite(mp.max_val) || !(mp.nuc_sum > 0.0)) {
+        out_token[0] = mp.argmax_idx;
+        out_accepted[0] = 0;
+        ws->rej_invalid = 1;
+        return;
+    }
+    uint32_t x = draft_id[0];
+    bool ok = false;
+    if (x < static_cast<uint32_t>(vocab)) {
+        float vp = target_row[x];
+        double px = (isfinite(vp) && vp >= mp.tau)
+                        ? static_cast<double>(expf((vp - mp.max_val) * mp.inv_t)) / mp.nuc_sum
+                        : 0.0;
+        double u_acc = static_cast<double>(fminf(fmaxf(params[2], 0.0f), 0.99999994f));
+        if (draft_row == nullptr) {
+            ok = (px > 0.0) && ((px >= 1.0) || (u_acc < px));
+        } else {
+            const DsDistMeta mq = ws->meta[2];
+            if (mq.nuc_sum > 0.0 && isfinite(mq.max_val)) {
+                float vq = draft_row[x];
+                double qx = (isfinite(vq) && vq >= mq.tau)
+                                ? static_cast<double>(expf((vq - mq.max_val) * mq.inv_t)) / mq.nuc_sum
+                                : 0.0;
+                if (qx > 0.0) {
+                    ok = (px >= qx) || (u_acc * qx <= px);
+                }
+            }
+        }
+    }
+    if (ok) {
+        out_token[0] = x;
+        out_accepted[0] = 1;
+        ws->rej_invalid = 1;
+    } else {
+        out_accepted[0] = 0;
+        ws->rej_k = 0;
+        ws->rej_x = x;
+        ws->rej_invalid = 0;
+    }
+}
+
+__global__ void __launch_bounds__(SAMPLE_THREADS, 1) dspark_reject_one_small_kernel(
+    const float* __restrict__ target_row,
+    const float* __restrict__ draft_row,
+    const uint32_t* __restrict__ draft_id,
+    const float* __restrict__ params,
+    uint32_t* __restrict__ out_token,
+    uint32_t* __restrict__ out_accepted,
+    int vocab) {
+    int tid = threadIdx.x;
+    __shared__ float s_max[SAMPLE_WARPS];
+    __shared__ uint32_t s_idx[SAMPLE_WARPS];
+    __shared__ float s_min[SAMPLE_WARPS];
+    __shared__ double s_warp[SAMPLE_WARPS];
+    __shared__ double s_hist[HIST_BINS];
+    __shared__ double s_th[SAMPLE_THREADS];
+    __shared__ uint32_t s_out_tok;
+    __shared__ int s_accepted;
+    __shared__ uint32_t s_rej_x;
+
+    float max_p, inv_t, tau_p;
+    uint32_t argmax_p;
+    double nuc_p;
+    block_compute_dist_params(
+        target_row, vocab, params[0], params[1], max_p, argmax_p, inv_t, tau_p, nuc_p,
+        s_max, s_idx, s_min, s_warp, s_hist);
+
+    float max_q = -INFINITY, inv_tq = 0.0f, tau_q = -INFINITY;
+    uint32_t argmax_q = 0xFFFFFFFFu;
+    double nuc_q = 0.0;
+    if (draft_row != nullptr) {
+        block_compute_dist_params(
+            draft_row, vocab, params[0], params[1], max_q, argmax_q, inv_tq, tau_q, nuc_q,
+            s_max, s_idx, s_min, s_warp, s_hist);
+    }
+
+    if (tid == 0) {
+        if (argmax_p == 0xFFFFFFFFu || !isfinite(max_p) || !(nuc_p > 0.0)) {
+            out_token[0] = argmax_p;
+            out_accepted[0] = 0;
+            s_accepted = 2; // invalid -> done
+        } else {
+            uint32_t x = draft_id[0];
+            bool ok = false;
+            if (x < static_cast<uint32_t>(vocab)) {
+                float vp = target_row[x];
+                double px = (isfinite(vp) && vp >= tau_p)
+                                ? static_cast<double>(expf((vp - max_p) * inv_t)) / nuc_p
+                                : 0.0;
+                double u_acc = static_cast<double>(fminf(fmaxf(params[2], 0.0f), 0.99999994f));
+                if (draft_row == nullptr) {
+                    ok = (px > 0.0) && ((px >= 1.0) || (u_acc < px));
+                } else if (nuc_q > 0.0 && isfinite(max_q)) {
+                    float vq = draft_row[x];
+                    double qx = (isfinite(vq) && vq >= tau_q)
+                                    ? static_cast<double>(expf((vq - max_q) * inv_tq)) / nuc_q
+                                    : 0.0;
+                    if (qx > 0.0) {
+                        ok = (px >= qx) || (u_acc * qx <= px);
+                    }
+                }
+            }
+            if (ok) {
+                out_token[0] = x;
+                out_accepted[0] = 1;
+                s_accepted = 1;
+            } else {
+                out_accepted[0] = 0;
+                s_accepted = 0;
+                s_rej_x = x;
+            }
+        }
+    }
+    __syncthreads();
+    if (s_accepted != 0) return;
+
+    float u_tail = params[7];
+    uint32_t resampled;
+    if (draft_row == nullptr) {
+        resampled = block_one_hot_residual_draw(
+            target_row, vocab, s_rej_x, max_p, inv_t, tau_p, 1.0 / nuc_p,
+            u_tail, argmax_p, s_th, s_warp, &s_out_tok);
+    } else if (nuc_q > 0.0 && isfinite(max_q)) {
+        resampled = block_residual_draw(
+            target_row, draft_row, vocab, max_p, inv_t, tau_p, 1.0 / nuc_p,
+            max_q, tau_q, 1.0 / nuc_q, u_tail, argmax_p, s_th, s_warp, &s_out_tok);
+    } else {
+        resampled = block_categorical_draw(
+            target_row, vocab, max_p, inv_t, tau_p, nuc_p, u_tail, argmax_p,
+            s_th, s_warp, &s_out_tok);
+    }
+    if (tid == 0) {
+        out_token[0] = resampled;
+    }
+}
+
 __global__ void __launch_bounds__(MB_THREADS, 4) mb_reject_tail_sum_kernel(
     const float* __restrict__ target_logits,
     const float* __restrict__ draft_logits,
@@ -7249,4 +7399,50 @@ extern "C" int ds_dspark_reject_sample_b6_reuse_f32(
     }
     return ds_dspark_reject_sample_k_f32(
         target_logits, draft_logits, draft_ids, params, out_tokens, out_count, 5, vocab, stream);
+}
+
+extern "C" int ds_dspark_reject_one_f32(
+    const float* target_row,
+    const float* draft_row,
+    const uint32_t* draft_id,
+    const float* params,
+    uint32_t* out_token,
+    uint32_t* out_accepted,
+    int draft_meta_slot,
+    int vocab,
+    ds_stream_t stream) {
+    if (vocab <= 0) return 1;
+    auto st = static_cast<cudaStream_t>(stream);
+    if (vocab >= 4096) {
+        MbSampleWorkspace* workspace;
+        const cudaError_t workspace_status = mb_sample_workspace.get(1, &workspace);
+        if (workspace_status != cudaSuccess) return workspace_status;
+        bool has_draft = (draft_row != nullptr);
+        bool compute_draft = has_draft && (draft_meta_slot < 0);
+        int n_rows = compute_draft ? 2 : 1;
+        int n_blks = compute_draft ? 80 : 160;
+        dim3 g(n_blks, n_rows);
+        const float* b_ptr = compute_draft ? draft_row : nullptr;
+        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_row, b_ptr, 1, workspace, n_blks, vocab);
+        mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, workspace, n_blks);
+        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_row, b_ptr, 1, params + 1, 1, workspace, n_blks, vocab);
+        mb_hist_find_bstar_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, workspace);
+        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_row, b_ptr, 1, workspace, n_blks, vocab);
+        mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, workspace, -1);
+        if (has_draft) {
+            int src_slot = compute_draft ? 1 : draft_meta_slot;
+            mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(workspace, 2, src_slot, 1);
+        }
+        mb_reject_one_decide_kernel<<<1, 32, 0, st>>>(
+            target_row, draft_row, draft_id, params, workspace, out_token, out_accepted, vocab);
+        int tail_blks = 160;
+        mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
+            target_row, draft_row, workspace, 1, tail_blks, vocab);
+        mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
+            target_row, draft_row, params, workspace, out_token, &workspace->rej_dummy_count, 1, tail_blks, vocab);
+        return static_cast<int>(cudaGetLastError());
+    }
+    dspark_reject_one_small_kernel<<<1, SAMPLE_THREADS, 0, st>>>(
+        target_row, draft_row, draft_id, params, out_token, out_accepted, vocab);
+    return static_cast<int>(cudaGetLastError());
 }

@@ -1159,6 +1159,17 @@ int ds_dspark_reject_sample_k_f32(
     int vocab,
     ds_stream_t stream);
 
+int ds_dspark_reject_one_f32(
+    const float* target_row,     // [vocab]
+    const float* draft_row,      // [vocab] or nullptr for deterministic one-hot
+    const uint32_t* draft_id,    // [1]
+    const float* params,         // [8]: temp, top_p, u_acc, _, _, _, _, u_tail
+    uint32_t* out_token,         // [1]: accepted draft_id or exact residual draw
+    uint32_t* out_accepted,      // [1]: 1 if accepted, 0 if rejected
+    int draft_meta_slot,         // >=0 to reuse ws->meta[slot], <0 to compute
+    int vocab,
+    ds_stream_t stream);
+
 int ds_dspark_stash_draft_meta(
     int dst_base,
     int k_drafts,

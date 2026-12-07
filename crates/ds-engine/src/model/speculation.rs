@@ -281,67 +281,138 @@ impl RigModelRunner {
         deterministic_draft: bool,
     ) -> Result<(usize, [u32; 6])> {
         let pipelined = self.dfly2.is_none() && self.gguf_verify_proposals().is_some();
-        let params = if let Some(draft) = &mut self.dfly2 {
-            draft.reject_params.as_mut_slice()
-        } else {
-            self.dspark
-                .as_mut()
-                .context("DSpark weights missing")?
-                .d_reject_params
-                .as_mut_slice()
-        };
-        params[0] = temperature;
-        params[1] = top_p;
-        for value in &mut params[2..8] {
-            *value = next_uniform_f32(rng_state);
-        }
-        if pipelined {
-            // Each proposal keeps its original acceptance uniform. The separate
-            // tail uniform is consumed only for the residual or final bonus returned.
-            params.copy_within(0..8, 8);
-            params.copy_within(4..7, 10);
+        let u_acc = [
+            next_uniform_f32(rng_state),
+            next_uniform_f32(rng_state),
+            next_uniform_f32(rng_state),
+            next_uniform_f32(rng_state),
+            next_uniform_f32(rng_state),
+        ];
+        let u_tail = next_uniform_f32(rng_state);
+        {
+            let params = if let Some(draft) = &mut self.dfly2 {
+                draft.reject_params.as_mut_slice()
+            } else {
+                self.dspark
+                    .as_mut()
+                    .context("DSpark weights missing")?
+                    .d_reject_params
+                    .as_mut_slice()
+            };
+            if pipelined {
+                // Rows 0..5: per-proposal rejection params [temp, top_p, u_acc[j], ..., u_tail].
+                // Row 5 (offset 40): bonus-row sampling params [temp, top_p, ..., u_tail].
+                for j in 0..5 {
+                    let base = j * 8;
+                    params[base] = temperature;
+                    params[base + 1] = top_p;
+                    params[base + 2] = u_acc[j];
+                    params[base + 7] = u_tail;
+                }
+                params[40] = temperature;
+                params[41] = top_p;
+                params[47] = u_tail;
+            } else {
+                params[0] = temperature;
+                params[1] = top_p;
+                params[2..7].copy_from_slice(&u_acc);
+                params[7] = u_tail;
+            }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        let mut prefix = None;
         if pipelined {
-            self.forward_gguf_verify_logits(
-                tokens,
-                positions,
-                slots,
-                histories,
-                |runner, stage, rows| {
-                    if rows == 3 {
-                        let first = runner.sample_gguf_verified_rows(
-                            stage,
+            let vocab = ds41::VOCAB_SIZE;
+            let mut output = [0u32; 6];
+            let mut emitted_count = 0usize;
+            self.verify_gguf_microbatches(tokens, positions, slots, histories, |runner, index, _| {
+                let pipeline = runner
+                    .gguf_pipeline
+                    .as_ref()
+                    .context("missing verification pipeline")?;
+                let stage = &pipeline.gpus[GGUF_HEAD_GPU];
+                let draft = runner.dspark.as_ref().context("DSpark weights missing")?;
+                let params_ptr = draft.d_reject_params.as_ptr();
+                let tok_out = draft.d_reject_tokens.as_ptr().cast_mut();
+                let acc_out = draft.d_reject_count.as_ptr().cast_mut();
+                if index < ds41::DSPARK_BLOCK_SIZE {
+                    let draft_row = if deterministic_draft {
+                        std::ptr::null()
+                    } else {
+                        draft.draft_logits.as_ptr().wrapping_add(index * vocab)
+                    };
+                    // Reuse precomputed draft DsDistMeta in ws->meta[6 + index] saved by
+                    // dspark_draft_5_prob so each row checks only 1 target row (160 CTAs).
+                    let draft_meta_slot = if deterministic_draft {
+                        -1
+                    } else {
+                        (6 + index) as i32
+                    };
+                    // SAFETY: `stage.scratch.logits[0..vocab]` holds the freshly projected
+                    // target logits for `index` on `GGUF_HEAD_GPU`; stream sync precedes reads.
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_dspark_reject_one_f32(
+                                stage.scratch.logits.as_ptr(),
+                                draft_row,
+                                draft.d_out_ids.as_ptr().wrapping_add(1 + index),
+                                params_ptr.wrapping_add(index * 8),
+                                tok_out.wrapping_add(index),
+                                acc_out,
+                                draft_meta_slot,
+                                vocab as i32,
+                                stage.stream.raw(),
+                            )
+                        },
+                        "row-by-row speculative rejection",
+                    )?;
+                    stage.stream.sync()?;
+                    let accepted = draft.d_reject_count.as_slice()[0] == 1;
+                    let tok = draft.d_reject_tokens.as_slice()[index];
+                    runner.validate_output_tokens("row-by-row speculative rejection", &[tok])?;
+                    output[index] = tok;
+                    emitted_count = index + 1;
+                    return Ok(accepted);
+                }
+                // All 5 proposals accepted -> sample exact bonus token directly from row 5 logits.
+                check_cuda(
+                    unsafe {
+                        ffi::ds_sample_top_p_f32(
+                            stage.scratch.logits.as_ptr(),
+                            params_ptr.wrapping_add(40),
+                            params_ptr.wrapping_add(41),
+                            params_ptr.wrapping_add(47),
+                            tok_out.wrapping_add(ds41::DSPARK_BLOCK_SIZE),
                             1,
-                            0..2,
-                            0,
-                            deterministic_draft,
-                        )?;
-                        let both_accepted = first.0 == 3;
-                        prefix = Some(first);
-                        return Ok(both_accepted);
-                    }
-                    Ok(true)
-                },
-            )?;
-            if let Some(result) = prefix
-                && result.0 < 3
-            {
-                return Ok(result);
-            }
-        } else {
-            self.forward_gguf_rows(
-                tokens,
-                positions,
-                slots,
-                histories,
-                None,
-                None,
-                GgufForwardPass::Decode,
-            )?;
+                            vocab as i32,
+                            stage.stream.raw(),
+                        )
+                    },
+                    "row-by-row speculative bonus sample",
+                )?;
+                stage.stream.sync()?;
+                let bonus = draft.d_reject_tokens.as_slice()[ds41::DSPARK_BLOCK_SIZE];
+                runner.validate_output_tokens("row-by-row speculative bonus", &[bonus])?;
+                output[ds41::DSPARK_BLOCK_SIZE] = bonus;
+                emitted_count = ds41::DSPARK_BLOCK_SIZE + 1;
+                Ok(false)
+            })?;
+            ensure!(
+                (1..=6).contains(&emitted_count),
+                "invalid row-by-row speculative count {emitted_count}"
+            );
+            return Ok((emitted_count, output));
         }
+
+        self.forward_gguf_rows(
+            tokens,
+            positions,
+            slots,
+            histories,
+            None,
+            None,
+            GgufForwardPass::Decode,
+        )?;
         let pipeline = self
             .gguf_pipeline
             .as_ref()
@@ -349,14 +420,6 @@ impl RigModelRunner {
         let stage = &pipeline.gpus[GGUF_HEAD_GPU];
         self.device.set_device(GGUF_HEAD_GPU)?;
         let result = (|| {
-            if let Some((_, mut accepted)) = prefix {
-                // Discard the two-proposal sampler's unused bonus. Target row 3
-                // verifies proposal index 2. Rows 3..=6 contain its whole suffix.
-                let (count, tail) =
-                    self.sample_gguf_verified_rows(stage, 3, 2..5, 8, deterministic_draft)?;
-                accepted[2..2 + count].copy_from_slice(&tail[..count]);
-                return Ok((2 + count, accepted));
-            }
             // SAFETY: The dense forward pass produced six contiguous hidden rows.
             unsafe {
                 pipeline.project_logits(

@@ -1472,6 +1472,17 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        pub fn ds_dspark_reject_one_f32(
+            target_row: *const f32,
+            draft_row: *const f32,
+            draft_id: *const u32,
+            params: *const f32,
+            out_token: *mut u32,
+            out_accepted: *mut u32,
+            draft_meta_slot: i32,
+            vocab: i32,
+            stream: DsStream,
+        ) -> i32;
         pub fn ds_dspark_stash_draft_meta(dst_base: i32, k_drafts: i32, stream: DsStream) -> i32;
         pub fn ds_dspark_reject_sample_k_reuse_f32(
             target_logits: *const f32,
@@ -6389,8 +6400,12 @@ mod tests {
         );
     }
 
+    // All rejection-sampling GPU tests share the per-device `mb_sample_workspace` singleton.
+    static REJECT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_dspark_reject_sample_f32_preserves_target_distribution() {
+        let _guard = REJECT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Verify exact Leviathan/Chen rejection sampling over a 3-token support where
         // target p = [0.60, 0.30, 0.10] and skewed draft q = [0.20, 0.50, 0.30].
         // Regardless of q's mismatch, the emitted token at position 0 MUST match target p!
@@ -6487,6 +6502,7 @@ mod tests {
 
     #[test]
     fn test_dspark_reject_sample_k_deterministic_one_hot_preserves_target_distribution() {
+        let _guard = REJECT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Verify exact one-hot rejection sampling (draft_logits == nullptr) for BOTH the
         // single-block small-vocab path (vocab < 4096) and the multi-block large-vocab path
         // (vocab = 129280), including out-of-nucleus proposals (u_acc == 0.0), deterministic
@@ -6645,6 +6661,102 @@ mod tests {
             stream.sync().unwrap();
             assert_eq!(d_out_cnt.as_slice()[0], 6, "vocab={vocab}: all 5 drafts + bonus must emit");
             assert_eq!(&d_out_toks.as_slice()[..6], &[7, 7, 7, 7, 7, 7]);
+        }
+    }
+
+    #[test]
+    fn test_dspark_reject_one_f32_preserves_target_distribution_both_modes() {
+        let _guard = REJECT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = dev.create_stream().expect("stream");
+        let mut rng: u64 = 0xABCD_EF01_2345_6789u64;
+        let mut next_u = || -> f32 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        for &vocab in &[1024usize, 129_280usize] {
+            let p_true = [0.60f64, 0.25, 0.15];
+            let q_true = [0.20f64, 0.50, 0.30];
+            let mut h_target = vec![-40.0f32; vocab];
+            let mut h_draft = vec![-40.0f32; vocab];
+            for i in 0..3 {
+                h_target[i] = (p_true[i].ln()) as f32;
+                h_draft[i] = (q_true[i].ln()) as f32;
+            }
+            let d_target = DeviceBuf::from_slice(&h_target, &stream).unwrap();
+            let d_draft = DeviceBuf::from_slice(&h_draft, &stream).unwrap();
+            let mut d_id = PinnedHostBuf::<u32>::alloc(1).unwrap();
+            let mut d_params = PinnedHostBuf::<f32>::alloc(8).unwrap();
+            let mut d_tok = PinnedHostBuf::<u32>::alloc(1).unwrap();
+            let mut d_acc = PinnedHostBuf::<u32>::alloc(1).unwrap();
+
+            for &one_hot in &[false, true] {
+                let mut counts = [0usize; 3];
+                let n_trials = 1500usize;
+                for trial in 0..n_trials {
+                    let x = if one_hot {
+                        1u32
+                    } else {
+                        let u = f64::from(next_u());
+                        if u < q_true[0] {
+                            0
+                        } else if u < q_true[0] + q_true[1] {
+                            1
+                        } else {
+                            2
+                        }
+                    };
+                    d_id.as_mut_slice()[0] = x;
+                    let p = d_params.as_mut_slice();
+                    p[0] = 1.0;
+                    p[1] = 1.0;
+                    p[2] = next_u();
+                    p[7] = next_u();
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_dspark_reject_one_f32(
+                                d_target.as_ptr(),
+                                if one_hot { std::ptr::null() } else { d_draft.as_ptr() },
+                                d_id.as_ptr(),
+                                d_params.as_ptr(),
+                                d_tok.as_mut_ptr(),
+                                d_acc.as_mut_ptr(),
+                                -1,
+                                vocab as i32,
+                                stream.raw(),
+                            )
+                        },
+                        "ds_dspark_reject_one_f32",
+                    )
+                    .unwrap();
+                    stream.sync().unwrap();
+                    let tok = d_tok.as_slice()[0] as usize;
+                    let acc = d_acc.as_slice()[0];
+                    assert!(acc <= 1);
+                    if acc == 1 {
+                        assert_eq!(
+                            tok, x as usize,
+                            "vocab={vocab} one_hot={one_hot} trial={trial} acc={acc}"
+                        );
+                    }
+                    assert!(tok < 3, "vocab={vocab} one_hot={one_hot}: out of support {tok}");
+                    counts[tok] += 1;
+                }
+                for i in 0..3 {
+                    let emp = counts[i] as f64 / n_trials as f64;
+                    assert!(
+                        (emp - p_true[i]).abs() < 0.04,
+                        "vocab={vocab} one_hot={one_hot} tok={i}: emp={emp:.4} vs {:.4} ({counts:?})",
+                        p_true[i]
+                    );
+                }
+            }
         }
     }
 }
