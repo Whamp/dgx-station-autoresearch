@@ -2,6 +2,39 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-07: Tier-1 real-Pi replay + Tier-2 Pack C (C=2) — stochastic early-abort, SM86 `Q4_K`/`Q5_K`/`MXFP4`/`M=2`, and C=2 paired `M=2` DSpark-5 (`5d4f5ad`)
+
+Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `5d4f5ad` (`7b2f253`..`5d4f5ad`: row-by-row exact stochastic early abort, SM86 vectorized `MXFP4` DSpark MoE + staged `Q6_K` head, `Q4_K`/`Q5_K` bias-128 `M=1` and `M=2` GEMVs, direct `M=2` `IQ` MoE decode, and exact stochastic + greedy C=2 paired `M=2` DSpark-5 speculation).
+
+### Tier 1: Fixed-budget real-Pi 22K-token session cut replay (`tier1_bench.py`, `max_output_tokens=1024`)
+
+| Wave | C | Cuts | Cache % | Mean TTFT (ms) | Mean Decode TPS | Mean E2E TPS | Agg E2E TPS | Wall (s) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `C1_cold_semver` | 1 | `semver` | 0.0% | 18,206.2 | 68.81 | 30.96 | 30.96 | 33.08 |
+| `C1_warm_cron` | 1 | `cron_next` | 100.0% | 73.4 | **71.30** | 71.01 | 71.01 | 14.42 |
+| `C1_warm_patch` | 1 | `json_patch` | 100.0% | 81.7 | **72.89** | 72.54 | 72.53 | 14.12 |
+| `C2_warm_pair1` | 2 | `cron_next`, `json_patch` | 100.0% | 127.3 | **47.68** | 47.07 | 70.85 | 16.58 |
+| `C2_warm_pair2` | 2 | `expr_eval`, `semver` | 100.0% | 133.7 | **41.28** | 41.10 | 82.05 | 24.96 |
+| `C4_warm_all4` | 4 | all 4 cuts | 100.0% | 226.1 | **32.95** | 32.75 | **130.28** | 31.44 |
+
+Raw Tier-1 receipt: `runs/2026-12-07-tier1-native-5d4f5ad.json` (`234.3s` total including `73.1s` boot).
+
+### Tier 2: Pack C live Pi eval at C=2 (`expr_eval`, `wordfreq`, `csv_fix`)
+
+| Task | `5d4f5ad` score | `5d4f5ad` min | `5d4f5ad` out tok | `5d4f5ad` tok/s | `5d4f5ad` cache | Prior `00f7408` tok/s | Maya `1.1.85` tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `wordfreq` | 8/8 | 6.7 | 14,639 | **36.6** | 97.6% | 33.0 | 30.8 |
+| `csv_fix` | 12/12 | 14.7 | 31,022 | **35.2** | 97.6% | 33.6 | 28.2 |
+| `expr_eval` | 53/53 | 27.8 | 64,091 | **38.4** | 94.7% | 42.1 | 48.5 |
+| **Pack C total** | **73/73** | **28.1 wall (49.2 task-min)** | **109,752** | **37.2** | **95.9%** | — | — |
+
+- Output tok/s per request (>3,000 tokens, all 8 requests): **42.6 tok/s** mean (vs **36.8** on `00f7408`, **34.7** on Maya `1.1.85`).
+- Output tok/s per request (>3,000 tokens, concurrent C=2 ≥50% overlap, 7 requests): **38.8 tok/s** mean (vs **35.7** on `00f7408` **[+8.7%]**, **29.9** on Maya `1.1.85` **[+29.8%]**).
+- Solo tail (`expr_eval`, `60,765` input / `58,936` cached / `19,414` output): **69.0 tok/s** sustained (vs **50.2 tok/s** on `00f7408` **[+37.5%]**).
+- Watchdog note: `run_pack.py`'s runaway-child watchdog killed one unconstrained Python fuzz script in `expr_eval` at `121s` (`pid 273480`); `expr_eval` recovered cleanly without touching `ds` or Pi and passed `53/53` hidden tests. That `2.0 min` is included in `expr_eval`'s `27.8 min` above.
+
+Raw Pack C receipt: `runs/2026-12-07-c2-packc-native-5d4f5ad.json`.
+
 ## 2026-12-07: two agents at a time (C=2), nine tasks — post-decode caching + non-greedy prompt lookup (`00f7408`)
 
 Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, Pi harness (`thinking=high`, `temperature=1.0`), and exact nine-task C=2 schedule as the 2026-12-06 run below, rebuilt at `00f7408` with **post-decode KV prefix caching + decode-time `WindowBlock` capture** (`9a13033`) and **exact one-hot non-greedy prompt and decoded-output lookup** (`00f7408`).
