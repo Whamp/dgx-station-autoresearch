@@ -957,14 +957,124 @@ __global__ void gguf_kquant_bias128_m1_kernel(
     }
 }
 
-template <typename Output>
-__global__ void gguf_q6k_staged_m5_gemv(
+template <DsGgufType Format, int Warps, typename Output, typename Slices>
+__global__ void gguf_kquant_bias128_m2_kernel(
+    const uint16_t* __restrict__ input,
+    const __grid_constant__ Slices slices,
+    Output* __restrict__ output,
+    int n, int k, int groups) {
+    static_assert(Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K);
+    constexpr bool is_q5 = Format == DS_GGUF_Q5_K;
+    constexpr int nib_off = is_q5 ? 48 : 16;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * Warps + warp;
+    if (row >= n) return;
+    const int group = blockIdx.y;
+    const int word = lane & 7;
+    const int pair = lane >> 3;
+    const uint16_t* x0_base = input + static_cast<size_t>(group) * k;
+    const uint16_t* x1_base = x0_base + static_cast<size_t>(groups) * k;
+    const uint8_t* weights;
+    if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs>) weights = slices.slices[group];
+    else weights = slices;
+    const size_t row_stride = static_cast<size_t>(k / block_values<Format>) * block_bytes<Format>;
+    const uint8_t* block = weights + static_cast<size_t>(row) * row_stride;
+
+    const int sh0 = 16 * (pair & 1);
+    const int sh1 = sh0 + 8;
+    const bool hi_pair = (pair >= 2);
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    for (int first = 0; first < k; first += 256, block += block_bytes<Format>) {
+        const unsigned low = __ldg(reinterpret_cast<const unsigned*>(block + nib_off + 32 * pair + 4 * word));
+        const unsigned high = is_q5 ? __ldg(reinterpret_cast<const unsigned*>(block + 16 + 4 * word)) : 0u;
+        const unsigned hval = lane < 4 ? __ldg(reinterpret_cast<const unsigned*>(block) + lane) : 0u;
+        const unsigned hx = __shfl_sync(0xffffffffu, hval, 0);
+        const unsigned hy = __shfl_sync(0xffffffffu, hval, 1);
+        const unsigned hz = __shfl_sync(0xffffffffu, hval, 2);
+        const unsigned hw = __shfl_sync(0xffffffffu, hval, 3);
+        const float2 dd = __half22float2(
+            __halves2half2(__ushort_as_half(hx & 0xffffu), __ushort_as_half(hx >> 16)));
+        const unsigned sc0 = hi_pair
+            ? (((hw >> sh0) & 15u) | (((hy >> (sh0 + 6)) & 3u) << 4))
+            : ((hy >> sh0) & 63u);
+        const unsigned mn0 = hi_pair
+            ? (((hw >> (sh0 + 4)) & 15u) | (((hz >> (sh0 + 6)) & 3u) << 4))
+            : ((hz >> sh0) & 63u);
+        const unsigned sc1 = hi_pair
+            ? (((hw >> sh1) & 15u) | (((hy >> (sh1 + 6)) & 3u) << 4))
+            : ((hy >> sh1) & 63u);
+        const unsigned mn1 = hi_pair
+            ? (((hw >> (sh1 + 4)) & 15u) | (((hz >> (sh1 + 6)) & 3u) << 4))
+            : ((hz >> sh1) & 63u);
+        const float delta0 = dd.x * u8_to_f32_fast(sc0);
+        const float eff_min0 = __fmaf_rn(128.0f, delta0, dd.y * u8_to_f32_fast(mn0));
+        const float delta1 = dd.x * u8_to_f32_fast(sc1);
+        const float eff_min1 = __fmaf_rn(128.0f, delta1, dd.y * u8_to_f32_fast(mn1));
+        const float4 q0 = expand_quant_bytes_bias128(
+            (low & 0x0f0f0f0fu) | (is_q5 ? (((high >> (2 * pair)) & 0x01010101u) << 4) : 0u));
+        const float4 q1 = expand_quant_bytes_bias128(
+            ((low >> 4) & 0x0f0f0f0fu) | (is_q5 ? (((high >> (2 * pair + 1)) & 0x01010101u) << 4) : 0u));
+
+        const int off = first + 64 * pair + 4 * word;
+        const uint2 a0 = __ldg(reinterpret_cast<const uint2*>(x0_base + off));
+        const uint2 a1 = __ldg(reinterpret_cast<const uint2*>(x0_base + off + 32));
+        const float a00 = __uint_as_float(a0.x << 16);
+        const float a01 = __uint_as_float(a0.x & 0xffff0000u);
+        const float a02 = __uint_as_float(a0.y << 16);
+        const float a03 = __uint_as_float(a0.y & 0xffff0000u);
+        const float a10 = __uint_as_float(a1.x << 16);
+        const float a11 = __uint_as_float(a1.x & 0xffff0000u);
+        const float a12 = __uint_as_float(a1.y << 16);
+        const float a13 = __uint_as_float(a1.y & 0xffff0000u);
+        const float asum0 = (a00 + a01) + (a02 + a03);
+        const float asum1 = (a10 + a11) + (a12 + a13);
+        const float adot0 = __fmaf_rn(a00, q0.x, __fmaf_rn(a01, q0.y, __fmaf_rn(a02, q0.z, __fmul_rn(a03, q0.w))));
+        const float adot1 = __fmaf_rn(a10, q1.x, __fmaf_rn(a11, q1.y, __fmaf_rn(a12, q1.z, __fmul_rn(a13, q1.w))));
+        sum0 = __fmaf_rn(delta0, adot0, __fmaf_rn(-eff_min0, asum0, sum0));
+        sum0 = __fmaf_rn(delta1, adot1, __fmaf_rn(-eff_min1, asum1, sum0));
+
+        const uint2 b0 = __ldg(reinterpret_cast<const uint2*>(x1_base + off));
+        const uint2 b1 = __ldg(reinterpret_cast<const uint2*>(x1_base + off + 32));
+        const float b00 = __uint_as_float(b0.x << 16);
+        const float b01 = __uint_as_float(b0.x & 0xffff0000u);
+        const float b02 = __uint_as_float(b0.y << 16);
+        const float b03 = __uint_as_float(b0.y & 0xffff0000u);
+        const float b10 = __uint_as_float(b1.x << 16);
+        const float b11 = __uint_as_float(b1.x & 0xffff0000u);
+        const float b12 = __uint_as_float(b1.y << 16);
+        const float b13 = __uint_as_float(b1.y & 0xffff0000u);
+        const float bsum0 = (b00 + b01) + (b02 + b03);
+        const float bsum1 = (b10 + b11) + (b12 + b13);
+        const float bdot0 = __fmaf_rn(b00, q0.x, __fmaf_rn(b01, q0.y, __fmaf_rn(b02, q0.z, __fmul_rn(b03, q0.w))));
+        const float bdot1 = __fmaf_rn(b10, q1.x, __fmaf_rn(b11, q1.y, __fmaf_rn(b12, q1.z, __fmul_rn(b13, q1.w))));
+        sum1 = __fmaf_rn(delta0, bdot0, __fmaf_rn(-eff_min0, bsum0, sum1));
+        sum1 = __fmaf_rn(delta1, bdot1, __fmaf_rn(-eff_min1, bsum1, sum1));
+    }
+    const float v0 = warp_reduce_sum(sum0);
+    const float v1 = warp_reduce_sum(sum1);
+    if (lane == 0) {
+        const size_t dest0 = static_cast<size_t>(group) * n + row;
+        const size_t dest1 = static_cast<size_t>(groups + group) * n + row;
+        if constexpr (std::is_same_v<Output, float>) {
+            output[dest0] = v0;
+            output[dest1] = v1;
+        } else {
+            output[dest0] = f32_to_bf16(v0);
+            output[dest1] = f32_to_bf16(v1);
+        }
+    }
+}
+
+template <typename Output, int kBatch>
+__global__ void gguf_q6k_staged_gemv(
     const uint16_t* __restrict__ input,
     const uint8_t* __restrict__ weights,
     Output* __restrict__ output,
     int n, int k) {
     constexpr int kWarps = 8;
-    constexpr int kBatch = 5;
     constexpr int kTile = 256;
     alignas(16) __shared__ uint16_t act[2][kBatch][kTile];
 
@@ -1900,19 +2010,28 @@ int launch_gemv(
         }
     }
     if constexpr (Format == DS_GGUF_Q6_K) {
-        if ((m == 1 || m == 4 || m == 5 || m == 6) && !gguf_exact_reference() &&
+        if ((m == 1 || m == 2 || m == 4 || m == 5 || m == 6) && !gguf_exact_reference() &&
             reinterpret_cast<uintptr_t>(weights) % align == 0 &&
             reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0) {
             if (m == 1) {
                 gguf_reordered_k_gemv<Format, 1, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
                     input, weights, output, n, k, 1);
+            } else if (m == 2) {
+                if (k % 256 == 0) {
+                    const unsigned rows8 = (static_cast<unsigned>(n) + 7u) / 8u;
+                    gguf_q6k_staged_gemv<Output, 2><<<rows8, 8 * kWarpSize, 0, st>>>(
+                        input, weights, output, n, k);
+                } else {
+                    gguf_reordered_k_gemv<Format, 2, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                        input, weights, output, n, k, 1);
+                }
             } else if (m == 4) {
                 gguf_reordered_k_gemv<Format, 4, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
                     input, weights, output, n, k, 1);
             } else if (m == 5) {
                 if (k % 256 == 0) {
                     const unsigned rows8 = (static_cast<unsigned>(n) + 7u) / 8u;
-                    gguf_q6k_staged_m5_gemv<Output><<<rows8, 8 * kWarpSize, 0, st>>>(
+                    gguf_q6k_staged_gemv<Output, 5><<<rows8, 8 * kWarpSize, 0, st>>>(
                         input, weights, output, n, k);
                 } else {
                     gguf_reordered_k_gemv<Format, 5, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
@@ -1958,6 +2077,15 @@ int launch_gemv(
         gguf_staged_gemv_kernel<Format, 4, Output, false, packed><<<rows, kThreads, 0, st>>>(
             input, weights, output, n, k);
         return cudaGetLastError();
+    }
+    if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
+        if (m == 2 && k <= kMaxStagedK && k % 256 == 0 && !gguf_exact_reference() &&
+            reinterpret_cast<uintptr_t>(weights) % align == 0 &&
+            reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0) {
+            gguf_kquant_bias128_m2_kernel<Format, 4, Output, const uint8_t*>
+                <<<rows, kThreads, 0, st>>>(input, weights, output, n, k, 1);
+            return cudaGetLastError();
+        }
     }
     if constexpr (mma_has_minimum<Format>) {
         if (staged_k_mma_shape(m, n, k, input)) {
@@ -2323,9 +2451,9 @@ __global__ void gguf_moe_w13_kernel(
     unsigned first_route = blockIdx.y;
     if constexpr (Format == DS_GGUF_IQ1_S && !Stage) {
         // Issue channel tiles from different experts together so PCIe reads can
-        // overlap resident computation in a six-route decode.
-        if (routes == 6 && gridDim.y == 6) {
-            first_route = (first_route + (blockIdx.x / 8) % 6) % 6;
+        // overlap resident computation in a six- or twelve-route decode.
+        if ((routes == 6 && gridDim.y == 6) || (routes == 12 && gridDim.y == 12)) {
+            first_route = (first_route + (blockIdx.x / 8) % gridDim.y) % gridDim.y;
         }
     }
     for (size_t route = first_route; route < routes; route += gridDim.y) {
@@ -2416,9 +2544,11 @@ __global__ void __launch_bounds__(kMoeDecodeThreads) gguf_moe_w2_decode_kernel(
     const int channel = warp / kMoeDecodeRoutes;
     const int slot = warp % kMoeDecodeRoutes;
     const int row = blockIdx.x * kMoeDecodeChannels + channel;
-    const int expert_id = topk_ids[slot];
+    const int token = blockIdx.y;
+    const size_t route_base = static_cast<size_t>(token) * kMoeDecodeRoutes;
+    const int expert_id = topk_ids[route_base + slot];
     if (row < hidden && expert_id >= 0 && expert_id < n_experts) {
-        const auto* input = scratch + static_cast<size_t>(slot) * inter;
+        const auto* input = scratch + (route_base + slot) * inter;
         const float dot = typed_expert_dot<Format>(input, experts[expert_id].w2, row, inter, lane);
         if (lane == 0) dots[channel][slot] = dot;
     }
@@ -2426,15 +2556,16 @@ __global__ void __launch_bounds__(kMoeDecodeThreads) gguf_moe_w2_decode_kernel(
     if (row >= hidden || slot != 0 || lane != 0) return;
 
     // Keep the baseline's FP32 FMA order while the routed dots run in parallel.
-    float sum = zero_out ? 0.0f : output[row];
+    float* dest = output + static_cast<size_t>(token) * hidden + row;
+    float sum = zero_out ? 0.0f : *dest;
 #pragma unroll
     for (int i = 0; i < kMoeDecodeRoutes; ++i) {
-        const int id = topk_ids[i];
+        const int id = topk_ids[route_base + i];
         if (id >= 0 && id < n_experts) {
-            sum = __fmaf_rn(topk_weights[i] * routing_scale, dots[channel][i], sum);
+            sum = __fmaf_rn(topk_weights[route_base + i] * routing_scale, dots[channel][i], sum);
         }
     }
-    output[row] = sum;
+    *dest = sum;
 }
 
 // Give the first occurrence of each mapped route a slot in the reused prefill buffer.
@@ -4178,7 +4309,7 @@ int launch_grouped(
         constexpr int width = 4096;
         constexpr int warps = 8;
         const bool reordered_verify = (m == 5 || m == 6) && gguf_reordered_grouped_verify_enabled();
-        const bool exact_warp_grouped = (m == 1 || m == 4 || m == 5 || m == 6) &&
+        const bool exact_warp_grouped = (m == 1 || m == 2 || m == 4 || m == 5 || m == 6) &&
             !gguf_exact_reference() && !staged_k_mma_shape(m, rank, k, input);
         if (type == DS_GGUF_Q5_K && k == width && groups <= 8 &&
             (reordered_verify || exact_warp_grouped) &&
@@ -4202,6 +4333,9 @@ int launch_grouped(
                     if (m == 1) {
                         gguf_kquant_bias128_m1_kernel<DS_GGUF_Q5_K, 4, 1, uint16_t, Slices>
                             <<<grid, kThreads, 0, st>>>(input, slices, output, rank, k);
+                    } else if (m == 2) {
+                        gguf_kquant_bias128_m2_kernel<DS_GGUF_Q5_K, 4, uint16_t, Slices>
+                            <<<grid, kThreads, 0, st>>>(input, slices, output, rank, k, groups);
                     } else if (m == 4) {
                         gguf_reordered_k_gemv<DS_GGUF_Q5_K, 4, uint16_t, Slices, true><<<grid, kThreads, 0, st>>>(
                             input, slices, output, rank, k, groups);
@@ -4603,7 +4737,12 @@ int ds_gguf_moe_routed_forward_typed(
     const size_t routes = static_cast<size_t>(m) * top_k;
     const unsigned gate_tiles = (static_cast<unsigned>(inter) + kWarpsPerBlock - 1) / kWarpsPerBlock;
     const unsigned down_tiles = (static_cast<unsigned>(hidden) + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    const bool grouped = route_plan && partials && ds_gguf_moe_route_plan_elems(m, top_k, n_experts) != 0;
+    const bool m2_direct_decode = m == 2 && top_k == kMoeDecodeRoutes && !gguf_exact_reference() &&
+        (dtype_w13 == DS_GGUF_IQ1_S || dtype_w13 == DS_GGUF_IQ1_M || dtype_w13 == DS_GGUF_IQ2_XXS) &&
+        (dtype_w2 == DS_GGUF_IQ1_S || dtype_w2 == DS_GGUF_IQ1_M || dtype_w2 == DS_GGUF_IQ2_XXS ||
+         dtype_w2 == DS_GGUF_IQ3_XXS || dtype_w2 == DS_GGUF_IQ3_S);
+    const bool grouped = !m2_direct_decode && route_plan && partials &&
+        ds_gguf_moe_route_plan_elems(m, top_k, n_experts) != 0;
     const auto tensor_format = [](int format) {
         return format >= DS_GGUF_Q8_0 && format < DS_GGUF_MXFP4;
     };
@@ -4692,7 +4831,7 @@ int ds_gguf_moe_routed_forward_typed(
             // instruction, which outperformed CTA-wide FP32 staging on this rig.
             constexpr bool iq = Format >= DS_GGUF_IQ1_S && Format <= DS_GGUF_IQ3_S;
             if constexpr (Format == DS_GGUF_IQ1_S) {
-                if (m == 1 && top_k == 6 && hidden == 5120 && inter == 2304 && !gguf_exact_reference()) {
+                if ((m == 1 || m == 2) && top_k == 6 && hidden == 5120 && inter == 2304 && !gguf_exact_reference()) {
                     gguf_moe_w13_kernel<Format, false, true><<<grid, kThreads, 0, st>>>(
                         input, topk_ids, experts, scratch, routes, top_k, hidden, inter, n_experts, swiglu_limit);
                     return cudaGetLastError();
@@ -4760,9 +4899,10 @@ int ds_gguf_moe_routed_forward_typed(
         } else {
             constexpr bool iq3 = Format == DS_GGUF_IQ3_XXS || Format == DS_GGUF_IQ3_S;
             if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS || iq3) {
-                if (m == 1 && top_k == kMoeDecodeRoutes && (!iq3 || !gguf_exact_reference())) {
-                    const unsigned grid = (static_cast<unsigned>(hidden) + kMoeDecodeChannels - 1) /
-                        kMoeDecodeChannels;
+                if ((m == 1 || m == 2) && top_k == kMoeDecodeRoutes && (!iq3 || !gguf_exact_reference())) {
+                    const dim3 grid(
+                        (static_cast<unsigned>(hidden) + kMoeDecodeChannels - 1) / kMoeDecodeChannels,
+                        static_cast<unsigned>(m));
                     gguf_moe_w2_decode_kernel<Format><<<grid, kMoeDecodeThreads, 0, st>>>(
                         topk_ids, topk_weights, experts, scratch, output, hidden, inter,
                         n_experts, routed_scaling_factor, zero_out != 0);
