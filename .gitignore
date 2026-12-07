@@ -11,6 +11,15 @@ benchmark_results.json*
 *.a
 .DS_Store
 
+# Nsight Systems / Compute profiles capture the full shell environment (including tokens).
+# Never commit or archive raw profiles (or zips containing them).
+*.nsys-rep
+*.nsys-rep.*
+*.qdrep
+*.qdrep.*
+*.sqlite
+*.sqlite-*
+
 # Local checkpoint links and any model directory contents are never versioned.
 /models
 

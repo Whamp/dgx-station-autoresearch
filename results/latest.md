@@ -174,7 +174,7 @@ The release uses the smaller opening only when at least 32,768 uncached rows rem
 The release answered 44, 45, 46 and 47 on four 1,048,572-token branches, each with four tokens reserved for generation. The scheduler observed two running together during these short answers. A request over the limit received HTTP 400. A separate edit about 1,280 tokens before the end of a near-million-token prompt produced no answer before the 285-second command deadline. [Admission, output and timeout records](cycle54-prefill-quantum.json)
 
 
-The final no-drafter Fibonacci trace captured 20 output intervals after two warm runs. The leading kernels by summed GPU duration were `gguf_staged_gemv_kernel` (180.7 ms), `gguf_moe_w13_kernel` (73.8 ms), `gguf_reordered_k_gemv` (60.6 ms). GPU work on different cards can overlap. [Nsight capture and replay](cycle54-workload.zip)
+The final no-drafter Fibonacci trace captured 20 output intervals after two warm runs. The leading kernels by summed GPU duration were `gguf_staged_gemv_kernel` (180.7 ms), `gguf_moe_w13_kernel` (73.8 ms), `gguf_reordered_k_gemv` (60.6 ms). GPU work on different cards can overlap. (The raw Nsight workload archive `cycle54-workload.zip` was scrubbed from history because `.nsys-rep` files capture the shell environment.)
 
 ## Fair scheduling before the opening-chunk change
 
