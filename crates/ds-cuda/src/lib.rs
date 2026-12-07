@@ -6759,4 +6759,117 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_gguf_mxfp4_dspark_moe_matches_cpu_reference() {
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        rig.set_device(0).unwrap();
+        let stream = rig.create_stream().unwrap();
+
+        const M: usize = 5;
+        const TOP_K: usize = 3;
+        const HIDDEN: usize = 512;
+        const INTER: usize = 256;
+        const N_EXP: usize = 8;
+        const LIMIT: f32 = 7.0;
+        const SCALE: f32 = 2.5;
+
+        let specs = [(INTER, HIDDEN), (HIDDEN, INTER), (INTER, HIDDEN)];
+        let matrices: Vec<[_; 3]> = (0..N_EXP)
+            .map(|e| {
+                std::array::from_fn(|role| {
+                    let (n, k) = specs[role];
+                    gguf_test_matrix(DsGgufType::MXFP4, n, k, e * 3 + role + 1)
+                })
+            })
+            .collect();
+        let vram: Vec<[_; 3]> = matrices
+            .iter()
+            .map(|mats| {
+                mats.each_ref()
+                    .map(|(packed, _)| DeviceBuf::from_slice(packed, &stream).unwrap())
+            })
+            .collect();
+        let experts: Vec<GgufExpert<'_>> = vram
+            .iter()
+            .map(|[w1, w2, w3]| GgufExpert {
+                w1: GgufExpertWeight::Device(DsGgufType::MXFP4, w1),
+                w2: GgufExpertWeight::Device(DsGgufType::MXFP4, w2),
+                w3: GgufExpertWeight::Device(DsGgufType::MXFP4, w3),
+            })
+            .collect();
+        let table = GgufExpertTable::new(&experts, HIDDEN, INTER, &stream).unwrap();
+        let input: Vec<u16> = gguf_test_input(M * HIDDEN)
+            .into_iter()
+            .map(|x| gguf_test_bf16(gguf_test_float(x) * 4.0))
+            .collect();
+        // Mix of shared experts (count=5, 3, 2) and singleton experts (count=1).
+        let ids: [i32; M * TOP_K] = [0, 1, 2, 0, 1, 3, 0, 2, 4, 0, 1, 5, 0, 6, 7];
+        let routing: [f32; M * TOP_K] = [
+            0.5, 0.3, 0.2, 0.4, 0.35, 0.25, 0.6, 0.2, 0.2, 0.45, 0.35, 0.2, 0.5, 0.25, 0.25,
+        ];
+        let x_dev = DeviceBuf::from_slice(&input, &stream).unwrap();
+        let ids_dev = DeviceBuf::from_slice(&ids, &stream).unwrap();
+        let routing_dev = DeviceBuf::from_slice(&routing, &stream).unwrap();
+        let mut scratch = DeviceBuf::<u16>::alloc(M * TOP_K * INTER).unwrap();
+        let mut output = DeviceBuf::<f32>::alloc(M * HIDDEN).unwrap();
+        let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(M as i32, TOP_K as i32, N_EXP as i32) };
+        assert!(plan_elems > 0);
+        let mut plan = DeviceBuf::<i32>::alloc(plan_elems).unwrap();
+        let mut partials = DeviceBuf::<f32>::alloc(M * TOP_K * HIDDEN).unwrap();
+
+        let status = unsafe {
+            ffi::ds_gguf_moe_routed_forward_typed(
+                x_dev.as_ptr(),
+                ids_dev.as_ptr(),
+                routing_dev.as_ptr(),
+                table.entries.as_ptr(),
+                scratch.as_mut_ptr(),
+                output.as_mut_ptr(),
+                M as i32,
+                TOP_K as i32,
+                HIDDEN as i32,
+                INTER as i32,
+                LIMIT,
+                SCALE,
+                1,
+                N_EXP as i32,
+                DsGgufType::MXFP4 as i32,
+                DsGgufType::MXFP4 as i32,
+                plan.as_mut_ptr(),
+                partials.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        check_cuda(status, "ds_gguf_moe_routed_forward_typed mxfp4").unwrap();
+        let mut got = vec![0.0f32; M * HIDDEN];
+        output.copy_to_host(&mut got, &stream).unwrap();
+
+        let mut expected = vec![0.0f32; M * HIDDEN];
+        for token in 0..M {
+            let x = &input[token * HIDDEN..(token + 1) * HIDDEN];
+            for slot in 0..TOP_K {
+                let route = token * TOP_K + slot;
+                let eid = ids[route] as usize;
+                let mut act = vec![0u16; INTER];
+                for row in 0..INTER {
+                    let g = gguf_cpu_dot(x, &matrices[eid][0].1[row * HIDDEN..(row + 1) * HIDDEN])
+                        .min(LIMIT);
+                    let u = gguf_cpu_dot(x, &matrices[eid][2].1[row * HIDDEN..(row + 1) * HIDDEN])
+                        .clamp(-LIMIT, LIMIT);
+                    act[row] = gguf_test_bf16((g / (1.0 + (-g).exp())) * u);
+                }
+                let w = routing[route] * SCALE;
+                for row in 0..HIDDEN {
+                    let d = gguf_cpu_dot(&act, &matrices[eid][1].1[row * INTER..(row + 1) * INTER]);
+                    expected[token * HIDDEN + row] += w * d;
+                }
+            }
+        }
+        let max_err = gguf_max_abs(&got, &expected);
+        assert!(
+            max_err <= 2.0e-3,
+            "MXFP4 DSpark MoE max_err={max_err} exceeds tolerance"
+        );
+    }
 }

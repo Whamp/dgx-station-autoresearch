@@ -103,15 +103,26 @@ __device__ __forceinline__ KQuantScales k_quant_scales(const uint8_t* block, int
     return {load_f16(block) * scale, load_f16(block + 2) * minimum};
 }
 
+__device__ __forceinline__ float mxfp4_scale(unsigned exponent) {
+    const unsigned scale_bits = exponent < 2 ? (0x00200000u << exponent) : ((exponent - 1) << 23);
+    return __uint_as_float(scale_bits);
+}
+
+__device__ __forceinline__ float decode_mxfp4_quant(unsigned code) {
+    // Packed E2M1 x 2 magnitudes {0, 1, 2, 3, 4, 6, 8, 12} in 4-bit nibbles: 0xC8643210.
+    // Avoids lane-divergent __constant__ memory serialization on sm_86.
+    const int mag = static_cast<int>((0xC8643210u >> ((code & 7u) * 4u)) & 15u);
+    return static_cast<float>((code & 8u) ? -mag : mag);
+}
+
 __device__ __forceinline__ float decode_mxfp4(const uint8_t* block, int lane) {
     // Low nibbles encode values 0..15, high nibbles encode values 16..31.
-    const int code = (block[1 + (lane & 15)] >> (4 * (lane >> 4))) & 15;
-    const float quant = mxfp4_values[code];
-    const unsigned exponent = block[0];
-    const unsigned scale_bits = exponent < 2 ? 0x00200000u << exponent : (exponent - 1) << 23;
+    const unsigned code = (block[1 + (lane & 15)] >> (4 * (lane >> 4))) & 15u;
+    const float quant = decode_mxfp4_quant(code);
+    const float scale = mxfp4_scale(block[0]);
     // Keep the two subnormal E8M0 scales even when NVCC uses flush-to-zero.
     float value;
-    asm("mul.rn.f32 %0, %1, %2;" : "=f"(value) : "f"(quant), "f"(__uint_as_float(scale_bits)));
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(value) : "f"(quant), "f"(scale));
     return value;
 }
 
@@ -2709,6 +2720,194 @@ __device__ __forceinline__ void gguf_mxfp4_gate_up_dot(
     }
 }
 
+template <bool Down, int GroupRows>
+__global__ void gguf_mxfp4_dspark_expert_kernel(
+    const uint16_t* __restrict__ input,
+    const DsGgufExpertPtrs* __restrict__ experts,
+    int32_t* __restrict__ plan,
+    void* __restrict__ output,
+    int routes, int top_k, int n, int k, float limit) {
+    constexpr int kTileK = 256;
+    constexpr int kTileBytes = 8 * block_bytes<DS_GGUF_MXFP4>; // 136 bytes = 17 uint64_t
+    constexpr int kW1Words = Down ? 1 : 17;
+
+    alignas(16) __shared__ uint16_t act_smem[2][GroupRows][kTileK];
+    alignas(8) __shared__ uint64_t w0_smem[2][kWarpsPerBlock][17];
+    alignas(8) __shared__ uint64_t w1_smem[2][kWarpsPerBlock][kW1Words];
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarpsPerBlock + warp;
+    const int blk = lane >> 2;
+    const int qtr = lane & 3;
+    const int num_tiles = k / kTileK;
+    const auto* descriptors = expert_groups(plan, routes);
+
+    for (int job = blockIdx.y; job < plan[0]; job += gridDim.y) {
+        const auto group = descriptors[job];
+        const int count = group.count;
+        int route[GroupRows] = {};
+        const uint16_t* act_ptrs[GroupRows] = {};
+#pragma unroll
+        for (int i = 0; i < GroupRows; ++i) {
+            if (i < count) {
+                route[i] = plan[1 + group.start + i];
+                const int input_row = Down ? route[i] : (route[i] / top_k);
+                act_ptrs[i] = input + static_cast<size_t>(input_row) * k;
+            }
+        }
+
+        const auto& expert = experts[group.expert];
+        const uint8_t* w0_row = row < n
+            ? weight_row<DS_GGUF_MXFP4>(Down ? expert.w2 : expert.w1, row, k)
+            : nullptr;
+        const uint8_t* w1_row = (!Down && row < n)
+            ? weight_row<DS_GGUF_MXFP4>(expert.w3, row, k)
+            : nullptr;
+        const bool w_aligned = row < n
+            && (reinterpret_cast<uintptr_t>(w0_row) & 7u) == 0u
+            && (Down || (reinterpret_cast<uintptr_t>(w1_row) & 7u) == 0u);
+
+        const auto stage_tile = [&](int buf, int tile_idx) {
+            const int tile_k = tile_idx * kTileK;
+            const size_t tile_bytes = static_cast<size_t>(tile_idx) * kTileBytes;
+            const int total_vec = count * (kTileK / 8);
+            for (int idx = threadIdx.x; idx < total_vec; idx += kThreads) {
+                const int r = idx >> 5;
+                const int c = idx & 31;
+                reinterpret_cast<uint4*>(act_smem[buf][r])[c] =
+                    __ldg(reinterpret_cast<const uint4*>(act_ptrs[r] + tile_k) + c);
+            }
+            if (row < n) {
+                if (w_aligned) {
+                    if (lane < 17) {
+                        w0_smem[buf][warp][lane] =
+                            __ldg(reinterpret_cast<const uint64_t*>(w0_row + tile_bytes) + lane);
+                        if constexpr (!Down) {
+                            w1_smem[buf][warp][lane] =
+                                __ldg(reinterpret_cast<const uint64_t*>(w1_row + tile_bytes) + lane);
+                        }
+                    }
+                } else {
+                    auto* dst0 = reinterpret_cast<uint8_t*>(w0_smem[buf][warp]);
+                    for (int off = lane; off < kTileBytes; off += 32) {
+                        dst0[off] = w0_row[tile_bytes + off];
+                    }
+                    if constexpr (!Down) {
+                        auto* dst1 = reinterpret_cast<uint8_t*>(w1_smem[buf][warp]);
+                        for (int off = lane; off < kTileBytes; off += 32) {
+                            dst1[off] = w1_row[tile_bytes + off];
+                        }
+                    }
+                }
+            }
+        };
+
+        float dots[GroupRows] = {};
+        float up[Down ? 1 : GroupRows] = {};
+
+        stage_tile(0, 0);
+        __syncthreads();
+
+        for (int t = 0; t < num_tiles; ++t) {
+            const int cur = t & 1;
+            const int nxt = cur ^ 1;
+            if (t + 1 < num_tiles) {
+                stage_tile(nxt, t + 1);
+            }
+            if (row < n) {
+                const uint8_t* gb = reinterpret_cast<const uint8_t*>(w0_smem[cur][warp]) + blk * 17;
+                const float scale_g = mxfp4_scale(gb[0]);
+                const unsigned g0 = gb[1 + 4 * qtr + 0];
+                const unsigned g1 = gb[1 + 4 * qtr + 1];
+                const unsigned g2 = gb[1 + 4 * qtr + 2];
+                const unsigned g3 = gb[1 + 4 * qtr + 3];
+                const float gl0 = decode_mxfp4_quant(g0 & 15u);
+                const float gl1 = decode_mxfp4_quant(g1 & 15u);
+                const float gl2 = decode_mxfp4_quant(g2 & 15u);
+                const float gl3 = decode_mxfp4_quant(g3 & 15u);
+                const float gh0 = decode_mxfp4_quant(g0 >> 4);
+                const float gh1 = decode_mxfp4_quant(g1 >> 4);
+                const float gh2 = decode_mxfp4_quant(g2 >> 4);
+                const float gh3 = decode_mxfp4_quant(g3 >> 4);
+
+                float scale_u = 0.0f;
+                float ul0 = 0.0f, ul1 = 0.0f, ul2 = 0.0f, ul3 = 0.0f;
+                float uh0 = 0.0f, uh1 = 0.0f, uh2 = 0.0f, uh3 = 0.0f;
+                if constexpr (!Down) {
+                    const uint8_t* ub = reinterpret_cast<const uint8_t*>(w1_smem[cur][warp]) + blk * 17;
+                    scale_u = mxfp4_scale(ub[0]);
+                    const unsigned u0 = ub[1 + 4 * qtr + 0];
+                    const unsigned u1 = ub[1 + 4 * qtr + 1];
+                    const unsigned u2 = ub[1 + 4 * qtr + 2];
+                    const unsigned u3 = ub[1 + 4 * qtr + 3];
+                    ul0 = decode_mxfp4_quant(u0 & 15u);
+                    ul1 = decode_mxfp4_quant(u1 & 15u);
+                    ul2 = decode_mxfp4_quant(u2 & 15u);
+                    ul3 = decode_mxfp4_quant(u3 & 15u);
+                    uh0 = decode_mxfp4_quant(u0 >> 4);
+                    uh1 = decode_mxfp4_quant(u1 >> 4);
+                    uh2 = decode_mxfp4_quant(u2 >> 4);
+                    uh3 = decode_mxfp4_quant(u3 >> 4);
+                }
+
+#pragma unroll
+                for (int i = 0; i < GroupRows; ++i) {
+                    if (i < count) {
+                        const uint2 xl = *reinterpret_cast<const uint2*>(
+                            &act_smem[cur][i][blk * 32 + 4 * qtr]);
+                        const uint2 xh = *reinterpret_cast<const uint2*>(
+                            &act_smem[cur][i][blk * 32 + 16 + 4 * qtr]);
+                        const float x0 = __uint_as_float(xl.x << 16);
+                        const float x1 = __uint_as_float(xl.x & 0xffff0000u);
+                        const float x2 = __uint_as_float(xl.y << 16);
+                        const float x3 = __uint_as_float(xl.y & 0xffff0000u);
+                        const float x4 = __uint_as_float(xh.x << 16);
+                        const float x5 = __uint_as_float(xh.x & 0xffff0000u);
+                        const float x6 = __uint_as_float(xh.y << 16);
+                        const float x7 = __uint_as_float(xh.y & 0xffff0000u);
+
+                        float dg = __fmaf_rn(x0, gl0,
+                            __fmaf_rn(x1, gl1, __fmaf_rn(x2, gl2, __fmul_rn(x3, gl3))));
+                        dg = __fmaf_rn(x4, gh0,
+                            __fmaf_rn(x5, gh1, __fmaf_rn(x6, gh2, __fmaf_rn(x7, gh3, dg))));
+                        dots[i] = gguf_fma<DS_GGUF_MXFP4>(dg, scale_g, dots[i]);
+
+                        if constexpr (!Down) {
+                            float du = __fmaf_rn(x0, ul0,
+                                __fmaf_rn(x1, ul1, __fmaf_rn(x2, ul2, __fmul_rn(x3, ul3))));
+                            du = __fmaf_rn(x4, uh0,
+                                __fmaf_rn(x5, uh1, __fmaf_rn(x6, uh2, __fmaf_rn(x7, uh3, du))));
+                            up[i] = gguf_fma<DS_GGUF_MXFP4>(du, scale_u, up[i]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (row < n) {
+#pragma unroll
+            for (int i = 0; i < GroupRows; ++i) {
+                if (i < count) {
+                    const float d_sum = reduce_gguf_dot<DS_GGUF_MXFP4>(dots[i]);
+                    if constexpr (Down) {
+                        if (lane == 0) {
+                            static_cast<float*>(output)[static_cast<size_t>(route[i]) * n + row] = d_sum;
+                        }
+                    } else {
+                        const float u_sum = reduce_gguf_dot<DS_GGUF_MXFP4>(up[i]);
+                        if (lane == 0) {
+                            static_cast<uint16_t*>(output)[static_cast<size_t>(route[i]) * n + row] =
+                                f32_to_bf16(gguf_swiglu(d_sum, u_sum, limit));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <DsGgufType Format, bool Down, bool Dfly2 = false, bool VerifyGateUp = false,
           int GroupRows = kBatch, bool Reordered = false>
 __global__ void gguf_grouped_expert_kernel(
@@ -4090,7 +4289,8 @@ int ds_gguf_moe_routed_forward_typed(
     const bool dspark_fused_gate_up = dtype_w13 == DS_GGUF_MXFP4 && dtype_w2 == DS_GGUF_MXFP4 &&
         m == kDsparkDraftRows && top_k == 3 && !gguf_exact_reference();
     if (grouped) {
-        const int group_rows = six_row_verify ? kMoeVerifyRows : tensor ? kTensorRows : kBatch;
+        const int group_rows = dspark_fused_gate_up ? kDsparkDraftRows :
+            six_row_verify ? kMoeVerifyRows : tensor ? kTensorRows : kBatch;
         gguf_bucket_expert_routes<><<<1, 512, 0, st>>>(
             topk_ids, route_plan, routes, n_experts, group_rows);
         const auto status = cudaGetLastError();
@@ -4124,6 +4324,13 @@ int ds_gguf_moe_routed_forward_typed(
             }
             if constexpr (Format == DS_GGUF_MXFP4) {
                 if (dspark_fused_gate_up) {
+                    if (hidden % 256 == 0 && reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0) {
+                        gguf_mxfp4_dspark_expert_kernel<false, kDsparkDraftRows>
+                            <<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
+                                input, experts, route_plan, scratch, routes, top_k, inter, hidden,
+                                swiglu_limit);
+                        return cudaGetLastError();
+                    }
                     gguf_grouped_expert_kernel<Format, false, false, true, kDsparkDraftRows>
                         <<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
                             input, experts, route_plan, scratch, routes, top_k, inter, hidden,
@@ -4189,6 +4396,16 @@ int ds_gguf_moe_routed_forward_typed(
                         <<<dim3(down_tiles, groups), kThreads, 0, st>>>(
                             scratch, experts, route_plan, partials, routes, top_k, hidden, inter,
                             0.0f, false);
+                    return cudaGetLastError();
+                }
+            }
+            if constexpr (Format == DS_GGUF_MXFP4) {
+                if (dspark_fused_gate_up && inter % 256 == 0 &&
+                    reinterpret_cast<uintptr_t>(scratch) % alignof(uint4) == 0) {
+                    gguf_mxfp4_dspark_expert_kernel<true, kDsparkDraftRows>
+                        <<<dim3(down_tiles, groups), kThreads, 0, st>>>(
+                            scratch, experts, route_plan, partials, routes, top_k, hidden, inter,
+                            0.0f);
                     return cudaGetLastError();
                 }
             }
