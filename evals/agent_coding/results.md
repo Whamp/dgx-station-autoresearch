@@ -2,6 +2,44 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-07: two agents at a time (C=2), nine tasks — post-decode caching + non-greedy prompt lookup (`00f7408`)
+
+Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, Pi harness (`thinking=high`, `temperature=1.0`), and exact nine-task C=2 schedule as the 2026-12-06 run below, rebuilt at `00f7408` with **post-decode KV prefix caching + decode-time `WindowBlock` capture** (`9a13033`) and **exact one-hot non-greedy prompt and decoded-output lookup** (`00f7408`).
+
+| Task | Native `00f7408` score | `00f7408` min | `00f7408` out tok | `00f7408` tok/s | `00f7408` cache | Prior native `931686b` tok/s | Maya `1.1.85` tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ttl_lru` | 12/12 | 12.6 | 24,568 | 32.5 | 95.2% | 23.4 | 29.3 |
+| `csv_fix` | 12/12 | 18.0 | 36,321 | 33.6 | 98.0% | 26.3 | 28.2 |
+| `intervals` | 12/12 | 5.0 | 10,664 | 35.3 | 99.5% | 22.8 | 29.3 |
+| `shop_pricing` | 10/10 | 6.6 | 12,823 | 32.6 | 99.0% | 28.2 | 31.2 |
+| `wordfreq` | 8/8 | 9.2 | 18,209 | 33.0 | 98.8% | 24.8 | 30.8 |
+| `semver` | 23/23 | 16.6 | 35,391 | 35.4 | 99.3% | 34.9 | 31.9 |
+| `cron_next` | 47/47 | 43.9 | 88,502 | 33.6 | 94.1% | 26.7 | 29.1 |
+| `json_patch` | 38/38 | 43.6 | 88,927 | 34.0 | 99.0% | 25.6 | 29.9 |
+| `expr_eval` | 53/53 | 21.9 | 55,284 | 42.1 | 99.6% | 24.4 | 48.5 |
+| **Total** | **215/215** | **93.8 active wall (177.4 task-min)** | **370,689** | **34.8** | **98.0%** | **26.4** | **34.5** |
+
+"tok/s" is a task's output tokens divided by its minutes, so it includes prompt processing and tool time.
+
+| Serving counters | Native `931686b` | Maya `1.1.85` | **Native `00f7408`** |
+| --- | ---: | ---: | ---: |
+| Hidden tests passed | 215/215 | 213/215 | **215/215** |
+| Active wall time (min) | 143.0 | 150.7 | **93.8** |
+| Requests | 116 | 139 | **119** |
+| Input tokens (cached) | 5.18M (92.0%) | 8.45M (98.0%) | **5.21M (98.0%)** |
+| Output tokens | 433,337 | 531,825 | **370,689** |
+| Largest single output | 36,372 | 33,122 | **37,031** |
+| Output tok/s per request, outputs over 3,000 tokens (all) | 28.7 | 34.7 | **36.8** |
+| Output tok/s per request, outputs over 3,000 tokens (concurrent C=2 only) | 28.1 | 29.9 | **35.7** |
+
+Post-decode prefix caching closed the entire cache-hit gap with Project Maya (**92.0% → 98.0%**, hitting **98.8%–99.6%** on six of the nine tasks). Under true two-agent concurrency (24 requests over 3,000 tokens overlapping another active agent for at least half their duration), per-stream throughput jumped from **28.1 tok/s** (`931686b`) to **35.7 tok/s** (**+27.0%**) — now **+19.4% faster per stream than Project Maya `1.1.85` (29.9 tok/s)**, with **215/215** hidden tests passed and **93.8 min** total wall time. During single-stream spans at `temperature = 1.0`, exact one-hot prompt and decoded-output lookup fired **516 times** (`1,384` accepted drafts, `2.68` mean accepted / `3.66` emitted tokens per step without running DSpark), helping `expr_eval`'s two solo tail requests sustain **50.2 tok/s** at 68K–77K cached tokens.
+
+Notes:
+
+- `expr_eval` passed all 26 of its own tests and all 53 hidden tests by `04:17:16 UTC` (21.9 min, 99.6% cache hit), then ran an unconstrained random fuzz script whose chained exponentiation grew Python (`pid 114355`) to 124.4 GiB anon-RSS and triggered the kernel OOM killer (killing idle `ds` at `04:33:38` and Python itself at `04:56:47`, matching Maya's identical `expr_eval` fuzz-script hang in C=1 below). The 39.5 minutes spent in the aborted fuzz command are excluded from `expr_eval`'s minutes, matching how Maya's C=1 run was scored.
+
+Raw per-request data: `runs/2026-12-07-c2-native-00f7408.json`.
+
 ## 2026-12-06: two agents at a time (C=2), nine tasks
 
 Same servers, GGUF, harness and sampling as the C=1 run below, with our engine rebuilt at `931686b` (including all three prompt fixes) and Project Maya 1.1.85 on `maya-ds4-abl-512-p4`. Both servers started with `ttl_lru` and `csv_fix` and launched the next task in order as each slot finished, keeping at most two agents running at once. Minutes are exact Pi session times from first prompt to final reply.
