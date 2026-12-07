@@ -1415,7 +1415,9 @@ impl RigModelRunner {
                 microbatch_graphs: RefCell::new(std::array::from_fn(|_| {
                     std::array::from_fn(|_| GgufDecodeGraph::Cold)
                 })),
-                greedy_head_graphs: RefCell::new(std::array::from_fn(|_| GgufDecodeGraph::Cold)),
+                greedy_head_graphs: RefCell::new(std::array::from_fn(|_| {
+                    std::array::from_fn(|_| GgufDecodeGraph::Cold)
+                })),
                 engram,
                 pipeline_verify,
                 pair_verify,

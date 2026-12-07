@@ -427,6 +427,7 @@ impl RigModelRunner {
                     stage.scratch.h_norm.as_ptr(),
                     stage.scratch.logits.as_ptr().cast_mut(),
                     6,
+                    true,
                     &stage.stream,
                 )
             }?;
@@ -1270,6 +1271,7 @@ impl RigModelRunner {
                 head_stage.scratch.h_norm.as_ptr(),
                 logits_dst,
                 b,
+                true,
                 stream,
             )
         }?;

@@ -762,6 +762,7 @@ impl RigModelRunner {
                         top_ps[i] = row.top_p;
                         rng_states[i] = row.rng_state;
                     }
+                    let use_head_shards = !stages[..last_gpu].iter().any(Option::is_some);
                     let output = Self::sample_gguf_rows(
                         pipeline,
                         &self.scratch,
@@ -773,6 +774,7 @@ impl RigModelRunner {
                         },
                         None,
                         true,
+                        use_head_shards,
                     )?;
                     for (row, rng) in batch.rows.iter_mut().zip(rng_states) {
                         row.rng_state = rng;
@@ -1021,7 +1023,7 @@ impl RigModelRunner {
                 };
                 sample.first_row -= last_chunk_offset;
                 let sample_profile = profile.as_ref().filter(|_| segments.is_none());
-                Self::sample_gguf_rows(pipeline, &self.scratch, sample, sample_profile, true)
+                Self::sample_gguf_rows(pipeline, &self.scratch, sample, sample_profile, true, true)
             });
         if result.is_err() {
             // Drain launches before the scheduler may reuse mapped inputs for another request.
@@ -1227,6 +1229,7 @@ impl RigModelRunner {
                                 .add((pos - first) * ds41::HIDDEN_SIZE),
                             stage.scratch.logits.as_ptr().cast_mut(),
                             rows,
+                            true,
                             &stage.stream,
                         )
                     }?;
@@ -1254,6 +1257,7 @@ impl RigModelRunner {
         sample: GgufSampling<'_>,
         profile: Option<&GgufStepProfile>,
         project_head: bool,
+        use_head_shards: bool,
     ) -> Result<Vec<u32>> {
         let stage = &pipeline.gpus[pipeline.gpus.len() - 1];
         let logits = stage.scratch.logits.as_ptr();
@@ -1305,7 +1309,13 @@ impl RigModelRunner {
                         .h_norm
                         .as_ptr()
                         .add(sample.first_row * ds41::HIDDEN_SIZE);
-                    pipeline.project_logits(first_hidden, logits.cast_mut(), rows, stream)?;
+                    pipeline.project_logits(
+                        first_hidden,
+                        logits.cast_mut(),
+                        rows,
+                        use_head_shards,
+                        stream,
+                    )?;
                 }
                 let status = if greedy {
                     ffi::ds_argmax_f32(
@@ -1337,7 +1347,7 @@ impl RigModelRunner {
             && rows <= GGUF_DECODE_ROWS
             && profile.is_none()
         {
-            pipeline.greedy_head_graphs.borrow_mut()[rows - 1]
+            pipeline.greedy_head_graphs.borrow_mut()[usize::from(use_head_shards)][rows - 1]
                 .enqueue(&stage.stream, enqueue)
                 .context("launch native GGUF greedy head")?;
         } else {

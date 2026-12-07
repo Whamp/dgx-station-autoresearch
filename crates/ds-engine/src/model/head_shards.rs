@@ -191,14 +191,18 @@ impl Peer {
 
 impl GgufPipeline {
     /// The head-owning stream supplies complete hidden rows and space for the full vocabulary.
+    /// Pass `use_shards = false` when peer GPUs are concurrently executing pipeline stages so
+    /// the head projection stays local to GPU 3 instead of contending with peer backbone work.
     pub(super) unsafe fn project_logits(
         &self,
         input: *const u16,
         logits: *mut f32,
         rows: usize,
+        use_shards: bool,
         stream: &CudaStream,
     ) -> Result<()> {
-        if let Some(shards) = &self.head_shards
+        if use_shards
+            && let Some(shards) = &self.head_shards
             && (1..=GGUF_DECODE_ROWS).contains(&rows)
         {
             // SAFETY: The shard scratch was reserved for this many rows before placement.

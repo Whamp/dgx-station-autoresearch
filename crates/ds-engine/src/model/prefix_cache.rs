@@ -359,6 +359,7 @@ impl RigModelRunner {
             },
             None,
             false,
+            false,
         );
         self.device.set_device(0)?;
         Ok(Some((sampled?[0], hist)))

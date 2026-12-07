@@ -1679,7 +1679,7 @@ impl GgufMatmul {
 struct GgufPipeline {
     decode_graphs: RefCell<[[GgufDecodeGraph; GGUF_DECODE_ROWS]; ds_config::hw::NUM_GPUS]>,
     microbatch_graphs: RefCell<[[GgufDecodeGraph; GGUF_MICROBATCH_ROWS]; ds_config::hw::NUM_GPUS]>,
-    greedy_head_graphs: RefCell<[GgufDecodeGraph; GGUF_DECODE_ROWS]>,
+    greedy_head_graphs: RefCell<[[GgufDecodeGraph; GGUF_DECODE_ROWS]; 2]>,
     engram: GgufEngramWorker,
     pipeline_verify: bool,
     pair_verify: Option<bool>,
