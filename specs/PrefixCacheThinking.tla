@@ -60,24 +60,26 @@ SnapIsExact(snap, prompt) ==
 
 \* Build the prompt sequence for turn `t` (1-indexed) given `(hasTools, clientEchoesThink)`.
 \*   Turn 1: <<BOS, SYS, USER, ASST, THK_OPEN>>
-\*   Each prior turn k < t contributes:
-\*     - If keepPriorThink: <<THK_OPEN, REASON, THK_CLOSE, ANS, EOS, USER, ASST>>
-\*     - Else (drop_thinking or stripped): <<THK_CLOSE, ANS, EOS, USER, ASST>>
+\*   Each prior turn k < t contributes (matching `encoding/encoding.py` & `template.rs`):
+\*     - If ~dropThinking /\ clientEchoesThink: <<THK_OPEN, REASON, THK_CLOSE, ANS, EOS, USER, ASST>>
+\*     - If ~dropThinking /\ ~clientEchoesThink: <<THK_OPEN, THK_CLOSE, ANS, EOS, USER, ASST>>
+\*     - Else (dropThinking): <<THK_CLOSE, ANS, EOS, USER, ASST>>
 \*   Followed by the open generation header `<<THK_OPEN>>`.
 \* Note: Turn 1's pre-`<think>` prefix is <<BOS, SYS, USER, ASST>> (len 4, EVEN).
-RECURSIVE BuildPriorBody(_, _)
-BuildPriorBody(nPrior, keepPriorThink) ==
+RECURSIVE BuildPriorBody(_, _, _)
+BuildPriorBody(nPrior, dropThinking, clientEchoesThink) ==
   IF nPrior = 0 THEN <<>>
-  ELSE LET seg == IF keepPriorThink
+  ELSE LET seg == IF dropThinking
+                  THEN <<"THK_CLOSE", "ANS", "EOS", "USER", "ASST">>
+                  ELSE IF clientEchoesThink
                   THEN <<"THK_OPEN", "REASON", "THK_CLOSE", "ANS", "EOS", "USER", "ASST">>
-                  ELSE <<"THK_CLOSE", "ANS", "EOS", "USER", "ASST">>
-       IN BuildPriorBody(nPrior - 1, keepPriorThink) \o seg
+                  ELSE <<"THK_OPEN", "THK_CLOSE", "ANS", "EOS", "USER", "ASST">>
+       IN BuildPriorBody(nPrior - 1, dropThinking, clientEchoesThink) \o seg
 
 BuildPrompt(t, hasTools, clientEchoesThink) ==
   LET dropThinking == ~hasTools
-      keepPriorThink == (~dropThinking) /\ clientEchoesThink
       base == <<"BOS", "SYS", "USER", "ASST">>
-  IN base \o BuildPriorBody(t - 1, keepPriorThink) \o <<"THK_OPEN">>
+  IN base \o BuildPriorBody(t - 1, dropThinking, clientEchoesThink) \o <<"THK_OPEN">>
 
 \* Post-decode full sequence at the end of turn `t` (before Turn t+1 user message arrives):
 \*   prompt(t) \o <<REASON, THK_CLOSE, ANS, EOS>>

@@ -315,6 +315,9 @@ mod tests {
         let parsed_args: Value = serde_json::from_str(calls[0].1).unwrap();
         assert_eq!(parsed_args["path"], "Cargo.toml");
         assert_eq!(parsed_args["limit"], 100);
+        // Preserve emitted parameter order (`path` before `limit`) so multi-turn prompt
+        // formatting matches the decoded DSML tokens verbatim for post-decode KV cache hits.
+        assert_eq!(calls[0].1, r#"{"path":"Cargo.toml","limit":100}"#);
     }
 
     #[test]
