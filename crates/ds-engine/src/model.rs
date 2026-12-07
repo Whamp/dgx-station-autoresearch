@@ -2529,7 +2529,12 @@ pub struct DsparkBatchItem {
     pub temperature: f32,
     pub top_p: f32,
     pub rng_state: u64,
+    pub prompt_draft: Option<[u32; 5]>,
 }
+
+/// Number of pinned draft input/output banks so two paired C=2 streams can pipeline
+/// through `mtp.0 -> mtp.1 -> mtp.2 -> head` without overwriting each other's inputs.
+pub(super) const DSPARK_DRAFT_BANKS: usize = 2;
 
 /// Complete DeepSeek-V4.1 DSpark-5 (3-layer MTP) native draft engine on server60.
 pub struct DsparkState {
@@ -2545,26 +2550,26 @@ pub struct DsparkState {
     pub main_x: DeviceBuf<u16>,            // [max_batch, 5120] BF16
     pub d_seed_pos: PinnedHostBuf<i32>,    // [max_batch]
     pub d_seed_slots: PinnedHostBuf<i32>,  // [max_batch]
-    pub d_draft_tids: PinnedHostBuf<u32>,  // [5]
-    pub d_draft_pos: PinnedHostBuf<i32>,   // [5]
-    pub d_draft_slots: PinnedHostBuf<i32>, // [5]
-    pub d_start_pos: PinnedHostBuf<i32>,   // [1]
-    pub d_out_ids: PinnedHostBuf<u32>,     // [6]: [0]=first_tok, [1..6]=draft[0..5]
+    pub d_draft_tids: PinnedHostBuf<u32>,  // [DSPARK_DRAFT_BANKS * 5]
+    pub d_draft_pos: PinnedHostBuf<i32>,   // [DSPARK_DRAFT_BANKS * 5]
+    pub d_draft_slots: PinnedHostBuf<i32>, // [DSPARK_DRAFT_BANKS * 5]
+    pub d_start_pos: PinnedHostBuf<i32>,   // [DSPARK_DRAFT_BANKS]
+    pub d_out_ids: PinnedHostBuf<u32>,     // [DSPARK_DRAFT_BANKS * 6]: [0]=first_tok, [1..6]=draft[0..5]
     /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM on GGUF_HEAD_GPU) for B=1 rejection sampling.
     pub draft_logits: DeviceBuf<f32>,
     /// Multi-stream batched draft logits `[12, vocab]` (5.93 MiB HBM on GGUF_HEAD_GPU) for B=2..=4 (2x5=10, 3x4=12, 4x3=12).
     pub draft_logits_batch: DeviceBuf<f32>,
     pub d_batch_draft_ids: PinnedHostBuf<u32>, // [12]
-    pub d_prob_temp: PinnedHostBuf<f32>,       // [1]
-    pub d_prob_top_p: PinnedHostBuf<f32>,      // [1]
-    pub d_prob_rng_u: PinnedHostBuf<f32>,      // [5]
-    pub d_reject_params: PinnedHostBuf<f32>,   // [8]: temp, top_p, u_acc[0..5], u_tail
-    pub d_reject_tokens: PinnedHostBuf<u32>,   // [6]
-    pub d_reject_count: PinnedHostBuf<u32>,    // [1]
-    draft_stage_graphs: [Option<CudaGraphExec>; ds41::NUM_MTP_LAYERS],
-    pub draft_graph: Option<CudaGraphExec>,
+    pub d_prob_temp: PinnedHostBuf<f32>,       // [DSPARK_DRAFT_BANKS]
+    pub d_prob_top_p: PinnedHostBuf<f32>,      // [DSPARK_DRAFT_BANKS]
+    pub d_prob_rng_u: PinnedHostBuf<f32>,      // [DSPARK_DRAFT_BANKS * 5]
+    pub d_reject_params: PinnedHostBuf<f32>,   // [12 * 8]: per-stream/row temp, top_p, u_acc[0..5], u_tail
+    pub d_reject_tokens: PinnedHostBuf<u32>,   // [6 * 6]
+    pub d_reject_count: PinnedHostBuf<u32>,    // [6]
+    draft_stage_graphs: [[Option<CudaGraphExec>; ds41::NUM_MTP_LAYERS]; DSPARK_DRAFT_BANKS],
+    pub draft_graph: [Option<CudaGraphExec>; DSPARK_DRAFT_BANKS],
     greedy_proposals: usize,
-    pub draft_prob_graph: Option<CudaGraphExec>,
+    pub draft_prob_graph: [Option<CudaGraphExec>; DSPARK_DRAFT_BANKS],
     pub draft_prob_graph_k3: Option<CudaGraphExec>,
     pub draft_prob_graph_k2: Option<CudaGraphExec>,
     pub draft_prob_graph_k1: Option<CudaGraphExec>,

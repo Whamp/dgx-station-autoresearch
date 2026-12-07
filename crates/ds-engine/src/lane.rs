@@ -127,13 +127,13 @@ pub(crate) fn next_prefill_slot(
 }
 
 /// A paired speculative decode gets six trial rounds per request (past opening
-/// boilerplate/fence tokens). Past that point, keep drafting when at least half
-/// (50%) of its proposals have been accepted so high-acceptance coding streams
-/// stay on M=2 paired speculation while lower-acceptance reasoning streams fall
-/// back cleanly to AR=1 pipelined decode.
+/// boilerplate/fence tokens). Past that point, keep drafting when at least 40%
+/// of its proposals have been accepted (measured break-even with pipelined B=2
+/// DSpark drafting and coalesced M=2 indexer at 22K+ context), falling back to
+/// AR=1 pipelined decode only for very low-acceptance streams.
 pub(crate) fn pair_draft_pays(proposals: usize, history: [(usize, usize); 2]) -> bool {
     let [(a_steps, a_hits), (b_steps, b_hits)] = history;
-    a_steps.min(b_steps) < 6 || 2 * (a_hits + b_hits) >= proposals * (a_steps + b_steps)
+    a_steps.min(b_steps) < 6 || 5 * (a_hits + b_hits) >= 2 * proposals * (a_steps + b_steps)
 }
 
 #[cfg(test)]
@@ -219,9 +219,9 @@ mod tests {
     #[test]
     fn pair_draft_tracks_the_two_current_requests() {
         assert!(super::pair_draft_pays(5, [(17, 2), (5, 0)]));
-        assert!(!super::pair_draft_pays(5, [(6, 15), (6, 14)]));
-        assert!(super::pair_draft_pays(5, [(6, 15), (6, 15)]));
-        assert!(super::pair_draft_pays(4, [(6, 12), (6, 12)]));
+        assert!(!super::pair_draft_pays(5, [(6, 12), (6, 11)]));
+        assert!(super::pair_draft_pays(5, [(6, 12), (6, 12)]));
+        assert!(super::pair_draft_pays(4, [(6, 10), (6, 10)]));
     }
 
     #[test]

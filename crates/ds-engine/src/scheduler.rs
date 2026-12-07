@@ -1212,6 +1212,28 @@ impl EngineHandle {
                                     }
                                 }
 
+                                let pair_lookups: [Option<[u32; 5]>; 2] =
+                                    if decode_indices.len() == 2
+                                        && !has_prefill
+                                        && r.dspark_uses_prompt_lookup()
+                                    {
+                                        [decode_indices[0], decode_indices[1]].map(|idx| {
+                                            let seq = &active[idx];
+                                            (seq.generated >= 8)
+                                                .then(|| {
+                                                    prompt_continuation(
+                                                        &seq.req.prompt_tokens,
+                                                        &seq.decoded_kv_tokens,
+                                                        &seq.recent_output,
+                                                    )
+                                                })
+                                                .flatten()
+                                        })
+                                    } else {
+                                        [None, None]
+                                    };
+                                let both_pair_lookup =
+                                    pair_lookups[0].is_some() && pair_lookups[1].is_some();
                                 let verify_pair = decode_indices.len() == 2
                                     && !has_prefill
                                     && r.gguf_verify_proposals().is_some_and(|proposals| {
@@ -1219,7 +1241,11 @@ impl EngineHandle {
                                             let slot = active[idx].seq_slot;
                                             (slot_dspark_steps[slot], slot_dspark_accepted[slot])
                                         });
-                                        r.gguf_pair_verify_enabled(proposals, history)
+                                        r.gguf_pair_verify_enabled(
+                                            proposals,
+                                            history,
+                                            both_pair_lookup,
+                                        )
                                             && decode_indices.iter().all(|&idx| {
                                                 let seq = &active[idx];
                                                 slot_dspark_synced[seq.seq_slot]
@@ -1376,7 +1402,8 @@ impl EngineHandle {
                                     let nb = decode_indices.len();
                                     let mut batch_items: Vec<DsparkBatchItem> = decode_indices
                                         .iter()
-                                        .map(|&idx| {
+                                        .enumerate()
+                                        .map(|(bi, &idx)| {
                                             let s = &active[idx];
                                             DsparkBatchItem {
                                                 seq_slot: s.seq_slot as i32,
@@ -1391,6 +1418,7 @@ impl EngineHandle {
                                                 temperature: s.req.temperature,
                                                 top_p: s.req.top_p,
                                                 rng_state: s.rng_state,
+                                                prompt_draft: pair_lookups[bi],
                                             }
                                         })
                                         .collect();
@@ -1422,7 +1450,11 @@ impl EngineHandle {
                                                 crate::trace_dump::record_engine_step(
                                                     crate::trace_dump::StepTraceEvent {
                                                         dur_us: t0.elapsed().as_micros() as u64,
-                                                        kind: "decode_dspark_b2",
+                                                        kind: if both_pair_lookup {
+                                                            "decode_lookup_b2"
+                                                        } else {
+                                                            "decode_dspark_b2"
+                                                        },
                                                         active: active.len(),
                                                         waiting: waiting.len(),
                                                         decode_ready: nb,
@@ -1463,11 +1495,20 @@ impl EngineHandle {
                                                     .kv_dirty_end
                                                     .max(prev_pos + 1 + ds41::DSPARK_BLOCK_SIZE);
                                                 active[d_idx].engram_hist = new_hist;
-                                                slot_dspark_steps[slot_u] += 1;
-                                                slot_dspark_accepted[slot_u] += n_acc;
-                                                slot_dspark_us[slot_u][0] += step_us[0];
-                                                slot_dspark_us[slot_u][1] += step_us[1];
-                                                slot_dspark_us[slot_u][2] += step_us[2];
+                                                if batch_items[bi].prompt_draft.is_some() {
+                                                    tracing::debug!(
+                                                        target: "ds_prompt_lookup",
+                                                        accepted = n_acc,
+                                                        emitted = emitted.len(),
+                                                        "verified paired prompt continuation"
+                                                    );
+                                                } else {
+                                                    slot_dspark_steps[slot_u] += 1;
+                                                    slot_dspark_accepted[slot_u] += n_acc;
+                                                    slot_dspark_us[slot_u][0] += step_us[0];
+                                                    slot_dspark_us[slot_u][1] += step_us[1];
+                                                    slot_dspark_us[slot_u][2] += step_us[2];
+                                                }
                                                 if let Some(snap) = emit_rig_tokens_and_retire(
                                                     &mut active,
                                                     d_idx,

@@ -4958,7 +4958,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
     if (cand_mode == 0 || cand_block_size != 8 || cand_topk_blocks <= 0 ||
         cand_blocks == nullptr || index_n_heads != 32 || index_head_dim != 128) {
         if (index_n_heads == 32 && index_head_dim == 128) {
-            if (n_tokens == 1 || (n_tokens > 8 && n_tokens <= 12)) {
+            if (n_tokens <= 2 || (n_tokens > 8 && n_tokens <= 12)) {
                 int k_splits = max(1, 160 / n_tokens);
                 dim3 grid_s(k_splits, n_tokens);
                 indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
@@ -4988,7 +4988,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
         return static_cast<int>(cudaGetLastError());
     }
     if (cand_mode == 1) {
-        if (n_tokens == 1 || (n_tokens > 8 && n_tokens <= 12)) {
+        if (n_tokens <= 2 || (n_tokens > 8 && n_tokens <= 12)) {
             int k_splits = max(1, 160 / n_tokens);
             dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
@@ -5015,9 +5015,11 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
         launch_indexer_topk(pos_ids, score_scratch, topk_idxs, n_tokens, window_size, ring_cap,
                 index_topk, compress_ratio, max_comp_len, score_stride, st);
     } else {
-        if (n_tokens >= 2 && n_tokens <= 8 && score_stride >= max_comp_len) {
-            // B=2..8 (incl. B=6 DSpark-5 verify) on L24..39: shared-SMEM up to 96k ctx (65.8us -> 11.2us,
+        if (n_tokens >= 3 && n_tokens <= 8 && score_stride >= max_comp_len) {
+            // B=3..8 (incl. B=6 DSpark-5 verify) on L24..39: shared-SMEM up to 96k ctx (65.8us -> 11.2us,
             // 5.9x faster!), seamless candidate-only fallback at 96k..1M ctx, 100% bit-exact via SHARED_SCORES!
+            // Keep n_tokens <= 2 on the coalesced SMEM per-token kernel so multi-slot M=2 decode
+            // never falls back to uncoalesced 16B direct-__ldg reads over PCIe host KV.
             dim3 grid_s(1, 160);
             indexer_score_tc_qtiled_32x128_kernel<true, 8, true><<<grid_s, 256, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
