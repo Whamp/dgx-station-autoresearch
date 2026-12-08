@@ -2,6 +2,32 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-08: Maya-S (`DeepSeek-V4.1-Flash-1017-GGUF/Maya-S`, 166 GiB) autoresearch fast-path sweep (`420f7bc` → `0c68953`)
+
+Additive Maya-S fast paths gated strictly on Maya-S tensor formats (`Q8_0` dense/`lm_head`, `IQ2_XXS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S` routed MoE) and `head.dtype == Q8_0`, preserving all `Mix-128G` paths untouched. Benchmark: `gargantua` (4× RTX 3090 `sm_86`, 96 GiB VRAM + 123 GiB RAM, 0 swap), 22K real-Pi session cuts (`semver`, `cron_next`, `json_patch`, `expr_eval`), `--max-num-seqs 4` (`4 × 1M` KV slots, DSpark-5 on), `max_output_tokens=384`, `temperature=1.0`, `top_p=0.95`, streaming SSE `/v1/responses`:
+
+- **Exp M1 (`5c72bf5`):** Added compile-time exact BF16 LUTs (`iq2s_bf16_lut`, `iq3xxs_bf16_lut`, `iq3s_bf16_lut`), extended 2-row `IQ2_XXS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S` MoE decode kernels (`0` spills), and replaced `stage_iq3_decode_experts` with 82-CTA cooperative `stage_iq3_decode_experts_fast` (`3 µs` zero-miss exit, `25.8 GB/s` PCIe, multiplicity-prioritized staging for `M ∈ {1, 2, 4, 5, 6}`). `0/30,720` diffs vs `DS_GGUF_EXACT_REF=1`.
+- **Exp M2 (`906fc99`):** Extended `ldmatrix` BF16-LUT tiles, zero-LUT `mma_quant_scales`, coalesced `decode_iq_grid`, and 32-row `wide` MMA (`Tiles=4`) to `IQ2_S`/`IQ3_XXS`/`IQ3_S` (`0` spills across all 8 new `Tiles=4` instantiations). Cut cold 22K TTFT `62.09s → 48.42s`.
+- **Exp M3b (`0d791ed`):** Enabled `8` movable live-expert slots/layer on Maya-S (`max_batch <= 4`, `head.dtype == Q8_0`, `dfly2.is_none()`), raising VRAM hit rate `78.1% → 81.9%` while keeping `8.8 GiB` RAM available after boot (`6.4 GiB` after `C=4`, `100.0%` prefix cache hit). (`12` slots tripped the `6 GiB` prefix headroom guard and was reverted.)
+- **Exp M4 (`0a9dee9`):** Added `0`-spill `gguf_q8_0_m1_kernel` (`0`-ULP exact, `799 µs` / `96.7%` DRAM peak on `lm_head`, fixes `wo_b k=16384` `1.51×` and grouped `wo_a` `1.37×`) and 8-warp `K_tile=256` coalesced BF16 Tensor Core `gguf_q8_0_tc_gemv_kernel` for `M ∈ [2, 8]` (`868 µs` / `89.7%` DRAM peak on `lm_head` at `M=6`, `1.42×–2.43×` across all Maya-S `Q8_0` shapes).
+- **Exp M5 (`0c68953`):** Extended `launch_moe_mma_prefill` overlap DMA so all cold expert groups (including `1–3` route sparse groups and split tails) transfer once over async PCIe DMA (`aux_stream`) instead of falling back to zero-copy PCIe reads in `launch_sparse`, and auto-enabled `prefill_dma` (`0` extra VRAM) on Maya-S. Cut cold 22K TTFT `48.31s → 26.76s` (`826 tok/s`, **`2.32×` faster** than baseline).
+- **Reverted negative finding (Exp M6):** Extending `six_row_verify` (`GroupRows=6` fused `w1`/`w3`) to `IQ2`/`IQ3` used `92–94` registers (halving warp occupancy on memory-bound cold+hot experts) and slightly regressed `C=4` (`80.46 → 78.70 tok/s`); cleanly reverted to `0c68953`.
+
+| Wave | C | Baseline (`420f7bc`) | After M3b (`0d791ed`) | **Final M4+M5 (`0c68953`)** | Gain vs `420f7bc` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `C1_cold_semver` TTFT | 1 | 62.09 s (`356 tok/s`) | 48.31 s (`457 tok/s`) | **26.76 s (`826 tok/s`)** | **2.32× faster (-35.3 s)** |
+| `C1_cold_semver` decode | 1 | 45.67 tok/s | 49.59 tok/s | **52.39 tok/s** | **+14.7%** |
+| `C1_warm_cron` (100% cache) | 1 | 37.20 tok/s | 40.36 tok/s | **41.78 tok/s** (107 ms TTFT) | **+12.3%** |
+| `C1_warm_patch` (100% cache) | 1 | 30.98 tok/s | 33.71 tok/s | **44.37 tok/s** (127 ms TTFT) | **+43.2%** |
+| `C2_warm_pair1` (100% cache) | 2 | 18.30/s (36.60 agg) | 24.90/s (49.81 agg) | **23.10/s (46.19 agg)** | **+26.2%** |
+| `C2_warm_pair2` (100% cache) | 2 | 17.68/s (35.37 agg) | 23.53/s (47.06 agg) | **25.11/s (50.22 agg)** | **+42.0%** |
+| `C4_warm_all4` (100% cache) | 4 | 17.52/s (70.08 agg, 68.36 E2E) | 19.67/s (78.68 agg) | **20.11/s (80.46 agg, 78.49 E2E)** | **+14.8%** |
+
+- **Maya-S 640-position `EAR@10` numerical quality gate (`0c68953` vs `DS_GGUF_EXACT_REF=1`, 5 domains):** Fixed-router **`0.997773`** (`>= 0.99` PASS; median `0.998468`, p5 `0.992959`, `top1 = 99.69%`, `KL = 4.02e-5`), Free-router **`0.982806`** (`>= 0.97` PASS; median `0.990697`, `top1 = 98.28%`, `KL = 2.90e-3`).
+- **`Mix-128G` zero-regression check (`0c68953`, `--max-num-seqs 8`):** Boot `73.1s`, `C1_cold_semver` `19.73s` TTFT / `95.39 tok/s` dec, `C1_warm_cron` `62.8 ms` TTFT / `93.65 tok/s` dec, `C4_warm_all4` `168.67 agg` (`42.17/s`), `C8_warm_8` `242.85 agg` (`30.36/s`, `233.28` E2E) — zero regression vs `66ac478`.
+- **Verification:** `23/23` `ds-cuda` tests, `37/37` `ds-cli` tests (`15` unit + `22` standalone), `25/25` TLA+ specs + `38/38` mutation checks (`./scripts/verify_specs.sh`).
+- Raw receipt: `runs/2026-12-08-maya-s-autoresearch-0c68953.json`.
+
 ## 2026-12-08: Matched head-to-head `C=1` through `C=8` (22K real-Pi cuts) — Project Maya `1.1.85` (`--parallel 8`) vs Native `ds` (`66ac478`)
 
 Back-to-back on `gargantua` (4× RTX 3090, Mix-128G GGUF, one server at a time on port `18099`, full GPU idle check between runs), exact same 22K real-Pi session cuts (`cron_next`, `expr_eval`, `json_patch`, `semver`), `max_output_tokens=384`, `temperature=1.0`, `top_p=0.95`, streaming SSE `/v1/responses`:
