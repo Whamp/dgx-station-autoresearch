@@ -787,3 +787,64 @@ static __device__ const uint32_t iq3s_grid[512] = {
 static __device__ __constant__ int8_t mxfp4_values[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
 };
+
+// Exact BF16 encoding for unsigned integer magnitudes in 0..127 (all IQ2/IQ3 grid values).
+constexpr uint16_t iq_u8_to_bf16(unsigned mag) {
+    if (mag == 0) return 0u;
+    unsigned msb = 0;
+    for (unsigned tmp = mag; tmp > 1u; tmp >>= 1) ++msb;
+    const unsigned exp = 127u + msb;
+    const unsigned mant = (mag << (7u - msb)) & 0x7fu;
+    return static_cast<uint16_t>((exp << 7) | mant);
+}
+
+// 16 KiB exact BF16 magnitude LUT for IQ2_S (1024 entries x 8 BF16s).
+struct Iq2SBf16Lut {
+    alignas(16) uint32_t pairs[1024][4] = {};
+
+    constexpr Iq2SBf16Lut() {
+        for (int index = 0; index < 1024; ++index) {
+            const uint64_t grid = iq2s_grid[index];
+            for (int j = 0; j < 8; ++j) {
+                const uint16_t bf = iq_u8_to_bf16((grid >> (8 * j)) & 255u);
+                pairs[index][j / 2] |= static_cast<uint32_t>(bf) << (16 * (j % 2));
+            }
+        }
+    }
+};
+
+static __device__ const Iq2SBf16Lut iq2s_bf16_lut{};
+
+// 2 KiB exact BF16 magnitude LUT for IQ3_XXS (256 entries x 4 BF16s).
+struct Iq3XxsBf16Lut {
+    alignas(8) uint32_t pairs[256][2] = {};
+
+    constexpr Iq3XxsBf16Lut() {
+        for (int index = 0; index < 256; ++index) {
+            const uint32_t grid = iq3xxs_grid[index];
+            for (int j = 0; j < 4; ++j) {
+                const uint16_t bf = iq_u8_to_bf16((grid >> (8 * j)) & 255u);
+                pairs[index][j / 2] |= static_cast<uint32_t>(bf) << (16 * (j % 2));
+            }
+        }
+    }
+};
+
+static __device__ const Iq3XxsBf16Lut iq3xxs_bf16_lut{};
+
+// 4 KiB exact BF16 magnitude LUT for IQ3_S (512 entries x 4 BF16s).
+struct Iq3SBf16Lut {
+    alignas(8) uint32_t pairs[512][2] = {};
+
+    constexpr Iq3SBf16Lut() {
+        for (int index = 0; index < 512; ++index) {
+            const uint32_t grid = iq3s_grid[index];
+            for (int j = 0; j < 4; ++j) {
+                const uint16_t bf = iq_u8_to_bf16((grid >> (8 * j)) & 255u);
+                pairs[index][j / 2] |= static_cast<uint32_t>(bf) << (16 * (j % 2));
+            }
+        }
+    }
+};
+
+static __device__ const Iq3SBf16Lut iq3s_bf16_lut{};

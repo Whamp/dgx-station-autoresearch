@@ -2997,15 +2997,16 @@ __device__ __forceinline__ float iq1m_eval_from_u32(
         low | ((hdr & 7u) << 8), hdr >> 3, half_bits_to_float(base_scale) * (2 * sub + 1), x, acc);
 }
 
-// 2-row-per-warp software-pipelined IQ1_S / IQ1_M w13 decode kernel (k=5120).
-// Streaming ld.global.cs weight loads keep the IQ1 LUT hot in L1 (with MaxL1 carveout)
+// 2-row-per-warp software-pipelined IQ1_S / IQ1_M / IQ2_XXS / IQ2_S w13 decode kernel (k=5120).
+// Streaming ld.global.cs weight loads keep the IQ LUTs hot in L1 (with MaxL1 carveout)
 // while reusing each unpacked activation vector across 4 projections (gate+up x 2 rows).
 template <DsGgufType Format>
 __global__ void __launch_bounds__(kThreads, 8) gguf_moe_w13_iq1_2row_kernel(
     const uint16_t* __restrict__ input, const int32_t* __restrict__ topk_ids,
     const DsGgufExpertPtrs* __restrict__ experts, uint16_t* __restrict__ scratch,
     size_t routes, int top_k, int hidden, int inter, int n_experts, float limit) {
-    static_assert(Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M);
+    static_assert(Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M ||
+                  Format == DS_GGUF_IQ2_XXS || Format == DS_GGUF_IQ2_S);
     const int row0 = (blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5)) * 2;
     if (row0 >= inter) return;
     const int lane = threadIdx.x & 31;
@@ -3094,7 +3095,7 @@ __global__ void __launch_bounds__(kThreads, 8) gguf_moe_w13_iq1_2row_kernel(
                     g1 = g1n;
                     u1 = u1n;
                 }
-            } else {
+            } else if constexpr (Format == DS_GGUF_IQ1_M) {
                 // IQ1_M: 2 consecutive blocks = 112B = 28 u32 words in one coalesced ld.global.cs.u32.
                 constexpr size_t kRowBytes = 20 * 56;
                 const uint8_t* gb0 = expert.w1 + static_cast<size_t>(row0) * kRowBytes;
@@ -3132,6 +3133,150 @@ __global__ void __launch_bounds__(kThreads, 8) gguf_moe_w13_iq1_2row_kernel(
                     u0 = u0n;
                     g1 = g1n;
                     u1 = u1n;
+                }
+            } else if constexpr (Format == DS_GGUF_IQ2_XXS) {
+                // IQ2_XXS: 66B/block, 20 blocks/row, 4 KiB BF16 LUT + 128B ksigns_iq2xs, software-pipelined 1 block ahead.
+                constexpr size_t kRowBytes = 20 * 66;
+                const uint8_t* gb0 = expert.w1 + static_cast<size_t>(row0) * kRowBytes;
+                const uint8_t* ub0 = expert.w3 + static_cast<size_t>(row0) * kRowBytes;
+                const int chunk = lane >> 2;
+                const int group = lane & 3;
+                const int idx_src = 1 + 4 * chunk + (group >> 1);
+                const int idx_sh = 8 * (group & 1);
+                const int alo_src = 3 + 4 * chunk;
+                const int ahi_src = (4 + 4 * chunk) & 31;
+                const int sgn_sh = 7 * group;
+                auto eval_w = [&](unsigned word, unsigned last, const IqX8& x, float acc) {
+                    const unsigned indices = __shfl_sync(0xffffffffu, word, idx_src);
+                    const unsigned index = (indices >> idx_sh) & 255u;
+                    const unsigned aux_lo = __shfl_sync(0xffffffffu, word, alo_src);
+                    const unsigned aux_hi = __shfl_sync(0xffffffffu, word, ahi_src);
+                    const unsigned last_w = __shfl_sync(0xffffffffu, last, 0);
+                    const unsigned aux = aux_lo | ((chunk == 7 ? last_w : aux_hi) << 16);
+                    const unsigned delta = __shfl_sync(0xffffffffu, word, 0);
+                    const float sc = half_bits_to_float(delta) * (0.5f + (aux >> 28)) * 0.25f;
+                    uint4 q = __ldg(reinterpret_cast<const uint4*>(iq2xxs_bf16_lut.pairs[index]));
+                    const uint32_t s = __ldg(ksigns_iq2xs + ((aux >> sgn_sh) & 127u));
+                    q.x ^= (s * 0x40008000u) & 0x80008000u;
+                    q.y ^= (s * 0x10002000u) & 0x80008000u;
+                    q.z ^= (s * 0x04000800u) & 0x80008000u;
+                    q.w ^= (s * 0x01000200u) & 0x80008000u;
+                    float dot = 0.0f;
+                    dot = __fmaf_rn(x.v[0], iq_bf_lo(q.x), dot);
+                    dot = __fmaf_rn(x.v[1], iq_bf_hi(q.x), dot);
+                    dot = __fmaf_rn(x.v[2], iq_bf_lo(q.y), dot);
+                    dot = __fmaf_rn(x.v[3], iq_bf_hi(q.y), dot);
+                    dot = __fmaf_rn(x.v[4], iq_bf_lo(q.z), dot);
+                    dot = __fmaf_rn(x.v[5], iq_bf_hi(q.z), dot);
+                    dot = __fmaf_rn(x.v[6], iq_bf_lo(q.w), dot);
+                    dot = __fmaf_rn(x.v[7], iq_bf_hi(q.w), dot);
+                    return __fmaf_rn(sc, dot, acc);
+                };
+                unsigned g0 = iq_ld_u16_cs(gb0 + 2 * lane);
+                unsigned u0 = iq_ld_u16_cs(ub0 + 2 * lane);
+                unsigned g1 = iq_ld_u16_cs(gb0 + kRowBytes + 2 * lane);
+                unsigned u1 = iq_ld_u16_cs(ub0 + kRowBytes + 2 * lane);
+                unsigned lg0 = (lane == 0) ? static_cast<unsigned>(iq_ld_u16_cs(gb0 + 64)) : 0u;
+                unsigned lu0 = (lane == 0) ? static_cast<unsigned>(iq_ld_u16_cs(ub0 + 64)) : 0u;
+                unsigned lg1 = (lane == 0) ? static_cast<unsigned>(iq_ld_u16_cs(gb0 + kRowBytes + 64)) : 0u;
+                unsigned lu1 = (lane == 0) ? static_cast<unsigned>(iq_ld_u16_cs(ub0 + kRowBytes + 64)) : 0u;
+#pragma unroll 1
+                for (int b = 0; b < 20; ++b) {
+                    unsigned g0n = 0, u0n = 0, g1n = 0, u1n = 0;
+                    unsigned lg0n = 0, lu0n = 0, lg1n = 0, lu1n = 0;
+                    if (b + 1 < 20) {
+                        const size_t bo = static_cast<size_t>(b + 1) * 66;
+                        g0n = iq_ld_u16_cs(gb0 + bo + 2 * lane);
+                        u0n = iq_ld_u16_cs(ub0 + bo + 2 * lane);
+                        g1n = iq_ld_u16_cs(gb0 + kRowBytes + bo + 2 * lane);
+                        u1n = iq_ld_u16_cs(ub0 + kRowBytes + bo + 2 * lane);
+                        if (lane == 0) {
+                            lg0n = iq_ld_u16_cs(gb0 + bo + 64);
+                            lu0n = iq_ld_u16_cs(ub0 + bo + 64);
+                            lg1n = iq_ld_u16_cs(gb0 + kRowBytes + bo + 64);
+                            lu1n = iq_ld_u16_cs(ub0 + kRowBytes + bo + 64);
+                        }
+                    }
+                    const IqX8 x = iq_unpack_x8(__ldg(reinterpret_cast<const uint4*>(token + b * 256) + lane));
+                    fg0 = eval_w(g0, lg0, x, fg0);
+                    fu0 = eval_w(u0, lu0, x, fu0);
+                    fg1 = eval_w(g1, lg1, x, fg1);
+                    fu1 = eval_w(u1, lu1, x, fu1);
+                    g0 = g0n; u0 = u0n; g1 = g1n; u1 = u1n;
+                    lg0 = lg0n; lu0 = lu0n; lg1 = lg1n; lu1 = lu1n;
+                }
+            } else {
+                // IQ2_S: 82B/block, 20 blocks/row, 16 KiB BF16 LUT, software-pipelined 1 block ahead.
+                constexpr size_t kRowBytes = 20 * 82;
+                const uint8_t* gb0 = expert.w1 + static_cast<size_t>(row0) * kRowBytes;
+                const uint8_t* ub0 = expert.w3 + static_cast<size_t>(row0) * kRowBytes;
+                const int chunk = lane >> 2;
+                const int group = lane & 3;
+                const int qs_src = 1 + (lane >> 1);
+                const int sg_src = (lane < 30) ? (17 + (lane >> 1)) : 0;
+                const int b_sh = 8 * (lane & 1);
+                const int qh_src = 1 + (chunk >> 1);
+                const int sc_src = 5 + (chunk >> 1);
+                const int ch_sh = 8 * (chunk & 1);
+                auto eval_w = [&](unsigned w_lo, unsigned w_hi, const IqX8& x, float acc) {
+                    const unsigned d = __shfl_sync(0xffffffffu, w_lo, 0);
+                    const unsigned qs = (__shfl_sync(0xffffffffu, w_lo, qs_src) >> b_sh) & 255u;
+                    const unsigned s_lo = __shfl_sync(0xffffffffu, w_lo, sg_src);
+                    const unsigned s_hi = __shfl_sync(0xffffffffu, w_hi, 0);
+                    const uint32_t s = (((lane < 30) ? s_lo : s_hi) >> b_sh) & 255u;
+                    const unsigned qh_b = (__shfl_sync(0xffffffffu, w_hi, qh_src) >> ch_sh) & 255u;
+                    const unsigned sc_b = (__shfl_sync(0xffffffffu, w_hi, sc_src) >> ch_sh) & 255u;
+                    const unsigned hi = (qh_b >> (2 * group)) & 3u;
+                    const unsigned sub = (sc_b >> (4 * (group >> 1))) & 15u;
+                    const float sc = half_bits_to_float(d) * (0.5f + sub) * 0.25f;
+                    uint4 q = __ldg(reinterpret_cast<const uint4*>(iq2s_bf16_lut.pairs[qs | (hi << 8)]));
+                    q.x ^= (s * 0x40008000u) & 0x80008000u;
+                    q.y ^= (s * 0x10002000u) & 0x80008000u;
+                    q.z ^= (s * 0x04000800u) & 0x80008000u;
+                    q.w ^= (s * 0x01000200u) & 0x80008000u;
+                    float dot = 0.0f;
+                    dot = __fmaf_rn(x.v[0], iq_bf_lo(q.x), dot);
+                    dot = __fmaf_rn(x.v[1], iq_bf_hi(q.x), dot);
+                    dot = __fmaf_rn(x.v[2], iq_bf_lo(q.y), dot);
+                    dot = __fmaf_rn(x.v[3], iq_bf_hi(q.y), dot);
+                    dot = __fmaf_rn(x.v[4], iq_bf_lo(q.z), dot);
+                    dot = __fmaf_rn(x.v[5], iq_bf_hi(q.z), dot);
+                    dot = __fmaf_rn(x.v[6], iq_bf_lo(q.w), dot);
+                    dot = __fmaf_rn(x.v[7], iq_bf_hi(q.w), dot);
+                    return __fmaf_rn(sc, dot, acc);
+                };
+                unsigned g0 = iq_ld_u16_cs(gb0 + 2 * lane);
+                unsigned u0 = iq_ld_u16_cs(ub0 + 2 * lane);
+                unsigned g1 = iq_ld_u16_cs(gb0 + kRowBytes + 2 * lane);
+                unsigned u1 = iq_ld_u16_cs(ub0 + kRowBytes + 2 * lane);
+                unsigned hg0 = (lane < 9) ? static_cast<unsigned>(iq_ld_u16_cs(gb0 + 64 + 2 * lane)) : 0u;
+                unsigned hu0 = (lane < 9) ? static_cast<unsigned>(iq_ld_u16_cs(ub0 + 64 + 2 * lane)) : 0u;
+                unsigned hg1 = (lane < 9) ? static_cast<unsigned>(iq_ld_u16_cs(gb0 + kRowBytes + 64 + 2 * lane)) : 0u;
+                unsigned hu1 = (lane < 9) ? static_cast<unsigned>(iq_ld_u16_cs(ub0 + kRowBytes + 64 + 2 * lane)) : 0u;
+#pragma unroll 1
+                for (int b = 0; b < 20; ++b) {
+                    unsigned g0n = 0, u0n = 0, g1n = 0, u1n = 0;
+                    unsigned hg0n = 0, hu0n = 0, hg1n = 0, hu1n = 0;
+                    if (b + 1 < 20) {
+                        const size_t bo = static_cast<size_t>(b + 1) * 82;
+                        g0n = iq_ld_u16_cs(gb0 + bo + 2 * lane);
+                        u0n = iq_ld_u16_cs(ub0 + bo + 2 * lane);
+                        g1n = iq_ld_u16_cs(gb0 + kRowBytes + bo + 2 * lane);
+                        u1n = iq_ld_u16_cs(ub0 + kRowBytes + bo + 2 * lane);
+                        if (lane < 9) {
+                            hg0n = iq_ld_u16_cs(gb0 + bo + 64 + 2 * lane);
+                            hu0n = iq_ld_u16_cs(ub0 + bo + 64 + 2 * lane);
+                            hg1n = iq_ld_u16_cs(gb0 + kRowBytes + bo + 64 + 2 * lane);
+                            hu1n = iq_ld_u16_cs(ub0 + kRowBytes + bo + 64 + 2 * lane);
+                        }
+                    }
+                    const IqX8 x = iq_unpack_x8(__ldg(reinterpret_cast<const uint4*>(token + b * 256) + lane));
+                    fg0 = eval_w(g0, hg0, x, fg0);
+                    fu0 = eval_w(u0, hu0, x, fu0);
+                    fg1 = eval_w(g1, hg1, x, fg1);
+                    fu1 = eval_w(u1, hu1, x, fu1);
+                    g0 = g0n; u0 = u0n; g1 = g1n; u1 = u1n;
+                    hg0 = hg0n; hu0 = hu0n; hg1 = hg1n; hu1 = hu1n;
                 }
             }
             fg0 = reduce_gguf_dot<Format>(fg0);
@@ -3173,7 +3318,8 @@ __global__ void __launch_bounds__(kMoeDecodeRoutes * kWarpSize, 6) gguf_moe_w2_d
     const DsGgufExpertPtrs* __restrict__ experts, const uint16_t* __restrict__ scratch,
     float* __restrict__ output, int hidden, int inter, int n_experts,
     float routing_scale, bool zero_out) {
-    static_assert(Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS);
+    static_assert(Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS ||
+                  Format == DS_GGUF_IQ3_XXS || Format == DS_GGUF_IQ3_S);
     __shared__ float dots[2][kMoeDecodeRoutes];
     const int slot = threadIdx.x / kWarpSize;
     const int lane = threadIdx.x % kWarpSize;
@@ -3273,7 +3419,7 @@ __global__ void __launch_bounds__(kMoeDecodeRoutes * kWarpSize, 6) gguf_moe_w2_d
                     a0 = iq1m_eval_from_u32(p0_last, 0, lane, x, a0);
                     a1 = iq1m_eval_from_u32(p1_last, 0, lane, x, a1);
                 }
-            } else {
+            } else if constexpr (Format == DS_GGUF_IQ2_XXS) {
                 // IQ2_XXS: 66B/block, 4 KiB BF16 magnitude LUT + 128B ksigns_iq2xs with IMAD/LOP3 sign spread.
                 constexpr size_t kRowBytes = 9 * 66;
                 const uint8_t* blk0 = w2 + static_cast<size_t>(row0) * kRowBytes;
@@ -3346,6 +3492,125 @@ __global__ void __launch_bounds__(kMoeDecodeRoutes * kWarpSize, 6) gguf_moe_w2_d
                     a0 = eval_w(w0_8, l0_8, x, a0);
                     a1 = eval_w(w1_8, l1_8, x, a1);
                 }
+            } else if constexpr (Format == DS_GGUF_IQ3_XXS) {
+                // IQ3_XXS: 98B/block, 9 blocks/row, 2 KiB BF16 LUT + 128B ksigns_iq2xs, pipelined 1 block ahead.
+                constexpr size_t kRowBytes = 9 * 98;
+                const uint8_t* blk0 = w2 + static_cast<size_t>(row0) * kRowBytes;
+                const uint8_t* blk1 = blk0 + kRowBytes;
+                const int chunk = lane >> 2;
+                const int group = lane & 3;
+                const int meta_off = (lane == 0) ? 0 : (64 + 2 * lane);
+                const int alo_src = 1 + 2 * chunk;
+                const int ahi_src = 2 + 2 * chunk;
+                const int sgn_sh = 7 * group;
+                auto eval_w = [&](unsigned qpair, unsigned meta, const IqX8& x, float acc) {
+                    const unsigned d = __shfl_sync(0xffffffffu, meta, 0);
+                    const unsigned aux_lo = __shfl_sync(0xffffffffu, meta, alo_src);
+                    const unsigned aux_hi = __shfl_sync(0xffffffffu, meta, ahi_src);
+                    const unsigned aux = aux_lo | (aux_hi << 16);
+                    const float sc = half_bits_to_float(d) * (0.5f + (aux >> 28)) * 0.5f;
+                    const uint32_t s = __ldg(ksigns_iq2xs + ((aux >> sgn_sh) & 127u));
+                    uint2 g0 = __ldg(reinterpret_cast<const uint2*>(iq3xxs_bf16_lut.pairs[qpair & 255u]));
+                    uint2 g1 = __ldg(reinterpret_cast<const uint2*>(iq3xxs_bf16_lut.pairs[qpair >> 8]));
+                    g0.x ^= (s * 0x40008000u) & 0x80008000u;
+                    g0.y ^= (s * 0x10002000u) & 0x80008000u;
+                    g1.x ^= (s * 0x04000800u) & 0x80008000u;
+                    g1.y ^= (s * 0x01000200u) & 0x80008000u;
+                    float dot = 0.0f;
+                    dot = __fmaf_rn(x.v[0], iq_bf_lo(g0.x), dot);
+                    dot = __fmaf_rn(x.v[1], iq_bf_hi(g0.x), dot);
+                    dot = __fmaf_rn(x.v[2], iq_bf_lo(g0.y), dot);
+                    dot = __fmaf_rn(x.v[3], iq_bf_hi(g0.y), dot);
+                    dot = __fmaf_rn(x.v[4], iq_bf_lo(g1.x), dot);
+                    dot = __fmaf_rn(x.v[5], iq_bf_hi(g1.x), dot);
+                    dot = __fmaf_rn(x.v[6], iq_bf_lo(g1.y), dot);
+                    dot = __fmaf_rn(x.v[7], iq_bf_hi(g1.y), dot);
+                    return __fmaf_rn(sc, dot, acc);
+                };
+                unsigned q0 = iq_ld_u16_cs(blk0 + 2 + 2 * lane);
+                unsigned q1 = iq_ld_u16_cs(blk1 + 2 + 2 * lane);
+                unsigned m0 = (lane < 17) ? static_cast<unsigned>(iq_ld_u16_cs(blk0 + meta_off)) : 0u;
+                unsigned m1 = (lane < 17) ? static_cast<unsigned>(iq_ld_u16_cs(blk1 + meta_off)) : 0u;
+#pragma unroll 1
+                for (int b = 0; b < 9; ++b) {
+                    unsigned q0n = 0, q1n = 0, m0n = 0, m1n = 0;
+                    if (b + 1 < 9) {
+                        const size_t bo = static_cast<size_t>(b + 1) * 98;
+                        q0n = iq_ld_u16_cs(blk0 + bo + 2 + 2 * lane);
+                        q1n = iq_ld_u16_cs(blk1 + bo + 2 + 2 * lane);
+                        if (lane < 17) {
+                            m0n = iq_ld_u16_cs(blk0 + bo + meta_off);
+                            m1n = iq_ld_u16_cs(blk1 + bo + meta_off);
+                        }
+                    }
+                    const IqX8 x = iq_unpack_x8(__ldg(reinterpret_cast<const uint4*>(in + b * 256) + lane));
+                    a0 = eval_w(q0, m0, x, a0);
+                    a1 = eval_w(q1, m1, x, a1);
+                    q0 = q0n; q1 = q1n; m0 = m0n; m1 = m1n;
+                }
+            } else {
+                // IQ3_S: 110B/block, 9 blocks/row, 4 KiB BF16 LUT, pipelined 1 block ahead.
+                constexpr size_t kRowBytes = 9 * 110;
+                const uint8_t* blk0 = w2 + static_cast<size_t>(row0) * kRowBytes;
+                const uint8_t* blk1 = blk0 + kRowBytes;
+                const int chunk = lane >> 2;
+                const int group = lane & 3;
+                const int meta_off = (lane == 0) ? 0 : (64 + 2 * lane);
+                const int qh_src = 1 + (chunk >> 1);
+                const int sgn_src = 5 + (lane >> 1);
+                const int sc_src = 21 + (chunk >> 2);
+                const int ch_sh = 8 * (chunk & 1);
+                const int ln_sh = 8 * (lane & 1);
+                const int sc_b_sh = 8 * ((chunk >> 1) & 1);
+                const int sc_n_sh = 4 * (chunk & 1);
+                auto eval_w = [&](unsigned qpair, unsigned meta, const IqX8& x, float acc) {
+                    const unsigned d = __shfl_sync(0xffffffffu, meta, 0);
+                    const unsigned qh_b = (__shfl_sync(0xffffffffu, meta, qh_src) >> ch_sh) & 255u;
+                    const unsigned high = qh_b >> (2 * group);
+                    const uint32_t s = (__shfl_sync(0xffffffffu, meta, sgn_src) >> ln_sh) & 255u;
+                    const unsigned sc_b = (__shfl_sync(0xffffffffu, meta, sc_src) >> sc_b_sh) & 255u;
+                    const unsigned sub = (sc_b >> sc_n_sh) & 15u;
+                    const float sc = half_bits_to_float(d) * (2 * sub + 1);
+                    const unsigned idx0 = (qpair & 255u) | ((high & 1u) << 8);
+                    const unsigned idx1 = (qpair >> 8) | ((high & 2u) << 7);
+                    uint2 g0 = __ldg(reinterpret_cast<const uint2*>(iq3s_bf16_lut.pairs[idx0]));
+                    uint2 g1 = __ldg(reinterpret_cast<const uint2*>(iq3s_bf16_lut.pairs[idx1]));
+                    g0.x ^= (s * 0x40008000u) & 0x80008000u;
+                    g0.y ^= (s * 0x10002000u) & 0x80008000u;
+                    g1.x ^= (s * 0x04000800u) & 0x80008000u;
+                    g1.y ^= (s * 0x01000200u) & 0x80008000u;
+                    float dot = 0.0f;
+                    dot = __fmaf_rn(x.v[0], iq_bf_lo(g0.x), dot);
+                    dot = __fmaf_rn(x.v[1], iq_bf_hi(g0.x), dot);
+                    dot = __fmaf_rn(x.v[2], iq_bf_lo(g0.y), dot);
+                    dot = __fmaf_rn(x.v[3], iq_bf_hi(g0.y), dot);
+                    dot = __fmaf_rn(x.v[4], iq_bf_lo(g1.x), dot);
+                    dot = __fmaf_rn(x.v[5], iq_bf_hi(g1.x), dot);
+                    dot = __fmaf_rn(x.v[6], iq_bf_lo(g1.y), dot);
+                    dot = __fmaf_rn(x.v[7], iq_bf_hi(g1.y), dot);
+                    return __fmaf_rn(sc, dot, acc);
+                };
+                unsigned q0 = iq_ld_u16_cs(blk0 + 2 + 2 * lane);
+                unsigned q1 = iq_ld_u16_cs(blk1 + 2 + 2 * lane);
+                unsigned m0 = (lane < 23) ? static_cast<unsigned>(iq_ld_u16_cs(blk0 + meta_off)) : 0u;
+                unsigned m1 = (lane < 23) ? static_cast<unsigned>(iq_ld_u16_cs(blk1 + meta_off)) : 0u;
+#pragma unroll 1
+                for (int b = 0; b < 9; ++b) {
+                    unsigned q0n = 0, q1n = 0, m0n = 0, m1n = 0;
+                    if (b + 1 < 9) {
+                        const size_t bo = static_cast<size_t>(b + 1) * 110;
+                        q0n = iq_ld_u16_cs(blk0 + bo + 2 + 2 * lane);
+                        q1n = iq_ld_u16_cs(blk1 + bo + 2 + 2 * lane);
+                        if (lane < 23) {
+                            m0n = iq_ld_u16_cs(blk0 + bo + meta_off);
+                            m1n = iq_ld_u16_cs(blk1 + bo + meta_off);
+                        }
+                    }
+                    const IqX8 x = iq_unpack_x8(__ldg(reinterpret_cast<const uint4*>(in + b * 256) + lane));
+                    a0 = eval_w(q0, m0, x, a0);
+                    a1 = eval_w(q1, m1, x, a1);
+                    q0 = q0n; q1 = q1n; m0 = m0n; m1 = m1n;
+                }
             }
             a0 = reduce_gguf_dot<Format>(a0);
             a1 = reduce_gguf_dot<Format>(a1);
@@ -3383,44 +3648,137 @@ __global__ void __launch_bounds__(kMoeDecodeRoutes * kWarpSize, 6) gguf_moe_w2_d
     if (row0 + 1 < hidden) dest0[1] = sum1;
 }
 
-// Give the first occurrence of each mapped route a slot in the reused prefill buffer.
-// The retained GGUF bytes and expert IDs are identical in both descriptor tables.
-__global__ void stage_iq3_decode_experts(
-    const int32_t* ids, const DsGgufExpertPtrs* source, DsGgufExpertPtrs* selected,
-    uint4* buffer, int count, int capacity, int gate_words, int down_words) {
-    __shared__ unsigned misses;
-    const int slot = blockIdx.y;
-    if (threadIdx.x < 32) {
-        const int i = threadIdx.x;
-        const int id = i < kMoeDecodeRoutes ? ids[i] : -1;
-        bool unique = id >= 0 && id < count;
-        for (int j = 0; j < i && unique; ++j) unique = ids[j] != id;
-        const bool mapped = unique && !source[id].is_vram;
-        const unsigned mask = __ballot_sync(0xffffffffu, mapped);
-        if (i == 0) misses = mask;
+// Stage up to `capacity` unique host-resident Maya-S experts across `n_routes` (1..=64)
+// into the reused prefill buffer using 82 cooperative CTAs (1 per SM on RTX 3090).
+// Fast-exits in ~3 us when all routed experts are already in VRAM; prioritizes
+// highest-multiplicity cold experts when M > 1 exceeds staging capacity.
+__global__ void stage_iq3_decode_experts_fast(
+    const int32_t* __restrict__ ids, int n_routes,
+    const DsGgufExpertPtrs* __restrict__ source, DsGgufExpertPtrs* __restrict__ selected,
+    uint4* __restrict__ buffer, int count, int capacity, int gate_words, int down_words) {
+    __shared__ int32_t s_ids[64];
+    __shared__ int32_t s_cold_ids[8];
+    __shared__ int32_t s_uniq_cold[64];
+    __shared__ int8_t s_uniq_hits[64];
+    __shared__ int8_t s_route_slot[64];
+    __shared__ int s_num_staged;
+
+    const int tx = threadIdx.x;
+    int id = -1;
+    int is_vram = 1;
+    if (tx < n_routes) {
+        id = ids[tx];
+        s_ids[tx] = id;
+        if (id >= 0 && id < count) {
+            is_vram = source[id].is_vram;
+        }
+    }
+    if (__syncthreads_and(is_vram != 0)) {
+        if (blockIdx.x == 0 && tx < n_routes && id >= 0 && id < count) {
+            bool first = true;
+            for (int j = 0; j < tx; ++j) {
+                if (s_ids[j] == id) { first = false; break; }
+            }
+            if (first) selected[id] = source[id];
+        }
+        return;
+    }
+
+    if (tx == 0) {
+        int n_cold = 0;
+        for (int i = 0; i < n_routes; ++i) {
+            s_route_slot[i] = -1;
+            const int eid = s_ids[i];
+            if (eid < 0 || eid >= count) continue;
+            if (source[eid].is_vram) continue;
+            int found = -1;
+            for (int c = 0; c < n_cold; ++c) {
+                if (s_uniq_cold[c] == eid) { found = c; break; }
+            }
+            if (found >= 0) {
+                s_uniq_hits[found]++;
+            } else {
+                s_uniq_cold[n_cold] = eid;
+                s_uniq_hits[n_cold] = 1;
+                ++n_cold;
+            }
+        }
+        const int cap = min(capacity, 8);
+        const int k = min(n_cold, cap);
+        for (int ord = 0; ord < k; ++ord) {
+            int best = ord;
+            for (int c = ord + 1; c < n_cold; ++c) {
+                if (s_uniq_hits[c] > s_uniq_hits[best]) best = c;
+            }
+            if (best != ord) {
+                const int32_t tid = s_uniq_cold[ord]; s_uniq_cold[ord] = s_uniq_cold[best]; s_uniq_cold[best] = tid;
+                const int8_t th = s_uniq_hits[ord]; s_uniq_hits[ord] = s_uniq_hits[best]; s_uniq_hits[best] = th;
+            }
+            s_cold_ids[ord] = s_uniq_cold[ord];
+        }
+        for (int i = 0; i < n_routes; ++i) {
+            const int eid = s_ids[i];
+            for (int ord = 0; ord < k; ++ord) {
+                if (s_cold_ids[ord] == eid) { s_route_slot[i] = static_cast<int8_t>(ord); break; }
+            }
+        }
+        s_num_staged = k;
     }
     __syncthreads();
-    const int id = ids[slot];
-    if (id < 0 || id >= count) return;
-    for (int j = 0; j < slot; ++j) if (ids[j] == id) return;
-    auto expert = source[id];
-    const int ordinal = __popc(misses & ((1u << slot) - 1));
-    if ((misses & (1u << slot)) && ordinal < capacity) {
-        auto* base = buffer + ordinal * (2 * gate_words + down_words);
-        const int projection = blockIdx.z;
-        const uint8_t* weights = projection == 0 ? expert.w1 : (projection == 1 ? expert.w2 : expert.w3);
-        auto* destination = base + (projection == 0 ? 0 : (projection == 1 ? gate_words : gate_words + down_words));
-        const auto* words = reinterpret_cast<const uint4*>(weights);
-        const int size = projection == 1 ? down_words : gate_words;
-        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < size; i += blockDim.x * gridDim.x) {
-            destination[i] = words[i];
+
+    const size_t exp_words = static_cast<size_t>(2 * gate_words + down_words);
+    if (blockIdx.x == 0 && tx < n_routes && id >= 0 && id < count) {
+        bool first = true;
+        for (int j = 0; j < tx; ++j) {
+            if (s_ids[j] == id) { first = false; break; }
         }
-        expert.w1 = reinterpret_cast<const uint8_t*>(base);
-        expert.w2 = reinterpret_cast<const uint8_t*>(base + gate_words);
-        expert.w3 = reinterpret_cast<const uint8_t*>(base + gate_words + down_words);
-        expert.is_vram = 1;
+        if (first) {
+            auto expert = source[id];
+            const int ord = s_route_slot[tx];
+            if (ord >= 0) {
+                uint4* base = buffer + static_cast<size_t>(ord) * exp_words;
+                expert.w1 = reinterpret_cast<const uint8_t*>(base);
+                expert.w2 = reinterpret_cast<const uint8_t*>(base + gate_words);
+                expert.w3 = reinterpret_cast<const uint8_t*>(base + gate_words + down_words);
+                expert.is_vram = 1;
+            }
+            selected[id] = expert;
+        }
     }
-    if (threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.z == 0) selected[id] = expert;
+
+    const int k = s_num_staged;
+    const int tid = blockIdx.x * blockDim.x + tx;
+    const int stride = gridDim.x * blockDim.x;
+    for (int ord = 0; ord < k; ++ord) {
+        const auto expert = source[s_cold_ids[ord]];
+        uint4* dst_w1 = buffer + static_cast<size_t>(ord) * exp_words;
+        uint4* dst_w2 = dst_w1 + gate_words;
+        uint4* dst_w3 = dst_w2 + down_words;
+        const auto* src_w1 = reinterpret_cast<const uint4*>(expert.w1);
+        const auto* src_w2 = reinterpret_cast<const uint4*>(expert.w2);
+        const auto* src_w3 = reinterpret_cast<const uint4*>(expert.w3);
+        for (int i = tid; i < gate_words; i += stride) {
+            uint4 v;
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(src_w1 + i));
+            dst_w1[i] = v;
+        }
+        for (int i = tid; i < down_words; i += stride) {
+            uint4 v;
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(src_w2 + i));
+            dst_w2[i] = v;
+        }
+        for (int i = tid; i < gate_words; i += stride) {
+            uint4 v;
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(src_w3 + i));
+            dst_w3[i] = v;
+        }
+    }
 }
 
 struct ExpertGroup {
@@ -5506,13 +5864,13 @@ int ds_gguf_dfly2_moe(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ds_gguf_iq3_decode_table(
-    const int32_t* ids, const DsGgufExpertPtrs* source, void* scratch, size_t bytes,
+int ds_gguf_iq3_decode_table_rows(
+    const int32_t* ids, int n_routes, const DsGgufExpertPtrs* source, void* scratch, size_t bytes,
     int count, int gate_type, int down_type, const DsGgufExpertPtrs** result, ds_stream_t stream) {
     if (!result || !source) return cudaErrorInvalidValue;
     *result = source;
     if (gguf_exact_reference()) return cudaSuccess;
-    if (!ids || !scratch || count < 1 || count > kMaxGroupedExperts ||
+    if (!ids || !scratch || n_routes < 1 || n_routes > 64 || count < 1 || count > kMaxGroupedExperts ||
         reinterpret_cast<uintptr_t>(scratch) % alignof(uint4)) return cudaErrorInvalidValue;
     if ((gate_type != DS_GGUF_IQ2_XXS && gate_type != DS_GGUF_IQ2_S) ||
         (down_type != DS_GGUF_IQ3_XXS && down_type != DS_GGUF_IQ3_S)) return cudaSuccess;
@@ -5521,14 +5879,21 @@ int ds_gguf_iq3_decode_table(
     const int down = blocks * (down_type == DS_GGUF_IQ3_S ? block_bytes<DS_GGUF_IQ3_S> : block_bytes<DS_GGUF_IQ3_XXS>) / sizeof(uint4);
     const size_t header = (count * sizeof(DsGgufExpertPtrs) + 15) & ~size_t(15);
     if (bytes <= header) return cudaSuccess;
-    const int capacity = min(size_t(kMoeDecodeRoutes), (bytes - header) / ((2 * gate + down) * sizeof(uint4)));
+    const int capacity = min(size_t(8), (bytes - header) / ((2 * gate + down) * sizeof(uint4)));
     if (capacity == 0) return cudaSuccess;
     auto* table = static_cast<DsGgufExpertPtrs*>(scratch);
     auto* buffer = reinterpret_cast<uint4*>(static_cast<uint8_t*>(scratch) + header);
-    stage_iq3_decode_experts<<<dim3(48, kMoeDecodeRoutes, 3), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        ids, source, table, buffer, count, capacity, gate, down);
+    stage_iq3_decode_experts_fast<<<82, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        ids, n_routes, source, table, buffer, count, capacity, gate, down);
     *result = table;
     return cudaGetLastError();
+}
+
+int ds_gguf_iq3_decode_table(
+    const int32_t* ids, const DsGgufExpertPtrs* source, void* scratch, size_t bytes,
+    int count, int gate_type, int down_type, const DsGgufExpertPtrs** result, ds_stream_t stream) {
+    return ds_gguf_iq3_decode_table_rows(
+        ids, kMoeDecodeRoutes, source, scratch, bytes, count, gate_type, down_type, result, stream);
 }
 
 int ds_gguf_moe_routed_forward_typed(
@@ -5551,7 +5916,8 @@ int ds_gguf_moe_routed_forward_typed(
     const unsigned gate_tiles = (static_cast<unsigned>(inter) + kWarpsPerBlock - 1) / kWarpsPerBlock;
     const unsigned down_tiles = (static_cast<unsigned>(hidden) + kWarpsPerBlock - 1) / kWarpsPerBlock;
     const bool m2_direct_decode = m == 2 && top_k == kMoeDecodeRoutes && !gguf_exact_reference() &&
-        (dtype_w13 == DS_GGUF_IQ1_S || dtype_w13 == DS_GGUF_IQ1_M || dtype_w13 == DS_GGUF_IQ2_XXS) &&
+        (dtype_w13 == DS_GGUF_IQ1_S || dtype_w13 == DS_GGUF_IQ1_M ||
+         dtype_w13 == DS_GGUF_IQ2_XXS || dtype_w13 == DS_GGUF_IQ2_S) &&
         (dtype_w2 == DS_GGUF_IQ1_S || dtype_w2 == DS_GGUF_IQ1_M || dtype_w2 == DS_GGUF_IQ2_XXS ||
          dtype_w2 == DS_GGUF_IQ3_XXS || dtype_w2 == DS_GGUF_IQ3_S);
     const bool grouped = !m2_direct_decode && route_plan && partials &&
@@ -5644,7 +6010,8 @@ int ds_gguf_moe_routed_forward_typed(
             // IQ lanes can fetch their entire BF16 activation vector in a single
             // instruction, which outperformed CTA-wide FP32 staging on this rig.
             constexpr bool iq = Format >= DS_GGUF_IQ1_S && Format <= DS_GGUF_IQ3_S;
-            if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M) {
+            if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M ||
+                          Format == DS_GGUF_IQ2_XXS || Format == DS_GGUF_IQ2_S) {
                 if ((m == 1 || m == 2) && top_k == kMoeDecodeRoutes && hidden == 5120 && inter == 2304 && !gguf_exact_reference()) {
                     ensure_max_l1_carveout(gguf_moe_w13_iq1_2row_kernel<Format>);
                     const unsigned gate_tiles_2row =
@@ -5717,7 +6084,7 @@ int ds_gguf_moe_routed_forward_typed(
             }
         } else {
             constexpr bool iq3 = Format == DS_GGUF_IQ3_XXS || Format == DS_GGUF_IQ3_S;
-            if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS) {
+            if constexpr (Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS || iq3) {
                 if ((m == 1 || m == 2) && top_k == kMoeDecodeRoutes && inter == 2304 &&
                     (hidden % 2 == 0) && !gguf_exact_reference()) {
                     ensure_max_l1_carveout(gguf_moe_w2_decode_iq_2row_kernel<Format>);

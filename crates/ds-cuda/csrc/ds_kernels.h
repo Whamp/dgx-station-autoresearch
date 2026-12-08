@@ -181,6 +181,9 @@ size_t ds_gguf_moe_route_plan_elems(int m, int top_k, int n_experts);
 int ds_gguf_iq3_decode_table(
     const int32_t* ids, const DsGgufExpertPtrs* source, void* scratch, size_t bytes,
     int count, int gate_type, int down_type, const DsGgufExpertPtrs** result, ds_stream_t stream);
+int ds_gguf_iq3_decode_table_rows(
+    const int32_t* ids, int n_routes, const DsGgufExpertPtrs* source, void* scratch, size_t bytes,
+    int count, int gate_type, int down_type, const DsGgufExpertPtrs** result, ds_stream_t stream);
 int ds_gguf_moe_routed_forward_typed(
     const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
     const DsGgufExpertPtrs* experts, uint16_t* inter_scratch, float* out_f32,

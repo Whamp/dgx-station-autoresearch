@@ -4084,14 +4084,15 @@ impl GgufExperts {
                         )
                     } else {
                         let mut selected = table.as_ptr();
-                        if rows == 1
+                        if matches!(rows, 1 | 2 | 4 | 5 | 6)
                             && topk == 6
                             && matches!(w2, DsGgufType::IQ3_XXS | DsGgufType::IQ3_S)
                             && let Some(work) = prefill.as_ref().filter(|p| p.decode)
                         {
                             check_cuda(
-                                ffi::ds_gguf_iq3_decode_table(
+                                ffi::ds_gguf_iq3_decode_table_rows(
                                     ids,
+                                    (rows * topk as usize) as i32,
                                     selected,
                                     work.staging.as_ptr().cast_mut().cast(),
                                     work.staging.len() * size_of::<u16>(),
