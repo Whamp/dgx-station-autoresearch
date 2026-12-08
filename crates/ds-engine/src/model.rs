@@ -1045,6 +1045,7 @@ struct GpuExecCtx {
     prefill_residuals: Vec<GgufPrefillResidual>,
     stream: CudaStream,
     aux_stream: CudaStream,
+    cold_stage_stream: CudaStream,
     ev_handoff: CudaEvent,
     ev_prefill_received: CudaEvent,
     ev_fork_attn: CudaEvent,
@@ -1053,6 +1054,8 @@ struct GpuExecCtx {
     ev_fork_ffn: CudaEvent,
     ev_fork_shared: CudaEvent,
     ev_join_ffn: CudaEvent,
+    ev_cold_stage_start: CudaEvent,
+    ev_cold_stage_done: CudaEvent,
 }
 
 impl GpuExecCtx {
@@ -1137,6 +1140,7 @@ impl GpuExecCtx {
                 .collect::<Result<_>>()?,
             stream,
             aux_stream: device.create_stream_with_priority(false)?,
+            cold_stage_stream: device.create_stream_with_priority(false)?,
             ev_handoff: CudaEvent::new()?,
             ev_prefill_received: CudaEvent::new()?,
             ev_fork_attn: CudaEvent::new()?,
@@ -1145,6 +1149,8 @@ impl GpuExecCtx {
             ev_fork_ffn: CudaEvent::new()?,
             ev_fork_shared: CudaEvent::new()?,
             ev_join_ffn: CudaEvent::new()?,
+            ev_cold_stage_start: CudaEvent::new()?,
+            ev_cold_stage_done: CudaEvent::new()?,
         })
     }
 }
@@ -3645,6 +3651,12 @@ struct GgufExpertMatrix<'a> {
     disk_order: (usize, usize),
 }
 
+struct GgufDecodeStage<'a> {
+    stream: &'a CudaStream,
+    ev_start: &'a CudaEvent,
+    ev_done: &'a CudaEvent,
+}
+
 struct GgufExpertPrefill<'a> {
     decode: bool,
     staging: &'a DeviceBuf<u16>,
@@ -3652,6 +3664,7 @@ struct GgufExpertPrefill<'a> {
     matmul: GgufMatmul,
     bf16_expert_prefill: GgufBf16ExpertPrefill,
     transfer: Option<ffi::DsGgufPrefillTransfer>,
+    decode_stage: Option<GgufDecodeStage<'a>>,
     profile: bool,
     staged: bool,
 }
@@ -4100,49 +4113,100 @@ impl GgufExperts {
                             i32::from(prefill.profile),
                         )
                     } else {
-                        let mut selected = table.as_ptr();
                         if (1..=8).contains(&rows)
                             && topk == 6
                             && matches!(w2, DsGgufType::IQ3_XXS | DsGgufType::IQ3_S)
                             && let Some(work) = prefill.as_ref().filter(|p| p.decode)
                         {
-                            check_cuda(
-                                ffi::ds_gguf_iq3_decode_table_rows(
+                            if let Some(ds) = work.decode_stage.as_ref() {
+                                ffi::ds_gguf_moe_routed_decode_overlapped(
+                                    input,
                                     ids,
-                                    (rows * topk as usize) as i32,
-                                    selected,
-                                    work.staging.as_ptr().cast_mut().cast(),
-                                    work.staging.len() * size_of::<u16>(),
+                                    weights,
+                                    table.as_ptr(),
+                                    act,
+                                    out,
+                                    m,
+                                    topk,
+                                    d,
+                                    inter,
+                                    ds41::SWIGLU_LIMIT,
+                                    1.0,
+                                    1,
                                     count,
                                     w13 as i32,
                                     w2 as i32,
-                                    &mut selected,
+                                    plan,
+                                    partials,
+                                    work.staging.as_ptr().cast_mut().cast(),
+                                    work.staging.len() * size_of::<u16>(),
                                     stream.raw(),
-                                ),
-                                "stage selected Maya-S expert matrices",
-                            )?;
+                                    ds.stream.raw(),
+                                    ds.ev_start.raw(),
+                                    ds.ev_done.raw(),
+                                )
+                            } else {
+                                let mut selected = table.as_ptr();
+                                check_cuda(
+                                    ffi::ds_gguf_iq3_decode_table_rows(
+                                        ids,
+                                        (rows * topk as usize) as i32,
+                                        selected,
+                                        work.staging.as_ptr().cast_mut().cast(),
+                                        work.staging.len() * size_of::<u16>(),
+                                        count,
+                                        w13 as i32,
+                                        w2 as i32,
+                                        &mut selected,
+                                        stream.raw(),
+                                    ),
+                                    "stage selected Maya-S expert matrices",
+                                )?;
+                                ffi::ds_gguf_moe_routed_forward_typed(
+                                    input,
+                                    ids,
+                                    weights,
+                                    selected,
+                                    act,
+                                    out,
+                                    m,
+                                    topk,
+                                    d,
+                                    inter,
+                                    ds41::SWIGLU_LIMIT,
+                                    1.0,
+                                    1,
+                                    count,
+                                    w13 as i32,
+                                    w2 as i32,
+                                    plan,
+                                    partials,
+                                    stream.raw(),
+                                )
+                            }
+                        } else {
+                            ffi::ds_gguf_moe_routed_forward_typed(
+                                input,
+                                ids,
+                                weights,
+                                table.as_ptr(),
+                                act,
+                                out,
+                                m,
+                                topk,
+                                d,
+                                inter,
+                                ds41::SWIGLU_LIMIT,
+                                1.0,
+                                1,
+                                count,
+                                w13 as i32,
+                                w2 as i32,
+                                plan,
+                                partials,
+                                stream.raw(),
+                            )
                         }
-                        ffi::ds_gguf_moe_routed_forward_typed(
-                            input,
-                            ids,
-                            weights,
-                            selected,
-                            act,
-                            out,
-                            m,
-                            topk,
-                            d,
-                            inter,
-                            ds41::SWIGLU_LIMIT,
-                            1.0,
-                            1,
-                            count,
-                            w13 as i32,
-                            w2 as i32,
-                            plan,
-                            partials,
-                            stream.raw(),
-                        )
                     }
                 } else {
                     ffi::ds_gguf_moe_routed_forward_checked(

@@ -2,7 +2,8 @@
 
 use super::{
     COMP_STATE_RING, Context, CudaStream, DeviceBuf, ENGRAM_ROW_ELEMS, GGUF_COLD_SLAB_MIN_ROWS,
-    GGUF_DECODE_ROWS, GGUF_INDEXER_ROWS, GgufColdExpertBank, GgufExpertPrefill, GgufMatmul,
+    GGUF_DECODE_ROWS, GGUF_INDEXER_ROWS, GgufColdExpertBank, GgufDecodeStage, GgufExpertPrefill,
+    GgufMatmul,
     GgufPrefillResidualBuffers, GgufProfilePhase, GgufStageBuffers, GgufStepProfile,
     GgufVisionInput, GpuExecCtx, LayerExecution, LayerWeights, PinnedHostBuf, PrefillChunk,
     PrefillKvViews, PrefillWindowCapture, Result, RigModelRunner, ScratchBuffers,
@@ -1335,6 +1336,11 @@ impl LayerExecution<'_> {
                     .as_ref()
                     .filter(|_| cold_bank.is_none())
                     .map(|dma| dma.transfer(&gpu.aux_stream)),
+                decode_stage: (!self.prefill).then_some(GgufDecodeStage {
+                    stream: &gpu.cold_stage_stream,
+                    ev_start: &gpu.ev_cold_stage_start,
+                    ev_done: &gpu.ev_cold_stage_done,
+                }),
                 profile: profile.is_some_and(|profile| profile.rows >= 16),
                 staged: cold_bank.is_some(),
             });

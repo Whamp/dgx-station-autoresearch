@@ -498,6 +498,34 @@ pub mod ffi {
             partials: *mut f32,
             stream: DsStream,
         ) -> i32;
+        /// Overlap cold Maya-S expert PCIe staging on `stage_stream` with VRAM-resident
+        /// routed MoE compute on `stream` for decode batches `m in 1..=8`.
+        pub fn ds_gguf_moe_routed_decode_overlapped(
+            input: *const u16,
+            topk_ids: *const i32,
+            topk_weights: *const f32,
+            source_experts: *const DsGgufExpertPtrs,
+            scratch: *mut u16,
+            output: *mut f32,
+            m: i32,
+            top_k: i32,
+            hidden: i32,
+            inter: i32,
+            swiglu_limit: f32,
+            routed_scaling_factor: f32,
+            zero_out: i32,
+            n_experts: i32,
+            dtype_w13: i32,
+            dtype_w2: i32,
+            route_plan: *mut i32,
+            partials: *mut f32,
+            staging_scratch: *mut c_void,
+            staging_bytes: usize,
+            stream: DsStream,
+            stage_stream: DsStream,
+            ev_start: *mut c_void,
+            ev_done: *mut c_void,
+        ) -> i32;
         /// Queue eager grouped MoE prefill with a pinned route-descriptor buffer per stream.
         pub fn ds_gguf_moe_routed_prefill(
             input: *const u16,
@@ -6929,5 +6957,239 @@ mod tests {
             max_err <= 2.0e-3,
             "MXFP4 DSpark MoE max_err={max_err} exceeds tolerance"
         );
+    }
+
+    #[test]
+    fn gguf_iq3_decode_overlapped_matches_sequential_and_measures_speedup() {
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        rig.set_device(0).unwrap();
+        let stream = rig.create_stream().unwrap();
+        let stage_stream = rig.create_stream().unwrap();
+        let ev_start = CudaEvent::new().unwrap();
+        let ev_done = CudaEvent::new().unwrap();
+
+        const HIDDEN: usize = 5120;
+        const INTER: usize = 2304;
+        const TOP_K: usize = 6;
+        const N_VRAM: usize = 24;
+        const N_COLD: usize = 8;
+        const N_EXP: usize = N_VRAM + N_COLD;
+        const BLOCKS: usize = HIDDEN * INTER / 256;
+        const GATE_BYTES: usize = BLOCKS * 82; // IQ2_S
+        const DOWN_BYTES: usize = BLOCKS * 110; // IQ3_S
+        const LIMIT: f32 = 7.0;
+
+        // Deterministic valid IQ2_S / IQ3_S raw bytes (small fp16 scales).
+        let make_block_bytes = |n_blocks: usize, block_sz: usize, seed: u8| -> Vec<u8> {
+            let mut out = vec![0u8; n_blocks * block_sz];
+            for b in 0..n_blocks {
+                let base = b * block_sz;
+                // fp16 d = ~0.004 (0x1810)
+                out[base] = 0x10;
+                out[base + 1] = 0x18;
+                for j in 2..block_sz {
+                    out[base + j] = ((b.wrapping_mul(31) + j.wrapping_mul(17) + seed as usize) & 0xff) as u8;
+                }
+            }
+            out
+        };
+        let gate_proto = make_block_bytes(BLOCKS, 82, 3);
+        let up_proto = make_block_bytes(BLOCKS, 82, 11);
+        let down_proto = make_block_bytes(BLOCKS, 110, 29);
+
+        // Allocate N_VRAM experts in device memory and N_COLD in pinned host memory.
+        let exp_bytes = 2 * GATE_BYTES + DOWN_BYTES;
+        let vram_slab = DeviceBuf::<u8>::alloc(N_VRAM * exp_bytes).unwrap();
+        let mut host_slab = PinnedHostBuf::<u8>::alloc(N_COLD * exp_bytes).unwrap();
+        for e in 0..N_VRAM {
+            let base = e * exp_bytes;
+            unsafe {
+                check_cuda(
+                    ffi::ds_cuda_memcpy_h2d(vram_slab.as_ptr().add(base).cast_mut().cast(), gate_proto.as_ptr().cast(), GATE_BYTES, stream.raw()),
+                    "copy vram w1",
+                ).unwrap();
+                check_cuda(
+                    ffi::ds_cuda_memcpy_h2d(vram_slab.as_ptr().add(base + GATE_BYTES).cast_mut().cast(), down_proto.as_ptr().cast(), DOWN_BYTES, stream.raw()),
+                    "copy vram w2",
+                ).unwrap();
+                check_cuda(
+                    ffi::ds_cuda_memcpy_h2d(vram_slab.as_ptr().add(base + GATE_BYTES + DOWN_BYTES).cast_mut().cast(), up_proto.as_ptr().cast(), GATE_BYTES, stream.raw()),
+                    "copy vram w3",
+                ).unwrap();
+            }
+        }
+        stream.sync().unwrap();
+        for e in 0..N_COLD {
+            let base = e * exp_bytes;
+            host_slab.as_mut_slice()[base..base + GATE_BYTES].copy_from_slice(&gate_proto);
+            host_slab.as_mut_slice()[base + GATE_BYTES..base + GATE_BYTES + DOWN_BYTES].copy_from_slice(&down_proto);
+            host_slab.as_mut_slice()[base + GATE_BYTES + DOWN_BYTES..base + exp_bytes].copy_from_slice(&up_proto);
+        }
+
+        let mut table_host = Vec::with_capacity(N_EXP);
+        for e in 0..N_VRAM {
+            let base = unsafe { vram_slab.as_ptr().add(e * exp_bytes) };
+            table_host.push(ffi::DsGgufExpertPtrs {
+                w1: base,
+                w2: unsafe { base.add(GATE_BYTES) },
+                w3: unsafe { base.add(GATE_BYTES + DOWN_BYTES) },
+                is_vram: 1,
+                dtype_w1: DsGgufType::IQ2_S as i32,
+                dtype_w2: DsGgufType::IQ3_S as i32,
+                dtype_w3: DsGgufType::IQ2_S as i32,
+            });
+        }
+        for e in 0..N_COLD {
+            let base = unsafe { host_slab.as_ptr().add(e * exp_bytes) };
+            table_host.push(ffi::DsGgufExpertPtrs {
+                w1: base,
+                w2: unsafe { base.add(GATE_BYTES) },
+                w3: unsafe { base.add(GATE_BYTES + DOWN_BYTES) },
+                is_vram: 0,
+                dtype_w1: DsGgufType::IQ2_S as i32,
+                dtype_w2: DsGgufType::IQ3_S as i32,
+                dtype_w3: DsGgufType::IQ2_S as i32,
+            });
+        }
+        let table_dev = DeviceBuf::from_slice(&table_host, &stream).unwrap();
+        let staging_bytes = 64 * 1024 * 1024usize;
+        let staging = DeviceBuf::<u8>::alloc(staging_bytes).unwrap();
+        let mut scratch = DeviceBuf::<u16>::alloc(8 * TOP_K * INTER).unwrap();
+        let mut out_seq = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
+        let mut out_ovl = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
+        let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(8, TOP_K as i32, N_EXP as i32) };
+        let mut plan = DeviceBuf::<i32>::alloc(plan_elems).unwrap();
+        let mut partials = DeviceBuf::<f32>::alloc(8 * TOP_K * HIDDEN).unwrap();
+
+        let input_host: Vec<u16> = gguf_test_input(8 * HIDDEN);
+        let x_dev = DeviceBuf::from_slice(&input_host, &stream).unwrap();
+
+        // Test cases: (M, cold_count) including 0 cold, 1-4 cold, and overflow (7 cold > 5 capacity).
+        let cases: &[(usize, usize)] = &[
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 0),
+            (2, 2),
+            (3, 2),
+            (4, 3),
+            (6, 0),
+            (6, 3),
+            (6, 7),
+        ];
+        for &(m, n_cold) in cases {
+            let routes = m * TOP_K;
+            let mut ids = Vec::with_capacity(routes);
+            let mut weights = Vec::with_capacity(routes);
+            let mut cold_placed = 0usize;
+            for r in 0..routes {
+                // Spread cold experts across tokens, reusing some experts for realistic grouping.
+                let eid = if cold_placed < n_cold && (r % (routes / n_cold.max(1)).max(1) == 0 || routes - r <= n_cold - cold_placed) {
+                    let c = N_VRAM + (cold_placed % N_COLD);
+                    cold_placed += 1;
+                    c as i32
+                } else {
+                    (r % N_VRAM) as i32
+                };
+                ids.push(eid);
+                weights.push(0.15 + 0.02 * ((r % TOP_K) as f32));
+            }
+            let ids_dev = DeviceBuf::from_slice(&ids, &stream).unwrap();
+            let w_dev = DeviceBuf::from_slice(&weights, &stream).unwrap();
+
+            // 1. Sequential reference
+            let mut sel = table_dev.as_ptr();
+            unsafe {
+                check_cuda(
+                    ffi::ds_gguf_iq3_decode_table_rows(
+                        ids_dev.as_ptr(), routes as i32, table_dev.as_ptr(),
+                        staging.as_ptr().cast_mut().cast(), staging_bytes,
+                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        &mut sel, stream.raw(),
+                    ),
+                    "seq stage",
+                ).unwrap();
+                check_cuda(
+                    ffi::ds_gguf_moe_routed_forward_typed(
+                        x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), sel,
+                        scratch.as_mut_ptr(), out_seq.as_mut_ptr(),
+                        m as i32, TOP_K as i32, HIDDEN as i32, INTER as i32, LIMIT, 1.0, 1,
+                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        plan.as_mut_ptr(), partials.as_mut_ptr(), stream.raw(),
+                    ),
+                    "seq fwd",
+                ).unwrap();
+                // 2. Overlapped candidate
+                check_cuda(
+                    ffi::ds_gguf_moe_routed_decode_overlapped(
+                        x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), table_dev.as_ptr(),
+                        scratch.as_mut_ptr(), out_ovl.as_mut_ptr(),
+                        m as i32, TOP_K as i32, HIDDEN as i32, INTER as i32, LIMIT, 1.0, 1,
+                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        plan.as_mut_ptr(), partials.as_mut_ptr(),
+                        staging.as_ptr().cast_mut().cast(), staging_bytes,
+                        stream.raw(), stage_stream.raw(), ev_start.raw(), ev_done.raw(),
+                    ),
+                    "ovl fwd",
+                ).unwrap();
+            }
+            stream.sync().unwrap();
+            let mut seq_h = vec![0.0f32; 8 * HIDDEN];
+            let mut ovl_h = vec![0.0f32; 8 * HIDDEN];
+            out_seq.copy_to_host(&mut seq_h, &stream).unwrap();
+            out_ovl.copy_to_host(&mut ovl_h, &stream).unwrap();
+            let max_diff = gguf_max_abs(&seq_h[..m * HIDDEN], &ovl_h[..m * HIDDEN]);
+            let tol = if m >= 3 { 0.0f32 } else { 1.0e-5f32 };
+            assert!(
+                max_diff <= tol,
+                "overlapped mismatch M={m} cold={n_cold}: max_diff={max_diff} > {tol}"
+            );
+
+            // Timed A/B (10 iterations)
+            let iters = 10usize;
+            stream.sync().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let mut sptr = table_dev.as_ptr();
+                unsafe {
+                    ffi::ds_gguf_iq3_decode_table_rows(
+                        ids_dev.as_ptr(), routes as i32, table_dev.as_ptr(),
+                        staging.as_ptr().cast_mut().cast(), staging_bytes,
+                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        &mut sptr, stream.raw(),
+                    );
+                    ffi::ds_gguf_moe_routed_forward_typed(
+                        x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), sptr,
+                        scratch.as_mut_ptr(), out_seq.as_mut_ptr(),
+                        m as i32, TOP_K as i32, HIDDEN as i32, INTER as i32, LIMIT, 1.0, 1,
+                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        plan.as_mut_ptr(), partials.as_mut_ptr(), stream.raw(),
+                    );
+                }
+            }
+            stream.sync().unwrap();
+            let seq_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                unsafe {
+                    ffi::ds_gguf_moe_routed_decode_overlapped(
+                        x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), table_dev.as_ptr(),
+                        scratch.as_mut_ptr(), out_ovl.as_mut_ptr(),
+                        m as i32, TOP_K as i32, HIDDEN as i32, INTER as i32, LIMIT, 1.0, 1,
+                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        plan.as_mut_ptr(), partials.as_mut_ptr(),
+                        staging.as_ptr().cast_mut().cast(), staging_bytes,
+                        stream.raw(), stage_stream.raw(), ev_start.raw(), ev_done.raw(),
+                    );
+                }
+            }
+            stream.sync().unwrap();
+            let ovl_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!(
+                "MAYA_S_OVL M={m} cold={n_cold}: seq={seq_us:.1}us ovl={ovl_us:.1}us speedup={:.3}x max_diff={max_diff:.2e}",
+                seq_us / ovl_us
+            );
+        }
     }
 }

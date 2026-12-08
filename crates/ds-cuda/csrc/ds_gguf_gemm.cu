@@ -3327,13 +3327,18 @@ __device__ __forceinline__ float iq1m_eval_from_u32(
 // 2-row-per-warp software-pipelined IQ1_S / IQ1_M / IQ2_XXS / IQ2_S w13 decode kernel (k=5120).
 // Streaming ld.global.cs weight loads keep the IQ LUTs hot in L1 (with MaxL1 carveout)
 // while reusing each unpacked activation vector across 4 projections (gate+up x 2 rows).
-template <DsGgufType Format>
+template <DsGgufType Format, int ColdMode = 0>
 __global__ void __launch_bounds__(kThreads, 8) gguf_moe_w13_iq1_2row_kernel(
     const uint16_t* __restrict__ input, const int32_t* __restrict__ topk_ids,
     const DsGgufExpertPtrs* __restrict__ experts, uint16_t* __restrict__ scratch,
-    size_t routes, int top_k, int hidden, int inter, int n_experts, float limit) {
+    size_t routes, int top_k, int hidden, int inter, int n_experts, float limit,
+    const DsGgufExpertPtrs* __restrict__ source_experts = nullptr,
+    const int32_t* __restrict__ num_cold = nullptr) {
     static_assert(Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M ||
                   Format == DS_GGUF_IQ2_XXS || Format == DS_GGUF_IQ2_S);
+    if constexpr (ColdMode == 2) {
+        if (*num_cold == 0) return;
+    }
     const int row0 = (blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5)) * 2;
     if (row0 >= inter) return;
     const int lane = threadIdx.x & 31;
@@ -3345,6 +3350,11 @@ __global__ void __launch_bounds__(kThreads, 8) gguf_moe_w13_iq1_2row_kernel(
     if (route >= routes) return;
 
     const int id = topk_ids[route];
+    if constexpr (ColdMode == 1) {
+        if (id >= 0 && id < n_experts && !experts[id].is_vram) return;
+    } else if constexpr (ColdMode == 2) {
+        if (id < 0 || id >= n_experts || source_experts[id].is_vram) return;
+    }
     float fg0 = 0.0f, fu0 = 0.0f, fg1 = 0.0f, fu1 = 0.0f;
     if (id >= 0 && id < n_experts) {
         const auto& expert = experts[id];
@@ -3639,14 +3649,19 @@ __global__ void __launch_bounds__(kThreads, 8) gguf_moe_w13_iq1_2row_kernel(
 // 192-thread (6-warp) 2-row-per-warp full-row-prefetched w2 decode kernel (inter=2304).
 // Issues all 9 blocks of two consecutive output rows upfront via ld.global.cs,
 // hides DRAM/PCIe latency, and reuses each unpacked activation vector across both rows.
-template <DsGgufType Format>
+template <DsGgufType Format, int ColdMode = 0>
 __global__ void __launch_bounds__(kMoeDecodeRoutes * kWarpSize, 6) gguf_moe_w2_decode_iq_2row_kernel(
     const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights,
     const DsGgufExpertPtrs* __restrict__ experts, const uint16_t* __restrict__ scratch,
     float* __restrict__ output, int hidden, int inter, int n_experts,
-    float routing_scale, bool zero_out) {
+    float routing_scale, bool zero_out,
+    const DsGgufExpertPtrs* __restrict__ source_experts = nullptr,
+    const int32_t* __restrict__ num_cold = nullptr) {
     static_assert(Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M || Format == DS_GGUF_IQ2_XXS ||
                   Format == DS_GGUF_IQ3_XXS || Format == DS_GGUF_IQ3_S);
+    if constexpr (ColdMode == 2) {
+        if (*num_cold == 0) return;
+    }
     __shared__ float dots[2][kMoeDecodeRoutes];
     const int slot = threadIdx.x / kWarpSize;
     const int lane = threadIdx.x % kWarpSize;
@@ -3655,7 +3670,13 @@ __global__ void __launch_bounds__(kMoeDecodeRoutes * kWarpSize, 6) gguf_moe_w2_d
     const size_t route_base = static_cast<size_t>(token) * kMoeDecodeRoutes;
     const int expert_id = topk_ids[route_base + slot];
 
-    if (row0 < hidden && expert_id >= 0 && expert_id < n_experts) {
+    bool active = (row0 < hidden && expert_id >= 0 && expert_id < n_experts);
+    if constexpr (ColdMode == 1) {
+        if (active && !experts[expert_id].is_vram) active = false;
+    } else if constexpr (ColdMode == 2) {
+        if (active && source_experts[expert_id].is_vram) active = false;
+    }
+    if (active) {
         const uint8_t* w2 = experts[expert_id].w2;
         const uint16_t* in = scratch + (route_base + slot) * inter;
         constexpr size_t req_align = (Format == DS_GGUF_IQ1_M) ? 4 : 2;
@@ -3966,6 +3987,11 @@ __global__ void __launch_bounds__(kMoeDecodeRoutes * kWarpSize, 6) gguf_moe_w2_d
     for (int i = 0; i < kMoeDecodeRoutes; ++i) {
         const int id = topk_ids[route_base + i];
         if (id >= 0 && id < n_experts) {
+            if constexpr (ColdMode == 1) {
+                if (!experts[id].is_vram) continue;
+            } else if constexpr (ColdMode == 2) {
+                if (source_experts[id].is_vram) continue;
+            }
             const float wt = topk_weights[route_base + i] * routing_scale;
             sum0 = __fmaf_rn(wt, dots[0][i], sum0);
             sum1 = __fmaf_rn(wt, dots[1][i], sum1);
@@ -3982,7 +4008,8 @@ __global__ void __launch_bounds__(kMoeDecodeRoutes * kWarpSize, 6) gguf_moe_w2_d
 __global__ void stage_iq3_decode_experts_fast(
     const int32_t* __restrict__ ids, int n_routes,
     const DsGgufExpertPtrs* __restrict__ source, DsGgufExpertPtrs* __restrict__ selected,
-    uint4* __restrict__ buffer, int count, int capacity, int gate_words, int down_words) {
+    uint4* __restrict__ buffer, int count, int capacity, int gate_words, int down_words,
+    int32_t* __restrict__ num_cold_out = nullptr) {
     __shared__ int32_t s_ids[64];
     __shared__ int32_t s_cold_ids[8];
     __shared__ int32_t s_uniq_cold[64];
@@ -4001,6 +4028,7 @@ __global__ void stage_iq3_decode_experts_fast(
         }
     }
     if (__syncthreads_and(is_vram != 0)) {
+        if (blockIdx.x == 0 && tx == 0 && num_cold_out) *num_cold_out = 0;
         if (blockIdx.x == 0 && tx < n_routes && id >= 0 && id < count) {
             bool first = true;
             for (int j = 0; j < tx; ++j) {
@@ -4050,6 +4078,7 @@ __global__ void stage_iq3_decode_experts_fast(
             }
         }
         s_num_staged = k;
+        if (blockIdx.x == 0 && num_cold_out) *num_cold_out = n_cold;
     }
     __syncthreads();
 
@@ -4870,10 +4899,14 @@ __global__ void gguf_mxfp4_dspark_expert_kernel(
 }
 
 template <DsGgufType Format, bool Down, bool Dfly2 = false, bool VerifyGateUp = false,
-          int GroupRows = kBatch, bool Reordered = false>
+          int GroupRows = kBatch, bool Reordered = false, bool ColdOnly = false>
 __global__ void gguf_grouped_expert_kernel(
     const uint16_t* input, const DsGgufExpertPtrs* experts, int32_t* plan, void* output,
-    int routes, int top_k, int n, int k, float limit, bool tensor, bool skip_cold = false) {
+    int routes, int top_k, int n, int k, float limit, bool tensor, bool skip_cold = false,
+    const DsGgufExpertPtrs* source_experts = nullptr, const int32_t* num_cold = nullptr) {
+    if constexpr (ColdOnly) {
+        if (*num_cold == 0) return;
+    }
     const int row = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
     if (row >= n) return;
     const int lane = threadIdx.x & 31;
@@ -4882,7 +4915,11 @@ __global__ void gguf_grouped_expert_kernel(
         const auto group = descriptors[job];
         if (tensor && group.count >= kTensorMinRoutes) continue;
         const auto& expert = experts[group.expert];
-        if (skip_cold && !expert.is_vram) continue;
+        if constexpr (ColdOnly) {
+            if (source_experts[group.expert].is_vram) continue;
+        } else {
+            if (skip_cold && !expert.is_vram) continue;
+        }
         int route[GroupRows] = {};
 #pragma unroll
         for (int i = 0; i < GroupRows; ++i) {
@@ -6502,6 +6539,180 @@ int ds_gguf_moe_routed_prefill(
     return ds_gguf_moe_routed_forward_typed(
         input, topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter,
         swiglu_limit, 1.0f, 1, n_experts, dtype_w13, dtype_w2, route_plan, partials, stream);
+}
+
+int ds_gguf_moe_routed_decode_overlapped(
+    const uint16_t* input, const int32_t* topk_ids, const float* topk_weights,
+    const DsGgufExpertPtrs* source_experts, uint16_t* scratch, float* output,
+    int m, int top_k, int hidden, int inter, float swiglu_limit, float routed_scaling_factor,
+    int zero_out, int n_experts, int dtype_w13, int dtype_w2,
+    int32_t* route_plan, float* partials, void* staging_scratch, size_t staging_bytes,
+    ds_stream_t stream, ds_stream_t stage_stream, void* ev_start, void* ev_done) {
+    if (!valid_moe(input, topk_ids, topk_weights, source_experts, scratch, output, m, top_k, hidden, inter, n_experts)) {
+        return cudaErrorInvalidValue;
+    }
+    const bool eligible = !gguf_exact_reference() &&
+        m >= 1 && m <= 8 && top_k == kMoeDecodeRoutes && hidden == 5120 && inter == 2304 &&
+        n_experts >= 1 && n_experts <= kMaxGroupedExperts &&
+        (dtype_w13 == DS_GGUF_IQ2_XXS || dtype_w13 == DS_GGUF_IQ2_S) &&
+        (dtype_w2 == DS_GGUF_IQ3_XXS || dtype_w2 == DS_GGUF_IQ3_S) &&
+        staging_scratch && reinterpret_cast<uintptr_t>(staging_scratch) % alignof(uint4) == 0 &&
+        stage_stream && ev_start && ev_done &&
+        (m <= 2 || (route_plan && partials && ds_gguf_moe_route_plan_elems(m, top_k, n_experts) != 0));
+    if (!eligible) {
+        const DsGgufExpertPtrs* selected = source_experts;
+        if (m >= 1 && m <= 8 && top_k == kMoeDecodeRoutes &&
+            (dtype_w2 == DS_GGUF_IQ3_XXS || dtype_w2 == DS_GGUF_IQ3_S) && staging_scratch) {
+            const int st = ds_gguf_iq3_decode_table_rows(
+                topk_ids, m * top_k, source_experts, staging_scratch, staging_bytes,
+                n_experts, dtype_w13, dtype_w2, &selected, stream);
+            if (st != cudaSuccess) return st;
+        }
+        return ds_gguf_moe_routed_forward_typed(
+            input, topk_ids, topk_weights, selected, scratch, output, m, top_k, hidden, inter,
+            swiglu_limit, routed_scaling_factor, zero_out, n_experts, dtype_w13, dtype_w2,
+            route_plan, partials, stream);
+    }
+
+    constexpr size_t blocks = 5120 * 2304 / 256;
+    const int gate = blocks * (dtype_w13 == DS_GGUF_IQ2_S ? block_bytes<DS_GGUF_IQ2_S> : block_bytes<DS_GGUF_IQ2_XXS>) / sizeof(uint4);
+    const int down = blocks * (dtype_w2 == DS_GGUF_IQ3_S ? block_bytes<DS_GGUF_IQ3_S> : block_bytes<DS_GGUF_IQ3_XXS>) / sizeof(uint4);
+    const size_t header = (static_cast<size_t>(n_experts) * sizeof(DsGgufExpertPtrs) + 15) & ~size_t(15);
+    if (staging_bytes <= header + 16) {
+        return ds_gguf_moe_routed_forward_typed(
+            input, topk_ids, topk_weights, source_experts, scratch, output, m, top_k, hidden, inter,
+            swiglu_limit, routed_scaling_factor, zero_out, n_experts, dtype_w13, dtype_w2,
+            route_plan, partials, stream);
+    }
+    const int capacity = min(size_t(8), (staging_bytes - header - 16) / ((2 * gate + down) * sizeof(uint4)));
+    if (capacity == 0) {
+        return ds_gguf_moe_routed_forward_typed(
+            input, topk_ids, topk_weights, source_experts, scratch, output, m, top_k, hidden, inter,
+            swiglu_limit, routed_scaling_factor, zero_out, n_experts, dtype_w13, dtype_w2,
+            route_plan, partials, stream);
+    }
+
+    const auto st = static_cast<cudaStream_t>(stream);
+    const auto stage_st = static_cast<cudaStream_t>(stage_stream);
+    const auto start_ev = static_cast<cudaEvent_t>(ev_start);
+    const auto done_ev = static_cast<cudaEvent_t>(ev_done);
+    auto* base = static_cast<uint8_t*>(staging_scratch);
+    auto* selected = reinterpret_cast<DsGgufExpertPtrs*>(base);
+    auto* d_num_cold = reinterpret_cast<int32_t*>(base + header);
+    auto* buffer = reinterpret_cast<uint4*>(base + header + 16);
+    const size_t routes = static_cast<size_t>(m) * top_k;
+
+    // Fork PCIe staging of cold experts onto stage_stream (16 CTAs saturate PCIe Gen4 x16
+    // at ~25.8 GB/s while leaving 66 SMs free on RTX 3090 for VRAM-resident compute).
+    cudaError_t err = cudaEventRecord(start_ev, st);
+    if (err != cudaSuccess) return err;
+    err = cudaStreamWaitEvent(stage_st, start_ev, 0);
+    if (err != cudaSuccess) return err;
+    stage_iq3_decode_experts_fast<<<16, 256, 0, stage_st>>>(
+        topk_ids, static_cast<int>(routes), source_experts, selected, buffer,
+        n_experts, capacity, gate, down, d_num_cold);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    err = cudaEventRecord(done_ev, stage_st);
+    if (err != cudaSuccess) return err;
+
+    auto dispatch_iq2 = [&](auto fn) -> int {
+        if (dtype_w13 == DS_GGUF_IQ2_S) return fn.template operator()<DS_GGUF_IQ2_S>();
+        return fn.template operator()<DS_GGUF_IQ2_XXS>();
+    };
+    auto dispatch_iq3 = [&](auto fn) -> int {
+        if (dtype_w2 == DS_GGUF_IQ3_S) return fn.template operator()<DS_GGUF_IQ3_S>();
+        return fn.template operator()<DS_GGUF_IQ3_XXS>();
+    };
+
+    if (m == 1 || m == 2) {
+        const unsigned gate_tiles_2row = (static_cast<unsigned>(inter) + 2 * kWarpsPerBlock - 1) / (2 * kWarpsPerBlock);
+        const dim3 grid_w13(gate_tiles_2row, static_cast<unsigned>(routes));
+        const dim3 grid_w2(static_cast<unsigned>(hidden / 2), static_cast<unsigned>(m));
+        // Pass 1: VRAM-resident routes on main stream, concurrent with cold PCIe DMA.
+        int s1 = dispatch_iq2([&]<DsGgufType F>() {
+            ensure_max_l1_carveout(gguf_moe_w13_iq1_2row_kernel<F, 1>);
+            gguf_moe_w13_iq1_2row_kernel<F, 1><<<grid_w13, kThreads, 0, st>>>(
+                input, topk_ids, source_experts, scratch, routes, top_k, hidden, inter, n_experts, swiglu_limit);
+            return cudaGetLastError();
+        });
+        if (s1 != cudaSuccess) return s1;
+        s1 = dispatch_iq3([&]<DsGgufType F>() {
+            ensure_max_l1_carveout(gguf_moe_w2_decode_iq_2row_kernel<F, 1>);
+            gguf_moe_w2_decode_iq_2row_kernel<F, 1><<<grid_w2, kMoeDecodeRoutes * kWarpSize, 0, st>>>(
+                topk_ids, topk_weights, source_experts, scratch, output, hidden, inter,
+                n_experts, routed_scaling_factor, zero_out != 0);
+            return cudaGetLastError();
+        });
+        if (s1 != cudaSuccess) return s1;
+        // Join staged cold experts, then compute only cold routes from VRAM.
+        err = cudaStreamWaitEvent(st, done_ev, 0);
+        if (err != cudaSuccess) return err;
+        int s2 = dispatch_iq2([&]<DsGgufType F>() {
+            ensure_max_l1_carveout(gguf_moe_w13_iq1_2row_kernel<F, 2>);
+            gguf_moe_w13_iq1_2row_kernel<F, 2><<<grid_w13, kThreads, 0, st>>>(
+                input, topk_ids, selected, scratch, routes, top_k, hidden, inter, n_experts, swiglu_limit,
+                source_experts, d_num_cold);
+            return cudaGetLastError();
+        });
+        if (s2 != cudaSuccess) return s2;
+        return dispatch_iq3([&]<DsGgufType F>() {
+            ensure_max_l1_carveout(gguf_moe_w2_decode_iq_2row_kernel<F, 2>);
+            gguf_moe_w2_decode_iq_2row_kernel<F, 2><<<grid_w2, kMoeDecodeRoutes * kWarpSize, 0, st>>>(
+                topk_ids, topk_weights, selected, scratch, output, hidden, inter,
+                n_experts, routed_scaling_factor, false, source_experts, d_num_cold);
+            return cudaGetLastError();
+        });
+    }
+
+    // M = 3..=8 grouped decode: bit-for-bit 0-ULP identical to sequential!
+    const unsigned gate_tiles = (static_cast<unsigned>(inter) + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const unsigned down_tiles = (static_cast<unsigned>(hidden) + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const unsigned groups = min(routes, static_cast<size_t>(36));
+    gguf_bucket_expert_routes<><<<1, 512, 0, st>>>(topk_ids, route_plan, routes, n_experts, kBatch);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+
+    // Pass 1: VRAM-resident groups on main stream, concurrent with cold PCIe DMA.
+    int s1 = dispatch_iq2([&]<DsGgufType F>() {
+        gguf_grouped_expert_kernel<F, false><<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
+            input, source_experts, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit, false, true);
+        return cudaGetLastError();
+    });
+    if (s1 != cudaSuccess) return s1;
+    s1 = dispatch_iq3([&]<DsGgufType F>() {
+        gguf_grouped_expert_kernel<F, true><<<dim3(down_tiles, groups), kThreads, 0, st>>>(
+            scratch, source_experts, route_plan, partials, routes, top_k, hidden, inter, 0.0f, false, true);
+        return cudaGetLastError();
+    });
+    if (s1 != cudaSuccess) return s1;
+
+    // Join staged cold experts, then compute only cold groups from VRAM (fast-exits if *d_num_cold == 0).
+    err = cudaStreamWaitEvent(st, done_ev, 0);
+    if (err != cudaSuccess) return err;
+    const unsigned groups_cold = min(routes, static_cast<size_t>(8));
+    int s2 = dispatch_iq2([&]<DsGgufType F>() {
+        gguf_grouped_expert_kernel<F, false, false, false, kBatch, false, true>
+            <<<dim3(gate_tiles, groups_cold), kThreads, 0, st>>>(
+                input, selected, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit,
+                false, false, source_experts, d_num_cold);
+        return cudaGetLastError();
+    });
+    if (s2 != cudaSuccess) return s2;
+    s2 = dispatch_iq3([&]<DsGgufType F>() {
+        gguf_grouped_expert_kernel<F, true, false, false, kBatch, false, true>
+            <<<dim3(down_tiles, groups_cold), kThreads, 0, st>>>(
+                scratch, selected, route_plan, partials, routes, top_k, hidden, inter, 0.0f,
+                false, false, source_experts, d_num_cold);
+        return cudaGetLastError();
+    });
+    if (s2 != cudaSuccess) return s2;
+
+    const dim3 reduce_grid((static_cast<unsigned>(max(hidden, inter)) + kThreads - 1) / kThreads, m);
+    gguf_reduce_expert_routes<<<reduce_grid, kThreads, 0, st>>>(
+        topk_ids, topk_weights, partials, scratch, output, top_k, hidden, inter,
+        n_experts, routed_scaling_factor, zero_out != 0);
+    return cudaGetLastError();
 }
 
 int ds_gguf_moe_routed_forward(
