@@ -432,6 +432,9 @@ impl Drop for MockServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(
+            std::env::temp_dir().join(format!("ds-serve-{}.pid", self.port)),
+        );
     }
 }
 

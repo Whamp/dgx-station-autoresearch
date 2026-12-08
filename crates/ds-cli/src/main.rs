@@ -610,8 +610,35 @@ struct PidFileGuard {
     started_ns: u128,
 }
 
+fn prune_stale_pid_files() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with("ds-serve-") && name.ends_with(".pid")) {
+            continue;
+        }
+        let is_live = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.get("pid").and_then(Value::as_u64))
+            .is_some_and(|pid| {
+                let pid = pid as u32;
+                pid == std::process::id() || is_live_ds_serve_pid(pid, None)
+            });
+        if !is_live {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 impl PidFileGuard {
     fn write(host: &str, port: u16) -> Self {
+        prune_stale_pid_files();
         let path = serve_pid_file(port);
         let pid = std::process::id();
         let started_ns = SystemTime::now()
@@ -1038,9 +1065,9 @@ fn cmd_serve(
         }
     }
 
+    drop(pid_guard);
     server.shutdown_and_join();
     drop(stats_panel);
-    drop(pid_guard);
 
     #[cfg(unix)]
     if unix_signals::RELOAD.load(Ordering::SeqCst) {
