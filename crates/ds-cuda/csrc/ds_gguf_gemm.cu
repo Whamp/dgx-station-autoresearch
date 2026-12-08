@@ -243,29 +243,82 @@ __device__ __forceinline__ IqGrid decode_iq_grid(const uint8_t* block, int lane)
         return {iq2xxs_grid[index], ksigns_iq2xs[(aux >> (7 * group)) & 127],
                 half_bits_to_float(delta) * (0.5f + (aux >> 28)) * 0.25f};
     } else if constexpr (Format == DS_GGUF_IQ2_S) {
-        const unsigned hi = (block[66 + chunk] >> (2 * group)) & 3;
-        const unsigned index = block[2 + lane] | (hi << 8);
-        const unsigned subscale = (block[74 + chunk] >> (4 * (group >> 1))) & 15;
-        return {iq2s_grid[index], block[34 + lane], load_f16(block) * (0.5f + subscale) * 0.25f};
+        if constexpr (Aligned) {
+            const unsigned w_lo = iq_ld_u16_cs(block + 2 * lane);
+            const unsigned w_hi = (lane < 9) ? static_cast<unsigned>(iq_ld_u16_cs(block + 64 + 2 * lane)) : 0u;
+            const unsigned d = __shfl_sync(0xffffffffu, w_lo, 0);
+            const unsigned qs = (__shfl_sync(0xffffffffu, w_lo, 1 + (lane >> 1)) >> (8 * (lane & 1))) & 255u;
+            const unsigned s_lo = __shfl_sync(0xffffffffu, w_lo, (lane < 30) ? (17 + (lane >> 1)) : 0);
+            const unsigned s_hi = __shfl_sync(0xffffffffu, w_hi, 0);
+            const unsigned signs = (((lane < 30) ? s_lo : s_hi) >> (8 * (lane & 1))) & 255u;
+            const unsigned qh_b = (__shfl_sync(0xffffffffu, w_hi, 1 + (chunk >> 1)) >> (8 * (chunk & 1))) & 255u;
+            const unsigned sc_b = (__shfl_sync(0xffffffffu, w_hi, 5 + (chunk >> 1)) >> (8 * (chunk & 1))) & 255u;
+            const unsigned hi = (qh_b >> (2 * group)) & 3u;
+            const unsigned subscale = (sc_b >> (4 * (group >> 1))) & 15u;
+            return {iq2s_grid[qs | (hi << 8)], signs, half_bits_to_float(d) * (0.5f + subscale) * 0.25f};
+        } else {
+            const unsigned hi = (block[66 + chunk] >> (2 * group)) & 3;
+            const unsigned index = block[2 + lane] | (hi << 8);
+            const unsigned subscale = (block[74 + chunk] >> (4 * (group >> 1))) & 15;
+            return {iq2s_grid[index], block[34 + lane], load_f16(block) * (0.5f + subscale) * 0.25f};
+        }
     } else {
-        unsigned index0 = block[2 + 2 * lane];
-        unsigned index1 = block[3 + 2 * lane];
+        unsigned index0, index1;
         uint32_t grid0, grid1;
         unsigned signs;
         float scale;
         if constexpr (Format == DS_GGUF_IQ3_XXS) {
-            const unsigned aux = load_le32(block + 66 + 4 * chunk);
-            grid0 = iq3xxs_grid[index0];
-            grid1 = iq3xxs_grid[index1];
-            signs = ksigns_iq2xs[(aux >> (7 * group)) & 127];
-            scale = load_f16(block) * (0.5f + (aux >> 28)) * 0.5f;
+            if constexpr (Aligned) {
+                const unsigned qpair = iq_ld_u16_cs(block + 2 + 2 * lane);
+                const unsigned meta = (lane < 17)
+                    ? static_cast<unsigned>(iq_ld_u16_cs(block + (lane == 0 ? 0 : 64 + 2 * lane)))
+                    : 0u;
+                const unsigned d = __shfl_sync(0xffffffffu, meta, 0);
+                const unsigned aux_lo = __shfl_sync(0xffffffffu, meta, 1 + 2 * chunk);
+                const unsigned aux_hi = __shfl_sync(0xffffffffu, meta, 2 + 2 * chunk);
+                const unsigned aux = aux_lo | (aux_hi << 16);
+                index0 = qpair & 255u;
+                index1 = qpair >> 8;
+                grid0 = iq3xxs_grid[index0];
+                grid1 = iq3xxs_grid[index1];
+                signs = ksigns_iq2xs[(aux >> (7 * group)) & 127u];
+                scale = half_bits_to_float(d) * (0.5f + (aux >> 28)) * 0.5f;
+            } else {
+                index0 = block[2 + 2 * lane];
+                index1 = block[3 + 2 * lane];
+                const unsigned aux = load_le32(block + 66 + 4 * chunk);
+                grid0 = iq3xxs_grid[index0];
+                grid1 = iq3xxs_grid[index1];
+                signs = ksigns_iq2xs[(aux >> (7 * group)) & 127];
+                scale = load_f16(block) * (0.5f + (aux >> 28)) * 0.5f;
+            }
         } else {
-            const unsigned high = block[66 + chunk] >> (2 * group);
-            grid0 = iq3s_grid[index0 | ((high & 1) << 8)];
-            grid1 = iq3s_grid[index1 | ((high & 2) << 7)];
-            signs = block[74 + lane];
-            const unsigned subscale = (block[106 + (chunk >> 1)] >> (4 * (chunk & 1))) & 15;
-            scale = load_f16(block) * (2 * subscale + 1);
+            if constexpr (Aligned) {
+                const unsigned qpair = iq_ld_u16_cs(block + 2 + 2 * lane);
+                const unsigned meta = (lane < 23)
+                    ? static_cast<unsigned>(iq_ld_u16_cs(block + (lane == 0 ? 0 : 64 + 2 * lane)))
+                    : 0u;
+                const unsigned d = __shfl_sync(0xffffffffu, meta, 0);
+                const unsigned qh_b = (__shfl_sync(0xffffffffu, meta, 1 + (chunk >> 1)) >> (8 * (chunk & 1))) & 255u;
+                const unsigned high = qh_b >> (2 * group);
+                signs = (__shfl_sync(0xffffffffu, meta, 5 + (lane >> 1)) >> (8 * (lane & 1))) & 255u;
+                const unsigned sc_b = (__shfl_sync(0xffffffffu, meta, 21 + (chunk >> 2)) >> (8 * ((chunk >> 1) & 1))) & 255u;
+                const unsigned subscale = (sc_b >> (4 * (chunk & 1))) & 15u;
+                index0 = qpair & 255u;
+                index1 = qpair >> 8;
+                grid0 = iq3s_grid[index0 | ((high & 1u) << 8)];
+                grid1 = iq3s_grid[index1 | ((high & 2u) << 7)];
+                scale = half_bits_to_float(d) * (2 * subscale + 1);
+            } else {
+                index0 = block[2 + 2 * lane];
+                index1 = block[3 + 2 * lane];
+                const unsigned high = block[66 + chunk] >> (2 * group);
+                grid0 = iq3s_grid[index0 | ((high & 1) << 8)];
+                grid1 = iq3s_grid[index1 | ((high & 2) << 7)];
+                signs = block[74 + lane];
+                const unsigned subscale = (block[106 + (chunk >> 1)] >> (4 * (chunk & 1))) & 15;
+                scale = load_f16(block) * (2 * subscale + 1);
+            }
         }
         return {static_cast<uint64_t>(grid0) | (static_cast<uint64_t>(grid1) << 32), signs, scale};
     }
@@ -1773,6 +1826,9 @@ template <DsGgufType Format>
 constexpr bool mma_iq1_format = Format == DS_GGUF_IQ1_S || Format == DS_GGUF_IQ1_M;
 
 template <DsGgufType Format>
+constexpr bool mma_iq_tile_format = Format >= DS_GGUF_IQ1_S && Format <= DS_GGUF_IQ3_S;
+
+template <DsGgufType Format>
 constexpr bool small_batch_stage_weights = mma_iq1_format<Format> || Format == DS_GGUF_IQ2_XXS;
 
 template <DsGgufType Format>
@@ -1856,6 +1912,24 @@ __device__ __forceinline__ KQuantScales mma_quant_scales(const uint8_t* block, i
         return {delta * static_cast<int8_t>(block[192 + col / 16]), 0.0f};
     } else if constexpr (Format == DS_GGUF_Q8_0) {
         return {half_bits_to_float(load_mma_halfword<Staged>(block)), 0.0f};
+    } else if constexpr (Format == DS_GGUF_IQ2_XXS) {
+        const int chunk = col >> 5;
+        const unsigned aux = load_le32(block + 2 + 8 * chunk + 4);
+        return {half_bits_to_float(load_mma_halfword<Staged>(block)) * (0.5f + (aux >> 28)) * 0.25f, 0.0f};
+    } else if constexpr (Format == DS_GGUF_IQ2_S) {
+        const int g = col >> 3;
+        const int chunk = g >> 2;
+        const int group = g & 3;
+        const unsigned subscale = (block[74 + chunk] >> (4 * (group >> 1))) & 15u;
+        return {half_bits_to_float(load_mma_halfword<Staged>(block)) * (0.5f + subscale) * 0.25f, 0.0f};
+    } else if constexpr (Format == DS_GGUF_IQ3_XXS) {
+        const int chunk = col >> 5;
+        const unsigned aux = load_le32(block + 66 + 4 * chunk);
+        return {half_bits_to_float(load_mma_halfword<Staged>(block)) * (0.5f + (aux >> 28)) * 0.5f, 0.0f};
+    } else if constexpr (Format == DS_GGUF_IQ3_S) {
+        const int chunk = col >> 5;
+        const unsigned subscale = (block[106 + (chunk >> 1)] >> (4 * (chunk & 1))) & 15u;
+        return {half_bits_to_float(load_mma_halfword<Staged>(block)) * (2 * subscale + 1), 0.0f};
     } else {
         const auto grid = decode_iq_grid<Format, false>(block, col / 8);
         constexpr float scale = !Staged && mma_iq1_format<Format> ? 0.125f : 1.0f;
@@ -1918,19 +1992,65 @@ struct alignas(16) MmaIq1Tile {
     uint4 rows[kMmaChannels][2];
 };
 
+template <DsGgufType Format>
+__device__ __forceinline__ uint4 load_iq_bf16_dot_values(const uint8_t* block, int g) {
+    if constexpr (mma_iq1_format<Format>) {
+        return load_iq1_dot_values(decode_iq_grid<Format, false>(block, g));
+    } else {
+        const int chunk = g >> 2;
+        const int group = g & 3;
+        uint4 q;
+        uint32_t s;
+        if constexpr (Format == DS_GGUF_IQ2_XXS) {
+            const uint8_t* packed = block + 2 + 8 * chunk;
+            const unsigned index = packed[group];
+            const unsigned aux = load_le32(packed + 4);
+            q = __ldg(reinterpret_cast<const uint4*>(iq2xxs_bf16_lut.pairs[index]));
+            s = __ldg(ksigns_iq2xs + ((aux >> (7 * group)) & 127u));
+        } else if constexpr (Format == DS_GGUF_IQ2_S) {
+            const unsigned hi = (block[66 + chunk] >> (2 * group)) & 3u;
+            const unsigned index = block[2 + g] | (hi << 8);
+            q = __ldg(reinterpret_cast<const uint4*>(iq2s_bf16_lut.pairs[index]));
+            s = block[34 + g];
+        } else if constexpr (Format == DS_GGUF_IQ3_XXS) {
+            const unsigned idx0 = block[2 + 2 * g];
+            const unsigned idx1 = block[3 + 2 * g];
+            const unsigned aux = load_le32(block + 66 + 4 * chunk);
+            const uint2 g0 = __ldg(reinterpret_cast<const uint2*>(iq3xxs_bf16_lut.pairs[idx0]));
+            const uint2 g1 = __ldg(reinterpret_cast<const uint2*>(iq3xxs_bf16_lut.pairs[idx1]));
+            q = make_uint4(g0.x, g0.y, g1.x, g1.y);
+            s = __ldg(ksigns_iq2xs + ((aux >> (7 * group)) & 127u));
+        } else {
+            // DS_GGUF_IQ3_S
+            const unsigned high = block[66 + chunk] >> (2 * group);
+            const unsigned idx0 = block[2 + 2 * g] | ((high & 1u) << 8);
+            const unsigned idx1 = block[3 + 2 * g] | ((high & 2u) << 7);
+            const uint2 g0 = __ldg(reinterpret_cast<const uint2*>(iq3s_bf16_lut.pairs[idx0]));
+            const uint2 g1 = __ldg(reinterpret_cast<const uint2*>(iq3s_bf16_lut.pairs[idx1]));
+            q = make_uint4(g0.x, g0.y, g1.x, g1.y);
+            s = block[74 + g];
+        }
+        q.x ^= (s * 0x40008000u) & 0x80008000u;
+        q.y ^= (s * 0x10002000u) & 0x80008000u;
+        q.z ^= (s * 0x04000800u) & 0x80008000u;
+        q.w ^= (s * 0x01000200u) & 0x80008000u;
+        return q;
+    }
+}
+
 template <DsGgufType Format, bool Staged>
 __device__ __forceinline__ MmaWeightFragment load_mma_weight_fragment(
     MmaIq1Tile& unpacked, const GgufMmaWeights<Format, Staged>& packed,
     const uint8_t* p0, const uint8_t* p1, int offset, int lane) {
-    if constexpr (Staged && mma_iq1_format<Format>) {
+    if constexpr (Staged && mma_iq_tile_format<Format>) {
         // One lane expands one eight-element GGUF grid. The XOR places
         // the eight row addresses of each ldmatrix in distinct bank groups.
         const int row = lane & 15;
         const int half = lane >> 4;
         const int column = half ^ ((row & 4) >> 2);
-        const auto grid = decode_iq_grid<Format, false>(packed.row(row), offset / 8 + half);
+        const uint4 values = load_iq_bf16_dot_values<Format>(packed.row(row), offset / 8 + half);
         __syncwarp();
-        unpacked.rows[row][column] = load_iq1_dot_values(grid);
+        unpacked.rows[row][column] = values;
         __syncwarp();
         const auto address = static_cast<unsigned>(
             __cvta_generic_to_shared(&unpacked.rows[row][column]));
@@ -2042,11 +2162,11 @@ __device__ __forceinline__ int mma_activation_index(int token, int col) {
 
 template <DsGgufType Format, int Tiles, int Warps, bool Staged>
 struct GgufMmaPanel {
-    static constexpr bool matrix_load = Staged && mma_iq1_format<Format>;
+    static constexpr bool matrix_load = Staged && mma_iq_tile_format<Format>;
     static constexpr int stride = matrix_load ? kMmaPanelK : kMmaPanelStride;
     alignas(16) uint16_t activation[Tiles * 8 * stride];
     GgufMmaWeights<Format, Staged> weights[Staged ? Warps : 1];
-    MmaIq1Tile unpacked[mma_iq1_format<Format> ? Warps : 1];
+    MmaIq1Tile unpacked[mma_iq_tile_format<Format> ? Warps : 1];
 };
 
 template <DsGgufType Format, int Tiles, int Warps, bool Staged, typename Read, typename Finish>
@@ -2055,7 +2175,7 @@ __device__ __forceinline__ void gguf_prefill_mma_dot(
     const uint8_t* weights, int first_row, int n, int k, int count, Read read, Finish finish) {
     constexpr int span = mma_scale_span<Format>;
     constexpr bool k_min = mma_has_minimum<Format>;
-    constexpr bool matrix_load = Staged && mma_iq1_format<Format>;
+    constexpr bool matrix_load = Staged && mma_iq_tile_format<Format>;
     const int lane = threadIdx.x & 31;
     const int row = first_row + (lane >> 2);
     const int token = 2 * (lane & 3);
@@ -2063,7 +2183,7 @@ __device__ __forceinline__ void gguf_prefill_mma_dot(
     const auto* w1 = weight_row<Format>(weights, min(row + 8, n - 1), k);
     const int warp = threadIdx.x / kWarpSize;
     auto& packed = panel.weights[Staged ? warp : 0];
-    auto& unpacked = panel.unpacked[mma_iq1_format<Format> ? warp : 0];
+    auto& unpacked = panel.unpacked[mma_iq_tile_format<Format> ? warp : 0];
     float4 result[Tiles]{};
 
     for (int panel_k = 0; panel_k < k; panel_k += kMmaPanelK) {
@@ -2245,9 +2365,9 @@ __global__ void gguf_small_batch_mma_kernel(
     constexpr int span = staged ? block_values<Format> : mma_scale_span<Format>;
     const int blocks = k / span;
     __shared__ GgufMmaWeights<Format, staged> packed[staged ? kWarpsPerBlock : 1];
-    __shared__ MmaIq1Tile unpacked[mma_iq1_format<Format> ? kWarpsPerBlock : 1];
+    __shared__ MmaIq1Tile unpacked[mma_iq_tile_format<Format> ? kWarpsPerBlock : 1];
     const float4 result = gguf_small_batch_mma_dot<Format>(
-        packed[staged ? warp : 0], unpacked[mma_iq1_format<Format> ? warp : 0],
+        packed[staged ? warp : 0], unpacked[mma_iq_tile_format<Format> ? warp : 0],
         source, weights, first_row, n, k,
         (blocks * warp / kWarpsPerBlock) * span,
         (blocks * (warp + 1) / kWarpsPerBlock) * span, lane);
@@ -4853,7 +4973,7 @@ int launch_moe_mma_prefill(
     const size_t stride = (max(gate_bytes, down_bytes) + 15) & ~size_t{15};
     const bool overlap = transfer && transfer->stream && staging_elems >= 3 * stride;
     const auto wide_format = [](int type) {
-        return type == DS_GGUF_IQ1_S || type == DS_GGUF_IQ1_M || type == DS_GGUF_IQ2_XXS;
+        return type >= DS_GGUF_IQ1_S && type <= DS_GGUF_IQ3_S;
     };
     // Staged experts use the same packed-weight tiles and route partition as
     // mapped experts. Only the weight pointers change.
@@ -4994,7 +5114,7 @@ int launch_moe_mma_prefill(
                         Down ? static_cast<void*>(partials) : static_cast<void*>(intermediate),
                         routes, top_k, n, k, limit, overlap && group.count == 0, expert, group);
                 };
-                if constexpr (mma_iq1_format<Format> || Format == DS_GGUF_IQ2_XXS) {
+                if constexpr (mma_iq_tile_format<Format>) {
                     if (wide) {
                         project.template operator()<true, 4>();
                         return cudaGetLastError();
