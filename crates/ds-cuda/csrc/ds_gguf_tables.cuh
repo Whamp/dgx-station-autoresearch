@@ -36,7 +36,7 @@ static __device__ const uint8_t ksigns_iq2xs[128] = {
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 };
 
-static __device__ const uint64_t iq2xxs_grid[256] = {
+static __device__ constexpr uint64_t iq2xxs_grid[256] = {
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
     0x08080808082b082b, 0x08080808082b2b08, 0x08080808082b2b2b, 0x0808080819080819,
@@ -401,6 +401,26 @@ struct Iq1DotLut {
 };
 
 static __device__ const Iq1DotLut iq1_dot_lut{};
+
+// 4 KiB exact BF16 magnitude LUT for IQ2_XXS ({8, 25, 43} are exact in BF16).
+// Applying sign bits from ksigns_iq2xs via XOR avoids 8 int-to-float conversions
+// and 8 sign branches per lane per block.
+struct Iq2XxsBf16Lut {
+    alignas(16) uint32_t pairs[256][4] = {};
+
+    constexpr Iq2XxsBf16Lut() {
+        for (int index = 0; index < 256; ++index) {
+            const uint64_t grid = iq2xxs_grid[index];
+            for (int j = 0; j < 8; ++j) {
+                const unsigned mag = (grid >> (8 * j)) & 255u;
+                const uint16_t bf = (mag == 8) ? 0x4100u : (mag == 25) ? 0x41c8u : 0x422cu;
+                pairs[index][j / 2] |= static_cast<uint32_t>(bf) << (16 * (j % 2));
+            }
+        }
+    }
+};
+
+static __device__ const Iq2XxsBf16Lut iq2xxs_bf16_lut{};
 
 
 static __device__ const uint64_t iq2s_grid[1024] = {
