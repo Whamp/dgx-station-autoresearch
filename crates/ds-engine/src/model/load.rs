@@ -1286,6 +1286,22 @@ impl RigModelRunner {
         } else {
             4
         };
+        // On Maya-S (Q8_0 head, ~70+ GiB cold experts in host RAM), async cold-expert
+        // prefill DMA reuses existing dequant_bf16_scratch (0 extra VRAM) to stream all
+        // cold experts over PCIe 4.0 x16 instead of unbuffered zero-copy reads.
+        if head.dtype == DType::Q8_0
+            && !exact_reference
+            && cold_banks == 0
+            && std::env::var_os("DS_GGUF_PREFILL_DMA").is_none()
+        {
+            for (gpu, stage) in gpus.iter_mut().enumerate() {
+                if stage.prefill_dma.is_none() {
+                    device.set_device(gpu)?;
+                    stage.prefill_dma = Some(super::GgufPrefillDma::new()?);
+                }
+            }
+            device.set_device(0)?;
+        }
         let (layers, hbm_total, uva_total) = std::thread::scope(|scope| -> Result<_> {
             let mut dspark_by_gpu: [Option<(usize, &mut DsparkLayerWeights)>; ds_config::hw::NUM_GPUS] =
                 std::array::from_fn(|_| None);

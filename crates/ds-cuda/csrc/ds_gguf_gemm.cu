@@ -4454,7 +4454,7 @@ __global__ void gguf_moe_mma_kernel(
                           min(rows, staged_group.count - first)}
             : descriptors[job];
         const auto& expert = use_staged ? staged : experts[group.expert];
-        if (group.count < kTensorMinRoutes || (resident_only && !expert.is_vram)) continue;
+        if ((!use_staged && group.count < kTensorMinRoutes) || (resident_only && !expert.is_vram)) continue;
         if (thread < group.count) route[thread] = plan[1 + group.start + thread];
         __syncthreads();
         const int projection = warp / (kWarpsPerBlock / 2);
@@ -4873,7 +4873,7 @@ template <DsGgufType Format, bool Down, bool Dfly2 = false, bool VerifyGateUp = 
           int GroupRows = kBatch, bool Reordered = false>
 __global__ void gguf_grouped_expert_kernel(
     const uint16_t* input, const DsGgufExpertPtrs* experts, int32_t* plan, void* output,
-    int routes, int top_k, int n, int k, float limit, bool tensor) {
+    int routes, int top_k, int n, int k, float limit, bool tensor, bool skip_cold = false) {
     const int row = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
     if (row >= n) return;
     const int lane = threadIdx.x & 31;
@@ -4881,13 +4881,14 @@ __global__ void gguf_grouped_expert_kernel(
     for (int job = blockIdx.y; job < plan[0]; job += gridDim.y) {
         const auto group = descriptors[job];
         if (tensor && group.count >= kTensorMinRoutes) continue;
+        const auto& expert = experts[group.expert];
+        if (skip_cold && !expert.is_vram) continue;
         int route[GroupRows] = {};
 #pragma unroll
         for (int i = 0; i < GroupRows; ++i) {
             if (i < group.count) route[i] = plan[1 + group.start + i];
         }
 
-        const auto& expert = experts[group.expert];
         float dots[GroupRows] = {};
         if constexpr (Down) {
             gguf_group_dot<Format, Down, Reordered>(input, expert.w2, route, group.count, top_k, row, k, lane, dots);
@@ -5247,14 +5248,19 @@ int launch_moe_mma_prefill(
         if (synced != cudaSuccess) return synced;
         for (int job = 0; job < count; ++job) {
             const auto group = groups[job];
-            if (group.count < kTensorMinRoutes) continue;
             if (host_experts[group.expert].is_vram) {
-                ++resident;
-            } else if (cold_count > 0 && cold[cold_count - 1].expert == group.expert) {
-                // The bucket kernel makes every expert's split groups contiguous.
-                cold[cold_count - 1].count += group.count;
+                if (group.count >= kTensorMinRoutes) ++resident;
             } else {
-                cold[cold_count++] = group;
+                // In overlap DMA mode, include sparse cold groups (1..3 routes and
+                // split tails) so every cold expert transfers once via async DMA
+                // instead of falling back to slow zero-copy PCIe reads in launch_sparse.
+                if (!overlap && group.count < kTensorMinRoutes) continue;
+                if (cold_count > 0 && cold[cold_count - 1].expert == group.expert) {
+                    // The bucket kernel makes every expert's split groups contiguous.
+                    cold[cold_count - 1].count += group.count;
+                } else {
+                    cold[cold_count++] = group;
+                }
             }
         }
     }
@@ -5289,7 +5295,7 @@ int launch_moe_mma_prefill(
             gguf_grouped_expert_kernel<Format, Down><<<grid, kThreads, 0, stream>>>(
                 Down ? intermediate : input, experts, plan,
                 Down ? static_cast<void*>(partials) : static_cast<void*>(intermediate),
-                routes, top_k, n, k, limit, true);
+                routes, top_k, n, k, limit, true, overlap);
             return cudaGetLastError();
         });
     };
