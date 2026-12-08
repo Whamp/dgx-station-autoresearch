@@ -4771,7 +4771,7 @@ mod tests {
         const GROUPS: usize = 8;
         const K: usize = 4096;
         const RANK: usize = 5;
-        for m in [3, 17] {
+        for m in [1, 2, 3, 17] {
             let input = gguf_test_input(m * GROUPS * K);
             let input_dev = DeviceBuf::from_slice(&input, &stream).unwrap();
             let mut output = DeviceBuf::alloc(m * GROUPS * RANK).unwrap();
@@ -4810,6 +4810,32 @@ mod tests {
                     assert_eq!(actual, expected, "{format:?} job {job}");
                 }
                 println!("{format:?} grouped wo_a: max abs error vs BF16 oracle = 0");
+            }
+        }
+        // Also verify diag4 MMA SplitK=true (n <= 2048, k >= 1024) at m in {1, 2}.
+        for format in [DsGgufType::Q4_K, DsGgufType::Q5_K] {
+            const SK_N: usize = 64;
+            const SK_K: usize = 2048;
+            let (packed, weights) = gguf_test_matrix(format, SK_N, SK_K, 7);
+            let packed_dev = DeviceBuf::from_slice(&packed, &stream).unwrap();
+            for m in [1usize, 2] {
+                let inp = gguf_test_input(m * SK_K);
+                let inp_dev = DeviceBuf::from_slice(&inp, &stream).unwrap();
+                let mut out_f32 = DeviceBuf::alloc(m * SK_N).unwrap();
+                gguf_gemv_f32(format, &inp_dev, &packed_dev, &mut out_f32, m, SK_N, SK_K, &stream)
+                    .unwrap();
+                let mut got = vec![0.0f32; m * SK_N];
+                out_f32.copy_to_host(&mut got, &stream).unwrap();
+                let mut max_err = 0.0f32;
+                for row in 0..m {
+                    let x = &inp[row * SK_K..(row + 1) * SK_K];
+                    for col in 0..SK_N {
+                        let expected = gguf_cpu_dot(x, &weights[col * SK_K..(col + 1) * SK_K]);
+                        max_err = max_err.max((got[row * SK_N + col] - expected).abs());
+                    }
+                }
+                println!("{format:?} diag4 SplitK m={m} N={SK_N} K={SK_K}: max_err={max_err:.3e}");
+                assert!(max_err < 1e-3, "{format:?} SplitK m={m} max_err={max_err}");
             }
         }
     }
