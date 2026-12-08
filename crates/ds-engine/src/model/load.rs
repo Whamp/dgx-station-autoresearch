@@ -1276,10 +1276,11 @@ impl RigModelRunner {
         };
         let cold_banks = GgufColdExpertSlabs::from_env()?;
         store.advise_engram_random();
-        // Four extra movable experts on large Maya-S layers cost 1.64 GiB of pinned
-        // backing. Four device-owned KV index slots save 1.875 GiB of host staging.
-        let large_layer_slots = if device_index && max_batch == 4 && head.dtype == DType::Q8_0
-            && !use_dspark && dfly2.is_none() && !exact_reference
+        // On Maya-S (Q8_0 head, ~70+ GiB cold experts), reserving 8 movable slots/layer
+        // (7 active + 1 spare) costs ~1.64 GiB extra pinned RAM over 4 slots, leaving
+        // ~9.1 GiB available host RAM (safely above the 6 GiB prefix-snapshot guard).
+        let large_layer_slots = if device_index && max_batch <= 4 && head.dtype == DType::Q8_0
+            && dfly2.is_none() && !exact_reference
         {
             8
         } else {
