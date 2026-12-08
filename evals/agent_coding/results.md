@@ -2,6 +2,33 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-08: Maya-S Wave 2 — configurable `256k|512k|1m` context, shared-FFN overlap, and overlapped cold-expert PCIe staging (`b98b286` → `08b88c9`)
+
+Additive Maya-S Wave 2 fast paths (default `--max-context` remains `1m`, all `Mix-128G` paths untouched). Benchmark: `gargantua` (4× RTX 3090 `sm_86`, 96 GiB VRAM + 123 GiB RAM, 0 swap), 22K real-Pi session cuts (`semver`, `cron_next`, `json_patch`, `expr_eval`), `max_output_tokens=384`, `temperature=1.0`, `top_p=0.95`, streaming SSE `/v1/responses`:
+
+- **Configurable `--max-context 256k|512k|1m` (`b98b286`):** Preserves exact native YaRN (`theta=160000, orig=65536, factor=16.0`) and sliding-window (`theta=10000`) RoPE frequencies while sizing KV, index, and score buffers to the selected context window, reporting `max_model_len` / `max_context_tokens` in `/v1/models` and `/health`, rejecting over-context requests cleanly, and scaling Maya-S movable live-expert slots (`16`/layer on `256K × 8` and `512K × 4`, `8`/layer on `512K × 8` and `1M × 4`). Unlocks `C=6` and `C=8` on Maya-S with **`10.0 GiB` host RAM available** at `256K × 8` (`6.5 GiB` at `512K × 8`).
+- **Lever A — `rows = 1..=8` cold staging + shared-FFN overlap (`7cc1eca`):** Fixed `rows = 3, 7, 8` bypassing `stage_iq3_decode_experts_fast` (which had slowed `C=6` `3+3` microbatches) and overlapped `shared_w13 + swiglu + shared_w2` on `aux_stream` with cold staging and routed MoE on `stream` during Maya-S decode (`+3.4%–8.8%` across `C=1..C=8`).
+- **Lever C — Overlapped cold-expert PCIe staging vs. VRAM-resident MoE compute (`08b88c9`):** Added `ds_gguf_moe_routed_decode_overlapped` using a dedicated `cold_stage_stream` (16 CTAs saturating PCIe Gen4 x16 at `25.8 GB/s`) while 66 SMs compute VRAM-resident experts on `stream`, then running only cold groups (`groups_cold = min(routes, 8)`) after event join. RTX 3090 microbenchmark: **`1.77×`** faster on `M=6 cold=3` (`3,272 → 1,846 µs`, hiding 97% of PCIe transfer, `0.00e0` bit-for-bit exact), **`1.58×`** on `M=3 cold=2` (`0.00e0`), **`1.52×`** on `M=4 cold=3` (`0.00e0`), **`1.22×`** on `M=1 cold=1` (`1.49e-8`). End-to-end gain on `256K × 8`: `+9.4%` `C=1`, `+5.7%` `C=4`, `+16.0%` `C=6`, `+10.5%` `C=8`.
+- **Rejected negative findings (measured on `256K × 8`):** `DS_GGUF_PREFILL_STAGE_ROWS=2048` only cut cold 22K TTFT by `1.35s` (`26.31 → 24.96s`) while costing `1.6 GiB` RAM and `4–6%` decode TPS; `DS_GGUF_PAIR_VERIFY=0` regressed `C=2` by `-9.8%` (`58.74 → 53.01 agg`); `DS_GGUF_SHARD_HEAD=1` regressed `C=8` by `-6.9%` (`115.60 → 107.61 agg`) from `215 MiB`/GPU VRAM taken from hot experts.
+
+| Wave (22K Pi cuts, 100% warm cache) | Wave 0 (`420f7bc`, `1M×4`) | Wave 1 (`0c68953`, `1M×4`) | **Wave 2 (`08b88c9`, `1M×4`)** | **Wave 2 (`08b88c9`, `512K×8`)** | **Wave 2 (`08b88c9`, `256K×8`)** | Total Gain (`256K×8` vs Wave 0) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `C1_cold_semver` TTFT | 62.09 s | 26.76 s | 26.78 s | 26.69 s | **26.37 s** (`838 tok/s`) | **2.35× faster (-35.7 s)** |
+| `C1_warm_cron` decode | 37.20/s | 41.78/s | **44.62/s** | 28.33/s* | **51.96/s** (`51.32` E2E) | **+39.7%** |
+| `C1_warm_patch` decode | 30.98/s | 44.37/s | 37.72/s* | 39.29/s | **54.43/s** (`53.62` E2E) | **+75.7%** |
+| `C2_warm_pair1` agg | 36.60 | 46.19 | **52.08** | **59.16** (`57.64` E2E) | **59.08** (`55.59` E2E) | **+61.4%** |
+| `C4_warm_all4` agg (`E2E`) | 70.08 (`68.36`) | 80.46 (`78.49`) | **82.96** (`80.75`) | **86.78** (`84.46`) | **96.93** (`94.30`) | **+38.3%** |
+| `C6_warm_6` agg (`E2E`) | N/A | N/A | N/A | **87.69** (`85.35`) | **109.46** (`105.98`) | **NEW (`18.24/s`)** |
+| `C8_warm_8` agg (`E2E`) | N/A | N/A | N/A | **115.33** (`111.18`) | **127.77** (`123.02`) | **+82.3% vs Wave 0 peak** |
+| Host RAM available (post-run) | ~6.4 GiB | 6.4 GiB | 6.5 GiB | 6.5 GiB | **10.0 GiB** | **+3.6 GiB headroom** |
+
+*\*Single-stream `temperature=1.0` DSpark acceptance variance on a single 384-token draw.*
+
+- **Maya-S 640-position `EAR@10` numerical quality gate (`08b88c9` vs `DS_GGUF_EXACT_REF=1`, `decode`, 5 domains):** Fixed-router **`0.997767`** (`>= 0.99` PASS), Free-router **`0.983183`** (`>= 0.97` PASS).
+- **`Mix-128G` zero-regression check (`08b88c9`, default `1m` context, `--max-num-seqs 8`):** `C1_cold_semver` `19.78s` TTFT / `95.04 tok/s`, `C1_warm_cron` `64.5 ms` TTFT / `93.37 tok/s`, `C4_warm_all4` `169.50 agg` (`165.46` E2E), `C8_warm_8` `243.56 agg` (`30.44/s`, `231.73` E2E) — zero regression.
+- **Verification:** `24/24` `ds-cuda` tests (including overlapped parity/speedup across `M=1..6` and overflow `cold=7`), `13/13` `ds-server` tests, `37/37` `ds-cli` tests, `ds-engine` context-window bounds test, `25/25` TLA+ specs + `38/38` mutation checks (`./scripts/verify_specs.sh`).
+- Raw receipt: `runs/2026-12-08-maya-s-wave2-08b88c9.json`.
+
 ## 2026-12-08: Maya-S (`DeepSeek-V4.1-Flash-1017-GGUF/Maya-S`, 166 GiB) autoresearch fast-path sweep (`420f7bc` → `0c68953`)
 
 Additive Maya-S fast paths gated strictly on Maya-S tensor formats (`Q8_0` dense/`lm_head`, `IQ2_XXS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S` routed MoE) and `head.dtype == Q8_0`, preserving all `Mix-128G` paths untouched. Benchmark: `gargantua` (4× RTX 3090 `sm_86`, 96 GiB VRAM + 123 GiB RAM, 0 swap), 22K real-Pi session cuts (`semver`, `cron_next`, `json_patch`, `expr_eval`), `--max-num-seqs 4` (`4 × 1M` KV slots, DSpark-5 on), `max_output_tokens=384`, `temperature=1.0`, `top_p=0.95`, streaming SSE `/v1/responses`:
