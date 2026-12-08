@@ -1259,6 +1259,144 @@ __global__ void __launch_bounds__(Warps * 32, 8) gguf_kquant_diag4_mma_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t q6k_ld_u32_unaligned_cs(const uint8_t* p) {
+    return static_cast<uint32_t>(iq_ld_u16_cs(p)) |
+           (static_cast<uint32_t>(iq_ld_u16_cs(p + 2)) << 16);
+}
+
+struct Q6kBlockRegs {
+    uint32_t low;
+    uint32_t high;
+    uint32_t tail;
+};
+
+template <bool Aligned4>
+__device__ __forceinline__ Q6kBlockRegs load_q6k_block_cs(
+    const uint8_t* block, int lane, int low_off, int high_off) {
+    Q6kBlockRegs r;
+    if constexpr (Aligned4) {
+        r.low = iq_ld_u32_cs(block + low_off);
+        r.high = iq_ld_u32_cs(block + high_off);
+    } else {
+        r.low = q6k_ld_u32_unaligned_cs(block + low_off);
+        r.high = q6k_ld_u32_unaligned_cs(block + high_off);
+    }
+    r.tail = (lane < 9) ? static_cast<uint32_t>(iq_ld_u16_cs(block + 192 + 2 * lane)) : 0u;
+    return r;
+}
+
+// Barrier-free software-pipelined 2-row-per-warp Q6_K GEMV (requires k % 512 == 0, weights % 4 == 0).
+// Streams weights via ld.global.cs so activations stay hot in L1 (MaxL1 carveout) while reusing
+// unpacked BF16 activations across two output rows with 0-ULP parity against gguf_q6k_staged_gemv.
+template <typename Output, int kBatch, int Warps>
+__global__ void __launch_bounds__(Warps * kWarpSize) gguf_q6k_fast_gemv(
+    const uint16_t* __restrict__ input,
+    const uint8_t* __restrict__ weights,
+    Output* __restrict__ output,
+    int n, int k) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * Warps + warp) * 2;
+    if (row0 >= n) return;
+
+    const int half = lane >> 4;
+    const int parity = (lane >> 3) & 1;
+    const int word = lane & 7;
+    const int low_off = 64 * half + 32 * parity + 4 * word;
+    const int high_off = 128 + 32 * half + 4 * word;
+    const int sub0 = 4 * half + parity;
+    const int sub1 = sub0 + 2;
+    const int si0 = 2 * sub0 + (word >> 2);
+    const int si1 = 2 * sub1 + (word >> 2);
+    const int x_off0 = 32 * sub0 + 4 * word;
+    const int x_off1 = 32 * sub1 + 4 * word;
+
+    const int num_blocks = k / 256;
+    const size_t row_bytes = static_cast<size_t>(num_blocks) * block_bytes<DS_GGUF_Q6_K>;
+    const uint8_t* wb0 = weights + static_cast<size_t>(row0) * row_bytes;
+    const uint8_t* wb1 = wb0 + row_bytes;
+    const bool has_row1 = (row0 + 1) < n;
+
+    float sums0[kBatch] = {};
+    float sums1[kBatch] = {};
+
+    Q6kBlockRegs cur0 = load_q6k_block_cs<true>(wb0, lane, low_off, high_off);
+    Q6kBlockRegs cur1 = has_row1 ? load_q6k_block_cs<true>(wb1, lane, low_off, high_off) : Q6kBlockRegs{};
+
+    auto eval_pair = [&](const Q6kBlockRegs& b0, const Q6kBlockRegs& b1, int blk_first) {
+        const float d0 = half_bits_to_float(__shfl_sync(0xffffffffu, b0.tail, 8));
+        const float d1 = has_row1 ? half_bits_to_float(__shfl_sync(0xffffffffu, b1.tail, 8)) : 0.0f;
+        auto do_nib = [&](int nib, int si, int xoff) {
+            const float sc0 = d0 * static_cast<int8_t>(
+                (__shfl_sync(0xffffffffu, b0.tail, si >> 1) >> ((si & 1) * 8)) & 0xffu);
+            const float sc1 = has_row1 ? (d1 * static_cast<int8_t>(
+                (__shfl_sync(0xffffffffu, b1.tail, si >> 1) >> ((si & 1) * 8)) & 0xffu)) : 0.0f;
+            const unsigned qb0 = ((b0.low >> (4 * nib)) & 0x0f0f0f0fu) |
+                                 (((b0.high >> (2 * parity + 4 * nib)) & 0x03030303u) << 4);
+            const unsigned qb1 = ((b1.low >> (4 * nib)) & 0x0f0f0f0fu) |
+                                 (((b1.high >> (2 * parity + 4 * nib)) & 0x03030303u) << 4);
+            const float4 q0 = expand_quant_bytes<32>(qb0);
+            const float4 q1 = expand_quant_bytes<32>(qb1);
+#pragma unroll
+            for (int t = 0; t < kBatch; ++t) {
+                const uint2 p = __ldg(reinterpret_cast<const uint2*>(
+                    input + static_cast<size_t>(t) * k + blk_first + xoff));
+                const float x0 = __uint_as_float(p.x << 16);
+                const float x1 = __uint_as_float(p.x & 0xffff0000u);
+                const float x2 = __uint_as_float(p.y << 16);
+                const float x3 = __uint_as_float(p.y & 0xffff0000u);
+                float dot0 = __fmaf_rn(x0, q0.x, 0.0f);
+                dot0 = __fmaf_rn(x1, q0.y, dot0);
+                dot0 = __fmaf_rn(x2, q0.z, dot0);
+                dot0 = __fmaf_rn(x3, q0.w, dot0);
+                sums0[t] = __fmaf_rn(sc0, dot0, sums0[t]);
+                if (has_row1) {
+                    float dot1 = __fmaf_rn(x0, q1.x, 0.0f);
+                    dot1 = __fmaf_rn(x1, q1.y, dot1);
+                    dot1 = __fmaf_rn(x2, q1.z, dot1);
+                    dot1 = __fmaf_rn(x3, q1.w, dot1);
+                    sums1[t] = __fmaf_rn(sc1, dot1, sums1[t]);
+                }
+            }
+        };
+        do_nib(0, si0, x_off0);
+        do_nib(1, si1, x_off1);
+    };
+
+#pragma unroll 1
+    for (int b = 0; b < num_blocks; b += 2) {
+        const size_t odd_off = static_cast<size_t>(b + 1) * block_bytes<DS_GGUF_Q6_K>;
+        Q6kBlockRegs nxt0 = load_q6k_block_cs<false>(wb0 + odd_off, lane, low_off, high_off);
+        Q6kBlockRegs nxt1 = has_row1 ? load_q6k_block_cs<false>(wb1 + odd_off, lane, low_off, high_off) : Q6kBlockRegs{};
+        eval_pair(cur0, cur1, b * 256);
+
+        if (b + 2 < num_blocks) {
+            const size_t even_off = static_cast<size_t>(b + 2) * block_bytes<DS_GGUF_Q6_K>;
+            cur0 = load_q6k_block_cs<true>(wb0 + even_off, lane, low_off, high_off);
+            if (has_row1) cur1 = load_q6k_block_cs<true>(wb1 + even_off, lane, low_off, high_off);
+        }
+        eval_pair(nxt0, nxt1, (b + 1) * 256);
+    }
+
+#pragma unroll
+    for (int t = 0; t < kBatch; ++t) {
+        const float v0 = reduce_gguf_dot<DS_GGUF_Q6_K>(sums0[t]);
+        if (lane == 0) {
+            const size_t dest0 = static_cast<size_t>(t) * n + row0;
+            if constexpr (std::is_same_v<Output, float>) output[dest0] = v0;
+            else output[dest0] = f32_to_bf16(v0);
+        }
+        if (has_row1) {
+            const float v1 = reduce_gguf_dot<DS_GGUF_Q6_K>(sums1[t]);
+            if (lane == 0) {
+                const size_t dest1 = static_cast<size_t>(t) * n + row0 + 1;
+                if constexpr (std::is_same_v<Output, float>) output[dest1] = v1;
+                else output[dest1] = f32_to_bf16(v1);
+            }
+        }
+    }
+}
+
 template <typename Output, int kBatch>
 __global__ void gguf_q6k_staged_gemv(
     const uint16_t* __restrict__ input,
@@ -2204,11 +2342,24 @@ int launch_gemv(
         if ((m == 1 || m == 2 || m == 4 || m == 5 || m == 6) && !gguf_exact_reference() &&
             reinterpret_cast<uintptr_t>(weights) % align == 0 &&
             reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0) {
+            const bool fast_q6k = (k % 512 == 0) && (reinterpret_cast<uintptr_t>(weights) % 4 == 0);
             if (m == 1) {
-                gguf_reordered_k_gemv<Format, 1, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
-                    input, weights, output, n, k, 1);
+                if (fast_q6k) {
+                    ensure_max_l1_carveout(gguf_q6k_fast_gemv<Output, 1, 8>);
+                    const unsigned grid_n = (static_cast<unsigned>(n) + 15u) / 16u;
+                    gguf_q6k_fast_gemv<Output, 1, 8><<<grid_n, 8 * kWarpSize, 0, st>>>(
+                        input, weights, output, n, k);
+                } else {
+                    gguf_reordered_k_gemv<Format, 1, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                        input, weights, output, n, k, 1);
+                }
             } else if (m == 2) {
-                if (k % 256 == 0) {
+                if (fast_q6k) {
+                    ensure_max_l1_carveout(gguf_q6k_fast_gemv<Output, 2, 8>);
+                    const unsigned grid_n = (static_cast<unsigned>(n) + 15u) / 16u;
+                    gguf_q6k_fast_gemv<Output, 2, 8><<<grid_n, 8 * kWarpSize, 0, st>>>(
+                        input, weights, output, n, k);
+                } else if (k % 256 == 0) {
                     const unsigned rows8 = (static_cast<unsigned>(n) + 7u) / 8u;
                     gguf_q6k_staged_gemv<Output, 2><<<rows8, 8 * kWarpSize, 0, st>>>(
                         input, weights, output, n, k);
@@ -2220,7 +2371,12 @@ int launch_gemv(
                 gguf_reordered_k_gemv<Format, 4, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
                     input, weights, output, n, k, 1);
             } else if (m == 5) {
-                if (k % 256 == 0) {
+                if (fast_q6k) {
+                    ensure_max_l1_carveout(gguf_q6k_fast_gemv<Output, 5, 4>);
+                    const unsigned grid_n = (static_cast<unsigned>(n) + 7u) / 8u;
+                    gguf_q6k_fast_gemv<Output, 5, 4><<<grid_n, 4 * kWarpSize, 0, st>>>(
+                        input, weights, output, n, k);
+                } else if (k % 256 == 0) {
                     const unsigned rows8 = (static_cast<unsigned>(n) + 7u) / 8u;
                     gguf_q6k_staged_gemv<Output, 5><<<rows8, 8 * kWarpSize, 0, st>>>(
                         input, weights, output, n, k);
@@ -2229,8 +2385,15 @@ int launch_gemv(
                         input, weights, output, n, k, 1);
                 }
             } else {
-                gguf_reordered_k_gemv<Format, 6, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
-                    input, weights, output, n, k, 1);
+                if (fast_q6k) {
+                    ensure_max_l1_carveout(gguf_q6k_fast_gemv<Output, 6, 4>);
+                    const unsigned grid_n = (static_cast<unsigned>(n) + 7u) / 8u;
+                    gguf_q6k_fast_gemv<Output, 6, 4><<<grid_n, 4 * kWarpSize, 0, st>>>(
+                        input, weights, output, n, k);
+                } else {
+                    gguf_reordered_k_gemv<Format, 6, Output, const uint8_t*, true><<<rows, kThreads, 0, st>>>(
+                        input, weights, output, n, k, 1);
+                }
             }
             return cudaGetLastError();
         }

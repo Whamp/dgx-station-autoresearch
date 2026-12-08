@@ -3889,9 +3889,10 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_candidates_kern
 }
 
 // Level-2 Radix Top-K Stage 2 (Layers 24, 28, 32, 36):
-// Maps selected candidate positions back to strictly ascending original compressed slots.
+// 1024-thread, register-cached (up to 16384 keys = 2048 candidate blocks x 8), 11/11/10-bit
+// 3-pass radix with __match_any_sync warp aggregation and early exit. Bit-exact ascending output.
 template <bool FULL_SCORE_STRIDE = false>
-__global__ void __launch_bounds__(256, 4) indexer_topk_radix8_candidates_kernel(
+__global__ void __launch_bounds__(1024, 1) indexer_topk_radix8_candidates_kernel(
     const int32_t* __restrict__ pos_ids,
     const float* __restrict__ score_scratch,
     const int32_t* __restrict__ cand_blocks,
@@ -3911,13 +3912,13 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix8_candidates_kernel(
     int row_stride = window_size + index_topk;
     int32_t* out_row = topk_idxs + static_cast<size_t>(tok) * row_stride;
 
-    for (int t = tid; t < window_size; t += 256) {
+    for (int t = tid; t < window_size; t += 1024) {
         out_row[t] = (t <= pos) ? ((pos - t) % ring_cap) : -1;
     }
 
     int compress_len = min((pos + 1) / compress_ratio, max_comp_len);
     if (compress_len <= index_topk) {
-        for (int t = tid; t < index_topk; t += blockDim.x) {
+        for (int t = tid; t < index_topk; t += 1024) {
             out_row[window_size + t] = (t < compress_len) ? (ring_cap + t) : -1;
         }
         return;
@@ -3925,6 +3926,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix8_candidates_kernel(
 
     bool use_cands = (compress_len > cand_topk_blocks * 8);
     int scan_len = use_cands ? (cand_topk_blocks * 8) : compress_len;
+    const bool reg_cached = (scan_len <= 16384);
     const float* scores = score_scratch + static_cast<size_t>(tok) * score_stride;
     const int32_t* c_row = cand_blocks + static_cast<size_t>(tok) * cand_topk_blocks;
 
@@ -3938,34 +3940,23 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix8_candidates_kernel(
         return indexer_score_to_key(__ldg(scores + (FULL_SCORE_STRIDE ? original : t)));
     };
 
-    __shared__ uint32_t s_hist[256];
-    __shared__ uint32_t s_warp_tot[8];
-    __shared__ uint32_t s_best_byte;
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_warp_tot[32];
+    __shared__ uint32_t s_best_bin;
     __shared__ int s_gt_in_pass;
-    __shared__ int s_warp_a[8];
-    __shared__ int s_warp_b[8];
-    __shared__ int s_warp_c[8];
+    __shared__ int s_best_cnt;
+    __shared__ uint32_t s_exact_thresh;
+    __shared__ int s_warp_a[32];
+    __shared__ int s_warp_b[32];
+    __shared__ int s_warp_c[32];
 
-    uint32_t prefix = 0u;
-    uint32_t prefix_mask = 0u;
-    int remaining = index_topk;
+    uint32_t r_keys[16];
+    const int n_chunks = (scan_len + 1023) >> 10;
 
-#pragma unroll
-    for (int pass = 0; pass < 4; ++pass) {
-        int shift = 24 - pass * 8;
-        s_hist[tid] = 0u;
-        __syncthreads();
-
-        for (int t = tid; t < scan_len; t += 256) {
-            uint32_t k = score_key(t, original_index(t));
-            if ((k & prefix_mask) == prefix) {
-                atomicAdd(&s_hist[(k >> shift) & 0xFFu], 1u);
-            }
-        }
-        __syncthreads();
-
-        uint32_t cnt = s_hist[255 - tid];
-        uint32_t w_inc = cnt;
+    auto find_bin = [&](int bins, int rem) {
+        uint32_t c0 = (bins == 2048) ? s_hist[2047 - 2 * tid] : s_hist[1023 - tid];
+        uint32_t c1 = (bins == 2048) ? s_hist[2046 - 2 * tid] : 0u;
+        uint32_t w_inc = c0 + c1;
 #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
             uint32_t n = __shfl_up_sync(0xFFFFFFFFu, w_inc, off);
@@ -3973,45 +3964,218 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix8_candidates_kernel(
         }
         if (lane == 31) s_warp_tot[warp] = w_inc;
         __syncthreads();
-
         if (warp == 0) {
-            uint32_t wt = (lane < 8) ? s_warp_tot[lane] : 0u;
+            uint32_t wt = s_warp_tot[lane];
 #pragma unroll
-            for (int off = 1; off < 8; off <<= 1) {
+            for (int off = 1; off < 32; off <<= 1) {
                 uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
                 if (lane >= off) wt += n;
             }
-            if (lane < 8) s_warp_tot[lane] = wt;
+            s_warp_tot[lane] = wt;
         }
         __syncthreads();
-
-        uint32_t blk_pre = (warp > 0) ? s_warp_tot[warp - 1] : 0u;
-        uint32_t inc = blk_pre + w_inc;
-        uint32_t exc = inc - cnt;
-        if (exc < static_cast<uint32_t>(remaining) && inc >= static_cast<uint32_t>(remaining)) {
-            s_best_byte = static_cast<uint32_t>(255 - tid);
-            s_gt_in_pass = static_cast<int>(exc);
+        uint32_t base_pre = ((warp > 0) ? s_warp_tot[warp - 1] : 0u) + (w_inc - c0 - c1);
+        if (bins == 2048) {
+            if (base_pre < static_cast<uint32_t>(rem) && base_pre + c0 >= static_cast<uint32_t>(rem)) {
+                s_best_bin = 2047u - 2u * static_cast<uint32_t>(tid);
+                s_gt_in_pass = static_cast<int>(base_pre);
+                s_best_cnt = static_cast<int>(c0);
+            } else if (base_pre + c0 < static_cast<uint32_t>(rem) &&
+                       base_pre + c0 + c1 >= static_cast<uint32_t>(rem)) {
+                s_best_bin = 2046u - 2u * static_cast<uint32_t>(tid);
+                s_gt_in_pass = static_cast<int>(base_pre + c0);
+                s_best_cnt = static_cast<int>(c1);
+            }
+        } else {
+            if (base_pre < static_cast<uint32_t>(rem) && base_pre + c0 >= static_cast<uint32_t>(rem)) {
+                s_best_bin = 1023u - static_cast<uint32_t>(tid);
+                s_gt_in_pass = static_cast<int>(base_pre);
+                s_best_cnt = static_cast<int>(c0);
+            }
         }
         __syncthreads();
+    };
 
-        prefix |= (s_best_byte << shift);
-        prefix_mask |= (0xFFu << shift);
+    // Pass 0: top 11 bits (shift=21, 2048 bins) + load r_keys[0..15]
+    s_hist[tid] = 0u;
+    s_hist[tid + 1024] = 0u;
+    __syncthreads();
+    if (reg_cached) {
+        for (int c = 0; c < n_chunks; ++c) {
+            int t = c * 1024 + tid;
+            bool valid = (t < scan_len);
+            uint32_t k = valid ? score_key(t, original_index(t)) : 0u;
+            r_keys[c] = k;
+            unsigned vmask = __ballot_sync(0xFFFFFFFFu, valid);
+            if (valid) {
+                uint32_t bin = k >> 21;
+                unsigned peers = __match_any_sync(vmask, bin);
+                if (lane == (__ffs(peers) - 1)) {
+                    atomicAdd(&s_hist[bin], static_cast<uint32_t>(__popc(peers)));
+                }
+            }
+        }
+    } else {
+        for (int base = 0; base < scan_len; base += 1024) {
+            int t = base + tid;
+            bool valid = (t < scan_len);
+            uint32_t k = valid ? score_key(t, original_index(t)) : 0u;
+            unsigned vmask = __ballot_sync(0xFFFFFFFFu, valid);
+            if (valid) {
+                uint32_t bin = k >> 21;
+                unsigned peers = __match_any_sync(vmask, bin);
+                if (lane == (__ffs(peers) - 1)) {
+                    atomicAdd(&s_hist[bin], static_cast<uint32_t>(__popc(peers)));
+                }
+            }
+        }
+    }
+    __syncthreads();
+    find_bin(2048, index_topk);
+    uint32_t prefix = s_best_bin << 21;
+    uint32_t prefix_mask = 0xFFE00000u;
+    int remaining = index_topk - s_gt_in_pass;
+    uint32_t thresh_key = 0u;
+    bool done_radix = false;
+
+    if (s_best_cnt == 1) {
+        if (reg_cached) {
+            for (int c = 0; c < n_chunks; ++c) {
+                if (c * 1024 + tid < scan_len && (r_keys[c] & prefix_mask) == prefix) {
+                    s_exact_thresh = r_keys[c];
+                }
+            }
+        } else {
+            for (int base = 0; base < scan_len; base += 1024) {
+                int t = base + tid;
+                if (t < scan_len) {
+                    uint32_t k = score_key(t, original_index(t));
+                    if ((k & prefix_mask) == prefix) s_exact_thresh = k;
+                }
+            }
+        }
+        __syncthreads();
+        thresh_key = s_exact_thresh;
+        done_radix = true;
+    }
+
+    // Pass 1: middle 11 bits (shift=10, 2048 bins)
+    if (!done_radix) {
+        s_hist[tid] = 0u;
+        s_hist[tid + 1024] = 0u;
+        __syncthreads();
+        if (reg_cached) {
+            for (int c = 0; c < n_chunks; ++c) {
+                int t = c * 1024 + tid;
+                bool match = (t < scan_len) && ((r_keys[c] & prefix_mask) == prefix);
+                unsigned mmask = __ballot_sync(0xFFFFFFFFu, match);
+                if (match) {
+                    uint32_t bin = (r_keys[c] >> 10) & 0x7FFu;
+                    unsigned peers = __match_any_sync(mmask, bin);
+                    if (lane == (__ffs(peers) - 1)) {
+                        atomicAdd(&s_hist[bin], static_cast<uint32_t>(__popc(peers)));
+                    }
+                }
+            }
+        } else {
+            for (int base = 0; base < scan_len; base += 1024) {
+                int t = base + tid;
+                uint32_t k = (t < scan_len) ? score_key(t, original_index(t)) : 0u;
+                bool match = (t < scan_len) && ((k & prefix_mask) == prefix);
+                unsigned mmask = __ballot_sync(0xFFFFFFFFu, match);
+                if (match) {
+                    uint32_t bin = (k >> 10) & 0x7FFu;
+                    unsigned peers = __match_any_sync(mmask, bin);
+                    if (lane == (__ffs(peers) - 1)) {
+                        atomicAdd(&s_hist[bin], static_cast<uint32_t>(__popc(peers)));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        find_bin(2048, remaining);
+        prefix |= (s_best_bin << 10);
+        prefix_mask |= (0x7FFu << 10);
+        remaining -= s_gt_in_pass;
+        if (s_best_cnt == 1) {
+            if (reg_cached) {
+                for (int c = 0; c < n_chunks; ++c) {
+                    if (c * 1024 + tid < scan_len && (r_keys[c] & prefix_mask) == prefix) {
+                        s_exact_thresh = r_keys[c];
+                    }
+                }
+            } else {
+                for (int base = 0; base < scan_len; base += 1024) {
+                    int t = base + tid;
+                    if (t < scan_len) {
+                        uint32_t k = score_key(t, original_index(t));
+                        if ((k & prefix_mask) == prefix) s_exact_thresh = k;
+                    }
+                }
+            }
+            __syncthreads();
+            thresh_key = s_exact_thresh;
+            done_radix = true;
+        }
+    }
+
+    // Pass 2: low 10 bits (shift=0, 1024 bins)
+    if (!done_radix) {
+        s_hist[tid] = 0u;
+        __syncthreads();
+        if (reg_cached) {
+            for (int c = 0; c < n_chunks; ++c) {
+                int t = c * 1024 + tid;
+                bool match = (t < scan_len) && ((r_keys[c] & prefix_mask) == prefix);
+                unsigned mmask = __ballot_sync(0xFFFFFFFFu, match);
+                if (match) {
+                    uint32_t bin = r_keys[c] & 0x3FFu;
+                    unsigned peers = __match_any_sync(mmask, bin);
+                    if (lane == (__ffs(peers) - 1)) {
+                        atomicAdd(&s_hist[bin], static_cast<uint32_t>(__popc(peers)));
+                    }
+                }
+            }
+        } else {
+            for (int base = 0; base < scan_len; base += 1024) {
+                int t = base + tid;
+                uint32_t k = (t < scan_len) ? score_key(t, original_index(t)) : 0u;
+                bool match = (t < scan_len) && ((k & prefix_mask) == prefix);
+                unsigned mmask = __ballot_sync(0xFFFFFFFFu, match);
+                if (match) {
+                    uint32_t bin = k & 0x3FFu;
+                    unsigned peers = __match_any_sync(mmask, bin);
+                    if (lane == (__ffs(peers) - 1)) {
+                        atomicAdd(&s_hist[bin], static_cast<uint32_t>(__popc(peers)));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        find_bin(1024, remaining);
+        thresh_key = prefix | s_best_bin;
         remaining -= s_gt_in_pass;
     }
 
-    uint32_t thresh_key = prefix;
     int ties_allowed = max(0, remaining);
     int gt_written = 0;
     int eq_written = 0;
     int out_written = 0;
     unsigned lane_lt_mask = (1u << lane) - 1u;
 
-    for (int base = 0; base < scan_len && out_written < index_topk; base += 256) {
-        int t = base + tid;
-        const int original = t < scan_len ? original_index(t) : compress_len;
-        const uint32_t k = score_key(t, original);
-        int is_gt = original < compress_len && k > thresh_key;
-        int is_eq = original < compress_len && k == thresh_key;
+    for (int c = 0; c < n_chunks && out_written < index_topk; ++c) {
+        int t = c * 1024 + tid;
+        uint32_t k = (t < scan_len) ? (reg_cached ? r_keys[c] : score_key(t, original_index(t))) : 0u;
+        int is_gt = (t < scan_len && k > thresh_key) ? 1 : 0;
+        int is_eq = (t < scan_len && k == thresh_key) ? 1 : 0;
+        int original = compress_len;
+        if (is_gt || is_eq) {
+            original = original_index(t);
+            if (original >= compress_len) {
+                is_gt = 0;
+                is_eq = 0;
+            }
+        }
 
         unsigned gt_ballot = __ballot_sync(0xFFFFFFFFu, is_gt);
         unsigned eq_ballot = __ballot_sync(0xFFFFFFFFu, is_eq);
@@ -4022,46 +4186,57 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix8_candidates_kernel(
             s_warp_b[warp] = __popc(eq_ballot);
         }
         __syncthreads();
-
-        int gt_b_pre = gt_w_pre;
-        int eq_b_pre = eq_w_pre;
-        int gt_chunk = 0;
-        int eq_chunk = 0;
+        if (warp == 0) {
+            int ga = s_warp_a[lane];
+            int gb_v = s_warp_b[lane];
 #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            if (w < warp) {
-                gt_b_pre += s_warp_a[w];
-                eq_b_pre += s_warp_b[w];
+            for (int off = 1; off < 32; off <<= 1) {
+                int na = __shfl_up_sync(0xFFFFFFFFu, ga, off);
+                int nb = __shfl_up_sync(0xFFFFFFFFu, gb_v, off);
+                if (lane >= off) {
+                    ga += na;
+                    gb_v += nb;
+                }
             }
-            gt_chunk += s_warp_a[w];
-            eq_chunk += s_warp_b[w];
+            s_warp_a[lane] = ga;
+            s_warp_b[lane] = gb_v;
         }
+        __syncthreads();
 
+        int gt_chunk = s_warp_a[31];
+        int eq_chunk = s_warp_b[31];
+        if (gt_chunk == 0 && eq_chunk == 0) continue;
+
+        int gt_b_pre = gt_w_pre + ((warp > 0) ? s_warp_a[warp - 1] : 0);
+        int eq_b_pre = eq_w_pre + ((warp > 0) ? s_warp_b[warp - 1] : 0);
         int sel = ((is_gt && (gt_written + gt_b_pre) < index_topk) ||
                    (is_eq && (eq_written + eq_b_pre) < ties_allowed)) ? 1 : 0;
         unsigned sel_ballot = __ballot_sync(0xFFFFFFFFu, sel);
         int sel_w_pre = __popc(sel_ballot & lane_lt_mask);
         if (lane == 0) s_warp_c[warp] = __popc(sel_ballot);
         __syncthreads();
-
-        int sel_b_pre = sel_w_pre;
-        int sel_chunk = 0;
+        if (warp == 0) {
+            int sc_v = s_warp_c[lane];
 #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            if (w < warp) sel_b_pre += s_warp_c[w];
-            sel_chunk += s_warp_c[w];
+            for (int off = 1; off < 32; off <<= 1) {
+                int ns = __shfl_up_sync(0xFFFFFFFFu, sc_v, off);
+                if (lane >= off) sc_v += ns;
+            }
+            s_warp_c[lane] = sc_v;
         }
+        __syncthreads();
 
+        int sel_b_pre = sel_w_pre + ((warp > 0) ? s_warp_c[warp - 1] : 0);
         if (sel) {
             int p = out_written + sel_b_pre;
             if (p < index_topk) out_row[window_size + p] = ring_cap + original;
         }
         gt_written += gt_chunk;
         eq_written += eq_chunk;
-        out_written += sel_chunk;
+        out_written += s_warp_c[31];
         __syncthreads();
     }
-    for (int t = out_written + tid; t < index_topk; t += 256) {
+    for (int t = out_written + tid; t < index_topk; t += 1024) {
         out_row[window_size + t] = -1;
     }
 }
@@ -5052,7 +5227,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             indexer_score_tc_qtiled_32x128_kernel<true, 8, true><<<grid_s, 256, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
-            indexer_topk_radix8_candidates_kernel<true><<<n_tokens, 256, 0, st>>>(
+            indexer_topk_radix8_candidates_kernel<true><<<n_tokens, 1024, 0, st>>>(
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
         } else if (n_tokens <= 12) {
@@ -5061,7 +5236,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             indexer_score_tc_32x128_candidates_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
                 index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
-            indexer_topk_radix8_candidates_kernel<false><<<n_tokens, 256, 0, st>>>(
+            indexer_topk_radix8_candidates_kernel<false><<<n_tokens, 1024, 0, st>>>(
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
         } else {
@@ -5071,7 +5246,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             indexer_score_tc_qtiled_32x128_kernel<true, 16><<<grid_s, 512, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
-            indexer_topk_radix8_candidates_kernel<false><<<n_tokens, 256, 0, st>>>(
+            indexer_topk_radix8_candidates_kernel<false><<<n_tokens, 1024, 0, st>>>(
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
         }
