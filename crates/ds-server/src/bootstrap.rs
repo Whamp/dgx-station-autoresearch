@@ -66,7 +66,7 @@ fn origin_from_headers(host_hdr: Option<&str>, proto_hdr: Option<&str>) -> Resul
 }
 
 fn configuration(state: &AppState, origin: &str) -> Value {
-    let context = ds_engine::actual_max_context_tokens(state.engine.mode()).unwrap_or(1_048_576);
+    let context = state.engine.actual_max_context_tokens().unwrap_or(1_048_576);
     let models: Vec<Value> = state
         .served_models
         .iter()
@@ -103,7 +103,7 @@ pub(crate) fn installer(state: &Arc<AppState>, req: &HttpRequest) -> HttpRespons
         Err((code, msg)) => return HttpResponse::text(code, "text/plain; charset=utf-8", msg),
     };
     let models = serde_json::to_string_pretty(&configuration(state, &origin)).unwrap();
-    let context = ds_engine::actual_max_context_tokens(state.engine.mode()).unwrap_or(1_048_576);
+    let context = state.engine.actual_max_context_tokens().unwrap_or(1_048_576);
     let compaction: serde_json::Map<String, Value> = state
         .served_models
         .iter()
@@ -133,7 +133,7 @@ pub(crate) fn installer(state: &Arc<AppState>, req: &HttpRequest) -> HttpRespons
 }
 
 pub(crate) fn status(state: &Arc<AppState>) -> HttpResponse {
-    let actual = ds_engine::actual_max_context_tokens(state.engine.mode());
+    let actual = state.engine.actual_max_context_tokens();
     HttpResponse::json(
         200,
         &json!({

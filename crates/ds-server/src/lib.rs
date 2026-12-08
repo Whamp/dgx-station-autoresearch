@@ -195,7 +195,7 @@ pub(crate) fn prepare_generation(
     }
 
     let prompt_len = prompt_tokens.len();
-    let available_output = ds_engine::available_output_tokens(state.engine.mode(), prompt_len);
+    let available_output = state.engine.available_output_tokens(prompt_len);
     if available_output == 0 {
         state
             .engine
@@ -205,7 +205,7 @@ pub(crate) fn prepare_generation(
             400,
             format!(
                 "prompt length ({prompt_len}) leaves no output capacity in the {} token context window",
-                ds_engine::actual_max_context_tokens(state.engine.mode()).unwrap_or(0)
+                state.engine.actual_max_context_tokens().unwrap_or(0)
             ),
             "invalid_request_error",
             Some("input"),
@@ -285,6 +285,7 @@ fn health(state: &AppState) -> HttpResponse {
             "engine_mode": format!("{:?}", state.engine.mode()),
             "model": state.engine.model_name,
             "max_num_seqs": state.engine.max_num_seqs,
+            "max_context_tokens": state.engine.actual_max_context_tokens(),
             "trace_active": ds_engine::is_trace_active(),
             "trace_dir": ds_engine::active_trace_dir(),
             "flight": {
@@ -402,8 +403,7 @@ pub(crate) fn maybe_tap_request_trace(
 }
 
 fn model_card(state: &AppState, id: &str, created: u64) -> Value {
-    let max_model_len =
-        ds_engine::actual_max_context_tokens(state.engine.mode()).unwrap_or(1_048_576);
+    let max_model_len = state.engine.actual_max_context_tokens().unwrap_or(1_048_576);
     json!({
         "id": id,
         "object": "model",

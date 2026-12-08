@@ -732,13 +732,35 @@ impl RigModelRunner {
         store: Arc<GgufWeightStore>,
         engram_hasher: Option<Arc<EngramHasher>>,
         max_batch: usize,
+        on_phase: F,
+    ) -> Result<Self> {
+        Self::load_full_with_engram_and_context(
+            store,
+            engram_hasher,
+            max_batch,
+            RIG_ACTUAL_MAX_CONTEXT_TOKENS,
+            on_phase,
+        )
+    }
+
+    /// Load the full checkpoint with startup progress, an optional Engram hasher, and a
+    /// supported per-request context window (`256K`, `512K`, or `1M` tokens).
+    ///
+    /// # Errors
+    /// Returns an error if the checkpoint, context window, rig state, or Engram metadata is incompatible.
+    pub fn load_full_with_engram_and_context<F: FnMut(&str)>(
+        store: Arc<GgufWeightStore>,
+        engram_hasher: Option<Arc<EngramHasher>>,
+        max_batch: usize,
+        max_context_tokens: usize,
         mut on_phase: F,
     ) -> Result<Self> {
+        let max_context_tokens = super::validate_context_window(max_context_tokens)?;
         let engram_hasher = engram_hasher.map_or_else(
             || EngramHasher::from_model_dir(store.model_dir()).map(Arc::new),
             Ok,
         )?;
-        Self::load_full_inner(store, engram_hasher, max_batch, &mut on_phase)
+        Self::load_full_inner(store, engram_hasher, max_batch, max_context_tokens, &mut on_phase)
     }
 
     fn load_gguf_gpu_layers(
@@ -1088,6 +1110,7 @@ impl RigModelRunner {
         owned_store: Arc<GgufWeightStore>,
         engram_hasher: Arc<EngramHasher>,
         max_batch: usize,
+        max_context_tokens: usize,
         on_phase: &mut dyn FnMut(&str),
     ) -> Result<Self> {
         let store = owned_store.as_ref();
@@ -1130,7 +1153,13 @@ impl RigModelRunner {
         let bf16_expert_prefill = GgufBf16ExpertPrefill::for_precision_mode(exact_reference);
         let mut gpu_contexts = Vec::with_capacity(ds_config::hw::NUM_GPUS);
         for gpu in 0..ds_config::hw::NUM_GPUS {
-            gpu_contexts.push(GpuExecCtx::new(&device, gpu, max_batch, prefill)?);
+            gpu_contexts.push(GpuExecCtx::new(
+                &device,
+                gpu,
+                max_batch,
+                max_context_tokens,
+                prefill,
+            )?);
         }
         let mut gpus: [GpuExecCtx; ds_config::hw::NUM_GPUS] = gpu_contexts
             .try_into()
@@ -1147,6 +1176,7 @@ impl RigModelRunner {
             max_batch,
             prefill.batch_rows(),
             0,
+            max_context_tokens,
             ScratchPlacement::PipelineShared {
                 window_rows: prefill.stage_rows,
                 device_index,
@@ -1276,13 +1306,22 @@ impl RigModelRunner {
         };
         let cold_banks = GgufColdExpertSlabs::from_env()?;
         store.advise_engram_random();
-        // On Maya-S (Q8_0 head, ~70+ GiB cold experts), reserving 8 movable slots/layer
-        // (7 active + 1 spare) costs ~1.64 GiB extra pinned RAM over 4 slots, leaving
-        // ~9.1 GiB available host RAM (safely above the 6 GiB prefix-snapshot guard).
-        let large_layer_slots = if device_index && max_batch <= 4 && head.dtype == DType::Q8_0
+        // Scale Maya-S movable live-expert slots from aggregate host KV footprint
+        // (quarter-1M slot units: 1M*4 = 16, 512K*8 = 16, 512K*4 = 8, 256K*8 = 8).
+        // Each +4 slots/layer adds ~1.64 GiB pinned RAM; keeping <= 8 units frees
+        // ~5+ GiB host RAM for 16 movable slots/layer while preserving the 6 GiB prefix guard.
+        let kv_quarter_m_units =
+            (max_batch * max_context_tokens) / (RIG_ACTUAL_MAX_CONTEXT_TOKENS / 4);
+        let large_layer_slots = if device_index && head.dtype == DType::Q8_0
             && dfly2.is_none() && !exact_reference
         {
-            8
+            if kv_quarter_m_units <= 8 {
+                16
+            } else if kv_quarter_m_units <= 16 {
+                8
+            } else {
+                4
+            }
         } else {
             4
         };
@@ -1346,20 +1385,21 @@ impl RigModelRunner {
         store.drop_non_engram_page_cache();
         device.set_device(0)?;
         on_phase("Building dual YaRN RoPE tables in memory");
-        // Layers 2..39: full 1,048,576-position compressed YaRN RoPE (theta=160000, orig=65536, factor=16)
+        // Layers 2..39: native YaRN RoPE frequencies (theta=160000, orig=65536, factor=16),
+        // materialized up to `max_context_tokens` (256K, 512K, or 1M).
         let rope_cos_sin = precompute_yarn_cos_sin(
             ds41::QK_ROPE_HEAD_DIM,
-            RIG_ACTUAL_MAX_CONTEXT_TOKENS,
+            max_context_tokens,
             65_536,
             160_000.0,
             16.0,
             32.0,
             1.0,
         )?;
-        // Layers 0..1 & DSpark: full 1,048,576-position sliding-window base RoPE (theta=10000, no YaRN)
+        // Layers 0..1 & DSpark: sliding-window base RoPE (theta=10000, no YaRN) up to `max_context_tokens`.
         let rope_cos_sin_sw = precompute_yarn_cos_sin(
             ds41::QK_ROPE_HEAD_DIM,
-            RIG_ACTUAL_MAX_CONTEXT_TOKENS,
+            max_context_tokens,
             0,
             10_000.0,
             16.0,

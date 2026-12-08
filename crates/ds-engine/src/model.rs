@@ -145,7 +145,20 @@ pub const WINDOW_RING_CAP: usize = 256;
 pub const COMP_STATE_RING: usize = 32;
 
 /// Native per-request context window, including output tokens.
+/// Default and maximum native context window for the 4× RTX 3090 rig (`1,048,576` tokens).
 pub const RIG_ACTUAL_MAX_CONTEXT_TOKENS: usize = ds_config::hw::MAX_CONTEXT_TOKENS;
+
+/// Supported per-request context windows (`256K`, `512K`, `1M` tokens).
+pub const RIG_SUPPORTED_CONTEXT_WINDOWS: [usize; 3] = [262_144, 524_288, 1_048_576];
+
+/// Validates that `tokens` is one of the supported rig context windows (`256K`, `512K`, or `1M`).
+pub fn validate_context_window(tokens: usize) -> Result<usize> {
+    ensure!(
+        RIG_SUPPORTED_CONTEXT_WINDOWS.contains(&tokens),
+        "unsupported max context window ({tokens}); supported values are 262144 (256k), 524288 (512k), or 1048576 (1m)"
+    );
+    Ok(tokens)
+}
 
 /// Build interleaved FP32 cosines and sines in GPU-mapped pinned memory.
 fn precompute_yarn_cos_sin(
@@ -1047,6 +1060,7 @@ impl GpuExecCtx {
         device: &RigCluster,
         gpu: usize,
         max_batch: usize,
+        max_context_tokens: usize,
         prefill: GgufPrefillLayout,
     ) -> Result<Self> {
         device.set_device(gpu)?;
@@ -1063,6 +1077,7 @@ impl GpuExecCtx {
             } else {
                 0
             },
+            max_context_tokens,
             ScratchPlacement::PipelineDevice {
                 gpu,
                 prefill_rows: prefill.batch_rows(),
@@ -1844,6 +1859,7 @@ impl ScratchBuffers {
             max_batch,
             max_batch,
             vocab_size,
+            RIG_ACTUAL_MAX_CONTEXT_TOKENS,
             ScratchPlacement::SingleDevice,
         )
     }
@@ -1853,6 +1869,7 @@ impl ScratchBuffers {
         max_batch: usize,
         rows: usize,
         vocab_size: usize,
+        max_context_tokens: usize,
         placement: ScratchPlacement,
     ) -> Result<Self> {
         ensure!(
@@ -1899,7 +1916,7 @@ impl ScratchBuffers {
             );
         }
         let max_seq_len = if full {
-            RIG_ACTUAL_MAX_CONTEXT_TOKENS
+            validate_context_window(max_context_tokens)?
         } else {
             128
         };

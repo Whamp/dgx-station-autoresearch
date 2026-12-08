@@ -114,15 +114,12 @@ pub fn available_output_tokens(mode: EngineMode, prompt_tokens: usize) -> usize 
     }
 }
 
-/// Overflow-safe admission check for `prompt_tokens + max_output_tokens` against the
-/// server60 real-engine context capacity (`1_048_576` tokens, full native checkpoint context).
-/// Preserves `Mock` mode where no GPU KV buffers are allocated.
-pub fn validate_admission_bounds(
-    mode: EngineMode,
+pub fn validate_admission_bounds_for_limit(
+    max_ctx: Option<usize>,
     prompt_tokens: usize,
     max_output_tokens: usize,
 ) -> std::result::Result<(), String> {
-    let Some(max_ctx) = actual_max_context_tokens(mode) else {
+    let Some(max_ctx) = max_ctx else {
         return Ok(());
     };
     match prompt_tokens.checked_add(max_output_tokens) {
@@ -134,6 +131,17 @@ pub fn validate_admission_bounds(
         )),
         Some(_) => Ok(()),
     }
+}
+
+/// Overflow-safe admission check for `prompt_tokens + max_output_tokens` against the
+/// server60 real-engine context capacity (`1_048_576` tokens, full native checkpoint context).
+/// Preserves `Mock` mode where no GPU KV buffers are allocated.
+pub fn validate_admission_bounds(
+    mode: EngineMode,
+    prompt_tokens: usize,
+    max_output_tokens: usize,
+) -> std::result::Result<(), String> {
+    validate_admission_bounds_for_limit(actual_max_context_tokens(mode), prompt_tokens, max_output_tokens)
 }
 
 #[inline]
@@ -408,12 +416,31 @@ pub struct EngineHandle {
     mode: EngineMode,
     pub model_name: String,
     pub max_num_seqs: usize,
+    pub max_context_tokens: usize,
 }
 
 impl EngineHandle {
     #[inline]
     pub fn mode(&self) -> EngineMode {
         self.mode
+    }
+
+    /// Configured per-request context window for this engine, or `None` for `EngineMode::Mock`.
+    #[inline]
+    pub fn actual_max_context_tokens(&self) -> Option<usize> {
+        match self.mode {
+            EngineMode::RigFull | EngineMode::RigProbe => Some(self.max_context_tokens),
+            EngineMode::Mock => None,
+        }
+    }
+
+    /// Remaining output token capacity in this engine's context window after `prompt_tokens`.
+    #[inline]
+    pub fn available_output_tokens(&self, prompt_tokens: usize) -> usize {
+        match self.actual_max_context_tokens() {
+            Some(max_ctx) => max_ctx.saturating_sub(prompt_tokens),
+            None => usize::MAX,
+        }
     }
 
     pub fn subscribe_stats(&self) -> flume::Receiver<RequestStats> {
@@ -449,8 +476,27 @@ impl EngineHandle {
         model_dir: std::path::PathBuf,
         max_num_seqs: usize,
         tokenizer: Option<DeepSeekTokenizer>,
+        on_phase: F,
+    ) -> Result<Self> {
+        Self::spawn_with_context_and_progress(
+            mode,
+            model_dir,
+            max_num_seqs,
+            RIG_ACTUAL_MAX_CONTEXT_TOKENS,
+            tokenizer,
+            on_phase,
+        )
+    }
+
+    pub fn spawn_with_context_and_progress<F: FnMut(&str)>(
+        mode: EngineMode,
+        model_dir: std::path::PathBuf,
+        max_num_seqs: usize,
+        max_context_tokens: usize,
+        tokenizer: Option<DeepSeekTokenizer>,
         mut on_phase: F,
     ) -> Result<Self> {
+        let max_context_tokens = super::model::validate_context_window(max_context_tokens)?;
         let (submit_tx, submit_rx) = flume::unbounded::<PendingJob>();
         let stats_tx = StatsBus::default();
         let stats_tx_thread = stats_tx.clone();
@@ -476,10 +522,11 @@ impl EngineHandle {
                 )?);
                 on_phase("Reading the Project Maya Engram vocabulary map");
                 let engram_hasher = Some(Arc::new(EngramHasher::from_model_dir(&model_dir)?));
-                let mut r = RigModelRunner::load_full_with_engram(
+                let mut r = RigModelRunner::load_full_with_engram_and_context(
                     store,
                     engram_hasher,
                     max_batch,
+                    max_context_tokens,
                     &mut on_phase,
                 )?;
                 on_phase("Warming rig decode");
@@ -564,7 +611,7 @@ impl EngineHandle {
             .name("ds-engine-core".to_string())
             .spawn(move || {
                 let kv_blocks = max_batch.max(1)
-                    * (RIG_ACTUAL_MAX_CONTEXT_TOKENS / KV_BLOCK_TOKENS);
+                    * (max_context_tokens / KV_BLOCK_TOKENS);
                 let mut kv = PagedKvAllocator::new(kv_blocks);
                 let mut waiting: VecDeque<PendingJob> = VecDeque::new();
                 let mut active: Vec<ActiveSeq> = Vec::with_capacity(max_batch);
@@ -631,7 +678,7 @@ impl EngineHandle {
                     } else {
                         None
                     };
-                    admit_waiting_sequences(
+                    admit_waiting_sequences_with_limit(
                         &mut waiting,
                         &mut active,
                         &mut kv,
@@ -639,6 +686,8 @@ impl EngineHandle {
                         &mut reserved_decode_blocks,
                         max_batch,
                         mode,
+                        matches!(mode, EngineMode::RigFull | EngineMode::RigProbe)
+                            .then_some(max_context_tokens),
                         pad_cid,
                     );
                     if let Some((t0, prev_wait)) = trace_admit_t0 {
@@ -1074,7 +1123,7 @@ impl EngineHandle {
                                     if (slot_dspark_synced[seq.seq_slot] || r.has_dfly2())
                                         && max_emit >= 2
                                         && seq.pos > 0
-                                        && seq.pos + 6 < RIG_ACTUAL_MAX_CONTEXT_TOKENS
+                                        && seq.pos + 6 < max_context_tokens
                                     {
                                         let slot_u = seq.seq_slot;
                                         let trace_t0 = if crate::trace_dump::is_trace_active() {
@@ -1249,7 +1298,7 @@ impl EngineHandle {
                                                 slot_dspark_synced[seq.seq_slot]
                                                     && seq.req.max_output_tokens.saturating_sub(seq.generated) >= 2
                                                     && seq.pos > 0
-                                                    && seq.pos + proposals + 1 < RIG_ACTUAL_MAX_CONTEXT_TOKENS
+                                                    && seq.pos + proposals + 1 < max_context_tokens
                                             })
                                     });
                                 if (2..=8).contains(&decode_indices.len()) && !verify_pair {
@@ -1909,6 +1958,7 @@ impl EngineHandle {
             mode,
             model_name: "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
             max_num_seqs: max_batch,
+            max_context_tokens,
         })
     }
 
@@ -1917,7 +1967,11 @@ impl EngineHandle {
         prompt_tokens: usize,
         max_output_tokens: usize,
     ) -> std::result::Result<(), String> {
-        validate_admission_bounds(self.mode, prompt_tokens, max_output_tokens)
+        validate_admission_bounds_for_limit(
+            self.actual_max_context_tokens(),
+            prompt_tokens,
+            max_output_tokens,
+        )
     }
 
     pub fn submit(
@@ -2019,6 +2073,31 @@ fn admit_waiting_sequences(
     mode: EngineMode,
     pad_cid: i64,
 ) {
+    admit_waiting_sequences_with_limit(
+        waiting,
+        active,
+        kv,
+        free_slots,
+        reserved_decode_blocks,
+        max_batch,
+        mode,
+        actual_max_context_tokens(mode),
+        pad_cid,
+    );
+}
+
+#[expect(clippy::too_many_arguments)]
+fn admit_waiting_sequences_with_limit(
+    waiting: &mut VecDeque<PendingJob>,
+    active: &mut Vec<ActiveSeq>,
+    kv: &mut PagedKvAllocator,
+    free_slots: &mut VecDeque<usize>,
+    reserved_decode_blocks: &mut usize,
+    max_batch: usize,
+    mode: EngineMode,
+    max_ctx: Option<usize>,
+    pad_cid: i64,
+) {
     // Pass 1: Classify waiting jobs independently of slot/block availability so impossible
     // requests reject immediately and zero-output requests complete without scheduling a
     // decode row (preventing e.g. probe pos=8192 from failing a batch or HOL blocking).
@@ -2027,8 +2106,8 @@ fn admit_waiting_sequences(
         if job.tx.is_disconnected() {
             continue;
         }
-        if let Err(msg) = validate_admission_bounds(
-            mode,
+        if let Err(msg) = validate_admission_bounds_for_limit(
+            max_ctx,
             job.req.prompt_tokens.len(),
             job.req.max_output_tokens,
         ) {
@@ -3376,6 +3455,19 @@ mod tests {
         assert_eq!(actual_max_context_tokens(EngineMode::Mock), None);
         assert!(validate_admission_bounds(EngineMode::Mock, 2_000_000, 4_096).is_ok());
         assert!(validate_admission_bounds(EngineMode::Mock, 16, usize::MAX).is_ok());
+    }
+
+    #[test]
+    fn configurable_context_windows_validate_and_enforce_bounds() {
+        for &ctx in &crate::model::RIG_SUPPORTED_CONTEXT_WINDOWS {
+            assert_eq!(crate::model::validate_context_window(ctx).unwrap(), ctx);
+            assert!(validate_admission_bounds_for_limit(Some(ctx), ctx, 0).is_ok());
+            assert!(validate_admission_bounds_for_limit(Some(ctx), ctx - 1024, 1024).is_ok());
+            let err = validate_admission_bounds_for_limit(Some(ctx), ctx, 1).unwrap_err();
+            assert!(err.contains(&ctx.to_string()));
+        }
+        assert!(crate::model::validate_context_window(131_072).is_err());
+        assert!(crate::model::validate_context_window(700_000).is_err());
     }
 
     #[test]

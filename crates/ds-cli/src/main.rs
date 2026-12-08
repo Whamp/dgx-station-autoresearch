@@ -102,6 +102,34 @@ impl From<EngineArg> for EngineMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ContextArg {
+    #[value(name = "256k")]
+    Ctx256k,
+    #[value(name = "512k")]
+    Ctx512k,
+    #[value(name = "1m")]
+    Ctx1m,
+}
+
+impl ContextArg {
+    const fn tokens(self) -> usize {
+        match self {
+            Self::Ctx256k => 262_144,
+            Self::Ctx512k => 524_288,
+            Self::Ctx1m => 1_048_576,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ctx256k => "256k",
+            Self::Ctx512k => "512k",
+            Self::Ctx1m => "1m",
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "ds",
@@ -125,6 +153,9 @@ enum Command {
         engine: EngineArg,
         #[arg(long, default_value_t = ds_config::hw::DEFAULT_CONCURRENT_SLOTS)]
         max_num_seqs: usize,
+        /// Per-request KV context window (`256k`, `512k`, or `1m`; defaults to full native `1m`).
+        #[arg(long, value_enum, default_value_t = ContextArg::Ctx1m)]
+        max_context: ContextArg,
         /// Reload an already-running `ds serve` on this port (or start fresh if none is running).
         #[arg(long, default_value_t = false)]
         reload: bool,
@@ -148,6 +179,9 @@ enum Command {
         engine: EngineArg,
         #[arg(long, default_value_t = ds_config::hw::DEFAULT_CONCURRENT_SLOTS)]
         max_num_seqs: usize,
+        /// Per-request KV context window when booting a local server (`256k`, `512k`, or `1m`).
+        #[arg(long, value_enum, default_value_t = ContextArg::Ctx1m)]
+        max_context: ContextArg,
         /// Default `OPENAI_MODEL` advertised to the child process.
         #[arg(long, default_value = "current")]
         model: String,
@@ -171,6 +205,9 @@ enum Command {
         engine: EngineArg,
         #[arg(long, default_value_t = ds_config::hw::DEFAULT_CONCURRENT_SLOTS)]
         max_num_seqs: usize,
+        /// Per-request KV context window when booting a local server (`256k`, `512k`, or `1m`).
+        #[arg(long, value_enum, default_value_t = ContextArg::Ctx1m)]
+        max_context: ContextArg,
         /// Model ID served by `/v1/models` to select in `pi`.
         #[arg(long, default_value = "current")]
         model: String,
@@ -272,6 +309,7 @@ fn main() -> Result<()> {
             port,
             engine,
             max_num_seqs,
+            max_context,
             reload,
             trace,
         } => {
@@ -281,7 +319,7 @@ fn main() -> Result<()> {
                     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
                     .init();
             }
-            cmd_serve(host, port, engine, max_num_seqs, reload, trace)
+            cmd_serve(host, port, engine, max_num_seqs, max_context, reload, trace)
         }
         Command::Exec {
             host,
@@ -289,6 +327,7 @@ fn main() -> Result<()> {
             local,
             engine,
             max_num_seqs,
+            max_context,
             model,
             command,
         } => {
@@ -303,6 +342,7 @@ fn main() -> Result<()> {
                 local,
                 engine.into(),
                 max_num_seqs,
+                max_context,
                 model,
                 command,
             )
@@ -313,6 +353,7 @@ fn main() -> Result<()> {
             local,
             engine,
             max_num_seqs,
+            max_context,
             model,
             pi_bin,
             pi_args,
@@ -328,6 +369,7 @@ fn main() -> Result<()> {
                 local,
                 engine.into(),
                 max_num_seqs,
+                max_context,
                 model,
                 pi_bin,
                 pi_args,
@@ -513,6 +555,7 @@ fn boot_local_server(
     port: u16,
     mode: EngineMode,
     max_num_seqs: usize,
+    max_context_tokens: usize,
     monoio_workers: usize,
 ) -> Result<(
     MonoioServerHandle,
@@ -550,10 +593,11 @@ fn boot_local_server(
         }
     };
 
-    let engine = match EngineHandle::spawn_with_progress(
+    let engine = match EngineHandle::spawn_with_context_and_progress(
         mode,
         model_dir,
         max_num_seqs,
+        max_context_tokens,
         Some(tokenizer.clone()),
         |phase| startup.phase(phase),
     ) {
@@ -834,6 +878,7 @@ fn cmd_serve(
     port: u16,
     engine_arg: EngineArg,
     max_num_seqs: usize,
+    max_context: ContextArg,
     reload: bool,
     trace: bool,
 ) -> Result<()> {
@@ -980,6 +1025,7 @@ fn cmd_serve(
         port,
         mode,
         max_num_seqs,
+        max_context.tokens(),
         DEFAULT_MONOIO_WORKERS,
     )?;
 
@@ -1011,7 +1057,8 @@ fn cmd_serve(
             (
                 "Engine".into(),
                 format!(
-                    "{mode:?} · max_seqs={max_num_seqs} · monoio io_uring ×{}",
+                    "{mode:?} · max_seqs={max_num_seqs} · ctx={} · monoio io_uring ×{}",
+                    max_context.label(),
                     server.workers()
                 ),
             ),
@@ -1109,7 +1156,11 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) -> String {
+fn build_pi_provider_extension(
+    fallback_base_url: &str,
+    model_ids: &[String],
+    context_window: usize,
+) -> String {
     let models_json: Vec<Value> = model_ids
         .iter()
         .map(|id| {
@@ -1123,7 +1174,7 @@ fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) ->
                 "name": display_name,
                 "reasoning": true,
                 "input": ["text"],
-                "contextWindow": 1048576,
+                "contextWindow": context_window,
                 "maxTokens": 131072,
                 "thinkingLevelMap": {
                     "off": "none",
@@ -1162,6 +1213,7 @@ struct SessionEndpoint {
     base_url: String,
     base_v1: String,
     model_ids: Vec<String>,
+    context_window: usize,
     remote: bool,
     local_bridge: Option<MonoioServerHandle>,
 }
@@ -1175,6 +1227,7 @@ impl SessionEndpoint {
         force_local: bool,
         mode: EngineMode,
         max_num_seqs: usize,
+        max_context: ContextArg,
         model: &str,
         show_remote_banner: bool,
     ) -> Result<Self> {
@@ -1201,6 +1254,7 @@ impl SessionEndpoint {
             "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
         ];
 
+        let mut context_window = max_context.tokens();
         let (resolved_host, resolved_port, base_url, base_v1, local_bridge) = if remote {
             let base_v1 = format!("{remote_base}/v1");
             if show_remote_banner {
@@ -1223,6 +1277,14 @@ impl SessionEndpoint {
                     .iter()
                     .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
                     .collect();
+                if let Some(len) = models
+                    .iter()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))
+                    .or_else(|| models.first())
+                    .and_then(|entry| entry.get("max_model_len").and_then(Value::as_u64))
+                {
+                    context_window = len as usize;
+                }
             }
             (connect_host, port, remote_base, base_v1, None)
         } else {
@@ -1237,8 +1299,15 @@ impl SessionEndpoint {
             } else {
                 format!("ds {caller_label} · no healthy remote server; loading in-process")
             };
-            let (server, bound_addr, _boot_s, _stats_rx, _metrics) =
-                boot_local_server(&title, "127.0.0.1", 0, mode, max_num_seqs, 1)?;
+            let (server, bound_addr, _boot_s, _stats_rx, _metrics) = boot_local_server(
+                &title,
+                "127.0.0.1",
+                0,
+                mode,
+                max_num_seqs,
+                max_context.tokens(),
+                1,
+            )?;
             let bound_port = bound_addr.port();
             let base = format!("http://127.0.0.1:{bound_port}");
             let base_v1 = format!("{base}/v1");
@@ -1261,6 +1330,7 @@ impl SessionEndpoint {
             base_url,
             base_v1,
             model_ids,
+            context_window,
             remote,
             local_bridge,
         })
@@ -1335,6 +1405,7 @@ fn cmd_exec(
     force_local: bool,
     mode: EngineMode,
     max_num_seqs: usize,
+    max_context: ContextArg,
     model: String,
     command: Vec<String>,
 ) -> Result<()> {
@@ -1349,6 +1420,7 @@ fn cmd_exec(
         force_local,
         mode,
         max_num_seqs,
+        max_context,
         &model,
         false,
     )?;
@@ -1367,6 +1439,7 @@ fn cmd_pi(
     force_local: bool,
     mode: EngineMode,
     max_num_seqs: usize,
+    max_context: ContextArg,
     model: String,
     pi_bin: String,
     pi_args: Vec<String>,
@@ -1378,6 +1451,7 @@ fn cmd_pi(
         force_local,
         mode,
         max_num_seqs,
+        max_context,
         &model,
         true,
     )?;
@@ -1387,7 +1461,7 @@ fn cmd_pi(
         std::process::id(),
         ep.port
     ));
-    let ext_src = build_pi_provider_extension(&ep.base_v1, &ep.model_ids);
+    let ext_src = build_pi_provider_extension(&ep.base_v1, &ep.model_ids, ep.context_window);
     std::fs::write(&ext_path, ext_src).with_context(|| {
         format!(
             "failed to write Pi provider extension {}",

@@ -14,7 +14,10 @@ pub mod vision;
 pub use kv_block::{Effect, Event, FreeList, Phase, State, perform, step};
 pub use kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
 pub use metrics::{EngineMetrics, LoadSnapshot, LoadWindowSnapshot};
-pub use model::{MAX_RUNNER_TOKENS, RIG_ACTUAL_MAX_CONTEXT_TOKENS, RigModelRunner};
+pub use model::{
+    MAX_RUNNER_TOKENS, RIG_ACTUAL_MAX_CONTEXT_TOKENS, RIG_SUPPORTED_CONTEXT_WINDOWS,
+    RigModelRunner, validate_context_window,
+};
 pub use scheduler::{
     EngineHandle, EngineMode, GenerationRequest, RequestStats, StreamEvent,
     actual_max_context_tokens, available_output_tokens, validate_admission_bounds,
