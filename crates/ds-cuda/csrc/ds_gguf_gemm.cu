@@ -3024,7 +3024,7 @@ __global__ void __launch_bounds__(kThreads, 8) gguf_moe_w13_iq1_2row_kernel(
         const auto weight_addresses = reinterpret_cast<uintptr_t>(expert.w1) |
                                       reinterpret_cast<uintptr_t>(expert.w3);
         constexpr size_t req_align = (Format == DS_GGUF_IQ1_M) ? 4 : 2;
-        if (expert.is_vram && hidden == 5120 && row0 + 1 < inter &&
+        if (hidden == 5120 && row0 + 1 < inter &&
             reinterpret_cast<uintptr_t>(token) % alignof(uint4) == 0 &&
             weight_addresses % req_align == 0) {
             if constexpr (Format == DS_GGUF_IQ1_S) {
@@ -3139,7 +3139,7 @@ __global__ void __launch_bounds__(kThreads, 8) gguf_moe_w13_iq1_2row_kernel(
             fg1 = reduce_gguf_dot<Format>(fg1);
             fu1 = reduce_gguf_dot<Format>(fu1);
         } else {
-            // Separate passes sustain more PCIe throughput for mapped weights.
+            // Unaligned or non-5120 fallback.
             float g_arr[2] = {0.0f, 0.0f};
             float u_arr[2] = {0.0f, 0.0f};
 #pragma unroll 1
