@@ -2,6 +2,55 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-08: Full 9-task real-Pi `bundle9` at C=8 + `C=1..8` 22K Pi-cut sweep — 2-row streaming IQ1/IQ2 MoE (VRAM + PCIe cold), 92%-DRAM `Q6_K` `lm_head`, and 1024-thread register-cached TopK (`e78d6a3`)
+
+Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `e78d6a3` (`441bdf0` + `b68aa06` + `e78d6a3`):
+- **Bit-exact 2-row streaming `IQ1_S`/`IQ1_M`/`IQ2_XXS` routed MoE decode kernels** (`441bdf0`): adds `gguf_moe_w13_iq1_2row_kernel<IQ1_S|IQ1_M>` (2-row-per-warp software-pipelined `ld.global.cs`, `first_route` swizzling, per-device `MaxL1`, `REG: 64`) and `gguf_moe_w2_decode_iq_2row_kernel<IQ1_S|IQ1_M|IQ2_XXS>` (192-thread 6-warp full-row-prefetched `ld.global.cs`, `REG: 56`, 4 KiB `iq2xxs_bf16_lut` + 128B `ksigns_iq2xs`), 0-ULP bit-exact to `typed_expert_dot` / `accumulate_iq_grid`.
+- **Barrier-free `Q6_K` `lm_head` GEMV + 1024-thread register-cached candidate TopK** (`b68aa06`): adds `gguf_q6k_fast_gemv` (`M ∈ {1, 2, 5, 6}`, 0-ULP bit-exact, `832 GB/s` / `92.2%` DRAM peak on `ncu`, `1.26×` at `M=2`, `1.34×` at `M=6`, zero spills) and rewrites `indexer_topk_radix8_candidates_kernel` to 1024-thread register-cached `r_keys[16]` 11/11/10-bit radix (`103.5 → 44.6 µs`, `2.32×`, `0/1280` diffs).
+- **2-row software-pipelined `IQ1` `w13` fast path for PCIe-mapped cold experts** (`e78d6a3`): removes the `expert.is_vram` guard in `gguf_moe_w13_iq1_2row_kernel` so PCIe-mapped cold experts use the same 2-row `ld.global.cs` pipeline (`1.42×–1.55×` faster across 1–6 cold experts per layer, 0-ULP bit-exact `COLD_WARM=True` / `WARM_WARM=True`).
+
+### Controlled 22K real-Pi cut sweep (`384` out, `T=1.0`, `100%` warm cache, `--max-num-seqs 8`)
+
+| Wave | Baseline (`1dc7ddc`) | `942cb1e` | `441bdf0` (Exp 14) | `b68aa06` (Exp 15) | **`e78d6a3` (Exp 17)** | Gain vs `1dc7ddc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `C=1` warm (`cron_next`) | 71.66 tok/s | 86.66 tok/s | — | 85.71 tok/s | **88.84 tok/s** (`90.12` @4) | **+24.0%** |
+| `C=1` warm (`json_patch`) | 72.92 tok/s | 83.22 tok/s | — | 85.59 tok/s | **87.76 tok/s** (`91.67` @4) | **+20.4%** |
+| `C=4` warm (`all 4`) | 130.04 agg (33.45/s) | 154.50 agg (39.79/s) | 157.32 agg (40.53/s) | 159.96 agg (41.31/s) | **164.28 agg (42.31/s)** | **+26.3%** |
+| `C=6` warm | 143.18 agg (24.56/s) | 182.37 agg (31.52/s) | 191.13 agg (33.03/s) | 192.03 agg (33.17/s) | **201.51 agg (34.95/s)** | **+40.7%** |
+| `C=8` warm | 162.82 agg (21.18/s) | 217.29 agg (28.32/s) | 225.70 agg (29.54/s) | 232.38 agg (30.12/s) | **234.00 agg (30.61/s)** | **+43.7%** |
+
+### Full 9-task `bundle9` scoreboard (all 9 tasks, heaviest-first order, 215 hidden tests)
+
+| Run | Concurrency | Hidden tests | Wall time | Task-min | Output tokens | Cache % | Mean task tok/s | Sustained agg tok/s | Watchdog / OOM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Maya `1.1.85` | C=2 | 213/215 | 150.7 min | 257.3 | 531,825 | 98.0% | 34.5 | 58.8 | 1 OOM |
+| Native `00f7408` | C=2 | 215/215 | 93.8 min | 177.4 | 370,689 | 98.0% | 34.8 | 65.9 | 1 OOM |
+| Native `9305661` (C=4) | C=4 | 215/215 | 50.0 min | 182.6 | 356,699 | 97.6% | 32.6 | 118.8 | 0 |
+| Native `9305661` (C=6) | C=6 | 215/215 | 44.0 min | 228.2 | 333,453 | 97.8% | 24.4 | 126.3 | 0 |
+| Native `942cb1e` (C=8) | C=8 | 215/215 | 36.8 min | 205.6 | 352,681 | 97.6% | 28.6 | 159.8 | 0 |
+| **Native `e78d6a3` (C=8)** | **C=8** | **215/215** | **37.1 min** | **187.1** | **359,316** | **98.3%** | **32.0** | **161.3** | **1 fuzz child** |
+
+### Per-task breakdown (`e78d6a3` C=8)
+
+| Task | Score | Min | Reqs | Out tok | Cache % | Tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `json_patch` | 38/38 | 36.8 | 18 | 86,485 | 98.8% | 39.2 |
+| `cron_next` | 47/47 | 34.9 | 25 | 75,861 | 99.3% | 36.2 |
+| `expr_eval` | 53/53 | 31.2 | 17 | 58,678 | 97.6% | 31.3 |
+| `semver` | 23/23 | 18.9 | 11 | 31,150 | 97.4% | 27.5 |
+| `csv_fix` | 12/12 | 19.0 | 12 | 31,539 | 95.2% | 27.7 |
+| `ttl_lru` | 12/12 | 19.6 | 16 | 32,895 | 98.8% | 28.0 |
+| `shop_pricing` | 10/10 | 17.4 | 13 | 28,833 | 97.9% | 27.6 |
+| `wordfreq` | 8/8 | 6.2 | 13 | 8,672 | 97.6% | 23.1 |
+| `intervals` | 12/12 | 3.1 | 5 | 5,203 | 94.7% | 28.2 |
+| **Total** | **215/215** | **37.1 wall (187.1 task-min)** | **130** | **359,316** | **98.3%** | **32.0 (161.3 agg)** |
+
+- **215/215 hidden tests passed (`100%`), `187.1 task-min` (`-9.0%` vs `942cb1e`'s `205.6 task-min`), and `+11.9%` higher mean task throughput (`32.0` vs `28.6 tok/s`) despite generating `+6,635` more output tokens (`359,316` vs `352,681`) and `98.3%` prefix cache reuse (`4.74M / 4.83M` input tokens).**
+- Wall time (`37.1 min` vs `36.8 min`) was bounded by `json_patch` randomly generating `+27%` more tokens (`86,485` vs `68,156`), running at **`39.2 tok/s`** vs `31.5 tok/s` on `942cb1e` (`+24.4%`).
+- `>3K out` (`37` requests): **`36.6 tok/s` mean (`27.1–91.8`)** vs `31.3 tok/s` (`24.0–45.9`) on `942cb1e` (**`+16.9%`**).
+- Watchdog terminated 1 runaway Python fuzz child (`expr_eval`, `age=121s>120s`); `expr_eval` still passed `53/53` with zero server impact.
+- Raw receipt: `runs/2026-12-08-c8-bundle9-native-e78d6a3.json`.
+
 ## 2026-12-07: Full 9-task real-Pi `bundle9` at C=8 + `C=1..8` 22K Pi-cut sweep — GPU 3 index mirror, local GPU 3 head, and diagonal BF16 Tensor Core `Q4_K`/`Q5_K` MMA (`942cb1e`)
 
 Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `942cb1e` (`ec7138e` + `cb76b1c` + `942cb1e`):
