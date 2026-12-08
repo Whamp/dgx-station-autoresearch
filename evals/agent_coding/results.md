@@ -2,6 +2,29 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-08: Matched head-to-head `C=1` through `C=8` (22K real-Pi cuts) — Project Maya `1.1.85` (`--parallel 8`) vs Native `ds` (`66ac478`)
+
+Back-to-back on `gargantua` (4× RTX 3090, Mix-128G GGUF, one server at a time on port `18099`, full GPU idle check between runs), exact same 22K real-Pi session cuts (`cron_next`, `expr_eval`, `json_patch`, `semver`), `max_output_tokens=384`, `temperature=1.0`, `top_p=0.95`, streaming SSE `/v1/responses`:
+- **Project Maya `1.1.85`**: `maya-ds4-abl-512-p4.json` with `--parallel 8 --profile-readonly` (`8` slots × `512K` context, `--dspark on`, `5.32 GB` extra VRAM allocated to KV/rings across 7 extra slots; `boot = 63.0s`).
+- **Native `ds` `66ac478`**: `./target/release/ds serve --max-num-seqs 8` (`8` slots × `1,048,576` context, DSpark on; `boot = 81.1s`).
+
+| Wave | C | Maya `1.1.85` (`p8`, 512K) Cache / TTFT | Maya Decode / Stream (`Agg Dec`) | Maya Agg E2E | Native `ds` `66ac478` (`p8`, 1M) Cache / TTFT | Native Decode / Stream (`Agg Dec`) | Native Agg E2E | Speedup (Dec / E2E) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `C1_cold_semver` | 1 | 0.0% / **16.60s** | 60.61 (`60.6`) | 14.39 | 0.0% / 19.89s | **93.90** (`93.9`) | **16.02** | **1.55×** / **1.11×** |
+| `C1_warm_cron` | 1 | 93.3% / 2,787 ms | 70.34 (`70.3`) | 44.35 | **100.0% / 80.8 ms** | **90.12** (`90.1`) | **88.65** | **1.28×** / **2.00×** |
+| `C1_warm_patch` | 1 | 92.8% / 2,956 ms | 64.02 (`64.0`) | 39.73 | **100.0% / 87.3 ms** | **89.96** (`90.0`) | **88.37** | **1.41×** / **2.22×** |
+| `C2_warm_pair1` | 2 | 93.1% / 4,299 ms | 32.11 (`64.2`) | 43.93 | **100.0% / 115.7 ms** | **69.45** (`138.9`)* | **87.03*** | **2.16×** / **1.98×** |
+| `C2_warm_pair2` | 2 | 94.2% / 3,900 ms | 32.83 (`65.7`) | 45.65 | **100.0% / 126.4 ms** | **76.31** (`152.6`)* | **92.49*** | **2.32×** / **2.03×** |
+| `C4_warm_all4` | 4 | 93.6% / 7,096 ms | 16.88 (`67.5`) | 48.63 | **100.0% / 205.4 ms** | **42.57** (`170.3`) | **164.71** | **2.52×** / **3.39×** |
+| `C6_warm_6` | 6 | 97.8% / 1,680 ms | 12.54 (`75.3`) | 65.52 | **100.0% / 268.2 ms** | **34.61** (`207.6`) | **200.56** | **2.76×** / **3.06×** |
+| `C8_warm_8` | 8 | 97.7% / 2,453 ms | 9.40 (`75.2`) | 65.70 | **100.0% / 401.1 ms** | **30.20** (`241.6`) | **230.61** | **3.21×** / **3.51×** |
+
+- **Aggregate decode scaling (`C=1 → C=8`):** Project Maya `1.1.85` at `--parallel 8` flattens at **`64–75 tok/s`** aggregate decode across `C=1..8` (`9.4 tok/s/stream` at `C=8`), whereas Native `ds` scales from **`90.0 → 241.6 tok/s`** aggregate decode (**`30.2 tok/s/stream`** at `C=8`, **`3.21×` faster decode / `3.51×` faster aggregate E2E**), while holding **`1M` context × 8 slots** (2× Maya's `512K`).
+- **Warm TTFT & prefix cache:** Native `ds` hits **`100.0%`** prefix cache with **`81–401 ms`** warm TTFT across `C=1..8` vs Maya's **`92.8%–97.8%`** (`1,680–7,096 ms` warm TTFT — **6×–35×** faster TTFT on native).
+- **Cold 22K prefill:** Project Maya's cold 22K TTFT (`16.60s`) beat Native `ds` (`19.89s`, `1.20×`), while Native `ds` decoded `1.55×` faster (`93.90` vs `60.61 tok/s`) and finished the full cold+384 request at higher E2E TPS (`16.02` vs `14.39`).
+- *Note on `C=2`: in both `ds` pairs one stream stopped early at EOS (`111` and `98` tokens vs `384`); even on the fully overlapped shorter stream alone, `ds` sustained `69.7` and `76.9 tok/s` with paired `M=2` DSpark-5.
+- Raw receipt: `runs/2026-12-08-h2h-c1-c8-maya-p8-vs-ds-66ac478.json`.
+
 ## 2026-12-08: Full 9-task real-Pi `bundle9` at C=8 + `C=1..8` 22K Pi-cut sweep — 2-row streaming IQ1/IQ2 MoE (VRAM + PCIe cold), 92%-DRAM `Q6_K` `lm_head`, and 1024-thread register-cached TopK (`e78d6a3`)
 
 Same rig (`gargantua`, 4× RTX 3090), Mix-128G GGUF, and Pi harness (`thinking=high`, `temperature=1.0`), rebuilt at `e78d6a3` (`441bdf0` + `b68aa06` + `e78d6a3`):
