@@ -1,9 +1,16 @@
 # Autoresearch history: 78 runs, and what they cost
 
+> **Different hardware.** These runs come from the upstream
+> `tobi/dgx-station-autoresearch` project on one NVIDIA GB300 (Blackwell GPU,
+> HBM3e, Grace CPU with a coherent NVLink-C2C host link) and an FP8/MXFP4
+> safetensors checkpoint. None of these speeds, kernels (`tcgen05`, TMEM, FP4
+> Tensor Cores), or memory techniques apply to Gargantua's four RTX 3090s and
+> Maya GGUFs. Read it for method and failure patterns only. Current results are in
+> [results/latest.md](../../../../results/latest.md).
+
 Source: prior autoresearch campaign logs (`log.jsonl`, `ideas.md`,
-branch `autoresearch/deepseek-tps-20261128`). This is the only place the best
-numbers live — see the `latest.md` provenance note in
-[benchmarking-and-receipts.md](benchmarking-and-receipts.md).
+branch `autoresearch/deepseek-tps-20261128`). Those logs are not in this
+repository.
 
 Tally: **22 keep, 43 discard, 13 crash** over one session. Objective:
 `decode_tps_c1`, higher is better, with C=4/8/16 monitored as co-equal goals.
@@ -32,7 +39,7 @@ Keep ladder: 47.7, 126, 159, 167, 174, 180, 186, 193, 199, 202, 203, 207, 208, 2
   (`2-UVA+4-HBM` interleaving) hid 1-2 cold misses per layer behind HBM work, and
   moving the Engram gather behind GPU L0..L13 took it to 0.00 ms critical path.
 - **#48 — compute-engine table patching** (see
-  [memory-and-expert-residency.md](memory-and-expert-residency.md)). Removed a
+  [memory-and-expert-residency.md](../../memory-and-expert-residency.md)). Removed a
   0.50-0.70 ms/step Copy-Engine head-of-line stall.
 - **#52 — cuBLASLt determinism** (428.8 -> 458.8). Not a kernel win: 6 warmups,
   32 autotune iterations, 5% hysteresis to stop random splitK flips. See the noise

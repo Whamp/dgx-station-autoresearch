@@ -169,7 +169,7 @@ Access-Control-Allow-Headers: *\r\n\
         true
     }
 
-    /// Serialize a JSON SSE event straight into `self.sse_buf` via `sonic-rs` ARM64 NEON SIMD
+    /// Serialize a JSON SSE event straight into `self.sse_buf` via `sonic-rs` SIMD
     /// and write the chunk directly over `io_uring` (zero `String` heap allocation per token!).
     pub async fn send_json_event<T: Serialize>(&mut self, event: Option<&str>, value: &T) -> bool {
         self.sse_buf.clear();

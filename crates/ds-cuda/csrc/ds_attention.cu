@@ -587,7 +587,7 @@ __device__ __forceinline__ void mla_ldmatrix_x4_trans(
 
 // ============================================================================
 // Tensor Core Split-KV FlashMLA (H=64 in 4x16 head-groups, D=512 split 4x128)
-// cp.async double-buffered KV tiles overlap HBM3e loads with Q load and Tensor Core QK^T/PV!
+// cp.async double-buffered KV tiles overlap VRAM loads with Q load and Tensor Core QK^T/PV!
 // ============================================================================
 template <bool FUSED_ROPE, bool DUAL_KV>
 __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
@@ -1092,9 +1092,9 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
 // 1. Q-batched Causal Sliding-Window FlashMLA (L0..1, BQ=16 tokens sharing win_kv,
 //    single-pass fused RoPE + online softmax + attn_sink + invRoPE + MXFP8/BF16).
 // 2. 64-Head Shared-KV Split-KV Stage 1 (L2..39, m=13..31: all 64 heads in 1 CTA
-//    sharing s_kv -> 4x fewer Grace-ATS UVA KV loads!).
+//    sharing s_kv -> 4x fewer mapped-host UVA KV loads!).
 // 3. Fused Single-Pass Multi-Head-Group FlashMLA (L2..39, m>=32 up to 1M: zero
-//    split_o HBM round-trip, zero Stage-2 merge, 2x-4x fewer Grace-UVA KV loads!).
+//    split_o HBM round-trip, zero Stage-2 merge, 2x-4x fewer mapped-host UVA KV loads!).
 // ============================================================================
 
 template <int WG_PER_CTA, int KV_STAGES = 2>
@@ -1732,7 +1732,7 @@ __global__ void __launch_bounds__(128, WRITE_MXFP8 ? 3 : 4) sparse_mla_tc_causal
 }
 
 // 64-Head Shared-KV Split-KV Stage 1 (512 threads = 4 warp-groups = ALL 64 heads in 1 CTA!).
-// Loads each 16-key KV tile ONCE from Grace-ATS UVA into shared s_kv[2][16][260] (4x less KV
+// Loads each 16-key KV tile ONCE from mapped-host UVA into shared s_kv[2][16][260] (4x less KV
 // traffic than 16-head Stage 1, 2 cp.async instructions per thread!). Feeds existing Stage-2 merge.
 template <bool FUSED_ROPE, bool DUAL_KV>
 __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kernel(
@@ -2484,7 +2484,7 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
 // Single-Pass Fused Multi-Head-Group Tensor Core FlashMLA (for m >= 32, arbitrary M up to 1M!).
 // Eliminates split_o HBM traffic, Stage-2 merge kernel launch, and the MLA_MAX_TOTAL_SPLITS cap while
 // sharing each KV tile across WG_PER_CTA * 16 heads (16 / 32 / 64 heads per CTA) with 2- or 4-stage
-// cp.async prefetching (4-stage hides Grace-C2C compress_kv latency at 0 occupancy loss on WG=4!).
+// cp.async prefetching (4-stage hides PCIe host compress_kv latency at 0 occupancy loss on WG=4!).
 template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV, int WG_PER_CTA, int KV_STAGES = 2>
 __global__ void __launch_bounds__(WG_PER_CTA * 128, (WG_PER_CTA == 1 ? 4 : (WG_PER_CTA == 2 ? 2 : 1)))
 sparse_mla_tc_fused_kernel(
@@ -3167,7 +3167,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
             int sp;
             if (n_heads == 64 && sub_m <= 8 && comp_kv_base != nullptr && n_tiles >= 8) {
                 // 64-head shared-KV Stage 1: loads each KV tile ONCE across all 64 heads (4x less KV
-                // HBM + >32k Grace-C2C traffic!) with 120 CTAs (sp=20, 2 tiles/CTA) at B=6!
+                // HBM + >32k PCIe host traffic!) with 120 CTAs (sp=20, 2 tiles/CTA) at B=6!
                 int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
                 sp = max(1, min(n_tiles, min(max_sp, (160 + sub_m - 1) / sub_m)));
                 if (sub_m == 6 && n_tiles == 40) sp = 20;

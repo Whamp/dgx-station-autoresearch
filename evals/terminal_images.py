@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Rebuild original Terminal-Bench environments for this ARM64 host.
+"""Rebuild original Terminal-Bench environments for an ARM64 host.
+
+Not needed on x86_64 hosts such as Gargantua: the registry images are native there.
 
 No task, verifier, solution, or Dockerfile is edited. Each build/validation runs
 in a separate mandatory 300s cycle. Failed tasks remain explicit in the manifest.

@@ -1,12 +1,12 @@
 ---- MODULE VisionCache ----
-\* Formal TLA+ model of the Grace-UVA `VisionScratchArena` + bounded LRU `EncodedImage` cache
+\* Formal TLA+ model of the mapped-host UVA `VisionScratchArena` + bounded LRU `EncodedImage` cache
 \* (`crates/ds-engine/src/vision.rs`: `VisionScratchArena`, `VisionState::encode_image`, `cache`).
 \*
 \* Verifies:
 \*   1. `CacheBounded`: resident cache entries NEVER exceed `CacheCap`.
 \*   2. `NoDuplicateKeys`: every cached image hash appears at most once in the LRU queue.
 \*   3. `ArenaExclusive`: `VisionScratchArena` is held by at most one encode at a time and
-\*      always reset to cursor 0 before/after encoding (0 bytes HBM3e, 0 per-image cudaMalloc).
+\*      always reset to cursor 0 before/after encoding (0 bytes VRAM, 0 per-image cudaMalloc).
 \*   4. `PinnedAlwaysValid`: active in-flight `Arc<EncodedImageData>` references remain valid
 \*      even if their key is later evicted from the LRU cache.
 

@@ -107,7 +107,7 @@ def main() -> int:
     ap.add_argument("--terminal-path", default=None, help="Local Harbor task/dataset directory (otherwise use pinned Terminal-Bench v2)")
     ap.add_argument("--terminal-task", action="append", default=None, help="Terminal task name/glob; repeatable (default: polyglot-c-py)")
     ap.add_argument("--terminal-ref", default=None, help="Pinned sha256 digest for the official Terminal-Bench v2 dataset")
-    ap.add_argument("--terminal-images", default=None, help="Validated native ARM64 image manifest (original task files remain unchanged)")
+    ap.add_argument("--terminal-images", default=None, help="Validated native ARM64 image manifest, for ARM64 hosts only (original task files remain unchanged)")
     ap.add_argument("--terminal-time-limit", type=int, default=180, help="Terminal agent time limit in seconds (external 300s cycle cap still applies)")
     ap.add_argument("--terminal-verifier-timeout", type=int, default=45, help="Cap Terminal verifier time in seconds")
     args = ap.parse_args()

@@ -1,15 +1,15 @@
 ---- MODULE ExpertHotSwap ----
-\* Formal TLA+ model of dynamic HBM <-> Grace-UVA expert residency & lazy shadow packing
+\* Formal TLA+ model of dynamic VRAM <-> mapped-host UVA expert residency & lazy shadow packing
 \* (`crates/ds-engine/src/model/decode.rs`: `step_async_hot_swap`, `commit_completed_hot_swaps`,
 \*  `ds_patch_expert_tables`, and `load_layer_slabs` lazy spare UVA slots).
 \*
 \* Verifies:
 \*   1. `EveryExpertAlwaysValidPtr`: at every instant (before, during, and after async
 \*      swap_stream H2D DMA), every expert's GPU pointer table entry points to a complete,
-\*      uncorrupted weight copy in HBM or Grace UVA; compute NEVER reads a slot mid-DMA!
+\*      uncorrupted weight copy in HBM or mapped-host UVA; compute NEVER reads a slot mid-DMA!
 \*   2. `NoConcurrentDmaToSameSlot`: at most one in-flight DMA targets any HBM slot.
 \*   3. `EvictedExpertAlwaysBackedInUva`: an evicted hot expert is always lazily packed into
-\*      a valid Grace UVA slot BEFORE its pointer flips to UVA and its HBM slot is overwritten.
+\*      a valid mapped-host UVA slot BEFORE its pointer flips to UVA and its HBM slot is overwritten.
 \*   4. `SpareUvaSlotsNeverOverflow`: lazy spare UVA counter never exceeds TotalUvaSlots.
 \*   5. `HbmMaskMatchesTable`: `hbmMask[e] <=> (gpuPtrLoc[e] = "hbm")`.
 \*   6. `WarmupNeverSwaps`: swaps never start while `inWarmup = TRUE`.

@@ -448,7 +448,7 @@ fn get_model(state: &AppState, id: &str) -> HttpResponse {
 
 async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchResult {
     let request_trace = capture_request_trace(&body);
-    // ARM64 NEON SIMD JSON parsing via sonic-rs directly on the HTTP body buffer!
+    // SIMD JSON parsing via sonic-rs directly on the HTTP body buffer!
     let req: ResponsesRequest = match sonic_rs::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {

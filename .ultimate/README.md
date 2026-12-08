@@ -19,4 +19,9 @@ an isolated server. Do not bind over or stop the live inference service.
 
 All test/benchmark cycles must still use `./scripts/run_test_cycle.sh` and obey
 AGENTS.md's 300-second cap and GPU safety rules. Setup does not authorize model
-loading or reserve HBM. No landing checks or automatic push have been configured.
+loading or reserve GPU memory. No landing checks or automatic push have been configured.
+
+This project has not used Ultimate agent roles or a benchmark queue on Gargantua.
+The GB300 roles and queue inherited from the upstream DGX Station fork were removed;
+recover them from Git history (`.ultimate/extensions/bench-queue`) if a four-GPU
+queue is ever wanted.

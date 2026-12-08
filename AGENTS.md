@@ -12,6 +12,25 @@ crate names and `ds` commands. Optimize persistent and fused Ampere `sm_86`
 kernels together with the four-GPU pipeline and batched execution. Measure every
 step on this rig.
 
+## Repository lineage
+
+This repository began as a fork of `tobi/dgx-station-autoresearch`, which targeted
+one NVIDIA GB300 (Blackwell, HBM3e, Grace CPU with a coherent host link) and the
+FP8 safetensors checkpoint. This document and the README are the current
+contract. When older text disagrees with them, follow them.
+
+- `server60` is Gargantua's former hostname. Code, receipts, and the Pi provider
+  `server60-ds` still use it, and they mean this machine.
+- In code, `hbm` means GPU device memory (GDDR6X here), and `uva` means mapped
+  pinned host memory that the GPU reads over PCIe. Gargantua has no Grace CPU,
+  NVLink-C2C, ATS, `tcgen05`, or FP4 Tensor Cores.
+- [docs/knowledge/archive/dgx-station/](docs/knowledge/archive/dgx-station/)
+  holds upstream GB300 history. Its numbers and techniques do not apply here.
+- Git remotes: `main` tracks `gargantua` (`Whamp/gargantua-autoresearch`).
+  `origin` is still Tobi's public upstream. Never push to it or open pull
+  requests against it. `whamp` is an older backup fork.
+- The main checkout still lives at `/mnt/models-2tb/dgx-station-autoresearch`.
+
 ## Performance priorities
 
 1. Substantially exceed live Project Maya at single-user (C=1) decode with
@@ -202,7 +221,7 @@ token capacity, prefix allowance, and safety headroom. See
 | Draft and vision | 7.5 GiB `dspark.bin` (MXFP4/Q8_0) and 926 MiB `vision.bin` for Mix-128G. Maya-S also has draft and vision assets. |
 | Device and host weights | Budget per GPU from 24 GiB after KV, scratch, and headroom. Put remaining weight residency and staging in the ~123 GiB DDR4 budget where feasible. |
 | BF16 compressed MLA KV | 3.125 KiB/token. About 1.56 GiB per 512K slot or 3.125 GiB per 1M slot, before metadata and runtime overhead. |
-| Four or eight independent 1M slots | 12.5 or 25 GiB of compressed payload respectively. Identical 16-token pages may be shared. |
+| Four independent 1M slots (default) | 12.5 GiB of compressed payload. `--max-num-seqs` allows up to eight (25 GiB), but eight is a limit, not a target. Identical 16-token pages may be shared. |
 
 Preserve the 128-token sliding window, compressed MLA sources at layers 2, 8,
 14, and 20, DeepSeek's prompt tokens, and incremental reasoning and DSML
