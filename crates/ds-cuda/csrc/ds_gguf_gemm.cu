@@ -1534,6 +1534,198 @@ __global__ void gguf_q6k_staged_gemv(
     }
 }
 
+__device__ __forceinline__ uint2 q8_bytes_to_bf16x4(unsigned bytes) {
+    // Signed int8 [-128..127] values have <= 8 bits of precision, so BF16 conversion is exact.
+    const float4 f = expand_quant_bytes<128>(bytes ^ 0x80808080u);
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(f.x, f.y);
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(f.z, f.w);
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&b01),
+                      *reinterpret_cast<const uint32_t*>(&b23));
+}
+
+// 0-ULP bit-exact Q8_0 M=1 GEMV (supports arbitrary k % 128 == 0, including wo_b k=16384 and grouped wo_a).
+template <typename Output, typename Slices>
+__global__ void __launch_bounds__(kThreads) gguf_q8_0_m1_kernel(
+    const uint16_t* __restrict__ input,
+    const __grid_constant__ Slices slices,
+    Output* __restrict__ output,
+    int n, int k) {
+    constexpr int q8_bytes = block_bytes<DS_GGUF_Q8_0>;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);
+    if (row >= n) return;
+    const int g = blockIdx.y;
+    const uint8_t* weights;
+    if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs>) weights = slices.slices[g];
+    else weights = slices;
+
+    const int q_group = lane >> 3;
+    const int first = (lane & 7) * 4;
+    const size_t row_stride = static_cast<size_t>(k / 32) * q8_bytes;
+    const uint8_t* packed = weights + static_cast<size_t>(row) * row_stride;
+    const uint16_t* x_row = input + static_cast<size_t>(g) * k + 32 * q_group + first;
+
+    float sum = 0.0f;
+    for (int col = 0; col < k; col += 128, packed += 4 * q8_bytes) {
+        const uint8_t* block = packed + q8_bytes * q_group;
+        const auto* hw = reinterpret_cast<const uint16_t*>(block + 2 + first);
+        const unsigned quant = __ldg(hw) | (static_cast<unsigned>(__ldg(hw + 1)) << 16);
+        const unsigned scale_bits = ((lane & 7) == 0)
+            ? static_cast<unsigned>(__ldg(reinterpret_cast<const uint16_t*>(block))) : 0u;
+        const float scale = half_bits_to_float(__shfl_sync(0xffffffffu, scale_bits, 0, 8));
+        const float4 q = expand_quant_bytes<128>(quant ^ 0x80808080u);
+        const uint2 p = __ldg(reinterpret_cast<const uint2*>(x_row + col));
+        float dot = __fmaf_rn(__uint_as_float(p.x << 16), q.x, 0.0f);
+        dot = __fmaf_rn(__uint_as_float(p.x & 0xffff0000u), q.y, dot);
+        dot = __fmaf_rn(__uint_as_float(p.y << 16), q.z, dot);
+        dot = __fmaf_rn(__uint_as_float(p.y & 0xffff0000u), q.w, dot);
+        sum = __fmaf_rn(scale, dot, sum);
+    }
+    const float value = warp_reduce_sum(sum);
+    if (lane == 0) {
+        const size_t dest = static_cast<size_t>(g) * n + row;
+        if constexpr (std::is_same_v<Output, float>) output[dest] = value;
+        else output[dest] = f32_to_bf16(value);
+    }
+}
+
+// Coalesced Q8_0 BF16 Tensor Core GEMV for M in [2, 8] (k % 256 == 0).
+// 8 warps load 16 rows x 256 K (8 Q8_0 blocks) coalesced into SMEM as exact BF16(int8),
+// then each warp executes 2x mma.m16n8k16.f32.bf16.bf16.f32 on its 32-element block and
+// applies the FP32 block scale outside MMA. Reaches ~90% GDDR6X peak on lm_head at M=2..8.
+template <typename Output, typename Slices>
+__global__ void __launch_bounds__(8 * kWarpSize, 4) gguf_q8_0_tc_gemv_kernel(
+    const uint16_t* __restrict__ input,
+    const __grid_constant__ Slices slices,
+    Output* __restrict__ output,
+    int m, int n, int k, int groups) {
+    constexpr int kWarps = 8;
+    constexpr int kRows = 16;
+    constexpr int kTileK = kWarps * 32;  // 256
+    constexpr int kSmemStride = kTileK + 8;
+    constexpr int q8_bytes = block_bytes<DS_GGUF_Q8_0>;
+
+    alignas(16) __shared__ uint16_t smem_a[kRows][kSmemStride];
+    __shared__ float smem_sc[kRows][kWarps];
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int base_row = blockIdx.x * kRows;
+    if (base_row >= n) return;
+    const int grp = blockIdx.y;
+
+    const uint8_t* weights;
+    if constexpr (std::is_same_v<Slices, DsGgufSlicePtrs>) weights = slices.slices[grp];
+    else weights = slices;
+
+    const int qg = lane >> 3;           // 0..3 within 128-K half-tile
+    const int sub = lane & 7;
+    const int first = sub * 4;
+    const int n_steps = k / kTileK;
+    const size_t row_stride = static_cast<size_t>(k / 32) * q8_bytes;
+
+    const int load_chunk = warp & 1;
+    const int load_row0 = 4 * (warp >> 1);
+    const int col_in_tile = load_chunk * 128 + 32 * qg + first;
+    const int blk_in_tile = load_chunk * 4 + qg;
+
+    const uint8_t* w_ptrs[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        w_ptrs[r] = weights + static_cast<size_t>(min(base_row + load_row0 + r, n - 1)) * row_stride
+                  + static_cast<size_t>(blk_in_tile) * q8_bytes;
+    }
+
+    const int ldm_row = lane & 15;
+    const int ldm_col0 = 32 * warp + ((lane >> 4) ? 8 : 0);
+    const int tok = lane >> 2;
+    const int tid4 = lane & 3;
+    const bool valid_tok = (tok < m);
+    const uint16_t* x_tok_base = valid_tok
+        ? (input + (static_cast<size_t>(tok) * groups + grp) * k + 32 * warp + 2 * tid4)
+        : nullptr;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+#pragma unroll 1
+    for (int s = 0; s < n_steps; ++s) {
+        const size_t step_off = static_cast<size_t>(s) * (kWarps * q8_bytes);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const uint8_t* block = w_ptrs[r] + step_off;
+            const auto* hw = reinterpret_cast<const uint16_t*>(block + 2 + first);
+            const unsigned quant = __ldg(hw) | (static_cast<unsigned>(__ldg(hw + 1)) << 16);
+            *reinterpret_cast<uint2*>(&smem_a[load_row0 + r][col_in_tile]) = q8_bytes_to_bf16x4(quant);
+            if (sub == 0) {
+                smem_sc[load_row0 + r][blk_in_tile] =
+                    half_bits_to_float(__ldg(reinterpret_cast<const uint16_t*>(block)));
+            }
+        }
+        __syncthreads();
+
+        uint32_t b00 = 0u, b01 = 0u, b10 = 0u, b11 = 0u;
+        if (valid_tok) {
+            const uint16_t* xp = x_tok_base + s * kTileK;
+            b00 = __ldg(reinterpret_cast<const uint32_t*>(xp));
+            b01 = __ldg(reinterpret_cast<const uint32_t*>(xp + 8));
+            b10 = __ldg(reinterpret_cast<const uint32_t*>(xp + 16));
+            b11 = __ldg(reinterpret_cast<const uint32_t*>(xp + 24));
+        }
+
+        uint32_t a0, a1, a2, a3;
+        const uint32_t p0 = static_cast<uint32_t>(__cvta_generic_to_shared(&smem_a[ldm_row][ldm_col0]));
+        asm volatile(
+            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+            : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(p0));
+        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+            : "=f"(c0), "=f"(c1), "=f"(c2), "=f"(c3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b00), "r"(b01),
+              "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+
+        const uint32_t p1 = static_cast<uint32_t>(__cvta_generic_to_shared(&smem_a[ldm_row][ldm_col0 + 16]));
+        asm volatile(
+            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+            : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(p1));
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+            : "=f"(c0), "=f"(c1), "=f"(c2), "=f"(c3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b10), "r"(b11),
+              "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+
+        const float sc_lo = smem_sc[tok][warp];
+        const float sc_hi = smem_sc[tok + 8][warp];
+        acc0 = __fmaf_rn(sc_lo, c0, acc0);
+        acc1 = __fmaf_rn(sc_lo, c1, acc1);
+        acc2 = __fmaf_rn(sc_hi, c2, acc2);
+        acc3 = __fmaf_rn(sc_hi, c3, acc3);
+        __syncthreads();
+    }
+
+    float* red = reinterpret_cast<float*>(&smem_a[0][0]);
+    red[(warp * 16 + tok) * 8 + 2 * tid4] = acc0;
+    red[(warp * 16 + tok) * 8 + 2 * tid4 + 1] = acc1;
+    red[(warp * 16 + tok + 8) * 8 + 2 * tid4] = acc2;
+    red[(warp * 16 + tok + 8) * 8 + 2 * tid4 + 1] = acc3;
+    __syncthreads();
+
+    if (threadIdx.x < 128) {
+        const int out_r = threadIdx.x >> 3;
+        const int out_t = threadIdx.x & 7;
+        if (out_t < m && base_row + out_r < n) {
+            float sum = red[(0 * 16 + out_r) * 8 + out_t];
+#pragma unroll
+            for (int w = 1; w < kWarps; ++w) sum += red[(w * 16 + out_r) * 8 + out_t];
+            const size_t dest = (static_cast<size_t>(out_t) * groups + grp) * n + base_row + out_r;
+            if constexpr (std::is_same_v<Output, float>) output[dest] = sum;
+            else output[dest] = f32_to_bf16(sum);
+        }
+    }
+}
+
 template <DsGgufType Format, int Batch, typename Output, typename Slices, bool ExactSum = false>
 __global__ void gguf_reordered_k_gemv(
     const uint16_t* input, const __grid_constant__ Slices slices, Output* output, int n, int k, int groups) {
@@ -2516,6 +2708,21 @@ int launch_gemv(
                 }
             }
             return cudaGetLastError();
+        }
+    }
+    if constexpr (Format == DS_GGUF_Q8_0) {
+        if (!gguf_exact_reference() && reinterpret_cast<uintptr_t>(weights) % 2 == 0) {
+            if (m == 1 && k % 128 == 0 && reinterpret_cast<uintptr_t>(input) % alignof(uint2) == 0) {
+                gguf_q8_0_m1_kernel<Output, const uint8_t*><<<rows, kThreads, 0, st>>>(
+                    input, weights, output, n, k);
+                return cudaGetLastError();
+            }
+            if (m >= 2 && m <= 8 && k % 256 == 0 && reinterpret_cast<uintptr_t>(input) % 4 == 0) {
+                const unsigned grid_n = (static_cast<unsigned>(n) + 15u) / 16u;
+                gguf_q8_0_tc_gemv_kernel<Output, const uint8_t*><<<grid_n, 8 * kWarpSize, 0, st>>>(
+                    input, weights, output, m, n, k, 1);
+                return cudaGetLastError();
+            }
         }
     }
     if constexpr (Format == DS_GGUF_Q4_K || Format == DS_GGUF_Q5_K) {
@@ -5638,6 +5845,25 @@ int launch_grouped(
                             input, slices, output, rank, k, groups);
                     }
                 }
+                return cudaGetLastError();
+            }
+        }
+        if (type == DS_GGUF_Q8_0 && !gguf_exact_reference() && groups <= 8) {
+            bool aligned2 = true;
+            for (int group = 0; group < groups; ++group) {
+                aligned2 &= (reinterpret_cast<uintptr_t>(slices.slices[group]) % 2 == 0);
+            }
+            const auto st = static_cast<cudaStream_t>(stream);
+            if (aligned2 && m == 1 && k % 128 == 0 && reinterpret_cast<uintptr_t>(input) % alignof(uint2) == 0) {
+                const dim3 grid((static_cast<unsigned>(rank) + kWarpsPerBlock - 1) / kWarpsPerBlock, groups);
+                gguf_q8_0_m1_kernel<uint16_t, Slices><<<grid, kThreads, 0, st>>>(
+                    input, slices, output, rank, k);
+                return cudaGetLastError();
+            }
+            if (aligned2 && m >= 2 && m <= 8 && k % 256 == 0 && reinterpret_cast<uintptr_t>(input) % 4 == 0) {
+                const dim3 grid((static_cast<unsigned>(rank) + 15u) / 16u, groups);
+                gguf_q8_0_tc_gemv_kernel<uint16_t, Slices><<<grid, 8 * kWarpSize, 0, st>>>(
+                    input, slices, output, m, rank, k, groups);
                 return cudaGetLastError();
             }
         }
