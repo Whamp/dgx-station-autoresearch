@@ -286,7 +286,7 @@ fn phase_chip(label: &str) -> Option<&'static str> {
     } else if label.contains("DSpark-5") {
         Some("DSpark-5")
     } else if label.contains("RoPE") {
-        Some("1M YaRN RoPE")
+        Some("YaRN RoPE")
     } else if label.contains("MLA KV") {
         Some("1M MLA KV")
     } else if label.contains("M=8192") || label.contains("prefill scratch") {

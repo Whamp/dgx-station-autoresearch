@@ -4101,7 +4101,7 @@ impl GgufExperts {
                         )
                     } else {
                         let mut selected = table.as_ptr();
-                        if matches!(rows, 1 | 2 | 4 | 5 | 6)
+                        if (1..=8).contains(&rows)
                             && topk == 6
                             && matches!(w2, DsGgufType::IQ3_XXS | DsGgufType::IQ3_S)
                             && let Some(work) = prefill.as_ref().filter(|p| p.decode)

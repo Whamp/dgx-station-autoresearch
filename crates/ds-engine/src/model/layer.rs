@@ -1153,6 +1153,19 @@ impl LayerExecution<'_> {
         }
 
         GgufStepProfile::finish(profile, dense_start, GgufProfilePhase::Dense, stream)?;
+        // Maya-S decode (`b <= 8`, Native Q8_0 shared projections) never touches
+        // `dequant_bf16_scratch`, so the shared FFN on `aux_stream` can overlap
+        // completely with cold-expert staging and routed MoE on `stream`.
+        let overlap_shared_ffn = !self.prefill
+            && b <= 8
+            && matches!(self.dense_matmul, GgufMatmul::Native)
+            && layer.gguf_experts.as_ref().is_some_and(|e| {
+                matches!(
+                    e.uniform_formats,
+                    Some((_, ds_cuda::DsGgufType::IQ3_XXS | ds_cuda::DsGgufType::IQ3_S))
+                )
+            });
+        let shared_staging = if overlap_shared_ffn { None } else { staging };
         let shared_start = GgufStepProfile::start(profile, aux_stream)?;
         check_cuda(
             unsafe {
@@ -1160,7 +1173,7 @@ impl LayerExecution<'_> {
                     scratch.h_norm.as_ptr(),
                     scratch.ffn_gate.as_ptr().cast_mut(),
                     b as i32,
-                    staging,
+                    shared_staging,
                     self.dense_matmul,
                     aux_stream.raw(),
                 )
@@ -1186,7 +1199,7 @@ impl LayerExecution<'_> {
                     scratch.ffn_act.as_ptr(),
                     scratch.sub_out.as_ptr().cast_mut(),
                     b as i32,
-                    staging,
+                    shared_staging,
                     self.dense_matmul,
                     aux_stream.raw(),
                 )
@@ -1304,7 +1317,9 @@ impl LayerExecution<'_> {
                 }
             }
             GgufStepProfile::finish(profile, moe_start, GgufProfilePhase::RoutedMoe, stream)?;
-            ev_join_ffn.wait_on(stream)?;
+            if !overlap_shared_ffn {
+                ev_join_ffn.wait_on(stream)?;
+            }
             if let Some(bank) = cold_bank {
                 bank.ready.wait_on(stream)?;
             }
@@ -1333,6 +1348,9 @@ impl LayerExecution<'_> {
             )?;
             if let Some(bank) = cold_bank {
                 bank.consumed.record(stream)?;
+            }
+            if overlap_shared_ffn {
+                ev_join_ffn.wait_on(stream)?;
             }
             GgufStepProfile::finish(profile, moe_start, GgufProfilePhase::RoutedMoe, stream)?;
             if let Some(profile) = profile {
