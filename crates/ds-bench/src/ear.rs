@@ -30,7 +30,7 @@ pub(crate) enum Scope {
 }
 
 impl Scope {
-    fn decode_width(self) -> usize {
+    pub(crate) fn decode_width(self) -> usize {
         match self {
             Self::Verify => 5,
             Self::VerifySix => 6,
@@ -273,7 +273,7 @@ impl NativeLogitFile {
     }
 }
 
-fn top_tokens(logits: &[f32]) -> [usize; 10] {
+pub(crate) fn top_tokens(logits: &[f32]) -> [usize; 10] {
     let mut indices = [usize::MAX; 10];
     for (idx, &logit) in logits.iter().enumerate() {
         if indices[9] != usize::MAX && logit <= logits[indices[9]] {
