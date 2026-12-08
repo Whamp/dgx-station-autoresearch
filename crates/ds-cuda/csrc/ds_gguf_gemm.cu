@@ -4990,6 +4990,310 @@ __global__ void gguf_grouped_expert_kernel(
     }
 }
 
+__device__ __forceinline__ float iq_bf16_dot8(const uint4& q, float sc, const IqX8& x, float acc) {
+    float dot = 0.0f;
+    dot = __fmaf_rn(x.v[0], iq_bf_lo(q.x), dot);
+    dot = __fmaf_rn(x.v[1], iq_bf_hi(q.x), dot);
+    dot = __fmaf_rn(x.v[2], iq_bf_lo(q.y), dot);
+    dot = __fmaf_rn(x.v[3], iq_bf_hi(q.y), dot);
+    dot = __fmaf_rn(x.v[4], iq_bf_lo(q.z), dot);
+    dot = __fmaf_rn(x.v[5], iq_bf_hi(q.z), dot);
+    dot = __fmaf_rn(x.v[6], iq_bf_lo(q.w), dot);
+    dot = __fmaf_rn(x.v[7], iq_bf_hi(q.w), dot);
+    return __fmaf_rn(sc, dot, acc);
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ void iq_load_block_raw(
+    const uint8_t* __restrict__ blk, int lane, unsigned& w0, unsigned& w1) {
+    if constexpr (Format == DS_GGUF_IQ2_XXS) {
+        w0 = iq_ld_u16_cs(blk + 2 * lane);
+        w1 = (lane == 0) ? static_cast<unsigned>(iq_ld_u16_cs(blk + 64)) : 0u;
+    } else if constexpr (Format == DS_GGUF_IQ2_S) {
+        w0 = iq_ld_u16_cs(blk + 2 * lane);
+        w1 = (lane < 9) ? static_cast<unsigned>(iq_ld_u16_cs(blk + 64 + 2 * lane)) : 0u;
+    } else if constexpr (Format == DS_GGUF_IQ3_XXS) {
+        w0 = iq_ld_u16_cs(blk + 2 + 2 * lane);
+        w1 = (lane < 17) ? static_cast<unsigned>(iq_ld_u16_cs(blk + (lane == 0 ? 0 : 64 + 2 * lane))) : 0u;
+    } else {
+        static_assert(Format == DS_GGUF_IQ3_S);
+        w0 = iq_ld_u16_cs(blk + 2 + 2 * lane);
+        w1 = (lane < 23) ? static_cast<unsigned>(iq_ld_u16_cs(blk + (lane == 0 ? 0 : 64 + 2 * lane))) : 0u;
+    }
+}
+
+template <DsGgufType Format>
+__device__ __forceinline__ void iq_decode_block_bf16(
+    unsigned w0, unsigned w1, int lane, uint4& q, float& sc) {
+    const int chunk = lane >> 2;
+    const int group = lane & 3;
+    uint32_t s = 0;
+    if constexpr (Format == DS_GGUF_IQ2_XXS) {
+        const unsigned indices = __shfl_sync(0xffffffffu, w0, 1 + 4 * chunk + (group >> 1));
+        const unsigned index = (indices >> (8 * (group & 1))) & 255u;
+        const unsigned aux_lo = __shfl_sync(0xffffffffu, w0, 3 + 4 * chunk);
+        const unsigned aux_hi = __shfl_sync(0xffffffffu, w0, (4 + 4 * chunk) & 31);
+        const unsigned last_w = __shfl_sync(0xffffffffu, w1, 0);
+        const unsigned aux = aux_lo | ((chunk == 7 ? last_w : aux_hi) << 16);
+        const unsigned delta = __shfl_sync(0xffffffffu, w0, 0);
+        sc = half_bits_to_float(delta) * (0.5f + (aux >> 28)) * 0.25f;
+        q = __ldg(reinterpret_cast<const uint4*>(iq2xxs_bf16_lut.pairs[index]));
+        s = __ldg(ksigns_iq2xs + ((aux >> (7 * group)) & 127u));
+    } else if constexpr (Format == DS_GGUF_IQ2_S) {
+        const unsigned d = __shfl_sync(0xffffffffu, w0, 0);
+        const int b_sh = 8 * (lane & 1);
+        const unsigned qs = (__shfl_sync(0xffffffffu, w0, 1 + (lane >> 1)) >> b_sh) & 255u;
+        const unsigned s_lo = __shfl_sync(0xffffffffu, w0, (lane < 30) ? (17 + (lane >> 1)) : 0);
+        const unsigned s_hi = __shfl_sync(0xffffffffu, w1, 0);
+        s = (((lane < 30) ? s_lo : s_hi) >> b_sh) & 255u;
+        const int ch_sh = 8 * (chunk & 1);
+        const unsigned qh_b = (__shfl_sync(0xffffffffu, w1, 1 + (chunk >> 1)) >> ch_sh) & 255u;
+        const unsigned sc_b = (__shfl_sync(0xffffffffu, w1, 5 + (chunk >> 1)) >> ch_sh) & 255u;
+        const unsigned hi = (qh_b >> (2 * group)) & 3u;
+        const unsigned sub = (sc_b >> (4 * (group >> 1))) & 15u;
+        sc = half_bits_to_float(d) * (0.5f + sub) * 0.25f;
+        q = __ldg(reinterpret_cast<const uint4*>(iq2s_bf16_lut.pairs[qs | (hi << 8)]));
+    } else if constexpr (Format == DS_GGUF_IQ3_XXS) {
+        const unsigned d = __shfl_sync(0xffffffffu, w1, 0);
+        const unsigned aux_lo = __shfl_sync(0xffffffffu, w1, 1 + 2 * chunk);
+        const unsigned aux_hi = __shfl_sync(0xffffffffu, w1, 2 + 2 * chunk);
+        const unsigned aux = aux_lo | (aux_hi << 16);
+        sc = half_bits_to_float(d) * (0.5f + (aux >> 28)) * 0.5f;
+        s = __ldg(ksigns_iq2xs + ((aux >> (7 * group)) & 127u));
+        const uint2 g0 = __ldg(reinterpret_cast<const uint2*>(iq3xxs_bf16_lut.pairs[w0 & 255u]));
+        const uint2 g1 = __ldg(reinterpret_cast<const uint2*>(iq3xxs_bf16_lut.pairs[w0 >> 8]));
+        q = make_uint4(g0.x, g0.y, g1.x, g1.y);
+    } else {
+        static_assert(Format == DS_GGUF_IQ3_S);
+        const unsigned d = __shfl_sync(0xffffffffu, w1, 0);
+        const unsigned qh_b = (__shfl_sync(0xffffffffu, w1, 1 + (chunk >> 1)) >> (8 * (chunk & 1))) & 255u;
+        const unsigned high = qh_b >> (2 * group);
+        s = (__shfl_sync(0xffffffffu, w1, 5 + (lane >> 1)) >> (8 * (lane & 1))) & 255u;
+        const unsigned sc_b = (__shfl_sync(0xffffffffu, w1, 21 + (chunk >> 2)) >> (8 * ((chunk >> 1) & 1))) & 255u;
+        const unsigned sub = (sc_b >> (4 * (chunk & 1))) & 15u;
+        sc = half_bits_to_float(d) * (2 * sub + 1);
+        const uint2 g0 = __ldg(reinterpret_cast<const uint2*>(iq3s_bf16_lut.pairs[(w0 & 255u) | ((high & 1u) << 8)]));
+        const uint2 g1 = __ldg(reinterpret_cast<const uint2*>(iq3s_bf16_lut.pairs[(w0 >> 8) | ((high & 2u) << 7)]));
+        q = make_uint4(g0.x, g0.y, g1.x, g1.y);
+    }
+    q.x ^= (s * 0x40008000u) & 0x80008000u;
+    q.y ^= (s * 0x10002000u) & 0x80008000u;
+    q.z ^= (s * 0x04000800u) & 0x80008000u;
+    q.w ^= (s * 0x01000200u) & 0x80008000u;
+}
+
+// Fast 2-row software-pipelined, BF16-LUT-hoisted grouped MoE decode kernel for Maya-S
+// (IQ2_XXS/IQ2_S gate+up, IQ3_XXS/IQ3_S down, hidden=5120, inter=2304, GroupRows=6).
+template <DsGgufType Format, bool Down, bool ColdOnly>
+__global__ void __launch_bounds__(kThreads, 4) gguf_grouped_iq_fast_kernel(
+    const uint16_t* __restrict__ input, const DsGgufExpertPtrs* __restrict__ experts,
+    int32_t* __restrict__ plan, void* __restrict__ output,
+    int routes, int top_k, int n, int k, float limit, bool skip_cold,
+    const DsGgufExpertPtrs* __restrict__ source_experts = nullptr,
+    const int32_t* __restrict__ num_cold = nullptr) {
+    static_assert((!Down && (Format == DS_GGUF_IQ2_XXS || Format == DS_GGUF_IQ2_S)) ||
+                  (Down && (Format == DS_GGUF_IQ3_XXS || Format == DS_GGUF_IQ3_S)));
+    if constexpr (ColdOnly) {
+        if (*num_cold == 0) return;
+    }
+    const int row0 = (blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5)) * 2;
+    if (row0 >= n) return;
+    const int lane = threadIdx.x & 31;
+    const auto* descriptors = expert_groups(plan, routes);
+    constexpr int kBlocks = Down ? 9 : 20;
+    constexpr size_t kBlkBytes = block_bytes<Format>;
+    constexpr size_t kRowBytes = static_cast<size_t>(kBlocks) * kBlkBytes;
+
+    for (int job = blockIdx.y; job < plan[0]; job += gridDim.y) {
+        const auto group = descriptors[job];
+        const auto& expert = experts[group.expert];
+        if constexpr (ColdOnly) {
+            if (source_experts[group.expert].is_vram) continue;
+        } else {
+            if (skip_cold && !expert.is_vram) continue;
+        }
+        const int cnt = group.count;
+        uint64_t packed_routes = 0;
+#pragma unroll
+        for (int i = 0; i < kMoeVerifyRows; ++i) {
+            if (i < cnt) {
+                packed_routes |= (static_cast<uint64_t>(plan[1 + group.start + i]) & 255ull) << (8 * i);
+            }
+        }
+
+        if constexpr (Down) {
+            const uint8_t* blk0 = expert.w2 + static_cast<size_t>(row0) * kRowBytes;
+            const uint8_t* blk1 = blk0 + kRowBytes;
+            float d0[kMoeVerifyRows] = {};
+            float d1[kMoeVerifyRows] = {};
+            unsigned w0, m0, w1, m1;
+            iq_load_block_raw<Format>(blk0, lane, w0, m0);
+            iq_load_block_raw<Format>(blk1, lane, w1, m1);
+#pragma unroll 1
+            for (int b = 0; b < kBlocks; ++b) {
+                unsigned w0n = 0, m0n = 0, w1n = 0, m1n = 0;
+                if (b + 1 < kBlocks) {
+                    const size_t bo = static_cast<size_t>(b + 1) * kBlkBytes;
+                    iq_load_block_raw<Format>(blk0 + bo, lane, w0n, m0n);
+                    iq_load_block_raw<Format>(blk1 + bo, lane, w1n, m1n);
+                }
+                uint4 q0, q1;
+                float sc0, sc1;
+                iq_decode_block_bf16<Format>(w0, m0, lane, q0, sc0);
+                iq_decode_block_bf16<Format>(w1, m1, lane, q1, sc1);
+#pragma unroll
+                for (int i = 0; i < kMoeVerifyRows; ++i) {
+                    if (i < cnt) {
+                        const size_t r = static_cast<size_t>((packed_routes >> (8 * i)) & 255ull);
+                        const IqX8 x = iq_unpack_x8(__ldg(
+                            reinterpret_cast<const uint4*>(input + r * 2304 + b * 256) + lane));
+                        d0[i] = iq_bf16_dot8(q0, sc0, x, d0[i]);
+                        d1[i] = iq_bf16_dot8(q1, sc1, x, d1[i]);
+                    }
+                }
+                w0 = w0n; m0 = m0n; w1 = w1n; m1 = m1n;
+            }
+            auto* out_f32 = static_cast<float*>(output);
+#pragma unroll
+            for (int i = 0; i < kMoeVerifyRows; ++i) {
+                if (i < cnt) {
+                    const float v0 = reduce_gguf_dot<Format>(d0[i]);
+                    const float v1 = reduce_gguf_dot<Format>(d1[i]);
+                    if (lane == 0) {
+                        const size_t r = static_cast<size_t>((packed_routes >> (8 * i)) & 255ull);
+                        out_f32[r * 5120 + row0] = v0;
+                        out_f32[r * 5120 + row0 + 1] = v1;
+                    }
+                }
+            }
+        } else {
+            auto* out_bf16 = static_cast<uint16_t*>(output);
+            if (cnt == 1) {
+                const size_t r0 = static_cast<size_t>(packed_routes & 255ull);
+                const uint16_t* token = input + (r0 / static_cast<size_t>(top_k)) * 5120;
+                const uint8_t* gb0 = expert.w1 + static_cast<size_t>(row0) * kRowBytes;
+                const uint8_t* ub0 = expert.w3 + static_cast<size_t>(row0) * kRowBytes;
+                float fg0 = 0.0f, fu0 = 0.0f, fg1 = 0.0f, fu1 = 0.0f;
+                unsigned g0, lg0, u0, lu0, g1, lg1, u1, lu1;
+                iq_load_block_raw<Format>(gb0, lane, g0, lg0);
+                iq_load_block_raw<Format>(ub0, lane, u0, lu0);
+                iq_load_block_raw<Format>(gb0 + kRowBytes, lane, g1, lg1);
+                iq_load_block_raw<Format>(ub0 + kRowBytes, lane, u1, lu1);
+#pragma unroll 1
+                for (int b = 0; b < kBlocks; ++b) {
+                    unsigned g0n = 0, lg0n = 0, u0n = 0, lu0n = 0, g1n = 0, lg1n = 0, u1n = 0, lu1n = 0;
+                    if (b + 1 < kBlocks) {
+                        const size_t bo = static_cast<size_t>(b + 1) * kBlkBytes;
+                        iq_load_block_raw<Format>(gb0 + bo, lane, g0n, lg0n);
+                        iq_load_block_raw<Format>(ub0 + bo, lane, u0n, lu0n);
+                        iq_load_block_raw<Format>(gb0 + kRowBytes + bo, lane, g1n, lg1n);
+                        iq_load_block_raw<Format>(ub0 + kRowBytes + bo, lane, u1n, lu1n);
+                    }
+                    const IqX8 x = iq_unpack_x8(__ldg(reinterpret_cast<const uint4*>(token + b * 256) + lane));
+                    uint4 q;
+                    float sc;
+                    iq_decode_block_bf16<Format>(g0, lg0, lane, q, sc);
+                    fg0 = iq_bf16_dot8(q, sc, x, fg0);
+                    iq_decode_block_bf16<Format>(u0, lu0, lane, q, sc);
+                    fu0 = iq_bf16_dot8(q, sc, x, fu0);
+                    iq_decode_block_bf16<Format>(g1, lg1, lane, q, sc);
+                    fg1 = iq_bf16_dot8(q, sc, x, fg1);
+                    iq_decode_block_bf16<Format>(u1, lu1, lane, q, sc);
+                    fu1 = iq_bf16_dot8(q, sc, x, fu1);
+                    g0 = g0n; lg0 = lg0n; u0 = u0n; lu0 = lu0n;
+                    g1 = g1n; lg1 = lg1n; u1 = u1n; lu1 = lu1n;
+                }
+                fg0 = reduce_gguf_dot<Format>(fg0);
+                fu0 = reduce_gguf_dot<Format>(fu0);
+                fg1 = reduce_gguf_dot<Format>(fg1);
+                fu1 = reduce_gguf_dot<Format>(fu1);
+                if (lane == 0) {
+                    out_bf16[r0 * 2304 + row0] = f32_to_bf16(gguf_swiglu(fg0, fu0, limit));
+                    out_bf16[r0 * 2304 + row0 + 1] = f32_to_bf16(gguf_swiglu(fg1, fu1, limit));
+                }
+            } else {
+                // Grouped count 2..=6: decode each weight block ONCE and reuse across all tokens
+                // in the group, keeping w1 and w3 sequential for zero register spills.
+                uint32_t packed_toks = 0;
+#pragma unroll
+                for (int i = 0; i < kMoeVerifyRows; ++i) {
+                    if (i < cnt) {
+                        const unsigned r = static_cast<unsigned>((packed_routes >> (8 * i)) & 255ull);
+                        packed_toks |= ((r / static_cast<unsigned>(top_k)) & 15u) << (4 * i);
+                    }
+                }
+#pragma unroll 1
+                for (int r_off = 0; r_off < 2; ++r_off) {
+                    const int row = row0 + r_off;
+                    const uint8_t* gb = expert.w1 + static_cast<size_t>(row) * kRowBytes;
+                    const uint8_t* ub = expert.w3 + static_cast<size_t>(row) * kRowBytes;
+                    float gd[kMoeVerifyRows] = {};
+                    float ud[kMoeVerifyRows] = {};
+                    {
+                        unsigned w0, m0;
+                        iq_load_block_raw<Format>(gb, lane, w0, m0);
+#pragma unroll 1
+                        for (int b = 0; b < kBlocks; ++b) {
+                            unsigned w0n = 0, m0n = 0;
+                            if (b + 1 < kBlocks) {
+                                iq_load_block_raw<Format>(gb + static_cast<size_t>(b + 1) * kBlkBytes, lane, w0n, m0n);
+                            }
+                            uint4 q;
+                            float sc;
+                            iq_decode_block_bf16<Format>(w0, m0, lane, q, sc);
+#pragma unroll
+                            for (int i = 0; i < kMoeVerifyRows; ++i) {
+                                if (i < cnt) {
+                                    const size_t tok = static_cast<size_t>((packed_toks >> (4 * i)) & 15u);
+                                    const IqX8 x = iq_unpack_x8(__ldg(
+                                        reinterpret_cast<const uint4*>(input + tok * 5120 + b * 256) + lane));
+                                    gd[i] = iq_bf16_dot8(q, sc, x, gd[i]);
+                                }
+                            }
+                            w0 = w0n; m0 = m0n;
+                        }
+                    }
+                    {
+                        unsigned w0, m0;
+                        iq_load_block_raw<Format>(ub, lane, w0, m0);
+#pragma unroll 1
+                        for (int b = 0; b < kBlocks; ++b) {
+                            unsigned w0n = 0, m0n = 0;
+                            if (b + 1 < kBlocks) {
+                                iq_load_block_raw<Format>(ub + static_cast<size_t>(b + 1) * kBlkBytes, lane, w0n, m0n);
+                            }
+                            uint4 q;
+                            float sc;
+                            iq_decode_block_bf16<Format>(w0, m0, lane, q, sc);
+#pragma unroll
+                            for (int i = 0; i < kMoeVerifyRows; ++i) {
+                                if (i < cnt) {
+                                    const size_t tok = static_cast<size_t>((packed_toks >> (4 * i)) & 15u);
+                                    const IqX8 x = iq_unpack_x8(__ldg(
+                                        reinterpret_cast<const uint4*>(input + tok * 5120 + b * 256) + lane));
+                                    ud[i] = iq_bf16_dot8(q, sc, x, ud[i]);
+                                }
+                            }
+                            w0 = w0n; m0 = m0n;
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < kMoeVerifyRows; ++i) {
+                        if (i < cnt) {
+                            const float gv = reduce_gguf_dot<Format>(gd[i]);
+                            const float uv = reduce_gguf_dot<Format>(ud[i]);
+                            if (lane == 0) {
+                                const size_t r = static_cast<size_t>((packed_routes >> (8 * i)) & 255ull);
+                                out_bf16[r * 2304 + row] = f32_to_bf16(gguf_swiglu(gv, uv, limit));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 __global__ void dfly2_add_expert_routes(
     const int32_t* topk_ids, const float* topk_weights, const float* partials,
     uint16_t* shared, int hidden) {
@@ -6665,24 +6969,27 @@ int ds_gguf_moe_routed_decode_overlapped(
         });
     }
 
-    // M = 3..=8 grouped decode: bit-for-bit 0-ULP identical to sequential!
-    const unsigned gate_tiles = (static_cast<unsigned>(inter) + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    const unsigned down_tiles = (static_cast<unsigned>(hidden) + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    // M = 3..=8 grouped decode: 2-row software-pipelined, BF16-LUT-hoisted IQ2/IQ3 kernel
+    // with GroupRows=6, bit-for-bit exact to the Wave 1 2-row kernels!
+    const unsigned gate_tiles_2row = (static_cast<unsigned>(inter) + 2 * kWarpsPerBlock - 1) / (2 * kWarpsPerBlock);
+    const unsigned down_tiles_2row = (static_cast<unsigned>(hidden) + 2 * kWarpsPerBlock - 1) / (2 * kWarpsPerBlock);
     const unsigned groups = min(routes, static_cast<size_t>(36));
-    gguf_bucket_expert_routes<><<<1, 512, 0, st>>>(topk_ids, route_plan, routes, n_experts, kBatch);
+    gguf_bucket_expert_routes<><<<1, 512, 0, st>>>(topk_ids, route_plan, routes, n_experts, kMoeVerifyRows);
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
     // Pass 1: VRAM-resident groups on main stream, concurrent with cold PCIe DMA.
     int s1 = dispatch_iq2([&]<DsGgufType F>() {
-        gguf_grouped_expert_kernel<F, false><<<dim3(gate_tiles, groups), kThreads, 0, st>>>(
-            input, source_experts, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit, false, true);
+        ensure_max_l1_carveout(gguf_grouped_iq_fast_kernel<F, false, false>);
+        gguf_grouped_iq_fast_kernel<F, false, false><<<dim3(gate_tiles_2row, groups), kThreads, 0, st>>>(
+            input, source_experts, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit, true);
         return cudaGetLastError();
     });
     if (s1 != cudaSuccess) return s1;
     s1 = dispatch_iq3([&]<DsGgufType F>() {
-        gguf_grouped_expert_kernel<F, true><<<dim3(down_tiles, groups), kThreads, 0, st>>>(
-            scratch, source_experts, route_plan, partials, routes, top_k, hidden, inter, 0.0f, false, true);
+        ensure_max_l1_carveout(gguf_grouped_iq_fast_kernel<F, true, false>);
+        gguf_grouped_iq_fast_kernel<F, true, false><<<dim3(down_tiles_2row, groups), kThreads, 0, st>>>(
+            scratch, source_experts, route_plan, partials, routes, top_k, hidden, inter, 0.0f, true);
         return cudaGetLastError();
     });
     if (s1 != cudaSuccess) return s1;
@@ -6692,18 +6999,18 @@ int ds_gguf_moe_routed_decode_overlapped(
     if (err != cudaSuccess) return err;
     const unsigned groups_cold = min(routes, static_cast<size_t>(8));
     int s2 = dispatch_iq2([&]<DsGgufType F>() {
-        gguf_grouped_expert_kernel<F, false, false, false, kBatch, false, true>
-            <<<dim3(gate_tiles, groups_cold), kThreads, 0, st>>>(
-                input, selected, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit,
-                false, false, source_experts, d_num_cold);
+        ensure_max_l1_carveout(gguf_grouped_iq_fast_kernel<F, false, true>);
+        gguf_grouped_iq_fast_kernel<F, false, true><<<dim3(gate_tiles_2row, groups_cold), kThreads, 0, st>>>(
+            input, selected, route_plan, scratch, routes, top_k, inter, hidden, swiglu_limit,
+            false, source_experts, d_num_cold);
         return cudaGetLastError();
     });
     if (s2 != cudaSuccess) return s2;
     s2 = dispatch_iq3([&]<DsGgufType F>() {
-        gguf_grouped_expert_kernel<F, true, false, false, kBatch, false, true>
-            <<<dim3(down_tiles, groups_cold), kThreads, 0, st>>>(
-                scratch, selected, route_plan, partials, routes, top_k, hidden, inter, 0.0f,
-                false, false, source_experts, d_num_cold);
+        ensure_max_l1_carveout(gguf_grouped_iq_fast_kernel<F, true, true>);
+        gguf_grouped_iq_fast_kernel<F, true, true><<<dim3(down_tiles_2row, groups_cold), kThreads, 0, st>>>(
+            scratch, selected, route_plan, partials, routes, top_k, hidden, inter, 0.0f,
+            false, source_experts, d_num_cold);
         return cudaGetLastError();
     });
     if (s2 != cudaSuccess) return s2;
