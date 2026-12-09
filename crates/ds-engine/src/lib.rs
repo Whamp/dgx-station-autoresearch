@@ -7,6 +7,7 @@ pub mod lane;
 pub mod metrics;
 pub mod model;
 mod nums;
+pub mod prompt_lookup;
 mod router_audit;
 pub mod scheduler;
 pub mod trace_dump;
