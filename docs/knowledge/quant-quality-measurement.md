@@ -313,6 +313,38 @@ honest "four transcripts" label on its interval.
 3. Two long-context retrieval items at 128K: a needle fact and a two-turn
    tool round trip, run three times each.
 
+**Canary, built 2026-12-09.** [canary.py](../../evals/quant_quality/canary.py)
+re-scores fixed Layer 1 samples in one cycle per checkpoint and compares each
+position's EAR@10 with
+[canary-frozen.json](../../evals/quant_quality/canary-frozen.json), which
+was frozen from canary runs at `9767aec`. Mix-128G uses three sessions at
+8K, two at 32K and one at 128K, and the cycle takes 217 s. Maya-S uses two
+at 8K and one at 32K, because its model load takes 130–200 s. The build is
+**broken** if the mean EAR@10 drops by 0.03 or more, or if any one sample
+drops by 0.06 or more. Approved precision changes must keep EAR@10 at or
+above 0.97 against the exact build, so they can move these scores by up to
+about 0.03. A whole quantization step, Maya-S to Mix-128G on the same
+samples, moves them by 0.05 to 0.08. Detection of an injected fault is
+**not measured** yet: the engine has no switch for one.
+
+Measured facts behind the rule:
+
+- Teacher-forced scores repeat exactly on the same build. Two Maya-S runs at
+  `e08f810` gave the same mean to six digits.
+- Mix-128G gives the same values in any sample order, and `e08f810`
+  reproduces `9767aec` exactly.
+- Maya-S values depend on what the engine processed earlier in the same
+  process. At `9767aec`, one 32K sample scored 0.9521 when it ran first and
+  0.9533 after two 8K samples. Maya-S does not fit in GPU memory, so the set
+  of experts already on the GPUs changes with history. The likely cause is
+  that cold and resident experts round differently (**inferred**). The
+  canary therefore always runs its samples in one fixed order in a fresh
+  process, and its frozen values come from canary runs, not from Layer 1.
+- The Maya-S Wave 3 decode changes (`cccb17d`, `4e0deb4`) changed Maya-S
+  teacher-forced scores: up to 0.14 at single positions and 6 of 384 top-1
+  choices, with no change in the mean (+0.0004 drop). The canary reports
+  this as "changed, within the precision tolerance".
+
 **Why plain pass^k fails as a rule.** If every item has a true pass rate q,
 all 72 trials pass with probability q⁷². To keep false alarms under 5%,
 q must be at least 0.99915. Proving that needs thousands of reference trials

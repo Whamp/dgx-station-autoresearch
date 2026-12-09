@@ -41,6 +41,31 @@ from DeepSeek's original weights after a long real context. The design is in
    python3 -I evals/quant_quality/summarize_depth.py results/ear10-external-*.json
    ```
 
+## Layer 2a canary
+
+The canary re-scores six Mix-128G samples or three Maya-S samples in one
+cycle and compares them with frozen known-good scores. Build the reference
+files once (they hold transcript text), then run one cycle with the
+checkpoint selected:
+
+```bash
+python3 -I evals/quant_quality/canary.py build \
+    --layer1 /mnt/models-2tb/quant-quality-data/layer1 \
+    --out /mnt/models-2tb/quant-quality-data/layer2a
+flock /home/will/tmp/rig-gpu.lock env DS_DRAFTER=none \
+  ./scripts/run_test_cycle.sh --command ./target/release/ds-bench \
+  --mode rig --ear10 prefill \
+  --ear10-external /mnt/models-2tb/quant-quality-data/layer2a/canary-reference-Mix-128G.json
+git checkout -- results/latest.md
+python3 -I evals/quant_quality/canary.py check results/ear10-external-<stamp>.json
+```
+
+`check` exits 1 when the build is broken. It prints "identical",
+"changed, within the precision tolerance" or "BROKEN" for each checkpoint.
+Keep the sample order: Maya-S scores depend on what ran earlier in the same
+process. Refreeze with `canary.py freeze <reports>` only from canary runs of
+a build you have accepted.
+
 [layer1-depth-manifest-20261209.json](layer1-depth-manifest-20261209.json)
 lists the sessions, cuts, prompt token counts and reference file hashes
 behind the 2026-12-09 results.
