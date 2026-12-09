@@ -17,6 +17,8 @@ use ds_frontend::{
 use ds_weights::GgufWeightStore;
 use serde::Serialize;
 
+use crate::nums::{count_f64, whole_index};
+
 const SCORED_TOKENS: usize = 128;
 const DOMAINS: [&str; 5] = ["rust", "python", "math", "technical", "needle"];
 
@@ -50,7 +52,7 @@ struct Metrics {
 }
 
 #[derive(Serialize)]
-struct Position {
+struct ScoredPosition {
     domain: &'static str,
     position: usize,
     token: u32,
@@ -76,10 +78,11 @@ struct Summary {
 struct Evaluation {
     candidate: &'static str,
     summary: Summary,
-    positions: Vec<Position>,
+    positions: Vec<ScoredPosition>,
 }
 
 /// Native score rows can be transferred between runs with different kernel settings.
+#[derive(Clone, Copy)]
 pub(crate) enum NativeLogits<'a> {
     Write(&'a Path),
     Read(&'a Path),
@@ -111,11 +114,15 @@ impl NativeRouter<'_> {
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "the summary line is part of the benchmark's output contract"
+)]
 fn native_report(
     scope: Scope,
     checkpoint: &Path,
     routing: NativeRouter<'_>,
-    positions: &[Position],
+    positions: &[ScoredPosition],
     expected: usize,
 ) -> Result<(bool, serde_json::Value)> {
     ensure!(
@@ -194,6 +201,10 @@ impl NativeLogitFile {
         }
     }
 
+    #[expect(
+        clippy::print_stderr,
+        reason = "per-domain progress lines are part of the benchmark's output contract"
+    )]
     fn evaluate(
         &mut self,
         runner: &mut RigModelRunner,
@@ -201,7 +212,7 @@ impl NativeLogitFile {
         scope: Scope,
         mut router: Option<&mut Self>,
         deadline: Instant,
-    ) -> Result<Vec<Position>> {
+    ) -> Result<Vec<ScoredPosition>> {
         let vocab = ds_config::ds41::VOCAB_SIZE;
         let mut bytes = vec![0; vocab * size_of::<f32>()];
         let mut reference = vec![0.0; vocab];
@@ -217,10 +228,10 @@ impl NativeLogitFile {
                 *prompt_len
             };
             let first_scored = tokens.len() - SCORED_TOKENS;
-            let score = |position, row: &[f32]| {
+            let record_row = |position, row: &[f32]| {
                 ensure!(row.len() == vocab, "unexpected native logit row width");
                 if let Some(metrics) = self.score_row(row, &mut bytes, &mut reference)? {
-                    positions.push(Position {
+                    positions.push(ScoredPosition {
                         domain,
                         position,
                         token: tokens[position],
@@ -240,7 +251,7 @@ impl NativeLogitFile {
                     first_scored,
                     scope.decode_width(),
                     trace,
-                    score,
+                    record_row,
                 )?;
                 if let Self::Write(output) = file {
                     trace.write(output)?;
@@ -252,7 +263,7 @@ impl NativeLogitFile {
                     first_scored,
                     scope.decode_width(),
                     GgufActivationMode::default(),
-                    score,
+                    record_row,
                 )?;
             }
             eprintln!("Native EAR {scope:?} {domain} completed");
@@ -344,25 +355,26 @@ fn compare(reference: &[f32], candidate: &[f32]) -> Result<Metrics> {
         ear: ear.min(1.0),
         kl: kl.max(0.0),
         top1_agreement: reference_top[0] == candidate_top[0],
-        top5_overlap: reference_top[..5]
-            .iter()
-            .filter(|id| candidate_top[..5].contains(id))
-            .count() as f64
-            / 5.0,
+        top5_overlap: count_f64(
+            reference_top[..5]
+                .iter()
+                .filter(|id| candidate_top[..5].contains(id))
+                .count(),
+        ) / 5.0,
         max_abs_logit_diff,
     })
 }
 
-fn summarize(positions: &[Position]) -> Summary {
+fn summarize(positions: &[ScoredPosition]) -> Summary {
     let mut ear10: Vec<_> = positions.iter().map(|p| p.metrics.ear10).collect();
     ear10.sort_by(f64::total_cmp);
     let quantile = |fraction: f64| {
-        let index = fraction * (ear10.len() - 1) as f64;
-        let lower = index.floor() as usize;
+        let index = fraction * count_f64(ear10.len() - 1);
+        let lower = whole_index(index.floor());
         let fraction = index.fract();
-        ear10[lower] * (1.0 - fraction) + ear10[index.ceil() as usize] * fraction
+        ear10[lower] * (1.0 - fraction) + ear10[whole_index(index.ceil())] * fraction
     };
-    let n = positions.len() as f64;
+    let n = count_f64(positions.len());
     Summary {
         positions: positions.len(),
         ear10_mean: ear10.iter().sum::<f64>() / n,
@@ -371,11 +383,12 @@ fn summarize(positions: &[Position]) -> Summary {
         ear10_min: ear10[0],
         full_vocab_ear_mean: positions.iter().map(|p| p.metrics.ear).sum::<f64>() / n,
         kl_mean: positions.iter().map(|p| p.metrics.kl).sum::<f64>() / n,
-        top1_agreement: positions
-            .iter()
-            .filter(|p| p.metrics.top1_agreement)
-            .count() as f64
-            / n,
+        top1_agreement: count_f64(
+            positions
+                .iter()
+                .filter(|p| p.metrics.top1_agreement)
+                .count(),
+        ) / n,
         top5_agreement: positions
             .iter()
             .map(|p| p.metrics.top5_overlap)
@@ -410,9 +423,14 @@ fn calibration(tokenizer: &DeepSeekTokenizer, domain: &str) -> Result<(Vec<u32>,
         _ => anyhow::bail!("unknown EAR domain {domain:?}"),
     };
     let mut tokens = if domain == "needle" {
-        let filler: String = (0..512)
-            .map(|i| format!("Ledger sector {i} records routine inventory and a periodic calibration check.\n"))
-            .collect();
+        let filler = (0..512).fold(String::new(), |mut filler, i| {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                filler,
+                "Ledger sector {i} records routine inventory and a periodic calibration check."
+            );
+            filler
+        });
         let mut tokens = tokenizer.encode(&format!("{BOS_TOKEN}{USER_TOKEN}{filler}"))?;
         let tail = tokenizer.encode(&format!(
             "\nThe active ledger assigns the audit code 47 to the violet coupler.\n\
@@ -437,6 +455,15 @@ fn calibration(tokenizer: &DeepSeekTokenizer, domain: &str) -> Result<(Vec<u32>,
     Ok((tokens, prompt_len))
 }
 
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "progress and result lines are part of the benchmark's output contract"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "loads the model, scores every candidate in order, then writes one report"
+)]
 pub(crate) fn run(
     scope: Scope,
     domain: Option<&str>,
@@ -592,7 +619,7 @@ pub(crate) fn run(
                     scope.decode_width(),
                     *mode,
                     |position, row| {
-                        observations[index].push(Position {
+                        observations[index].push(ScoredPosition {
                             domain,
                             position,
                             token: tokens[position],
@@ -657,16 +684,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ear10_renormalizes_on_the_references_top_ten() -> Result<()> {
+    fn ear10_renormalizes_on_the_references_top_ten() {
         let reference = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -20.0];
         let mut candidate = reference;
         candidate[10] = 10.0;
-        let m = compare(&reference, &candidate)?;
+        let m = compare(&reference, &candidate).expect("equal-length rows compare");
         assert!((m.ear10 - 1.0).abs() < 1e-12);
         assert!(m.ear < 0.002);
         assert!(m.kl > 6.0);
         assert!(!m.top1_agreement);
         assert_eq!(m.top5_overlap, 0.8);
-        Ok(())
     }
 }

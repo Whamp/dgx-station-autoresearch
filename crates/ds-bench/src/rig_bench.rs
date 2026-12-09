@@ -1,4 +1,4 @@
-//! GPU-only SM86 kernel and PCIe transfer benchmarks for an idle server60 rig.
+//! GPU-only SM86 kernel and `PCIe` transfer benchmarks for an idle server60 rig.
 
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,8 @@ use ds_cuda::{CudaStream, DeviceBuf, DsGgufType, PinnedHostBuf, RigCluster, chec
 use ds_weights::DType;
 use half::bf16;
 use serde::Serialize;
+
+use crate::nums::{count_f64, count_i32, gguf_format_code, idx_usize};
 
 #[derive(Debug, Serialize)]
 pub(super) struct KernelBenchResult {
@@ -74,9 +76,9 @@ fn bench_gguf_gemv(stream: &CudaStream, deadline: Instant) -> Result<Vec<KernelB
         ),
     ];
 
-    let activation = vec![bf16::ONE.to_bits(); 8 * INPUT_DIM as usize];
+    let activation = vec![bf16::ONE.to_bits(); 8 * idx_usize(INPUT_DIM)];
     let input = DeviceBuf::from_slice(&activation, stream)?;
-    let mut output = DeviceBuf::<u16>::alloc(8 * OUTPUT_DIM as usize)?;
+    let mut output = DeviceBuf::<u16>::alloc(8 * idx_usize(OUTPUT_DIM))?;
     stream.sync()?;
 
     let mut results = Vec::new();
@@ -85,7 +87,7 @@ fn bench_gguf_gemv(stream: &CudaStream, deadline: Instant) -> Result<Vec<KernelB
             Instant::now() < deadline,
             "SM86 GEMV benchmark deadline exceeded"
         );
-        let bytes = dtype.tensor_byte_len((OUTPUT_DIM * INPUT_DIM) as usize)?;
+        let bytes = dtype.tensor_byte_len(idx_usize(OUTPUT_DIM * INPUT_DIM))?;
         let encoded = vec![0x22u8; bytes];
         let weights = DeviceBuf::from_slice(&encoded, stream)?;
         stream.sync()?;
@@ -178,15 +180,15 @@ fn bench_gguf_prefill(
                         // SAFETY: The existing prefill workspace fits all activation blocks.
                         let status = unsafe {
                             ffi::ds_gguf_q8_matmul(
-                                format as i32,
+                                gguf_format_code(format),
                                 input.as_ptr(),
                                 ffi::DsGgufSlicePtrs { slices },
                                 output.as_mut_ptr(),
                                 staging.as_mut_ptr(),
                                 staging.len(),
-                                rows as i32,
-                                N as i32,
-                                K as i32,
+                                count_i32(rows),
+                                count_i32(N),
+                                count_i32(K),
                                 1,
                                 1,
                                 stream.raw(),
@@ -306,12 +308,12 @@ fn measure_gpu_work(
     let launched = (0..ITERS).try_for_each(|_| enqueue());
     let synced = stream.sync();
     launched.and(synced)?;
-    let avg = start.elapsed().max(Duration::from_nanos(1)).as_secs_f64() / ITERS as f64;
+    let avg = start.elapsed().max(Duration::from_nanos(1)).as_secs_f64() / count_f64(ITERS);
     Ok(KernelBenchResult {
         name,
         tier,
         iters: ITERS,
         avg_us: avg * 1e6,
-        effective_gb_s: bytes as f64 / avg / 1e9,
+        effective_gb_s: count_f64(bytes) / avg / 1e9,
     })
 }
