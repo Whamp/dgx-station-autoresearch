@@ -3802,6 +3802,32 @@ mod tests {
     use super::*;
     use half::bf16;
 
+    /// Narrows a test shape, count or index into the `i32` kernel ABI; test values always fit.
+    fn i32_of(v: usize) -> i32 {
+        i32::try_from(v).expect("test value fits i32")
+    }
+
+    /// Low byte of a wider codebook index, exactly what `as u8` gives; the high bits are packed
+    /// separately.
+    fn low_byte(v: usize) -> u8 {
+        v.to_le_bytes()[0]
+    }
+
+    /// Converts a test count to `f64` exactly; test counts stay below 2^32.
+    fn f64_of(v: usize) -> f64 {
+        f64::from(u32::try_from(v).expect("test count fits u32"))
+    }
+
+    /// Rounds an `f64` reference value to the nearest `f32` for a kernel input.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::as_conversions,
+        reason = "intentional round-to-nearest of reference log-probabilities to f32 kernel inputs"
+    )]
+    fn f64_to_f32(v: f64) -> f32 {
+        v as f32
+    }
+
     const GGUF_TEST_FORMATS: [DsGgufType; 11] = [
         DsGgufType::Q8_0,
         DsGgufType::Q6_K,
@@ -3861,20 +3887,20 @@ mod tests {
         match format {
             Ty::Q8_0 => {
                 for (i, value) in values.iter_mut().enumerate() {
-                    let q = ((i * 13 + seed) % 37) as i8 - 18;
-                    packed[2 + i] = q as u8;
+                    let q = i8::try_from((i * 13 + seed) % 37).unwrap() - 18;
+                    packed[2 + i] = q.cast_unsigned();
                     *value = d * f32::from(q);
                 }
             }
             Ty::MXFP4 => {
-                let exponent = 122 + (seed % 4) as u8;
+                let exponent = 122 + u8::try_from(seed % 4).unwrap();
                 packed[0] = exponent;
                 for (i, value) in values.iter_mut().enumerate() {
                     let q = (i * 5 + i / 16 * 7 + seed) % 16;
                     if i < 16 {
-                        packed[1 + i] = q as u8;
+                        packed[1 + i] = u8::try_from(q).unwrap();
                     } else {
-                        packed[i - 15] |= (q as u8) << 4;
+                        packed[i - 15] |= u8::try_from(q).unwrap() << 4;
                     }
                     *value = 2.0f32.powi(i32::from(exponent) - 127) * MXFP4[q];
                 }
@@ -3885,20 +3911,20 @@ mod tests {
                 for (i, value) in values.iter_mut().enumerate() {
                     let q = (i * 11 + seed) % 64;
                     let quarter = (i % 128) / 32;
-                    let scale = ((i / 16 + seed) % 9) as i8 - 4;
+                    let scale = i8::try_from((i / 16 + seed) % 9).unwrap() - 4;
                     let low = (i / 128) * 64 + i % 64;
-                    packed[low] |= ((q & 15) as u8) << (4 * (quarter / 2));
-                    packed[128 + (i / 128) * 32 + i % 32] |= ((q >> 4) as u8) << (2 * quarter);
-                    packed[192 + i / 16] = scale as u8;
-                    *value = d * f32::from(scale) * (q as f32 - 32.0);
+                    packed[low] |= u8::try_from(q & 15).unwrap() << (4 * (quarter / 2));
+                    packed[128 + (i / 128) * 32 + i % 32] |= u8::try_from(q >> 4).unwrap() << (2 * quarter);
+                    packed[192 + i / 16] = scale.cast_unsigned();
+                    *value = d * f32::from(scale) * (size_f32(q) - 32.0);
                 }
             }
             Ty::Q4_K | Ty::Q5_K => {
                 let min = 1.0 / 128.0;
                 packed[2..4].copy_from_slice(&half::f16::from_f32(min).to_bits().to_le_bytes());
                 for sub in 0..8 {
-                    let scale = ((sub + seed) * 13 % 64) as u8;
-                    let offset = ((sub + seed) * 17 % 64) as u8;
+                    let scale = u8::try_from((sub + seed) * 13 % 64).unwrap();
+                    let offset = u8::try_from((sub + seed) * 17 % 64).unwrap();
                     let scales = &mut packed[4..16];
                     if sub < 4 {
                         scales[sub] = scale;
@@ -3910,7 +3936,7 @@ mod tests {
                     }
                     for lane in 0..32 {
                         let levels = if format == Ty::Q4_K { 16 } else { 32 };
-                        let q = ((lane * 5 + sub * 7 + seed) % levels) as u8;
+                        let q = u8::try_from((lane * 5 + sub * 7 + seed) % levels).unwrap();
                         let bytes = if format == Ty::Q4_K { 16 } else { 48 };
                         packed[bytes + sub / 2 * 32 + lane] |= (q & 15) << (4 * (sub % 2));
                         if format == Ty::Q5_K {
@@ -3935,19 +3961,19 @@ mod tests {
                         let negative =
                             (chunk + group * usize::from(format == Ty::IQ1_M) + seed) % 2 != 0;
                         if format == Ty::IQ1_S {
-                            packed[2 + 4 * chunk + group] = index as u8;
-                            headers |= ((index >> 8) as u16) << (3 * group);
-                            headers |= (scale as u16) << 12 | (u16::from(negative) << 15);
+                            packed[2 + 4 * chunk + group] = low_byte(index);
+                            headers |= u16::try_from(index >> 8).unwrap() << (3 * group);
+                            headers |= u16::try_from(scale).unwrap() << 12 | (u16::from(negative) << 15);
                         } else {
-                            packed[4 * chunk + group] = index as u8;
+                            packed[4 * chunk + group] = low_byte(index);
                             headers |=
-                                ((index >> 8) as u16 | (u16::from(negative) << 3)) << (4 * group);
-                            scales |= (scale as u16) << (3 * shift);
+                                (u16::try_from(index >> 8).unwrap() | (u16::from(negative) << 3)) << (4 * group);
+                            scales |= u16::try_from(scale).unwrap() << (3 * shift);
                         }
                         let delta = if negative { -0.125 } else { 0.125 };
                         for (j, q) in grid.to_le_bytes().into_iter().enumerate() {
                             values[32 * chunk + 8 * group + j] =
-                                d * (2 * scale + 1) as f32 * (f32::from(q as i8) + delta);
+                                d * size_f32(2 * scale + 1) * (f32::from(q.cast_signed()) + delta);
                         }
                     }
                     let header_offset = if format == Ty::IQ1_S { 34 } else { 32 } + 2 * chunk;
@@ -3966,30 +3992,30 @@ mod tests {
                 for chunk in 0..8 {
                     let primary = (chunk * 3 + seed) % 16;
                     let secondary = (primary + 7) % 16;
-                    let mut aux = (primary as u32) << 28;
+                    let mut aux = u32::try_from(primary).unwrap() << 28;
                     for group in 0..4 {
                         let sample = (group + chunk + seed) % 4;
-                        let sign = ((sample * 37 + chunk + seed) % 128) as u8;
+                        let sign = u8::try_from((sample * 37 + chunk + seed) % 128).unwrap();
                         let (grid, signs, scale) = match format {
                             Ty::IQ2_XXS => {
                                 let (index, grid) = IQ2_XXS[sample];
-                                packed[2 + chunk * 8 + group] = index as u8;
+                                packed[2 + chunk * 8 + group] = u8::try_from(index).unwrap();
                                 aux |= u32::from(sign) << (7 * group);
                                 (
                                     grid.to_le_bytes(),
-                                    sign | ((sign.count_ones() as u8 & 1) << 7),
-                                    d * (primary as f32 + 0.5) / 4.,
+                                    sign | ((u8::try_from(sign.count_ones()).unwrap() & 1) << 7),
+                                    d * (size_f32(primary) + 0.5) / 4.,
                                 )
                             }
                             Ty::IQ2_S => {
                                 let (index, grid) = IQ2_S[sample];
-                                packed[2 + chunk * 4 + group] = index as u8;
-                                packed[66 + chunk] |= ((index >> 8) as u8) << (2 * group);
+                                packed[2 + chunk * 4 + group] = low_byte(index);
+                                packed[66 + chunk] |= u8::try_from(index >> 8).unwrap() << (2 * group);
                                 let signs = sign ^ 0xa5;
                                 packed[34 + chunk * 4 + group] = signs;
-                                packed[74 + chunk] = (primary | (secondary << 4)) as u8;
+                                packed[74 + chunk] = u8::try_from(primary | (secondary << 4)).unwrap();
                                 let scale = if group < 2 { primary } else { secondary };
-                                (grid.to_le_bytes(), signs, d * (scale as f32 + 0.5) / 4.)
+                                (grid.to_le_bytes(), signs, d * (size_f32(scale) + 0.5) / 4.)
                             }
                             Ty::IQ3_XXS | Ty::IQ3_S => {
                                 let codebook = if format == Ty::IQ3_XXS {
@@ -4000,24 +4026,24 @@ mod tests {
                                 let (lo, grid_lo) = codebook[sample];
                                 let (hi, grid_hi) = codebook[(sample + 2) % 4];
                                 let offset = 2 + 8 * chunk + 2 * group;
-                                packed[offset] = lo as u8;
-                                packed[offset + 1] = hi as u8;
+                                packed[offset] = low_byte(lo);
+                                packed[offset + 1] = low_byte(hi);
                                 let codes =
                                     (u64::from(grid_lo) | (u64::from(grid_hi) << 32)).to_le_bytes();
                                 if format == Ty::IQ3_XXS {
                                     aux |= u32::from(sign) << (7 * group);
                                     (
                                         codes,
-                                        sign | ((sign.count_ones() as u8 & 1) << 7),
-                                        d * (primary as f32 + 0.5) / 2.,
+                                        sign | ((u8::try_from(sign.count_ones()).unwrap() & 1) << 7),
+                                        d * (size_f32(primary) + 0.5) / 2.,
                                     )
                                 } else {
                                     let signs = sign ^ 0xa5;
                                     packed[66 + chunk] |=
-                                        (((lo >> 8) | ((hi >> 8) << 1)) as u8) << (2 * group);
+                                        u8::try_from((lo >> 8) | ((hi >> 8) << 1)).unwrap() << (2 * group);
                                     packed[74 + chunk * 4 + group] = signs;
-                                    packed[106 + chunk / 2] |= (primary as u8) << (4 * (chunk % 2));
-                                    (codes, signs, d * (2 * primary + 1) as f32)
+                                    packed[106 + chunk / 2] |= u8::try_from(primary).unwrap() << (4 * (chunk % 2));
+                                    (codes, signs, d * size_f32(2 * primary + 1))
                                 }
                             }
                             _ => unreachable!("test only packs IQ2 or IQ3 here"),
@@ -4060,7 +4086,7 @@ mod tests {
 
     fn gguf_test_input(n: usize) -> Vec<u16> {
         (0..n)
-            .map(|i| gguf_test_bf16((((i * 19 + i / 97) % 31) as f32 - 15.0) / 512.0))
+            .map(|i| gguf_test_bf16((size_f32((i * 19 + i / 97) % 31) - 15.0) / 512.0))
             .collect()
     }
 
@@ -4149,8 +4175,8 @@ mod tests {
         for gpu in [0, 1, 2, 3, 0] {
             rig.set_device(gpu)?;
             let stream = rig.create_stream()?;
-            let row_value = |row| (row % 7 + gpu + 1) as f32;
-            let col_value = |col| (col % 5 + 1) as f32;
+            let row_value = |row| size_f32(row % 7 + gpu + 1);
+            let col_value = |col| size_f32(col % 5 + 1);
             let input = (0..M * K)
                 .map(|i| gguf_test_bf16(row_value(i / K)))
                 .collect::<Vec<_>>();
@@ -4179,9 +4205,9 @@ mod tests {
                         input.as_ptr(),
                         weights.as_ptr(),
                         bf16_out.as_mut_ptr(),
-                        M as i32,
-                        N as i32,
-                        K as i32,
+                        i32_of(M),
+                        i32_of(N),
+                        i32_of(K),
                         stream.raw(),
                     ),
                     "cuBLASLt BF16 output on selected GPU",
@@ -4191,9 +4217,9 @@ mod tests {
                         input.as_ptr(),
                         weights.as_ptr(),
                         f32_out.as_mut_ptr(),
-                        M as i32,
-                        N as i32,
-                        K as i32,
+                        i32_of(M),
+                        i32_of(N),
+                        i32_of(K),
                         stream.raw(),
                     ),
                     "cuBLASLt FP32 output on selected GPU",
@@ -4203,9 +4229,9 @@ mod tests {
                         half_input.as_ptr(),
                         half_weights.as_ptr(),
                         half_out.as_mut_ptr(),
-                        M as i32,
-                        N as i32,
-                        K as i32,
+                        i32_of(M),
+                        i32_of(N),
+                        i32_of(K),
                         stream.raw(),
                     ),
                     "cuBLASLt FP16 input on selected GPU",
@@ -4219,7 +4245,7 @@ mod tests {
             half_out.copy_to_host(&mut half_result, &stream)?;
             assert_eq!(f32_result, half_result, "GPU {gpu} FP16 input");
             for (i, (&got_bf16, got_f32)) in bf16_result.iter().zip(f32_result).enumerate() {
-                let expected = row_value(i / N) * col_value(i % N) * K as f32;
+                let expected = row_value(i / N) * col_value(i % N) * size_f32(K);
                 assert_eq!(got_bf16, gguf_test_bf16(expected), "GPU {gpu}, index {i}");
                 assert_eq!(
                     got_f32.to_bits(),
@@ -4261,11 +4287,11 @@ mod tests {
         for (row, blocks) in packed.chunks_exact_mut(K / 32 * 34).enumerate() {
             for block in blocks.chunks_exact_mut(34) {
                 block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
-                block[2..].fill((row % 7 + 1) as u8);
+                block[2..].fill(u8::try_from(row % 7 + 1).unwrap());
             }
         }
         let input: Vec<_> = (0..M * K)
-            .map(|i| gguf_test_bf16((i / K % 5 + 1) as f32))
+            .map(|i| gguf_test_bf16(size_f32(i / K % 5 + 1)))
             .collect();
         let input = DeviceBuf::from_slice(&input, &stream)?;
         let weights = DeviceBuf::from_slice(&packed, &stream)?;
@@ -4296,7 +4322,7 @@ mod tests {
         assert_eq!(got, expected);
         for (i, value) in got.into_iter().enumerate() {
             let expected = (i / N % 5 + 1) * (i % N % 7 + 1) * K;
-            assert_eq!(value, gguf_test_bf16(expected as f32), "output index {i}");
+            assert_eq!(value, gguf_test_bf16(size_f32(expected)), "output index {i}");
         }
         eprintln!(
             "GGUF Q8_0 prefill M={M}, N={N}, K={K}: native={native_us:.3} us, tiled={staged_us:.3} us, speedup={:.3}x",
@@ -4311,7 +4337,7 @@ mod tests {
             blocks[..2].copy_from_slice(&delta.to_le_bytes());
             blocks[2] = 1;
             blocks[34..36].copy_from_slice(&0x3c00u16.to_le_bytes());
-            blocks[36] = (-1i8) as u8;
+            blocks[36] = (-1i8).cast_unsigned();
         }
         let input = DeviceBuf::from_slice(&vec![gguf_test_bf16(1.0); M * SMALL_K], &stream)?;
         let weights = DeviceBuf::from_slice(&mixed_rows, &stream)?;
@@ -4351,7 +4377,7 @@ mod tests {
             blocks[..2].copy_from_slice(&scale.to_le_bytes());
             blocks[2] = 3;
             blocks[34..36].copy_from_slice(&0x3c00u16.to_le_bytes());
-            blocks[36] = (-3i8) as u8;
+            blocks[36] = (-3i8).cast_unsigned();
         }
         let input_value = |row| if row % 2 == 0 { 1.0 } else { 131_072.0 };
         let input = DeviceBuf::from_slice(
@@ -4533,8 +4559,8 @@ mod tests {
                             weights.as_ptr(),
                             independent.as_ptr().cast_mut().add(row * n),
                             1,
-                            n as i32,
-                            k as i32,
+                            i32_of(n),
+                            i32_of(k),
                             stream.raw(),
                         )
                     },
@@ -4650,7 +4676,7 @@ mod tests {
         table.entries.copy_to_host(&mut descriptors, &stream)?;
         let mut ids = [0; M * TOP_K];
         for (index, row) in ids.as_chunks_mut::<TOP_K>().0.iter_mut().enumerate() {
-            *row = [(index / 4) as i32, -1];
+            *row = [i32_of(index / 4), -1];
         }
         ids[1] = 4;
         let ids = DeviceBuf::from_slice(&ids, &stream)?;
@@ -4702,12 +4728,12 @@ mod tests {
                     descriptors.as_ptr(),
                     intermediate.as_mut_ptr(),
                     staged.as_mut_ptr(),
-                    M as i32,
-                    TOP_K as i32,
-                    HIDDEN as i32,
-                    INTER as i32,
+                    i32_of(M),
+                    i32_of(TOP_K),
+                    i32_of(HIDDEN),
+                    i32_of(INTER),
                     7.0,
-                    experts.len() as i32,
+                    i32_of(experts.len()),
                     format.abi_code(),
                     format.abi_code(),
                     workspace.routes.as_mut_ptr(),
@@ -4746,12 +4772,12 @@ mod tests {
                             table.entries.as_ptr(),
                             intermediate.as_mut_ptr(),
                             staged.as_mut_ptr(),
-                            M as i32,
-                            TOP_K as i32,
-                            HIDDEN as i32,
-                            INTER as i32,
+                            i32_of(M),
+                            i32_of(TOP_K),
+                            i32_of(HIDDEN),
+                            i32_of(INTER),
                             7.0,
-                            experts.len() as i32,
+                            i32_of(experts.len()),
                             format.abi_code(),
                             format.abi_code(),
                             workspace.routes.as_mut_ptr(),
@@ -4788,9 +4814,9 @@ mod tests {
         let mut all_device = Vec::new();
         for i in 0..TOP_K * 3 {
             // Valid IQ1_S blocks, with a different scale and grid pattern per matrix.
-            let mut bytes = vec![(22 + i) as u8; weight_bytes];
+            let mut bytes = vec![u8::try_from(22 + i).unwrap(); weight_bytes];
             for block in bytes.chunks_exact_mut(50) {
-                block[..2].copy_from_slice(&(0x2000 + i as u16 * 48).to_le_bytes());
+                block[..2].copy_from_slice(&(0x2000 + u16::try_from(i).unwrap() * 48).to_le_bytes());
             }
             all_device.push(DeviceBuf::from_slice(&bytes, &stream)?);
         }
@@ -4823,10 +4849,10 @@ mod tests {
                 let routes = m * TOP_K;
                 let input = DeviceBuf::from_slice(&gguf_test_input(m * HIDDEN), &stream)?;
                 let mut ids = (0..routes)
-                    .map(|i| ((i / TOP_K + i % TOP_K) % TOP_K) as i32)
+                    .map(|i| i32_of((i / TOP_K + i % TOP_K) % TOP_K))
                     .collect::<Vec<_>>();
                 let weights = (0..routes)
-                    .map(|i| (i % TOP_K + 1) as f32 / 32.0)
+                    .map(|i| size_f32(i % TOP_K + 1) / 32.0)
                     .collect::<Vec<_>>();
                 let mut device_ids = DeviceBuf::from_slice(&ids, &stream)?;
                 let device_weights = DeviceBuf::from_slice(&weights, &stream)?;
@@ -4850,14 +4876,14 @@ mod tests {
                             table.entries.as_ptr(),
                             native_scratch.as_mut_ptr(),
                             native.as_mut_ptr(),
-                            m as i32,
-                            TOP_K as i32,
-                            HIDDEN as i32,
-                            INTER as i32,
+                            i32_of(m),
+                            i32_of(TOP_K),
+                            i32_of(HIDDEN),
+                            i32_of(INTER),
                             7.0,
                             1.75,
                             zero_out,
-                            TOP_K as i32,
+                            i32_of(TOP_K),
                             stream.raw(),
                         )
                     } else {
@@ -4873,14 +4899,14 @@ mod tests {
                             table.entries.as_ptr(),
                             typed_scratch.as_mut_ptr(),
                             typed.as_mut_ptr(),
-                            m as i32,
-                            TOP_K as i32,
-                            HIDDEN as i32,
-                            INTER as i32,
+                            i32_of(m),
+                            i32_of(TOP_K),
+                            i32_of(HIDDEN),
+                            i32_of(INTER),
                             7.0,
                             1.75,
                             zero_out,
-                            TOP_K as i32,
+                            i32_of(TOP_K),
                             format.abi_code(),
                             format.abi_code(),
                             plan,
@@ -4897,7 +4923,7 @@ mod tests {
                 );
 
                 ids[0] = -1;
-                ids[routes - 1] = TOP_K as i32;
+                ids[routes - 1] = i32_of(TOP_K);
                 device_ids.copy_from_host(&ids, &stream)?;
                 run(true, &device_ids, false)?;
                 let options = GgufMoeOptions {
@@ -5014,9 +5040,9 @@ mod tests {
                                 output.as_ptr().cast_mut(),
                                 scratch.as_ptr().cast_mut(),
                                 scratch.len(),
-                                rows as i32,
-                                N as i32,
-                                K as i32,
+                                i32_of(rows),
+                                i32_of(N),
+                                i32_of(K),
                                 1,
                                 tensor,
                                 stream.raw(),
@@ -5234,7 +5260,7 @@ mod tests {
             let zero = [0.0; DIM];
             for (token, &id) in got.chunks_exact(HC * DIM).zip(&ids) {
                 let expected = if id < 3 {
-                    &weights[id as usize * DIM..][..DIM]
+                    &weights[usize::try_from(id).unwrap() * DIM..][..DIM]
                 } else {
                     &zero
                 };
@@ -5379,7 +5405,7 @@ mod tests {
         let mut expected_inter = vec![0; scratch.len()];
         let mut cpu_parts = vec![0.0; M * TOP_K * HIDDEN];
         for (route, &id) in ids.iter().enumerate() {
-            let Some(matrix) = matrices.get(id as usize) else {
+            let Some(matrix) = usize::try_from(id).ok().and_then(|id| matrices.get(id)) else {
                 continue;
             };
             let x = &input[route / TOP_K * HIDDEN..][..HIDDEN];
@@ -5528,18 +5554,19 @@ mod tests {
         rows.extend(q6);
         check(gguf_q6_k_gemv_bf16, rows, [1., 1., 1., 9., 1., 1., 1., -2.]);
 
-        for (kernel, high_bytes, expected) in [
+        let cases: [(Kernel, usize, [f32; 8]); 2] = [
             (
-                gguf_q4_k_gemv_bf16 as Kernel,
+                gguf_q4_k_gemv_bf16,
                 0,
                 [17., 17., 17., 17., 34., 17., 2., 2.],
             ),
             (
-                gguf_q5_k_gemv_bf16 as Kernel,
+                gguf_q5_k_gemv_bf16,
                 32,
                 [17., 17., 17., 17., 306., 17., 2., 18.],
             ),
-        ] {
+        ];
+        for (kernel, high_bytes, expected) in cases {
             let mut block = vec![0x32; 144 + high_bytes];
             set_scale(&mut block, 0, 0x3c00);
             set_scale(&mut block, 2, 0x3c00);
@@ -5591,7 +5618,7 @@ mod tests {
         let mut pinned = PinnedArena::new(4 * 1024 * 1024).expect("pinned arena");
         let dim = 5120usize;
         let x_host: Vec<u16> = (0..dim)
-            .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.25).to_bits())
+            .map(|i| bf16::from_f32((size_f32(i % 17) - 8.0) * 0.25).to_bits())
             .collect();
         let w_host: Vec<u16> = vec![bf16::from_f32(1.0).to_bits(); dim];
         let x_dev = DeviceBuf::from_slice(&x_host, &stream).unwrap();
@@ -5604,7 +5631,7 @@ mod tests {
                     w_dev.as_ptr(),
                     y_dev.as_mut_ptr(),
                     1,
-                    dim as i32,
+                    i32_of(dim),
                     1e-20,
                     stream.raw(),
                 )
@@ -5623,7 +5650,7 @@ mod tests {
                 v * v
             })
             .sum::<f32>()
-            / dim as f32;
+            / size_f32(dim);
         let inv_rms = (mean_sq + 1e-20).sqrt().recip();
         for i in 0..16 {
             let expected = bf16::from_bits(x_host[i]).to_f32() * inv_rms;
@@ -5657,8 +5684,8 @@ mod tests {
                     post_dev.as_mut_ptr(),
                     comb_dev.as_mut_ptr(),
                     1,
-                    dim as i32,
-                    hc_mult as i32,
+                    i32_of(dim),
+                    i32_of(hc_mult),
                     20,
                     1e-20,
                     1e-6,
@@ -5701,8 +5728,8 @@ mod tests {
                     s_uva.as_ptr(), // mapped-host UVA UE8M0 scale!
                     c_dev.as_mut_ptr(),
                     1,
-                    n as i32,
-                    k as i32,
+                    i32_of(n),
+                    i32_of(k),
                     stream.raw(),
                 )
             },
@@ -5713,7 +5740,7 @@ mod tests {
         c_dev.copy_to_host(&mut c_out, &stream).unwrap();
         stream.sync().unwrap();
         for &v in &c_out {
-            assert!((bf16::from_bits(v).to_f32() - k as f32).abs() < 1e-1);
+            assert!((bf16::from_bits(v).to_f32() - size_f32(k)).abs() < 1e-1);
         }
         pinned.reset();
 
@@ -5737,10 +5764,10 @@ mod tests {
                     idxs_dev.as_ptr(),
                     o_dev.as_mut_ptr(),
                     1,
-                    heads as i32,
-                    hd as i32,
+                    i32_of(heads),
+                    i32_of(hd),
                     4,
-                    (hd as f32).sqrt().recip(),
+                    size_f32(hd).sqrt().recip(),
                     stream.raw(),
                 )
             },
@@ -5756,20 +5783,20 @@ mod tests {
         // 4b. Full-shape (H=64, D=512, topk=640) Tensor Core Split-KV FlashMLA parity vs FP32 CPU ref
         {
             let (h64, d512, topk640, kv_len) = (64usize, 512usize, 640usize, 700usize);
-            let scale = (d512 as f32).sqrt().recip();
+            let scale = size_f32(d512).sqrt().recip();
             let q_tc: Vec<u16> = (0..h64 * d512)
-                .map(|i| bf16::from_f32((((i * 17 + 3) % 29) as f32 - 14.0) * 0.05).to_bits())
+                .map(|i| bf16::from_f32((size_f32((i * 17 + 3) % 29) - 14.0) * 0.05).to_bits())
                 .collect();
             let kv_tc: Vec<u16> = (0..kv_len * d512)
-                .map(|i| bf16::from_f32((((i * 31 + 7) % 23) as f32 - 11.0) * 0.06).to_bits())
+                .map(|i| bf16::from_f32((size_f32((i * 31 + 7) % 23) - 11.0) * 0.06).to_bits())
                 .collect();
-            let sink_tc: Vec<f32> = (0..h64).map(|h| -1.5 + (h as f32) * 0.05).collect();
+            let sink_tc: Vec<f32> = (0..h64).map(|h| -1.5 + size_f32(h) * 0.05).collect();
             let idxs_tc: Vec<i32> = (0..topk640)
                 .map(|t| {
                     if t % 19 == 17 {
                         -1
                     } else {
-                        ((t * 7 + 5) % kv_len) as i32
+                        i32_of((t * 7 + 5) % kv_len)
                     }
                 })
                 .collect();
@@ -5787,9 +5814,9 @@ mod tests {
                         idxs_tc_dev.as_ptr(),
                         o_tc_dev.as_mut_ptr(),
                         1,
-                        h64 as i32,
-                        d512 as i32,
-                        topk640 as i32,
+                        i32_of(h64),
+                        i32_of(d512),
+                        i32_of(topk640),
                         scale,
                         stream.raw(),
                     )
@@ -5811,7 +5838,7 @@ mod tests {
                     }
                     let mut dot = 0.0f32;
                     let q_off = h * d512;
-                    let k_off = (idx as usize) * d512;
+                    let k_off = usize::try_from(idx).unwrap() * d512;
                     for d in 0..d512 {
                         dot += bf16::from_bits(q_tc[q_off + d]).to_f32()
                             * bf16::from_bits(kv_tc[k_off + d]).to_f32();
@@ -5835,7 +5862,7 @@ mod tests {
                     for (t, &idx) in idxs_tc.iter().enumerate() {
                         if idx >= 0 {
                             ref_v += probs[t]
-                                * bf16::from_bits(kv_tc[(idx as usize) * d512 + d]).to_f32();
+                                * bf16::from_bits(kv_tc[usize::try_from(idx).unwrap() * d512 + d]).to_f32();
                         }
                     }
                     ref_v /= denom;
@@ -5852,7 +5879,7 @@ mod tests {
         // 5. Batched (M=8) FP8 + MXFP4 + Fused Routed MoE numerical accuracy vs FP32 CPU ref
         let (m8, n_inter, k_dim) = (8usize, 64usize, 128usize);
         let a_m8: Vec<u16> = (0..m8 * k_dim)
-            .map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.1).to_bits())
+            .map(|i| bf16::from_f32((size_f32(i % 13) - 6.0) * 0.1).to_bits())
             .collect();
         let a_m8_dev = DeviceBuf::from_slice(&a_m8, &stream).unwrap();
         // FP8 weights: 0x38 = 1.0 in E4M3FN, scale 127 = 2^0 = 1.0
@@ -5867,9 +5894,9 @@ mod tests {
                     b_fp8_dev.as_ptr(),
                     s_fp8_dev.as_ptr(),
                     c_fp8_dev.as_mut_ptr(),
-                    m8 as i32,
-                    n_inter as i32,
-                    k_dim as i32,
+                    i32_of(m8),
+                    i32_of(n_inter),
+                    i32_of(k_dim),
                     stream.raw(),
                 )
             },
@@ -5903,9 +5930,9 @@ mod tests {
                     b_fp4_dev.as_ptr(),
                     s_fp4_dev.as_ptr(),
                     c_fp4_dev.as_mut_ptr(),
-                    m8 as i32,
-                    n_inter as i32,
-                    k_dim as i32,
+                    i32_of(m8),
+                    i32_of(n_inter),
+                    i32_of(k_dim),
                     stream.raw(),
                 )
             },
@@ -5940,9 +5967,9 @@ mod tests {
                     a_m8_dev.as_ptr(),
                     all_ones.as_ptr(),
                     c_lt_bf16.as_mut_ptr(),
-                    m8 as i32,
-                    n_inter as i32,
-                    k_dim as i32,
+                    i32_of(m8),
+                    i32_of(n_inter),
+                    i32_of(k_dim),
                     stream.raw(),
                 )
             },
@@ -5955,9 +5982,9 @@ mod tests {
                     a_m8_dev.as_ptr(),
                     all_ones.as_ptr(),
                     c_lt_f32.as_mut_ptr(),
-                    m8 as i32,
-                    n_inter as i32,
-                    k_dim as i32,
+                    i32_of(m8),
+                    i32_of(n_inter),
+                    i32_of(k_dim),
                     stream.raw(),
                 )
             },
@@ -6060,10 +6087,10 @@ mod tests {
                 ws_dev.as_mut_ptr(),
                 std::ptr::null_mut(),
                 1,
-                topk as i32,
-                topk as i32,
-                hidden as i32,
-                inter as i32,
+                i32_of(topk),
+                i32_of(topk),
+                i32_of(hidden),
+                i32_of(inter),
                 10.0,
                 stream.raw(),
             )
@@ -6091,10 +6118,10 @@ mod tests {
                         ws_dev.as_mut_ptr(),
                         std::ptr::null_mut(),
                         1,
-                        topk as i32,
-                        topk as i32,
-                        hidden as i32,
-                        inter as i32,
+                        i32_of(topk),
+                        i32_of(topk),
+                        i32_of(hidden),
+                        i32_of(inter),
                         10.0,
                         stream.raw(),
                     )
@@ -6179,7 +6206,7 @@ mod tests {
         };
 
         let mut run_and_verify_indexer = |label: &str, k_vals: &[f32], pos: i32| {
-            let comp_len = (pos + 1) as usize;
+            let comp_len = usize::try_from(pos + 1).unwrap();
             assert!(k_vals.len() >= comp_len && comp_len <= max_comp);
             let mut k_host = vec![0u16; max_comp * head_dim];
             for t in 0..comp_len {
@@ -6205,12 +6232,12 @@ mod tests {
                             score_dev.as_mut_ptr(),
                             topk_dev.as_mut_ptr(),
                             1,
-                            win as i32,
-                            index_topk as i32,
+                            i32_of(win),
+                            i32_of(index_topk),
                             1,
-                            max_comp as i32,
-                            n_heads as i32,
-                            head_dim as i32,
+                            i32_of(max_comp),
+                            i32_of(n_heads),
+                            i32_of(head_dim),
                             stream.raw(),
                         )
                     },
@@ -6234,7 +6261,7 @@ mod tests {
             let got = &first_idxs[win..win + index_topk];
             let expected: Vec<i32> = if comp_len <= index_topk {
                 (0..index_topk)
-                    .map(|t| if t < comp_len { (win + t) as i32 } else { -1 })
+                    .map(|t| if t < comp_len { i32_of(win + t) } else { -1 })
                     .collect()
             } else {
                 // Independent CPU oracle on the exact GPU-computed FP32 scores:
@@ -6245,7 +6272,7 @@ mod tests {
                 pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 let mut sel: Vec<i32> = pairs[..index_topk]
                     .iter()
-                    .map(|&(_, t)| (win + t) as i32)
+                    .map(|&(_, t)| i32_of(win + t))
                     .collect();
                 sel.sort_unstable();
                 sel
@@ -6258,8 +6285,8 @@ mod tests {
         };
 
         // Case (a): boundaries 510/511/512/599 with non-monotonic scores
-        let general_k: Vec<f32> = (0..600)
-            .map(|t| 0.1 + (((t * 73 + 19) % 600) as f32) * 0.002)
+        let general_k: Vec<f32> = (0..600_usize)
+            .map(|t| 0.1 + size_f32((t * 73 + 19) % 600) * 0.002)
             .collect();
         for &pos in &[510i32, 511, 512, 599] {
             run_and_verify_indexer("general", &general_k, pos);
@@ -6281,7 +6308,7 @@ mod tests {
         // Case (d): cutoff tie splitting (len=600: 500 > 0.5, 50 == 0.5, 50 < 0.5)
         let mut tie_k = vec![0.25f32; 600];
         for t in 0..500 {
-            tie_k[t] = 1.0 + (t as f32) * 0.01;
+            tie_k[t] = 1.0 + size_f32(t) * 0.01;
         }
         for t in 500..550 {
             tie_k[t] = 0.5;
@@ -6302,7 +6329,7 @@ mod tests {
 
         let mut h_embed = vec![0u16; 4 * rank];
         for i in 0..h_embed.len() {
-            let v = (((i * 37 + 11) % 200) as f32 - 100.0) * 0.015;
+            let v = (size_f32((i * 37 + 11) % 200) - 100.0) * 0.015;
             h_embed[i] = bf16::from_f32(v).to_bits();
         }
         let mut h_head = vec![0u16; vocab * rank];
@@ -6310,7 +6337,7 @@ mod tests {
         for v in 0..vocab {
             let mut s2 = 0.0f32;
             for k in 0..rank {
-                let x = ((((v * 131 + k * 17 + 7) % 199) as f32) - 99.0) * 0.01;
+                let x = (size_f32((v * 131 + k * 17 + 7) % 199) - 99.0) * 0.01;
                 let b = bf16::from_f32(x);
                 h_head[v * rank + k] = b.to_bits();
                 let xf = b.to_f32();
@@ -6337,13 +6364,13 @@ mod tests {
             }),
             (
                 "near_tie",
-                (0..vocab).map(|v| ((v * 29) % 100) as f32 * 0.01).collect(),
+                (0..vocab).map(|v| size_f32((v * 29) % 100) * 0.01).collect(),
             ),
             ("all_zero", vec![0.0f32; vocab]),
             (
                 "all_neg",
                 (0..vocab)
-                    .map(|v| -500.0 - ((v * 13) % 50) as f32 * 0.1)
+                    .map(|v| -500.0 - size_f32((v * 13) % 50) * 0.1)
                     .collect(),
             ),
         ];
@@ -6356,7 +6383,7 @@ mod tests {
                         d_logits.as_ptr(),
                         d_base.as_ptr().cast_mut(),
                         1,
-                        vocab as i32,
+                        i32_of(vocab),
                         stream.raw(),
                     )
                 },
@@ -6371,8 +6398,8 @@ mod tests {
                         d_head.as_ptr(),
                         d_prev.as_ptr(),
                         d_out_ref.as_ptr().cast_mut(),
-                        vocab as i32,
-                        rank as i32,
+                        i32_of(vocab),
+                        i32_of(rank),
                         stream.raw(),
                     )
                 },
@@ -6389,8 +6416,8 @@ mod tests {
                         d_prev.as_ptr(),
                         d_base.as_ptr(),
                         d_out_pruned.as_ptr().cast_mut(),
-                        vocab as i32,
-                        rank as i32,
+                        i32_of(vocab),
+                        i32_of(rank),
                         stream.raw(),
                     )
                 },
@@ -6438,7 +6465,7 @@ mod tests {
                         d_logits.as_ptr(),
                         d_out.as_ptr().cast_mut(),
                         3,
-                        vocab as i32,
+                        i32_of(vocab),
                         stream.raw(),
                     )
                 },
@@ -6472,7 +6499,7 @@ mod tests {
         for v in 0..vocab {
             let mut s2 = 0.0f32;
             for k in 0..rank {
-                let x = ((((v * 131 + k * 17 + 7) % 199) as f32) - 99.0) * 0.005;
+                let x = (size_f32((v * 131 + k * 17 + 7) % 199) - 99.0) * 0.005;
                 let b = bf16::from_f32(x);
                 h_head[v * rank + k] = b.to_bits();
                 h_embed[v * rank + k] = b.to_bits();
@@ -6505,8 +6532,8 @@ mod tests {
                         d_head.as_ptr(),
                         d_chain_ids.as_ptr().add(i),
                         d_chain_ids.as_ptr().cast_mut().add(i + 1),
-                        vocab as i32,
-                        rank as i32,
+                        i32_of(vocab),
+                        i32_of(rank),
                         stream.raw(),
                     )
                 },
@@ -6552,8 +6579,8 @@ mod tests {
                     d_bad_tok.as_ptr(),
                     d_good_tok.as_ptr(),
                     d_pruned_out.as_ptr().cast_mut(),
-                    vocab as i32,
-                    rank as i32,
+                    i32_of(vocab),
+                    i32_of(rank),
                     stream.raw(),
                 )
             },
@@ -6578,8 +6605,8 @@ mod tests {
                     d_head.as_ptr(),
                     d_good_tok.as_ptr(),
                     d_ref_out.as_ptr().cast_mut(),
-                    vocab as i32,
-                    rank as i32,
+                    i32_of(vocab),
+                    i32_of(rank),
                     stream.raw(),
                 )
             },
@@ -6596,8 +6623,8 @@ mod tests {
                     d_good_tok.as_ptr(),
                     d_base.as_ptr(),
                     d_pruned_out.as_ptr().cast_mut(),
-                    vocab as i32,
-                    rank as i32,
+                    i32_of(vocab),
+                    i32_of(rank),
                     stream.raw(),
                 )
             },
@@ -6641,9 +6668,9 @@ mod tests {
                 let v = if t >= 24_000 {
                     0.001f32
                 } else if t % 17 == 3 {
-                    3.0 + ((t * 31) % 97) as f32 * 0.02
+                    3.0 + size_f32((t * 31) % 97) * 0.02
                 } else {
-                    (((t * 13 + 5) % 200) as f32) * 0.01
+                    size_f32((t * 13 + 5) % 200) * 0.01
                 };
                 let b = bf16::from_f32(v);
                 k_scalar[t] = b.to_f32();
@@ -6691,7 +6718,7 @@ mod tests {
                 let v1 = if t >= 24_000 {
                     100.0f32
                 } else {
-                    (((t * 53 + 11) % 300) as f32) * 0.02
+                    size_f32((t * 53 + 11) % 300) * 0.02
                 };
                 let b1 = bf16::from_f32(v1);
                 k_dim1[t] = b1.to_f32();
@@ -6707,8 +6734,8 @@ mod tests {
         let d_w20 = DeviceBuf::from_slice(&w20, &stream).unwrap();
         let d_q24 = DeviceBuf::from_slice(&q24, &stream).unwrap();
         let d_w24 = DeviceBuf::from_slice(&w24, &stream).unwrap();
-        let d_pos = DeviceBuf::from_slice(&[(n_comp - 1) as i32], &stream).unwrap();
-        let d_slot = DeviceBuf::from_slice(&[slot as i32], &stream).unwrap();
+        let d_pos = DeviceBuf::from_slice(&[i32_of(n_comp - 1)], &stream).unwrap();
+        let d_slot = DeviceBuf::from_slice(&[i32_of(slot)], &stream).unwrap();
         let d_scores = DeviceBuf::<f32>::alloc(max_comp_len).unwrap();
         let d_blk_scores = DeviceBuf::<f32>::alloc(max_cand_blocks).unwrap();
         let d_cand_blocks = DeviceBuf::<i32>::alloc(cand_topk_blocks).unwrap();
@@ -6730,17 +6757,17 @@ mod tests {
                         d_cand_blocks.as_ptr().cast_mut(),
                         d_out20.as_ptr().cast_mut(),
                         1,
-                        window_size as i32,
-                        ring_cap as i32,
-                        index_topk as i32,
+                        i32_of(window_size),
+                        i32_of(ring_cap),
+                        i32_of(index_topk),
                         1,
-                        max_comp_len as i32,
-                        max_cand_blocks as i32,
-                        cand_topk_blocks as i32,
+                        i32_of(max_comp_len),
+                        i32_of(max_cand_blocks),
+                        i32_of(cand_topk_blocks),
                         8,
                         1, // cand_mode=1 (Layer 20 candidate source)
-                        n_heads as i32,
-                        d_idx as i32,
+                        i32_of(n_heads),
+                        i32_of(d_idx),
                         st.raw(),
                     )
                 },
@@ -6759,17 +6786,17 @@ mod tests {
                         d_cand_blocks.as_ptr().cast_mut(),
                         d_out24.as_ptr().cast_mut(),
                         1,
-                        window_size as i32,
-                        ring_cap as i32,
-                        index_topk as i32,
+                        i32_of(window_size),
+                        i32_of(ring_cap),
+                        i32_of(index_topk),
                         1,
-                        max_comp_len as i32,
-                        max_cand_blocks as i32,
-                        cand_topk_blocks as i32,
+                        i32_of(max_comp_len),
+                        i32_of(max_cand_blocks),
+                        i32_of(cand_topk_blocks),
                         8,
                         2, // cand_mode=2 (Layer 24 candidate consumer)
-                        n_heads as i32,
-                        d_idx as i32,
+                        i32_of(n_heads),
+                        i32_of(d_idx),
                         st.raw(),
                     )
                 },
@@ -6808,7 +6835,7 @@ mod tests {
         blk_pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut exp_cands: Vec<i32> = blk_pairs[..cand_topk_blocks]
             .iter()
-            .map(|&(_, b)| b as i32)
+            .map(|&(_, b)| i32_of(b))
             .collect();
         exp_cands.sort_unstable();
         assert_eq!(
@@ -6816,22 +6843,22 @@ mod tests {
             "Layer 20 candidate blocks must match model.py bit-for-bit"
         );
         assert!(
-            got_cands.contains(&(last_blk as i32)),
+            got_cands.contains(&i32_of(last_blk)),
             "partial last block {last_blk} must be pinned into candidates"
         );
 
         let mut l24_pairs: Vec<(f32, i32)> = Vec::with_capacity(cand_topk_blocks * 8);
         for &b in &exp_cands {
-            let s = (b as usize) * 8;
+            let s = usize::try_from(b).unwrap() * 8;
             let e = (s + 8).min(n_comp);
             for t in s..e {
-                l24_pairs.push((k_dim1[t], t as i32));
+                l24_pairs.push((k_dim1[t], i32_of(t)));
             }
         }
         l24_pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut exp_top512: Vec<i32> = l24_pairs[..index_topk]
             .iter()
-            .map(|&(_, t)| ring_cap as i32 + t)
+            .map(|&(_, t)| i32_of(ring_cap) + t)
             .collect();
         exp_top512.sort_unstable();
         assert_eq!(
@@ -6842,7 +6869,7 @@ mod tests {
         // Verify all 5 positions of the pinned partial last block made top-512!
         for t in 24_000..24_005 {
             assert!(
-                got_out24[window_size..].contains(&(ring_cap as i32 + t)),
+                got_out24[window_size..].contains(&(i32_of(ring_cap) + t)),
                 "pinned partial last block position {t} missing from Layer 24 top-512"
             );
         }
@@ -6888,7 +6915,7 @@ mod tests {
         let mut c200 = 0usize;
         let n_draws = 512usize;
         for step in 0..n_draws {
-            let u = (step as f32 + 0.5) / n_draws as f32;
+            let u = (size_f32(step) + 0.5) / size_f32(n_draws);
             d_u.as_mut_slice().copy_from_slice(&[u, u, u, u]);
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             check_cuda(
@@ -6900,7 +6927,7 @@ mod tests {
                         d_u.as_ptr(),
                         d_out.as_mut_ptr(),
                         4,
-                        vocab as i32,
+                        i32_of(vocab),
                         stream.raw(),
                     )
                 },
@@ -6924,7 +6951,7 @@ mod tests {
             }
         }
         // Expected conditional probability of 100 in {100, 200}: e^3 / (e^3 + e^2) = 0.73106
-        let p100 = c100 as f64 / n_draws as f64;
+        let p100 = f64_of(c100) / f64_of(n_draws);
         assert!(
             (p100 - 0.73106).abs() < 0.02,
             "row 2 empirical p(100)={p100:.4} (c100={c100}, c200={c200}) deviated from 0.7311"
@@ -6950,12 +6977,12 @@ mod tests {
         let mut h_draft = vec![-40.0f32; 5 * vocab];
         for k in 0..6 {
             for i in 0..3 {
-                h_target[k * vocab + i] = (p_true[i].ln()) as f32;
+                h_target[k * vocab + i] = f64_to_f32(p_true[i].ln());
             }
         }
         for k in 0..5 {
             for i in 0..3 {
-                h_draft[k * vocab + i] = (q_true[i].ln()) as f32;
+                h_draft[k * vocab + i] = f64_to_f32(q_true[i].ln());
             }
         }
         let d_target = DeviceBuf::from_slice(&h_target, &stream).unwrap();
@@ -6972,7 +6999,7 @@ mod tests {
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             z ^= z >> 31;
-            ((z >> 40) as f32) / ((1u32 << 24) as f32)
+            size_f32(usize::try_from(z >> 40).unwrap()) / size_f32(1 << 24)
         };
 
         let mut counts = [0usize; 3];
@@ -7007,7 +7034,7 @@ mod tests {
                         d_params.as_ptr(),
                         d_out_toks.as_mut_ptr(),
                         d_out_cnt.as_mut_ptr(),
-                        vocab as i32,
+                        i32_of(vocab),
                         stream.raw(),
                     )
                 },
@@ -7015,14 +7042,14 @@ mod tests {
             )
             .unwrap();
             stream.sync().unwrap();
-            let cnt = d_out_cnt.as_slice()[0] as usize;
+            let cnt = usize::try_from(d_out_cnt.as_slice()[0]).unwrap();
             assert!((1..=6).contains(&cnt));
-            let tok0 = d_out_toks.as_slice()[0] as usize;
+            let tok0 = usize::try_from(d_out_toks.as_slice()[0]).unwrap();
             assert!(tok0 < 3, "sampled out of support: {tok0}");
             counts[tok0] += 1;
         }
         for i in 0..3 {
-            let emp = counts[i] as f64 / n_trials as f64;
+            let emp = f64_of(counts[i]) / f64_of(n_trials);
             assert!(
                 (emp - p_true[i]).abs() < 0.04,
                 "token {i} empirical freq {emp:.4} deviated from exact target {:.4} (counts={counts:?})",
@@ -7048,7 +7075,7 @@ mod tests {
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             z ^= z >> 31;
-            ((z >> 40) as f32) / ((1u32 << 24) as f32)
+            size_f32(usize::try_from(z >> 40).unwrap()) / size_f32(1 << 24)
         };
 
         for &vocab in &[1024usize, 129_280usize] {
@@ -7056,7 +7083,7 @@ mod tests {
             let mut h_target = vec![-40.0f32; 6 * vocab];
             for k in 0..6 {
                 for i in 0..3 {
-                    h_target[k * vocab + i] = (p_true[i].ln()) as f32;
+                    h_target[k * vocab + i] = f64_to_f32(p_true[i].ln());
                 }
             }
             let d_target = DeviceBuf::from_slice(&h_target, &stream).unwrap();
@@ -7090,7 +7117,7 @@ mod tests {
                             d_out_toks.as_mut_ptr(),
                             d_out_cnt.as_mut_ptr(),
                             5,
-                            vocab as i32,
+                            i32_of(vocab),
                             stream.raw(),
                         )
                     },
@@ -7098,9 +7125,9 @@ mod tests {
                 )
                 .unwrap();
                 stream.sync().unwrap();
-                let cnt = d_out_cnt.as_slice()[0] as usize;
+                let cnt = usize::try_from(d_out_cnt.as_slice()[0]).unwrap();
                 assert!((1..=6).contains(&cnt));
-                let tok0 = d_out_toks.as_slice()[0] as usize;
+                let tok0 = usize::try_from(d_out_toks.as_slice()[0]).unwrap();
                 assert!(tok0 < 3, "vocab={vocab}: sampled out of support: {tok0}");
                 counts0[tok0] += 1;
                 if cnt >= 2 {
@@ -7109,14 +7136,14 @@ mod tests {
                 }
             }
             for i in 0..3 {
-                let emp = counts0[i] as f64 / n_trials as f64;
+                let emp = f64_of(counts0[i]) / f64_of(n_trials);
                 assert!(
                     (emp - p_true[i]).abs() < 0.035,
                     "vocab={vocab}: token {i} empirical freq {emp:.4} deviated from {:.4} (counts={counts0:?})",
                     p_true[i]
                 );
             }
-            let emp_acc = accepted0 as f64 / n_trials as f64;
+            let emp_acc = f64_of(accepted0) / f64_of(n_trials);
             assert!(
                 (emp_acc - p_true[1]).abs() < 0.035,
                 "vocab={vocab}: accept rate {emp_acc:.4} deviated from {:.4}",
@@ -7143,7 +7170,7 @@ mod tests {
                         d_out_toks.as_mut_ptr(),
                         d_out_cnt.as_mut_ptr(),
                         2,
-                        vocab as i32,
+                        i32_of(vocab),
                         stream.raw(),
                     )
                 },
@@ -7182,7 +7209,7 @@ mod tests {
                         d_out_toks.as_mut_ptr(),
                         d_out_cnt.as_mut_ptr(),
                         5,
-                        vocab as i32,
+                        i32_of(vocab),
                         stream.raw(),
                     )
                 },
@@ -7207,7 +7234,7 @@ mod tests {
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             z ^= z >> 31;
-            ((z >> 40) as f32) / ((1u32 << 24) as f32)
+            size_f32(usize::try_from(z >> 40).unwrap()) / size_f32(1 << 24)
         };
 
         for &vocab in &[1024usize, 129_280usize] {
@@ -7216,8 +7243,8 @@ mod tests {
             let mut h_target = vec![-40.0f32; vocab];
             let mut h_draft = vec![-40.0f32; vocab];
             for i in 0..3 {
-                h_target[i] = (p_true[i].ln()) as f32;
-                h_draft[i] = (q_true[i].ln()) as f32;
+                h_target[i] = f64_to_f32(p_true[i].ln());
+                h_draft[i] = f64_to_f32(q_true[i].ln());
             }
             let d_target = DeviceBuf::from_slice(&h_target, &stream).unwrap();
             let d_draft = DeviceBuf::from_slice(&h_draft, &stream).unwrap();
@@ -7259,7 +7286,7 @@ mod tests {
                                 d_tok.as_mut_ptr(),
                                 d_acc.as_mut_ptr(),
                                 -1,
-                                vocab as i32,
+                                i32_of(vocab),
                                 stream.raw(),
                             )
                         },
@@ -7267,12 +7294,12 @@ mod tests {
                     )
                     .unwrap();
                     stream.sync().unwrap();
-                    let tok = d_tok.as_slice()[0] as usize;
+                    let tok = usize::try_from(d_tok.as_slice()[0]).unwrap();
                     let acc = d_acc.as_slice()[0];
                     assert!(acc <= 1);
                     if acc == 1 {
                         assert_eq!(
-                            tok, x as usize,
+                            tok, usize::try_from(x).unwrap(),
                             "vocab={vocab} one_hot={one_hot} trial={trial} acc={acc}"
                         );
                     }
@@ -7280,7 +7307,7 @@ mod tests {
                     counts[tok] += 1;
                 }
                 for i in 0..3 {
-                    let emp = counts[i] as f64 / n_trials as f64;
+                    let emp = f64_of(counts[i]) / f64_of(n_trials);
                     assert!(
                         (emp - p_true[i]).abs() < 0.04,
                         "vocab={vocab} one_hot={one_hot} tok={i}: emp={emp:.4} vs {:.4} ({counts:?})",
@@ -7344,7 +7371,7 @@ mod tests {
         let routing_dev = DeviceBuf::from_slice(&routing, &stream).unwrap();
         let mut scratch = DeviceBuf::<u16>::alloc(M * TOP_K * INTER).unwrap();
         let mut output = DeviceBuf::<f32>::alloc(M * HIDDEN).unwrap();
-        let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(M as i32, TOP_K as i32, N_EXP as i32) };
+        let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(i32_of(M), i32_of(TOP_K), i32_of(N_EXP)) };
         assert!(plan_elems > 0);
         let mut plan = DeviceBuf::<i32>::alloc(plan_elems).unwrap();
         let mut partials = DeviceBuf::<f32>::alloc(M * TOP_K * HIDDEN).unwrap();
@@ -7357,16 +7384,16 @@ mod tests {
                 table.entries.as_ptr(),
                 scratch.as_mut_ptr(),
                 output.as_mut_ptr(),
-                M as i32,
-                TOP_K as i32,
-                HIDDEN as i32,
-                INTER as i32,
+                i32_of(M),
+                i32_of(TOP_K),
+                i32_of(HIDDEN),
+                i32_of(INTER),
                 LIMIT,
                 SCALE,
                 1,
-                N_EXP as i32,
-                DsGgufType::MXFP4 as i32,
-                DsGgufType::MXFP4 as i32,
+                i32_of(N_EXP),
+                DsGgufType::MXFP4.abi_code(),
+                DsGgufType::MXFP4.abi_code(),
                 plan.as_mut_ptr(),
                 partials.as_mut_ptr(),
                 stream.raw(),
@@ -7381,7 +7408,7 @@ mod tests {
             let x = &input[token * HIDDEN..(token + 1) * HIDDEN];
             for slot in 0..TOP_K {
                 let route = token * TOP_K + slot;
-                let eid = ids[route] as usize;
+                let eid = usize::try_from(ids[route]).unwrap();
                 let mut act = vec![0u16; INTER];
                 for row in 0..INTER {
                     let g = gguf_cpu_dot(x, &matrices[eid][0].1[row * HIDDEN..(row + 1) * HIDDEN])
@@ -7441,7 +7468,7 @@ mod tests {
                     out[base] = 0x10;
                     out[base + 1] = 0x18;
                     for j in 2..block {
-                        out[base + j] = ((b * 31 + j * 17 + seed * 53 + part * 7) & 0xff) as u8;
+                        out[base + j] = u8::try_from((b * 31 + j * 17 + seed * 53 + part * 7) & 0xff).unwrap();
                     }
                 }
             }
@@ -7481,9 +7508,9 @@ mod tests {
                     w2: unsafe { base.add(GATE_BYTES) },
                     w3: unsafe { base.add(GATE_BYTES + DOWN_BYTES) },
                     is_vram,
-                    dtype_w1: DsGgufType::IQ2_S as i32,
-                    dtype_w2: DsGgufType::IQ3_S as i32,
-                    dtype_w3: DsGgufType::IQ2_S as i32,
+                    dtype_w1: DsGgufType::IQ2_S.abi_code(),
+                    dtype_w2: DsGgufType::IQ3_S.abi_code(),
+                    dtype_w3: DsGgufType::IQ2_S.abi_code(),
                 }
             })
             .collect();
@@ -7491,7 +7518,7 @@ mod tests {
         let staging_bytes = 64 * 1024 * 1024usize;
         let staging = DeviceBuf::<u8>::alloc(staging_bytes).unwrap();
         let ring_bytes = unsafe { ffi::ds_gguf_decode_ring_layer_bytes(RING_SLOTS) };
-        assert!(ring_bytes >= RING_SLOTS as usize * EXP_BYTES);
+        assert!(ring_bytes >= usize::try_from(RING_SLOTS).unwrap() * EXP_BYTES);
         let ring = DeviceBuf::<u8>::alloc(ring_bytes).unwrap();
         unsafe {
             check_cuda(
@@ -7503,7 +7530,7 @@ mod tests {
         let mut scratch = DeviceBuf::<u16>::alloc(8 * TOP_K * INTER).unwrap();
         let mut out_ref = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
         let mut out_ring = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
-        let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(8, TOP_K as i32, N_EXP as i32) };
+        let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(8, i32_of(TOP_K), i32_of(N_EXP)) };
         let mut plan = DeviceBuf::<i32>::alloc(plan_elems).unwrap();
         let mut partials = DeviceBuf::<f32>::alloc(8 * TOP_K * HIDDEN).unwrap();
         let x_dev = DeviceBuf::from_slice(&gguf_test_input(8 * HIDDEN), &stream).unwrap();
@@ -7515,8 +7542,8 @@ mod tests {
                 ffi::ds_gguf_moe_routed_decode_overlapped(
                     x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), table_dev.as_ptr(),
                     scratch.as_mut_ptr(), out.as_mut_ptr(),
-                    m as i32, TOP_K as i32, HIDDEN as i32, INTER as i32, 7.0, 1.0, 1,
-                    N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                    i32_of(m), i32_of(TOP_K), i32_of(HIDDEN), i32_of(INTER), 7.0, 1.0, 1,
+                    i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
                     plan.as_mut_ptr(), partials.as_mut_ptr(),
                     staging.as_ptr().cast_mut().cast(), staging_bytes,
                     ring_ptr, slots,
@@ -7528,7 +7555,7 @@ mod tests {
         };
         // Steps cover a miss, a hit, eviction of the least recently used slot,
         // a re-miss after eviction, and M=6 overflow from the ring into the buffer.
-        let c = |i: usize| (N_VRAM + i) as i32;
+        let c = |i: usize| i32_of(N_VRAM + i);
         let steps: Vec<Vec<i32>> = vec![
             vec![0, 1, 2, c(0), 4, 5],
             vec![0, c(0), 2, 3, 4, 5],
@@ -7536,12 +7563,12 @@ mod tests {
             vec![0, 1, 2, c(2), 4, 5],
             vec![c(1), 1, 2, 3, 4, 5],
             vec![0, c(0), 2, 3, 4, 5],
-            (0..36).map(|r| if r % 5 == 0 { c(3 + (r / 5) % 8) } else { (r % N_VRAM) as i32 }).collect(),
+            (0..36).map(|r| if r % 5 == 0 { c(3 + (r / 5) % 8) } else { i32_of(r % N_VRAM) }).collect(),
             vec![0, c(0), c(1), c(3), 4, 5, 6, 7, c(4), 9, 10, 11],
         ];
         for (step, ids) in steps.iter().enumerate() {
             let m = ids.len() / TOP_K;
-            let weights: Vec<f32> = (0..ids.len()).map(|r| 0.15 + 0.02 * ((r % TOP_K) as f32)).collect();
+            let weights: Vec<f32> = (0..ids.len()).map(|r| 0.15 + 0.02 * size_f32(r % TOP_K)).collect();
             let ids_dev = DeviceBuf::from_slice(ids, &stream).unwrap();
             let w_dev = DeviceBuf::from_slice(&weights, &stream).unwrap();
             run(&ids_dev, &w_dev, m, &mut out_ref, &mut scratch, &mut plan, &mut partials,
@@ -7563,7 +7590,7 @@ mod tests {
 
         // Repeated single-row cold expert: every call after the first is a ring hit.
         let ids = vec![0, 1, c(5), 3, 4, 5];
-        let weights: Vec<f32> = (0..TOP_K).map(|r| 0.15 + 0.02 * r as f32).collect();
+        let weights: Vec<f32> = (0..TOP_K).map(|r| 0.15 + 0.02 * size_f32(r)).collect();
         let ids_dev = DeviceBuf::from_slice(&ids, &stream).unwrap();
         let w_dev = DeviceBuf::from_slice(&weights, &stream).unwrap();
         let mut time = |ring_ptr: *mut c_void, slots: i32| {
@@ -7610,7 +7637,7 @@ mod tests {
                 out[base] = 0x10;
                 out[base + 1] = 0x18;
                 for j in 2..block_sz {
-                    out[base + j] = ((b.wrapping_mul(31) + j.wrapping_mul(17) + seed as usize) & 0xff) as u8;
+                    out[base + j] = u8::try_from((b.wrapping_mul(31) + j.wrapping_mul(17) + usize::from(seed)) & 0xff).unwrap();
                 }
             }
             out
@@ -7656,9 +7683,9 @@ mod tests {
                 w2: unsafe { base.add(GATE_BYTES) },
                 w3: unsafe { base.add(GATE_BYTES + DOWN_BYTES) },
                 is_vram: 1,
-                dtype_w1: DsGgufType::IQ2_S as i32,
-                dtype_w2: DsGgufType::IQ3_S as i32,
-                dtype_w3: DsGgufType::IQ2_S as i32,
+                dtype_w1: DsGgufType::IQ2_S.abi_code(),
+                dtype_w2: DsGgufType::IQ3_S.abi_code(),
+                dtype_w3: DsGgufType::IQ2_S.abi_code(),
             });
         }
         for e in 0..N_COLD {
@@ -7668,9 +7695,9 @@ mod tests {
                 w2: unsafe { base.add(GATE_BYTES) },
                 w3: unsafe { base.add(GATE_BYTES + DOWN_BYTES) },
                 is_vram: 0,
-                dtype_w1: DsGgufType::IQ2_S as i32,
-                dtype_w2: DsGgufType::IQ3_S as i32,
-                dtype_w3: DsGgufType::IQ2_S as i32,
+                dtype_w1: DsGgufType::IQ2_S.abi_code(),
+                dtype_w2: DsGgufType::IQ3_S.abi_code(),
+                dtype_w3: DsGgufType::IQ2_S.abi_code(),
             });
         }
         let table_dev = DeviceBuf::from_slice(&table_host, &stream).unwrap();
@@ -7679,7 +7706,7 @@ mod tests {
         let mut scratch = DeviceBuf::<u16>::alloc(8 * TOP_K * INTER).unwrap();
         let mut out_seq = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
         let mut out_ovl = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
-        let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(8, TOP_K as i32, N_EXP as i32) };
+        let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(8, i32_of(TOP_K), i32_of(N_EXP)) };
         let mut plan = DeviceBuf::<i32>::alloc(plan_elems).unwrap();
         let mut partials = DeviceBuf::<f32>::alloc(8 * TOP_K * HIDDEN).unwrap();
 
@@ -7709,12 +7736,12 @@ mod tests {
                 let eid = if cold_placed < n_cold && (r % (routes / n_cold.max(1)).max(1) == 0 || routes - r <= n_cold - cold_placed) {
                     let c = N_VRAM + (cold_placed % N_COLD);
                     cold_placed += 1;
-                    c as i32
+                    i32_of(c)
                 } else {
-                    (r % N_VRAM) as i32
+                    i32_of(r % N_VRAM)
                 };
                 ids.push(eid);
-                weights.push(0.15 + 0.02 * ((r % TOP_K) as f32));
+                weights.push(0.15 + 0.02 * size_f32(r % TOP_K));
             }
             let ids_dev = DeviceBuf::from_slice(&ids, &stream).unwrap();
             let w_dev = DeviceBuf::from_slice(&weights, &stream).unwrap();
@@ -7724,9 +7751,9 @@ mod tests {
             unsafe {
                 check_cuda(
                     ffi::ds_gguf_iq3_decode_table_rows(
-                        ids_dev.as_ptr(), routes as i32, table_dev.as_ptr(),
+                        ids_dev.as_ptr(), i32_of(routes), table_dev.as_ptr(),
                         staging.as_ptr().cast_mut().cast(), staging_bytes,
-                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
                         &mut sel, stream.raw(),
                     ),
                     "seq stage",
@@ -7735,8 +7762,8 @@ mod tests {
                     ffi::ds_gguf_moe_routed_forward_typed(
                         x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), sel,
                         scratch.as_mut_ptr(), out_seq.as_mut_ptr(),
-                        m as i32, TOP_K as i32, HIDDEN as i32, INTER as i32, LIMIT, 1.0, 1,
-                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        i32_of(m), i32_of(TOP_K), i32_of(HIDDEN), i32_of(INTER), LIMIT, 1.0, 1,
+                        i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
                         plan.as_mut_ptr(), partials.as_mut_ptr(), stream.raw(),
                     ),
                     "seq fwd",
@@ -7746,8 +7773,8 @@ mod tests {
                     ffi::ds_gguf_moe_routed_decode_overlapped(
                         x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), table_dev.as_ptr(),
                         scratch.as_mut_ptr(), out_ovl.as_mut_ptr(),
-                        m as i32, TOP_K as i32, HIDDEN as i32, INTER as i32, LIMIT, 1.0, 1,
-                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        i32_of(m), i32_of(TOP_K), i32_of(HIDDEN), i32_of(INTER), LIMIT, 1.0, 1,
+                        i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
                         plan.as_mut_ptr(), partials.as_mut_ptr(),
                         staging.as_ptr().cast_mut().cast(), staging_bytes,
                         std::ptr::null_mut(), 0,
@@ -7776,22 +7803,22 @@ mod tests {
                 let mut sptr = table_dev.as_ptr();
                 unsafe {
                     ffi::ds_gguf_iq3_decode_table_rows(
-                        ids_dev.as_ptr(), routes as i32, table_dev.as_ptr(),
+                        ids_dev.as_ptr(), i32_of(routes), table_dev.as_ptr(),
                         staging.as_ptr().cast_mut().cast(), staging_bytes,
-                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
                         &mut sptr, stream.raw(),
                     );
                     ffi::ds_gguf_moe_routed_forward_typed(
                         x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), sptr,
                         scratch.as_mut_ptr(), out_seq.as_mut_ptr(),
-                        m as i32, TOP_K as i32, HIDDEN as i32, INTER as i32, LIMIT, 1.0, 1,
-                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        i32_of(m), i32_of(TOP_K), i32_of(HIDDEN), i32_of(INTER), LIMIT, 1.0, 1,
+                        i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
                         plan.as_mut_ptr(), partials.as_mut_ptr(), stream.raw(),
                     );
                 }
             }
             stream.sync().unwrap();
-            let seq_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let seq_us = t0.elapsed().as_secs_f64() * 1e6 / f64_of(iters);
 
             let t1 = std::time::Instant::now();
             for _ in 0..iters {
@@ -7799,8 +7826,8 @@ mod tests {
                     ffi::ds_gguf_moe_routed_decode_overlapped(
                         x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), table_dev.as_ptr(),
                         scratch.as_mut_ptr(), out_ovl.as_mut_ptr(),
-                        m as i32, TOP_K as i32, HIDDEN as i32, INTER as i32, LIMIT, 1.0, 1,
-                        N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                        i32_of(m), i32_of(TOP_K), i32_of(HIDDEN), i32_of(INTER), LIMIT, 1.0, 1,
+                        i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
                         plan.as_mut_ptr(), partials.as_mut_ptr(),
                         staging.as_ptr().cast_mut().cast(), staging_bytes,
                         std::ptr::null_mut(), 0,
@@ -7809,7 +7836,7 @@ mod tests {
                 }
             }
             stream.sync().unwrap();
-            let ovl_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let ovl_us = t1.elapsed().as_secs_f64() * 1e6 / f64_of(iters);
             eprintln!(
                 "MAYA_S_OVL M={m} cold={n_cold}: seq={seq_us:.1}us ovl={ovl_us:.1}us speedup={:.3}x max_diff={max_diff:.2e}",
                 seq_us / ovl_us
