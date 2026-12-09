@@ -14,7 +14,48 @@ use super::{
 };
 use crate::nums::{count_i32, count_u64, gguf_type_code, id_usize, idx_usize, size_f32, total_u64};
 
+/// Panic message for `self.dspark` accesses on paths that only run with `DSpark` loaded.
+const DSPARK_LOADED: &str = "DSpark weights are loaded before DSpark decoding";
+/// Panic message for launching a CUDA graph right after checking that it was captured.
+const GRAPH_CAPTURED: &str = "CUDA graph is captured: `has_graph` was checked above";
+
+/// One `DSpark` decode step's result for one stream: the emitted tokens, the Engram history
+/// after the last emitted token, the accepted draft count and `[draft_us, verify_us, 0]`.
+type DsparkStepOutput = (Vec<u32>, [i64; 3], usize, [u64; 3]);
+
+/// Where the draft tokens under verification came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DraftSource {
+    /// `DSpark` sampled the drafts, so its draft logits take part in rejection sampling.
+    Dspark,
+    /// A deterministic prompt-lookup proposal supplied the drafts; there are no draft logits.
+    Deterministic,
+}
+
+/// How the `DSpark` head stage picks draft tokens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DraftSampling {
+    /// Greedy argmax drafts.
+    Greedy,
+    /// Sampled drafts whose draft logits are kept for exact rejection sampling.
+    Probabilistic,
+}
+
+/// Whether a draft stage acknowledges its peer copy to the previous stage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandoffAck {
+    /// Do not record the acknowledgement event.
+    Skip,
+    /// Record `ev_prefill_received` after the peer copy and make the previous stage's stream
+    /// wait on it, so the previous stage cannot overwrite its scratch before the copy ends.
+    Signal,
+}
+
 impl DsparkState {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads each DSpark tensor and buffer in one fixed order; splitting would only scatter that sequence"
+    )]
     pub(super) fn load(
         store: &GgufWeightStore,
         max_batch: usize,
@@ -192,8 +233,8 @@ impl RigModelRunner {
     }
 
     /// Apply the native rejection sampler to consecutive target and draft distributions.
-    /// When `deterministic_draft` is true, `draft_logits` is passed as null so the kernel
-    /// performs exact one-hot rejection sampling (`q_k(y) = 1[y == proposal_k]`), preserving
+    /// When `draft_source` is `DraftSource::Deterministic`, `draft_logits` is passed as null so
+    /// the kernel performs exact one-hot rejection sampling (`q_k(y) = 1[y == proposal_k]`), preserving
     /// the target distribution without running a draft model.
     fn sample_gguf_verified_rows(
         &self,
@@ -201,7 +242,7 @@ impl RigModelRunner {
         first_target: usize,
         draft_range: std::ops::Range<usize>,
         params_offset: usize,
-        deterministic_draft: bool,
+        draft_source: DraftSource,
     ) -> Result<(usize, [u32; 6])> {
         let (draft_logits_ptr, proposals, params, tokens, count) =
             if let Some(draft) = &self.dfly2 {
@@ -231,7 +272,7 @@ impl RigModelRunner {
                 && params_offset + 8 <= params.len(),
             "invalid GGUF rejection-sampling rows"
         );
-        let draft_ptr = if deterministic_draft {
+        let draft_ptr = if draft_source == DraftSource::Deterministic {
             std::ptr::null()
         } else {
             draft_logits_ptr.wrapping_add(draft_range.start * vocab)
@@ -270,7 +311,14 @@ impl RigModelRunner {
         Ok((count, output))
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the per-row verify arrays and sampling settings are separate caller-owned inputs"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     fn verify_gguf_speculation(
         &mut self,
         tokens: &[u32; 6],
@@ -280,7 +328,7 @@ impl RigModelRunner {
         temperature: f32,
         top_p: f32,
         rng_state: &mut u64,
-        deterministic_draft: bool,
+        draft_source: DraftSource,
     ) -> Result<(usize, [u32; 6])> {
         let pipelined = self.dfly2.is_none() && self.gguf_verify_proposals().is_some();
         let u_acc = [
@@ -304,11 +352,11 @@ impl RigModelRunner {
             if pipelined {
                 // Rows 0..5: per-proposal rejection params [temp, top_p, u_acc[j], ..., u_tail].
                 // Row 5 (offset 40): bonus-row sampling params [temp, top_p, ..., u_tail].
-                for j in 0..5 {
+                for (j, &u) in u_acc.iter().enumerate() {
                     let base = j * 8;
                     params[base] = temperature;
                     params[base + 1] = top_p;
-                    params[base + 2] = u_acc[j];
+                    params[base + 2] = u;
                     params[base + 7] = u_tail;
                 }
                 params[40] = temperature;
@@ -338,14 +386,14 @@ impl RigModelRunner {
                 let tok_out = draft.d_reject_tokens.as_ptr().cast_mut();
                 let acc_out = draft.d_reject_count.as_ptr().cast_mut();
                 if index < ds41::DSPARK_BLOCK_SIZE {
-                    let draft_row = if deterministic_draft {
+                    let draft_row = if draft_source == DraftSource::Deterministic {
                         std::ptr::null()
                     } else {
                         draft.draft_logits.as_ptr().wrapping_add(index * vocab)
                     };
                     // Reuse precomputed draft DsDistMeta in ws->meta[6 + index] saved by
                     // dspark_draft_5_prob so each row checks only 1 target row (160 CTAs).
-                    let draft_meta_slot = if deterministic_draft {
+                    let draft_meta_slot = if draft_source == DraftSource::Deterministic {
                         -1
                     } else {
                         count_i32(6 + index)
@@ -432,7 +480,7 @@ impl RigModelRunner {
                     &stage.stream,
                 )
             }?;
-            self.sample_gguf_verified_rows(stage, 0, 0..5, 0, deterministic_draft)
+            self.sample_gguf_verified_rows(stage, 0, 0..5, 0, draft_source)
         })();
         self.device.set_device(0)?;
         result
@@ -443,7 +491,14 @@ impl RigModelRunner {
     /// - Skips dead `argmax` on Layer 39
     /// - Overlaps `ds_dspark_reject_sample_f32` on `stream` with `dspark_seed_wkv_aux` on `aux_stream`
     /// - Eliminates 1 full CPU-GPU `stream.sync()` + 9 ungraphed kernel launches per decode step!
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the per-row verify arrays and sampling settings are separate caller-owned inputs"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     fn forward_real_verify_prob_b6(
         &mut self,
         token_ids: &[u32; 6],
@@ -453,7 +508,7 @@ impl RigModelRunner {
         temperature: f32,
         top_p: f32,
         rng_state: &mut u64,
-        deterministic_draft: bool,
+        draft_source: DraftSource,
     ) -> Result<(usize, [u32; 6])> {
         if self.gguf_pipeline.is_some() {
             return self.verify_gguf_speculation(
@@ -464,11 +519,11 @@ impl RigModelRunner {
                 temperature,
                 top_p,
                 rng_state,
-                deterministic_draft,
+                draft_source,
             );
         }
         ensure!(
-            !deterministic_draft,
+            draft_source == DraftSource::Dspark,
             "deterministic one-hot rejection sampling is only wired on the GGUF verify path"
         );
         let b = 6usize;
@@ -485,8 +540,8 @@ impl RigModelRunner {
             self.scratch.max_seq_len,
         )?;
         self.flush_async_prefill()?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, b);
-        _flight.set_subop(FlightSubop::GpuExec);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, b);
+        flight.set_subop(FlightSubop::GpuExec);
 
         // 1. Write mapped UVA inputs, epoch, AND rejection sampler params BEFORE graph launch!
         self.engram_epoch = self.engram_epoch.wrapping_add(1);
@@ -546,13 +601,13 @@ impl RigModelRunner {
             }
             self.dspark
                 .as_ref()
-                .unwrap()
+                .expect(DSPARK_LOADED)
                 .verify_prob_graph_b6
                 .as_ref()
-                .unwrap()
+                .expect(GRAPH_CAPTURED)
                 .launch(&self.stream)?;
             let _ = self.stream.is_idle();
-            _flight.set_subop(FlightSubop::EngramGather);
+            flight.set_subop(FlightSubop::EngramGather);
             if let (Some(tables), Some(hasher)) =
                 (engram_tables.as_ref(), self.engram_hasher.as_deref())
             {
@@ -574,7 +629,7 @@ impl RigModelRunner {
                 }
                 guard.done1 = true;
             }
-            _flight.set_subop(FlightSubop::StreamSync);
+            flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
         } else {
             if let (Some(tables), Some(hasher)) =
@@ -601,15 +656,15 @@ impl RigModelRunner {
                 }
                 Ok(())
             })?;
-            self.dspark.as_mut().unwrap().verify_prob_graph_b6 = Some(graph);
+            self.dspark.as_mut().expect(DSPARK_LOADED).verify_prob_graph_b6 = Some(graph);
         }
 
         // Kick async hot-swaps AFTER sync so DMA overlaps behind next step's draft_prob_graph!
-        _flight.set_subop(FlightSubop::HotSwap);
+        flight.set_subop(FlightSubop::HotSwap);
         self.step_async_hot_swap(12, 1)?;
 
         let (cnt, toks) = {
-            let dsp = self.dspark.as_ref().unwrap();
+            let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
             let cnt = id_usize(dsp.d_reject_count.as_slice()[0]).clamp(1, 6);
             let mut toks = [0u32; 6];
             toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
@@ -743,12 +798,23 @@ impl RigModelRunner {
     }
 
     /// Seed `DSpark` MTP sliding-window KV caches for `n_tokens` accepted backbone positions.
+    ///
+    /// Does nothing when `DSpark` is not loaded or `n_tokens` is zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a CUDA launch, stream synchronization or graph capture fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `DSpark` state disappears between the early check and its use, which
+    /// `&mut self` rules out.
     pub fn dspark_seed_kv(&mut self, seq_slot: i32, start_pos: i32, n_tokens: usize) -> Result<()> {
         if self.dspark.is_none() || n_tokens == 0 {
             return Ok(());
         }
         {
-            let dsp = self.dspark.as_mut().unwrap();
+            let dsp = self.dspark.as_mut().expect(DSPARK_LOADED);
             let pos_sl = dsp.d_seed_pos.as_mut_slice();
             let slot_sl = dsp.d_seed_slots.as_mut_slice();
             for i in 0..n_tokens {
@@ -756,28 +822,28 @@ impl RigModelRunner {
                 slot_sl[i] = seq_slot;
             }
         }
-        let has_graph = self.dspark.as_ref().unwrap().seed_graphs.contains_key(&n_tokens);
+        let has_graph = self.dspark.as_ref().expect(DSPARK_LOADED).seed_graphs.contains_key(&n_tokens);
         if has_graph {
-            self.dspark.as_ref().unwrap().seed_graphs[&n_tokens].launch(&self.stream)?;
+            self.dspark.as_ref().expect(DSPARK_LOADED).seed_graphs[&n_tokens].launch(&self.stream)?;
         } else {
             self.record_dspark_seed(n_tokens, &self.stream)?;
             self.stream.sync()?;
             let graph = CudaGraphExec::capture(&self.stream, |st| {
                 self.record_dspark_seed(n_tokens, st)
             })?;
-            self.dspark.as_mut().unwrap().seed_graphs.insert(n_tokens, graph);
+            self.dspark.as_mut().expect(DSPARK_LOADED).seed_graphs.insert(n_tokens, graph);
         }
         Ok(())
     }
 
     fn enqueue_dspark_draft_stages(&mut self) -> Result<()> {
-        self.enqueue_dspark_draft_stages_bank(0, false)
+        self.enqueue_dspark_draft_stages_bank(0, HandoffAck::Skip)
     }
 
     fn enqueue_dspark_draft_stages_bank(
         &mut self,
         bank: usize,
-        signal_received: bool,
+        handoff_ack: HandoffAck,
     ) -> Result<()> {
         for (m_lid, gpu) in DSPARK_STAGE_GPUS.into_iter().enumerate() {
             self.device.set_device(gpu)?;
@@ -820,7 +886,7 @@ impl RigModelRunner {
                         &stage.stream,
                     )?;
                 }
-                if signal_received {
+                if handoff_ack == HandoffAck::Signal {
                     stage.ev_prefill_received.record(&stage.stream)?;
                     self.device.set_device(previous_gpu)?;
                     stage.ev_prefill_received.wait_on(&previous.stream)?;
@@ -839,7 +905,7 @@ impl RigModelRunner {
                 let graph = CudaGraphExec::capture(&stage.stream, |stream| {
                     self.record_dspark_draft_stage(m_lid, bank, stream)
                 })?;
-                self.dspark.as_mut().unwrap().draft_stage_graphs[bank][m_lid] = Some(graph);
+                self.dspark.as_mut().expect(DSPARK_LOADED).draft_stage_graphs[bank][m_lid] = Some(graph);
             }
             stage.ev_handoff.record(&stage.stream)?;
         }
@@ -864,7 +930,7 @@ impl RigModelRunner {
                 &head_stage.stream,
             )?;
         }
-        if signal_received {
+        if handoff_ack == HandoffAck::Signal {
             head_stage.ev_prefill_received.record(&head_stage.stream)?;
             self.device.set_device(DSPARK_GPU)?;
             head_stage.ev_prefill_received.wait_on(&prev_stage.stream)?;
@@ -873,6 +939,10 @@ impl RigModelRunner {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     fn record_dspark_draft_stage(
         &self,
         m_lid: usize,
@@ -1249,7 +1319,7 @@ impl RigModelRunner {
 
     fn record_dspark_head_stage(
         &self,
-        probabilistic: bool,
+        sampling: DraftSampling,
         k_steps: usize,
         bank: usize,
         stream: &CudaStream,
@@ -1277,7 +1347,7 @@ impl RigModelRunner {
             )
         }?;
         for i in 0..k_steps.min(b) {
-            if probabilistic {
+            if sampling == DraftSampling::Probabilistic {
                 check_cuda(
                     unsafe {
                         ffi::ds_dspark_markov_add_sample_save_meta_f32(
@@ -1392,7 +1462,18 @@ impl RigModelRunner {
         );
     }
 
-    /// Generate greedy DSpark proposals, leaving the unused fifth output zero in four-proposal mode.
+    /// Generate greedy `DSpark` proposals, leaving the unused fifth output zero in four-proposal
+    /// mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `first_tok` is outside the vocabulary, `DSpark` is not loaded, a
+    /// CUDA launch or graph capture fails, or the GPU emits an out-of-vocabulary token.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `DSpark` state disappears after the loaded check at the start, which
+    /// `&mut self` rules out.
     pub fn dspark_draft_5(
         &mut self,
         seq_slot: i32,
@@ -1408,9 +1489,7 @@ impl RigModelRunner {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let tids = dsp.d_draft_tids.as_mut_slice();
             tids[0] = first_tok;
-            for i in 1..5 {
-                tids[i] = ds41::DSPARK_NOISE_TOKEN_ID;
-            }
+            tids[1..5].fill(ds41::DSPARK_NOISE_TOKEN_ID);
             let pos = dsp.d_draft_pos.as_mut_slice();
             let slots = dsp.d_draft_slots.as_mut_slice();
             for i in 0..5 {
@@ -1423,29 +1502,29 @@ impl RigModelRunner {
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         self.enqueue_dspark_draft_stages()?;
         let stream = self.dspark_stream();
-        let state = self.dspark.as_ref().unwrap();
+        let state = self.dspark.as_ref().expect(DSPARK_LOADED);
         let proposals = state.greedy_proposals;
         let has_graph = state.draft_graph[0].is_some();
         if has_graph {
             self.dspark
                 .as_ref()
-                .unwrap()
+                .expect(DSPARK_LOADED)
                 .draft_graph[0]
                 .as_ref()
-                .unwrap()
+                .expect(GRAPH_CAPTURED)
                 .launch(stream)?;
             stream.sync()?;
         } else {
-            self.record_dspark_head_stage(false, proposals, 0, stream)?;
+            self.record_dspark_head_stage(DraftSampling::Greedy, proposals, 0, stream)?;
             stream.sync()?;
             let graph = CudaGraphExec::capture(stream, |st| {
-                self.record_dspark_head_stage(false, proposals, 0, st)
+                self.record_dspark_head_stage(DraftSampling::Greedy, proposals, 0, st)
             })?;
-            self.dspark.as_mut().unwrap().draft_graph[0] = Some(graph);
+            self.dspark.as_mut().expect(DSPARK_LOADED).draft_graph[0] = Some(graph);
         }
         self.device.set_device(0)?;
         let draft = {
-            let out = self.dspark.as_ref().unwrap().d_out_ids.as_slice();
+            let out = self.dspark.as_ref().expect(DSPARK_LOADED).d_out_ids.as_slice();
             let mut draft = [0; 5];
             draft[..proposals].copy_from_slice(&out[1..=proposals]);
             draft
@@ -1457,6 +1536,10 @@ impl RigModelRunner {
     /// Generate 5 probabilistic draft tokens (`J-M-Recipes` Card BR4) in ONE CUDA graph launch,
     /// leaving Markov-augmented `[5, vocab]` F32 draft logits in `dsp.draft_logits` for exact
     /// on-GPU speculative rejection sampling against the backbone target logits!
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::dspark_draft_k_prob`].
     pub fn dspark_draft_5_prob(
         &mut self,
         seq_slot: i32,
@@ -1469,6 +1552,30 @@ impl RigModelRunner {
         self.dspark_draft_k_prob(seq_slot, start_pos, first_tok, temperature, top_p, rng_state, 5, None)
     }
 
+    /// Generate probabilistic `DSpark` draft tokens with a graph that runs `k_steps` steps (five
+    /// steps for any `k_steps` other than 1, 2 or 3), leaving the draft logits in
+    /// `draft_logits` for rejection sampling.
+    ///
+    /// When `stash_batch_idx` is set, the first `k_steps` draft-logit rows and their draft
+    /// metadata are also copied into that stream's slot of the batched buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `first_tok` is outside the vocabulary, `DSpark` is not loaded, a
+    /// CUDA launch or graph capture fails, or the GPU emits an out-of-vocabulary token.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `DSpark` state disappears after the loaded check at the start, which
+    /// `&mut self` rules out.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public draft entry point mirroring `dspark_draft_5_prob`; each argument is a separate per-stream input"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     pub fn dspark_draft_k_prob(
         &mut self,
         seq_slot: i32,
@@ -1489,9 +1596,7 @@ impl RigModelRunner {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let tids = dsp.d_draft_tids.as_mut_slice();
             tids[0] = first_tok;
-            for i in 1..5 {
-                tids[i] = ds41::DSPARK_NOISE_TOKEN_ID;
-            }
+            tids[1..5].fill(ds41::DSPARK_NOISE_TOKEN_ID);
             let pos = dsp.d_draft_pos.as_mut_slice();
             let slots = dsp.d_draft_slots.as_mut_slice();
             for i in 0..5 {
@@ -1503,8 +1608,8 @@ impl RigModelRunner {
             dsp.d_prob_temp.as_mut_slice()[0] = temperature;
             dsp.d_prob_top_p.as_mut_slice()[0] = top_p;
             let rng_u = dsp.d_prob_rng_u.as_mut_slice();
-            for i in 0..5 {
-                rng_u[i] = next_uniform_f32(rng_state);
+            for u in &mut rng_u[..5] {
+                *u = next_uniform_f32(rng_state);
             }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
@@ -1517,7 +1622,7 @@ impl RigModelRunner {
         self.enqueue_dspark_draft_stages()?;
         let stream = self.dspark_stream();
         let has_graph = {
-            let dsp = self.dspark.as_ref().unwrap();
+            let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
             match ks {
                 1 => dsp.draft_prob_graph_k1.is_some(),
                 2 => dsp.draft_prob_graph_k2.is_some(),
@@ -1526,12 +1631,12 @@ impl RigModelRunner {
             }
         };
         if has_graph {
-            let dsp = self.dspark.as_ref().unwrap();
+            let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
             let g = match ks {
-                1 => dsp.draft_prob_graph_k1.as_ref().unwrap(),
-                2 => dsp.draft_prob_graph_k2.as_ref().unwrap(),
-                3 => dsp.draft_prob_graph_k3.as_ref().unwrap(),
-                _ => dsp.draft_prob_graph[0].as_ref().unwrap(),
+                1 => dsp.draft_prob_graph_k1.as_ref().expect(GRAPH_CAPTURED),
+                2 => dsp.draft_prob_graph_k2.as_ref().expect(GRAPH_CAPTURED),
+                3 => dsp.draft_prob_graph_k3.as_ref().expect(GRAPH_CAPTURED),
+                _ => dsp.draft_prob_graph[0].as_ref().expect(GRAPH_CAPTURED),
             };
             g.launch(stream)?;
             if let Some(s_idx) = stash_batch_idx {
@@ -1563,12 +1668,12 @@ impl RigModelRunner {
             }
             stream.sync()?;
         } else {
-            self.record_dspark_head_stage(true, ks, 0, stream)?;
+            self.record_dspark_head_stage(DraftSampling::Probabilistic, ks, 0, stream)?;
             stream.sync()?;
             let graph = CudaGraphExec::capture(stream, |st| {
-                self.record_dspark_head_stage(true, ks, 0, st)
+                self.record_dspark_head_stage(DraftSampling::Probabilistic, ks, 0, st)
             })?;
-            let dsp = self.dspark.as_mut().unwrap();
+            let dsp = self.dspark.as_mut().expect(DSPARK_LOADED);
             match ks {
                 1 => dsp.draft_prob_graph_k1 = Some(graph),
                 2 => dsp.draft_prob_graph_k2 = Some(graph),
@@ -1577,7 +1682,7 @@ impl RigModelRunner {
             }
             if let Some(s_idx) = stash_batch_idx {
                 let stream = self.dspark_stream();
-                let dsp = self.dspark.as_ref().unwrap();
+                let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
                 let vocab = ds41::VOCAB_SIZE;
                 let dst = unsafe {
                     dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
@@ -1608,7 +1713,7 @@ impl RigModelRunner {
         }
         self.device.set_device(0)?;
         let draft = {
-            let out = self.dspark.as_ref().unwrap().d_out_ids.as_slice();
+            let out = self.dspark.as_ref().expect(DSPARK_LOADED).d_out_ids.as_slice();
             [out[1], out[2], out[3], out[4], out[5]]
         };
         self.validate_output_tokens("dspark_draft_5_prob", &draft[..k_steps.min(5)])?;
@@ -1618,19 +1723,19 @@ impl RigModelRunner {
     fn enqueue_dspark_head_bank(
         &mut self,
         bank: usize,
-        probabilistic: bool,
+        sampling: DraftSampling,
         k_steps: usize,
         stash_batch_idx: Option<usize>,
     ) -> Result<()> {
         let stream = self.dspark_stream();
         let (proposals, has_graph) = {
             let dsp = self.dspark.as_ref().context("dspark not loaded")?;
-            let p = if probabilistic {
+            let p = if sampling == DraftSampling::Probabilistic {
                 ds41::DSPARK_BLOCK_SIZE
             } else {
                 dsp.greedy_proposals
             };
-            let warm = if probabilistic {
+            let warm = if sampling == DraftSampling::Probabilistic {
                 dsp.draft_prob_graph[bank].is_some()
             } else {
                 dsp.draft_graph[bank].is_some()
@@ -1638,21 +1743,21 @@ impl RigModelRunner {
             (p, warm)
         };
         if has_graph {
-            let dsp = self.dspark.as_ref().unwrap();
-            let graph = if probabilistic {
-                dsp.draft_prob_graph[bank].as_ref().unwrap()
+            let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
+            let graph = if sampling == DraftSampling::Probabilistic {
+                dsp.draft_prob_graph[bank].as_ref().expect(GRAPH_CAPTURED)
             } else {
-                dsp.draft_graph[bank].as_ref().unwrap()
+                dsp.draft_graph[bank].as_ref().expect(GRAPH_CAPTURED)
             };
             graph.launch(stream)?;
         } else {
-            self.record_dspark_head_stage(probabilistic, proposals, bank, stream)?;
+            self.record_dspark_head_stage(sampling, proposals, bank, stream)?;
             stream.sync()?;
             let graph = CudaGraphExec::capture(stream, |st| {
-                self.record_dspark_head_stage(probabilistic, proposals, bank, st)
+                self.record_dspark_head_stage(sampling, proposals, bank, st)
             })?;
-            let dsp = self.dspark.as_mut().unwrap();
-            if probabilistic {
+            let dsp = self.dspark.as_mut().expect(DSPARK_LOADED);
+            if sampling == DraftSampling::Probabilistic {
                 dsp.draft_prob_graph[bank] = Some(graph);
             } else {
                 dsp.draft_graph[bank] = Some(graph);
@@ -1660,7 +1765,7 @@ impl RigModelRunner {
         }
         if let Some(s_idx) = stash_batch_idx {
             let stream = self.dspark_stream();
-            let dsp = self.dspark.as_ref().unwrap();
+            let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
             let vocab = ds41::VOCAB_SIZE;
             // SAFETY: `draft_logits_batch` has 12 rows (`2 * 5 <= 12`) and `ws->meta[12..22]`
             // has 10 disjoint slots; executed sequentially on `GGUF_HEAD_GPU`'s stream.
@@ -1695,9 +1800,13 @@ impl RigModelRunner {
         Ok(())
     }
 
-    /// Draft proposals for two paired C=2 GGUF streams, skipping DSpark for any stream
+    /// Draft proposals for two paired C=2 GGUF streams, skipping `DSpark` for any stream
     /// with a prompt-lookup hit and pipelining `mtp.0 -> mtp.1 -> mtp.2 -> head` across
-    /// GPUs 0..3 when both streams run DSpark.
+    /// GPUs 0..3 when both streams run `DSpark`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     fn draft_dspark_pair(
         &mut self,
         items: &mut [DsparkBatchItem],
@@ -1757,6 +1866,13 @@ impl RigModelRunner {
                     );
                 }
                 let stoch = [items[0].temperature > 1e-4, items[1].temperature > 1e-4];
+                let sampling = stoch.map(|s| {
+                    if s {
+                        DraftSampling::Probabilistic
+                    } else {
+                        DraftSampling::Greedy
+                    }
+                });
                 {
                     let dsp = self.dspark.as_mut().context("dspark not loaded")?;
                     let b = ds41::DSPARK_BLOCK_SIZE;
@@ -1793,7 +1909,7 @@ impl RigModelRunner {
                 // CUDA graphs are captured; on the single cold capture call, sync
                 // stream 0 first so graph capture always runs with idle peer streams.
                 let overlap_warm = {
-                    let dsp = self.dspark.as_ref().unwrap();
+                    let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
                     let head_warm = |bank: usize| {
                         if stoch[bank] {
                             dsp.draft_prob_graph[bank].is_some()
@@ -1807,20 +1923,25 @@ impl RigModelRunner {
                         && head_warm(1)
                 };
 
-                self.enqueue_dspark_draft_stages_bank(0, overlap_warm)?;
-                self.enqueue_dspark_head_bank(0, stoch[0], k_drafts, stoch[0].then_some(0))?;
+                let handoff_ack = if overlap_warm {
+                    HandoffAck::Signal
+                } else {
+                    HandoffAck::Skip
+                };
+                self.enqueue_dspark_draft_stages_bank(0, handoff_ack)?;
+                self.enqueue_dspark_head_bank(0, sampling[0], k_drafts, stoch[0].then_some(0))?;
                 if !overlap_warm {
                     self.dspark_stream().sync()?;
                 }
-                self.enqueue_dspark_draft_stages_bank(1, false)?;
-                self.enqueue_dspark_head_bank(1, stoch[1], k_drafts, stoch[1].then_some(1))?;
+                self.enqueue_dspark_draft_stages_bank(1, HandoffAck::Skip)?;
+                self.enqueue_dspark_head_bank(1, sampling[1], k_drafts, stoch[1].then_some(1))?;
                 self.dspark_stream().sync()?;
                 self.device.set_device(0)?;
 
-                let greedy_proposals = self.dspark.as_ref().unwrap().greedy_proposals;
+                let greedy_proposals = self.dspark.as_ref().expect(DSPARK_LOADED).greedy_proposals;
                 let mut drafts = [[0u32; 5]; 2];
                 {
-                    let dsp = self.dspark.as_ref().unwrap();
+                    let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
                     let out = dsp.d_out_ids.as_slice();
                     let stride_out = ds41::DSPARK_BLOCK_SIZE + 1;
                     for s_idx in 0..2 {
@@ -1842,7 +1963,7 @@ impl RigModelRunner {
                     self.validate_output_tokens("draft_dspark_pair", &drafts[s_idx][..check_len])?;
                 }
                 {
-                    let dsp = self.dspark.as_mut().unwrap();
+                    let dsp = self.dspark.as_mut().expect(DSPARK_LOADED);
                     let b_ids = dsp.d_batch_draft_ids.as_mut_slice();
                     for s_idx in 0..2 {
                         if stoch[s_idx] {
@@ -1922,8 +2043,19 @@ impl RigModelRunner {
     /// - `temperature <= 1e-4`: greedy drafting + exact argmax verification (bit-identical).
     /// - `temperature > 1e-4`: probabilistic drafting (`J-M-Recipes` Card BR4) + on-GPU exact
     ///   FP64-guarded speculative rejection sampling (`vLLM #60945`/`#61161` guards).
+    ///
     /// Returns `(emitted_tokens (1..=6), updated_engram_hist, n_accepted_drafts, [draft_us, verify_us, 0])`.
-    #[expect(clippy::too_many_arguments)]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `pos` is zero or leaves no room for the six verify rows, a required weight set
+    /// is missing, a CUDA launch or synchronization fails, or the GPU emits an out-of-vocabulary
+    /// token.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "public decode entry point called from model/tests.rs; bundling the arguments or replacing `ignore_eos` would change a shared signature"
+    )]
     pub fn forward_real_dspark_decode_b1(
         &mut self,
         seq_slot: i32,
@@ -1935,14 +2067,22 @@ impl RigModelRunner {
         temperature: f32,
         top_p: f32,
         rng_state: &mut u64,
-    ) -> Result<(Vec<u32>, [i64; 3], usize, [u64; 3])> {
+    ) -> Result<DsparkStepOutput> {
         self.forward_dspark_with_prompt_proposal(
             seq_slot, pos, tok_cur, init_hist, max_emit, ignore_eos, temperature,
             top_p, rng_state, None,
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "called from scheduler.rs; bundling the arguments or replacing `ignore_eos` would change a shared signature"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     pub(crate) fn forward_dspark_with_prompt_proposal(
         &mut self,
         seq_slot: i32,
@@ -1955,11 +2095,11 @@ impl RigModelRunner {
         top_p: f32,
         rng_state: &mut u64,
         prompt_draft: Option<[u32; 5]>,
-    ) -> Result<(Vec<u32>, [i64; 3], usize, [u64; 3])> {
+    ) -> Result<DsparkStepOutput> {
         ensure!(pos > 0 && pos + 6 < self.scratch.max_seq_len);
         self.flush_async_prefill()?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, 6);
-        _flight.set_subop(FlightSubop::DsparkDraft);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, 6);
+        flight.set_subop(FlightSubop::DsparkDraft);
         let t0 = Instant::now();
         let stochastic = temperature > 1e-4;
         let dfly2 = self.has_dfly2();
@@ -1985,7 +2125,11 @@ impl RigModelRunner {
                 .engram
                 .submit(self.engram_epoch, &[tok_cur], &[init_hist], None)?;
         }
-        let deterministic_draft = prompt_draft.is_some();
+        let draft_source = if prompt_draft.is_some() {
+            DraftSource::Deterministic
+        } else {
+            DraftSource::Dspark
+        };
         let draft = if let Some(tokens) = prompt_draft {
             ensure!(!dfly2, "prompt proposals require DSpark");
             if stochastic {
@@ -2020,7 +2164,7 @@ impl RigModelRunner {
             pipeline.engram.finish()?;
         }
         let draft = draft?;
-        _flight.set_subop(FlightSubop::DsparkVerify);
+        flight.set_subop(FlightSubop::DsparkVerify);
         let draft_us = total_u64(t0.elapsed().as_micros());
         let t1 = Instant::now();
         let verify_tids = [tok_cur, draft[0], draft[1], draft[2], draft[3], draft[4]];
@@ -2060,10 +2204,9 @@ impl RigModelRunner {
                 temperature,
                 top_p,
                 rng_state,
-                deterministic_draft,
+                draft_source,
             )?;
-            for k in 0..raw_count {
-                let tok = raw_tokens[k];
+            for (k, &tok) in raw_tokens[..raw_count].iter().enumerate() {
                 emitted.push(tok);
                 let is_eos = !ignore_eos && tok == ds41::EOS_TOKEN_ID;
                 n_accepted += usize::from(k + 1 < raw_count);
@@ -2125,11 +2268,22 @@ impl RigModelRunner {
     ///   - `B = 4`: `k = 3` drafts/seq (`16` verify tokens in `real_graphs[&16]`)
     ///   - `B = 5`: `k = 2` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
     ///   - `B = 6`: `k = 1` draft/seq  (`12` verify tokens in `real_graphs[&12]`)
+    ///
     /// Preserves exact greedy (`T <= 1e-4`) and exact probabilistic rejection (`T > 1e-4`) per stream!
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `items` does not hold two to six streams, the verify rows exceed
+    /// the scratch batch, a required weight set is missing, a CUDA launch or synchronization
+    /// fails, or the GPU emits an out-of-vocabulary token.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     pub fn forward_real_dspark_decode_batch(
         &mut self,
         items: &mut [DsparkBatchItem],
-    ) -> Result<Vec<(Vec<u32>, [i64; 3], usize, [u64; 3])>> {
+    ) -> Result<Vec<DsparkStepOutput>> {
         let nb = items.len();
         ensure!(
             (2..=6).contains(&nb),
@@ -2148,8 +2302,8 @@ impl RigModelRunner {
         let total_toks = nb * stride;
         ensure!(pair_wave.is_some() || total_toks <= self.scratch.max_batch);
         self.flush_async_prefill()?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_toks);
-        _flight.set_subop(FlightSubop::DsparkDraft);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_toks);
+        flight.set_subop(FlightSubop::DsparkDraft);
 
         let t0 = Instant::now();
         let vocab = ds41::VOCAB_SIZE;
@@ -2208,7 +2362,7 @@ impl RigModelRunner {
         };
         let draft_us = total_u64(t0.elapsed().as_micros());
 
-        _flight.set_subop(FlightSubop::DsparkVerify);
+        flight.set_subop(FlightSubop::DsparkVerify);
         let t1 = Instant::now();
         let pad_cid = self
             .engram_hasher
@@ -2258,11 +2412,11 @@ impl RigModelRunner {
                             next_uniform_f32(&mut it.rng_state),
                         ];
                         let u_tail = next_uniform_f32(&mut it.rng_state);
-                        for j in 0..k_drafts {
+                        for (j, &u) in u_acc[..k_drafts].iter().enumerate() {
                             let base = (s_idx * 6 + j) * 8;
                             params[base] = it.temperature;
                             params[base + 1] = it.top_p;
-                            params[base + 2] = u_acc[j];
+                            params[base + 2] = u;
                             params[base + 7] = u_tail;
                         }
                         let bonus_base = (s_idx * 6 + 5) * 8;
@@ -2526,8 +2680,7 @@ impl RigModelRunner {
                     (cnt, toks)
                 };
                 self.validate_output_tokens("dspark_batch_reject", &raw_tokens[..raw_count])?;
-                for k in 0..raw_count {
-                    let tok = raw_tokens[k];
+                for (k, &tok) in raw_tokens[..raw_count].iter().enumerate() {
                     emitted.push(tok);
                     let is_eos = !it.ignore_eos && tok == ds41::EOS_TOKEN_ID;
                     if is_eos || emitted.len() >= it.max_emit {
@@ -2570,6 +2723,15 @@ impl RigModelRunner {
         self.dspark.as_ref().map(|draft| draft.greedy_proposals)
     }
 
+    /// Return whether to verify two paired streams in one GGUF pipeline pass.
+    ///
+    /// Uses the pipeline's fixed `pair_verify` choice when it is set. Otherwise pairs when both
+    /// streams have prompt-lookup drafts or `pair_draft_pays` says the draft windows pay off.
+    /// Returns `false` without a GGUF pipeline.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "called from scheduler.rs; replacing `both_lookup` with an enum would change a shared signature"
+    )]
     pub(crate) fn gguf_pair_verify_enabled(
         &self,
         windows: [crate::lane::PairDraftWindow; 2],
@@ -2587,6 +2749,7 @@ impl RigModelRunner {
             && self.dspark.as_ref().is_some_and(|d| d.prompt_lookup)
     }
 
+    /// Return whether the `DSpark` draft weights are loaded.
     pub fn has_dspark(&self) -> bool {
         self.dspark.is_some()
     }

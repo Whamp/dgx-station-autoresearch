@@ -14,7 +14,10 @@ use crate::nums::{count_i32, count_u64, gguf_type_code, idx_usize, size_f32};
 impl LayerExecution<'_> {
     /// Queue a copy of the causal prefix for a single slot. Later layers of
     /// this chunk can read the same view until the stream queues another copy.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a distinct buffer, shape or cache handle of one copy; a parameter struct would only rename them"
+    )]
     fn copy_prefill_kv_view(
         stage: &GpuExecCtx,
         device: &DeviceBuf<u16>,
@@ -69,6 +72,10 @@ impl LayerExecution<'_> {
         Ok(Some(device.as_ptr()))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "called from pipeline.rs; bundling the arguments would change a shared signature"
+    )]
     pub(super) fn record_gguf_prefill_wave(
         &self,
         gpu: usize,
@@ -163,7 +170,15 @@ impl LayerExecution<'_> {
         stage.ev_handoff.record(&stage.stream)
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "called from model.rs and pipeline.rs; bundling the arguments or replacing the bool flags would change a shared signature"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line per-layer launch sequence on the decode hot path; splitting it risks reordering kernel launches"
+    )]
     pub(super) fn record_layer_pre_moe_with_images(
         &self,
         lid: usize,
@@ -252,7 +267,7 @@ impl LayerExecution<'_> {
                     },
                     "gguf_embed_expand_hc",
                 )?;
-            } else if let Some(ref embed) = self.embed_weight {
+            } else if let Some(embed) = self.embed_weight {
                 check_cuda(
                     unsafe {
                         ffi::ds_embed_expand_hc_bf16(
@@ -319,7 +334,10 @@ impl LayerExecution<'_> {
             );
             if self.gguf_engram.is_some_and(|engram| engram.stage_input) {
                 let elems = b * ENGRAM_ROW_ELEMS;
-                debug_assert!(scratch.o_lora.len() >= elems);
+                debug_assert!(
+                    scratch.o_lora.len() >= elems,
+                    "o_lora scratch is too small for the Engram rows"
+                );
                 // SAFETY: Engram input is pinned and ready before the copy.
                 // The same stream consumes the copy before attention reuses
                 // the output projection workspace.
@@ -699,12 +717,10 @@ impl LayerExecution<'_> {
             )?;
             // Join aux_stream (kv_norm_rope_scatter + compressor + indexer_append_k + weights_proj) before scoring!
             ev_join_kv.wait_on(stream)?;
-            let cand_mode = if lid == ds41::CANDIDATE_SOURCE_LAYER_ID {
-                1
-            } else if lid > ds41::CANDIDATE_SOURCE_LAYER_ID {
-                2
-            } else {
-                0
+            let cand_mode = match lid.cmp(&ds41::CANDIDATE_SOURCE_LAYER_ID) {
+                std::cmp::Ordering::Equal => 1,
+                std::cmp::Ordering::Greater => 2,
+                std::cmp::Ordering::Less => 0,
             };
             let max_cand_blocks = self
                 .scratch
@@ -1035,7 +1051,7 @@ impl LayerExecution<'_> {
                         count_i32(b),
                         0,
                         0,
-                        if b >= 2 { 1 } else { 0 },
+                        i32::from(b >= 2),
                         ds41::RMS_NORM_EPS,
                         s,
                     )
@@ -1468,6 +1484,14 @@ impl LayerExecution<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "called from model.rs and speculation.rs; replacing the bool flags would change a shared signature"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line per-layer launch sequence on the decode hot path; splitting it risks reordering kernel launches"
+    )]
     pub(super) fn record_layer_post_moe_opts(
         &self,
         lid: usize,
@@ -1494,7 +1518,7 @@ impl LayerExecution<'_> {
         let ends_stage = stage.is_some()
             && ds_config::hw::layer_gpu_index(lid) != ds_config::hw::layer_gpu_index(lid + 1);
         let fuse_next_attn =
-            !is_last && !ends_stage && !(real_kv && self.layers[lid + 1].engram.is_some());
+            !(is_last || ends_stage || (real_kv && self.layers[lid + 1].engram.is_some()));
         let use_legacy_partials = self.layers[lid].gguf_experts.is_none() && b <= 16;
         let (f32_ptr, add_mode, topk_p) = if use_legacy_partials {
             (
@@ -1577,7 +1601,9 @@ impl LayerExecution<'_> {
             let overlap_dspark_seed =
                 real_kv && self.dspark.is_some() && matches!(b, 1 | 2 | 3 | 4 | 6 | 12 | 15 | 16);
             if overlap_dspark_seed {
-                let dsp = self.dspark.as_ref().unwrap();
+                let dsp = self
+                    .dspark
+                    .expect("DSpark is loaded: `overlap_dspark_seed` checked `self.dspark.is_some()`");
                 let aux = aux_stream.raw();
                 ev_fork_shared.record(stream)?;
                 ev_fork_shared.wait_on(aux_stream)?;
@@ -1641,7 +1667,7 @@ impl LayerExecution<'_> {
                 }
                 ev_join_ffn.record(aux_stream)?;
             }
-            if let Some(ref head) = self.head_weight {
+            if let Some(head) = self.head_weight {
                 check_cuda(
                     unsafe {
                         ffi::ds_cublaslt_bf16_gemm_f32(
@@ -1657,7 +1683,7 @@ impl LayerExecution<'_> {
                     "lm_head",
                 )?;
                 if fuse_dspark_reject_b6 {
-                    if let Some(ref dsp) = self.dspark {
+                    if let Some(dsp) = self.dspark {
                         check_cuda(
                             unsafe {
                                 ffi::ds_dspark_reject_sample_b6_reuse_f32(
