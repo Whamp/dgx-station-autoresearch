@@ -81,8 +81,11 @@ DS_DRAFTER=none ./scripts/run_test_cycle.sh --command ./target/release/ds-bench 
   alternatives. The bench rejects a sample whose prompt encodes to a
   different token count here.
 - Token bytes map to IDs through the byte-level vocabulary. The DeepSeek API
-  spells the end-of-sentence alternative `<｜｜end▁of▁sentence｜｜>`; the bench
-  aliases it.
+  spells the end-of-sentence alternative `<｜｜end▁of▁sentence｜｜>` and the
+  thinking markers `<｜begin▁of▁thinking｜>` and `<｜end▁of▁thinking｜>`; the
+  bench aliases them to `<｜end▁of▁sentence｜>`, `<think>` and `</think>`.
+  The thinking aliases are inferred: the vocabulary has no other token they
+  could name.
 - The engine row at position p predicts token p + 1. The bench scores rows
   from the last prompt row onward.
 - Full-vocabulary EAR and KL divergence are **not measured** because the

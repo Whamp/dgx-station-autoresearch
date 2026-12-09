@@ -1140,6 +1140,11 @@ impl RigModelRunner {
         // prefill retains only the final segment's hidden rows.
         let pipeline_verify = pipeline.pipeline_verify;
         let prefill_width = pipeline.prefill.segment_rows(pipeline.prefill.stage_rows);
+        // Rows before the first scored segment need no logits. The pipelined
+        // prefill overlaps their segments across the GPUs, which is several
+        // times faster than one segment at a time on long prompts.
+        let unscored_rows = first_scored.min(prefill_len) / prefill_width * prefill_width;
+        let unscored_chunk = (pipeline.prefill.batch_rows() / prefill_width).max(1) * prefill_width;
         let hasher = self
             .engram_hasher
             .as_ref()
@@ -1155,6 +1160,23 @@ impl RigModelRunner {
             .collect();
         let mut logits = vec![0.0; GGUF_DECODE_ROWS * ds41::VOCAB_SIZE];
         let mut first = 0;
+        while first < unscored_rows {
+            let end = (first + unscored_chunk).min(unscored_rows);
+            let positions: Vec<_> = (first..end).map(|pos| pos as i32).collect();
+            self.forward_gguf_rows(
+                &tokens[first..end],
+                &positions,
+                &vec![0; positions.len()],
+                &histories[first..end],
+                None,
+                None,
+                GgufForwardPass::Prefill {
+                    seed_draft: false,
+                    capture: None,
+                },
+            )?;
+            first = end;
+        }
         while first < tokens.len() {
             let prefill = first < prefill_len;
             let end = if prefill {

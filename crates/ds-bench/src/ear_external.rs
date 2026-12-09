@@ -25,8 +25,14 @@ const SCORED_TOKENS: usize = 128;
 const TOP: usize = 10;
 /// Providers report tokens outside their returned set as -9999.
 const MISSING_LOGPROB: f64 = -9000.0;
-/// The `DeepSeek` API spells the end-of-sentence alternative with doubled bars.
-const TOKEN_ALIASES: [(&str, &str); 1] = [("<｜｜end▁of▁sentence｜｜>", "<｜end▁of▁sentence｜>")];
+/// The `DeepSeek` API spells some special tokens differently from the GGUF vocabulary:
+/// end-of-sentence with doubled bars, and the thinking markers by name. The thinking
+/// spellings are inferred: the vocabulary has no other token they could be.
+const TOKEN_ALIASES: [(&str, &str); 3] = [
+    ("<｜｜end▁of▁sentence｜｜>", "<｜end▁of▁sentence｜>"),
+    ("<｜begin▁of▁thinking｜>", "<think>"),
+    ("<｜end▁of▁thinking｜>", "</think>"),
+];
 
 #[derive(Deserialize)]
 struct Reference {

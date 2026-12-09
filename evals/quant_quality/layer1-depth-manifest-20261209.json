@@ -1,0 +1,300 @@
+{
+ "collected": "2026-12-09",
+ "note": "Sessions and cuts behind the depth references. The reference files hold transcript text and stay on gargantua.",
+ "references": [
+  {
+   "file": "/mnt/models-2tb/quant-quality-data/layer1/depth-reference-8k-20261209-003053.json",
+   "sha256": "56cc973fb8cfe3a04ea8bfe71b29c0757465d5590a2f5367f1364bbd618a2c32",
+   "depth_target_tokens": 7000,
+   "samples": [
+    {
+     "domain": "8k-d6d25c53",
+     "session": "--home-will-inference-serving-vllm--/2026-05-06T22-29-21-191Z_019dff68-f2a6-7749-b8ba-5ccfd6d25c53.jsonl",
+     "cut_chars": 22330,
+     "prompt_tokens": 6301,
+     "response_id": "gen-1796776253-Lg8XR4OwGcJJpDC02W3I"
+    },
+    {
+     "domain": "8k-6a64ad44",
+     "session": "--mnt-models-2tb-Strata--/2026-10-24T01-04-36-488Z_01a16b70-2e87-7410-bd68-34f16a64ad44.jsonl",
+     "cut_chars": 30207,
+     "prompt_tokens": 7116,
+     "response_id": "gen-1796776258-5hSmAHG0yAgV1eSLOiYo"
+    },
+    {
+     "domain": "8k-d62-72b7",
+     "session": "--mnt-models-2tb-project-maya--/2026-11-02T19-06-36-022Z_e9d1c39e-9369-4b81-9d20-09274d0a21f9-435b9501-f3991d62-72b7.jsonl",
+     "cut_chars": 29909,
+     "prompt_tokens": 6811,
+     "response_id": "gen-1796776261-BLePuU956jebtkcIe0Ck"
+    },
+    {
+     "domain": "8k-338d7272",
+     "session": "--home-will-inference-serving-vllm--/2026-07-02T21-47-34-994Z_019f24cd-30d2-78eb-a252-3419338d7272.jsonl",
+     "cut_chars": 25434,
+     "prompt_tokens": 6989,
+     "response_id": "gen-1796776268-x8yLmli5Nv5NgYwVZ1Iv"
+    },
+    {
+     "domain": "8k-d8eb2b94",
+     "session": "--home-will-inference--/2026-09-23T13-32-30-708Z_01a0ce77-c473-753c-8fca-0f1bd8eb2b94.jsonl",
+     "cut_chars": 30437,
+     "prompt_tokens": 7087,
+     "response_id": "gen-1796776272-hmNK83PQHj0TOIl5ceM4"
+    },
+    {
+     "domain": "8k-82fd3366",
+     "session": "--home-will-inference--/2026-03-19T05-08-06-040Z_7ffc2b51-544a-4b4d-80b4-105582fd3366.jsonl",
+     "cut_chars": 29109,
+     "prompt_tokens": 7046,
+     "response_id": "gen-1796776276-2vGfMQ9f8ikfywa1TVTE"
+    },
+    {
+     "domain": "8k-3665fc64",
+     "session": "--home-will-games--/2026-10-24T23-46-54-209Z_01a1704f-6680-72f6-8533-b7323665fc64.jsonl",
+     "cut_chars": 29197,
+     "prompt_tokens": 6857,
+     "response_id": "gen-1796776279-g6iM2E05PVF87D7EF3ND"
+    },
+    {
+     "domain": "8k-45881e52",
+     "session": "--home-will-inference--/2026-03-21T15-01-48-114Z_ac75aa6c-c346-4869-bdf4-bf9345881e52.jsonl",
+     "cut_chars": 21441,
+     "prompt_tokens": 7070,
+     "response_id": "gen-1796776305-UWpjJ5IpsKh2ePhJSSAg"
+    },
+    {
+     "domain": "8k-68452bcb",
+     "session": "--home-will-inference-serving-club-3090--/2026-08-09T18-38-27-287Z_019fe7d1-b1d7-7260-a828-264e68452bcb.jsonl",
+     "cut_chars": 27191,
+     "prompt_tokens": 6366,
+     "response_id": "gen-1796776310-MeraIPvrBlOLBuDuJM17"
+    },
+    {
+     "domain": "8k-de2-59a0",
+     "session": "--mnt-models-2tb-project-maya-.worktrees-maya-aiperf-sweep--/2026-11-03T00-57-58-401Z_d1702cfb-c694-4fb6-8c6c-595071bf10ec-be73e674-52275de2-59a0.jsonl",
+     "cut_chars": 30202,
+     "prompt_tokens": 6896,
+     "response_id": "gen-1796776312-rstMxaDAjtlSuHWkAsTS"
+    },
+    {
+     "domain": "8k-6a250262",
+     "session": "--mnt-models-2tb-project-maya--/2026-10-29T01-22-03-572Z_01a1853f-f4b3-7031-ba94-83526a250262.jsonl",
+     "cut_chars": 30830,
+     "prompt_tokens": 7129,
+     "response_id": "gen-1796776315-NegssCiJsgCug4iknqVs"
+    },
+    {
+     "domain": "8k-b89f7c6f",
+     "session": "--home-will-RYS--/2026-04-12T05-22-06-484Z_4db8bebd-c8a5-45bd-b417-65bcb89f7c6f.jsonl",
+     "cut_chars": 25465,
+     "prompt_tokens": 7130,
+     "response_id": "gen-1796776320-9HbjEvNZ6snrYWE690YF"
+    },
+    {
+     "domain": "8k-4000986d",
+     "session": "--mnt-models-2tb-project-maya--/2026-10-23T15-12-25-406Z_01a16952-053d-76a8-9274-9ff04000986d.jsonl",
+     "cut_chars": 29699,
+     "prompt_tokens": 7006,
+     "response_id": "gen-1796776327-5kZqevdMdXz4FL5cSQXT"
+    }
+   ]
+  },
+  {
+   "file": "/mnt/models-2tb/quant-quality-data/layer1/depth-reference-32k-20261209-003053.json",
+   "sha256": "637b8a7679882b89272bd71a4a8942298d58e0bb9ab1cd64315dfdc6929c60b1",
+   "depth_target_tokens": 30000,
+   "samples": [
+    {
+     "domain": "32k-d6d25c53",
+     "session": "--home-will-inference-serving-vllm--/2026-05-06T22-29-21-191Z_019dff68-f2a6-7749-b8ba-5ccfd6d25c53.jsonl",
+     "cut_chars": 91872,
+     "prompt_tokens": 30058,
+     "response_id": "gen-1796776333-d1cBKlCWqYiFFbHnDI23"
+    },
+    {
+     "domain": "32k-6a64ad44",
+     "session": "--mnt-models-2tb-Strata--/2026-10-24T01-04-36-488Z_01a16b70-2e87-7410-bd68-34f16a64ad44.jsonl",
+     "cut_chars": 107079,
+     "prompt_tokens": 29747,
+     "response_id": "gen-1796776338-nQj2Kfr0MlXO4dPGiyV8"
+    },
+    {
+     "domain": "32k-d62-72b7",
+     "session": "--mnt-models-2tb-project-maya--/2026-11-02T19-06-36-022Z_e9d1c39e-9369-4b81-9d20-09274d0a21f9-435b9501-f3991d62-72b7.jsonl",
+     "cut_chars": 108274,
+     "prompt_tokens": 29360,
+     "response_id": "gen-1796776341-n0FgIevc4bHal05hk3q0"
+    },
+    {
+     "domain": "32k-338d7272",
+     "session": "--home-will-inference-serving-vllm--/2026-07-02T21-47-34-994Z_019f24cd-30d2-78eb-a252-3419338d7272.jsonl",
+     "cut_chars": 110348,
+     "prompt_tokens": 28485,
+     "response_id": "gen-1796776344-dwUGCzjdfSaU57fWeriP"
+    },
+    {
+     "domain": "32k-d8eb2b94",
+     "session": "--home-will-inference--/2026-09-23T13-32-30-708Z_01a0ce77-c473-753c-8fca-0f1bd8eb2b94.jsonl",
+     "cut_chars": 116457,
+     "prompt_tokens": 28621,
+     "response_id": "gen-1796776346-nhEReQLaekeAPotqEA3l"
+    },
+    {
+     "domain": "32k-82fd3366",
+     "session": "--home-will-inference--/2026-03-19T05-08-06-040Z_7ffc2b51-544a-4b4d-80b4-105582fd3366.jsonl",
+     "cut_chars": 100312,
+     "prompt_tokens": 29344,
+     "response_id": "gen-1796776353-b0K5gDko8Lt4YMHKxLAO"
+    },
+    {
+     "domain": "32k-3665fc64",
+     "session": "--home-will-games--/2026-10-24T23-46-54-209Z_01a1704f-6680-72f6-8533-b7323665fc64.jsonl",
+     "cut_chars": 102661,
+     "prompt_tokens": 27063,
+     "response_id": "gen-1796776356-eUhowwW013itqlP4Owtx"
+    },
+    {
+     "domain": "32k-45881e52",
+     "session": "--home-will-inference--/2026-03-21T15-01-48-114Z_ac75aa6c-c346-4869-bdf4-bf9345881e52.jsonl",
+     "cut_chars": 99736,
+     "prompt_tokens": 29223,
+     "response_id": "gen-1796776366-wvlPStqg7IcfICVghRZ9"
+    },
+    {
+     "domain": "32k-68452bcb",
+     "session": "--home-will-inference-serving-club-3090--/2026-08-09T18-38-27-287Z_019fe7d1-b1d7-7260-a828-264e68452bcb.jsonl",
+     "cut_chars": 102613,
+     "prompt_tokens": 27348,
+     "response_id": "gen-1796776370-DDdZ1BZcHhbRxXwLzMWd"
+    },
+    {
+     "domain": "32k-de2-59a0",
+     "session": "--mnt-models-2tb-project-maya-.worktrees-maya-aiperf-sweep--/2026-11-03T00-57-58-401Z_d1702cfb-c694-4fb6-8c6c-595071bf10ec-be73e674-52275de2-59a0.jsonl",
+     "cut_chars": 112812,
+     "prompt_tokens": 29273,
+     "response_id": "gen-1796776374-BBZCUbFHOIng8Y4HmxsC"
+    },
+    {
+     "domain": "32k-6a250262",
+     "session": "--mnt-models-2tb-project-maya--/2026-10-29T01-22-03-572Z_01a1853f-f4b3-7031-ba94-83526a250262.jsonl",
+     "cut_chars": 110688,
+     "prompt_tokens": 30074,
+     "response_id": "gen-1796776377-ameNmGy0DuMDGlygPknm"
+    },
+    {
+     "domain": "32k-b89f7c6f",
+     "session": "--home-will-RYS--/2026-04-12T05-22-06-484Z_4db8bebd-c8a5-45bd-b417-65bcb89f7c6f.jsonl",
+     "cut_chars": 110697,
+     "prompt_tokens": 28887,
+     "response_id": "gen-1796776381-MFL6ae8E2jm7XwexF98i"
+    },
+    {
+     "domain": "32k-4000986d",
+     "session": "--mnt-models-2tb-project-maya--/2026-10-23T15-12-25-406Z_01a16952-053d-76a8-9274-9ff04000986d.jsonl",
+     "cut_chars": 112177,
+     "prompt_tokens": 28946,
+     "response_id": "gen-1796776383-xi2lzILSCQeIA8xoqM4p"
+    }
+   ]
+  },
+  {
+   "file": "/mnt/models-2tb/quant-quality-data/layer1/depth-reference-128k-20261209-003053.json",
+   "sha256": "ab53478da9e9384c50d61cb64eaa8aa3a0e6ad9b9741ecef4184f897294bf902",
+   "depth_target_tokens": 120000,
+   "samples": [
+    {
+     "domain": "128k-d6d25c53",
+     "session": "--home-will-inference-serving-vllm--/2026-05-06T22-29-21-191Z_019dff68-f2a6-7749-b8ba-5ccfd6d25c53.jsonl",
+     "cut_chars": 367099,
+     "prompt_tokens": 121361,
+     "response_id": "gen-1796776390-g6Gq1H75ydIJBdg3rX5F"
+    },
+    {
+     "domain": "128k-6a64ad44",
+     "session": "--mnt-models-2tb-Strata--/2026-10-24T01-04-36-488Z_01a16b70-2e87-7410-bd68-34f16a64ad44.jsonl",
+     "cut_chars": 416959,
+     "prompt_tokens": 118478,
+     "response_id": "gen-1796776397-5n0icKLjAlSNpO4hSs2B"
+    },
+    {
+     "domain": "128k-d62-72b7",
+     "session": "--mnt-models-2tb-project-maya--/2026-11-02T19-06-36-022Z_e9d1c39e-9369-4b81-9d20-09274d0a21f9-435b9501-f3991d62-72b7.jsonl",
+     "cut_chars": 422607,
+     "prompt_tokens": 120746,
+     "response_id": "gen-1796776400-cKiTI89ssAAZgT5ReKzO"
+    },
+    {
+     "domain": "128k-338d7272",
+     "session": "--home-will-inference-serving-vllm--/2026-07-02T21-47-34-994Z_019f24cd-30d2-78eb-a252-3419338d7272.jsonl",
+     "cut_chars": 420111,
+     "prompt_tokens": 113897,
+     "response_id": "gen-1796776404-hVEqNHBlGC9fLyN0zxAb"
+    },
+    {
+     "domain": "128k-d8eb2b94",
+     "session": "--home-will-inference--/2026-09-23T13-32-30-708Z_01a0ce77-c473-753c-8fca-0f1bd8eb2b94.jsonl",
+     "cut_chars": 377904,
+     "prompt_tokens": 117516,
+     "response_id": "gen-1796776410-HMrCMskARt9lq0MDjf5g"
+    },
+    {
+     "domain": "128k-82fd3366",
+     "session": "--home-will-inference--/2026-03-19T05-08-06-040Z_7ffc2b51-544a-4b4d-80b4-105582fd3366.jsonl",
+     "cut_chars": 358958,
+     "prompt_tokens": 119263,
+     "response_id": "gen-1796776415-d2HU5AHdRKhzj6E8S3sN"
+    },
+    {
+     "domain": "128k-3665fc64",
+     "session": "--home-will-games--/2026-10-24T23-46-54-209Z_01a1704f-6680-72f6-8533-b7323665fc64.jsonl",
+     "cut_chars": 398332,
+     "prompt_tokens": 119431,
+     "response_id": "gen-1796776422-FSPdw64ieypsFW9C7Rjn"
+    },
+    {
+     "domain": "128k-45881e52",
+     "session": "--home-will-inference--/2026-03-21T15-01-48-114Z_ac75aa6c-c346-4869-bdf4-bf9345881e52.jsonl",
+     "cut_chars": 381663,
+     "prompt_tokens": 120723,
+     "response_id": "gen-1796776428-AcGv9Erkj8s5gbCcf7gL"
+    },
+    {
+     "domain": "128k-68452bcb",
+     "session": "--home-will-inference-serving-club-3090--/2026-08-09T18-38-27-287Z_019fe7d1-b1d7-7260-a828-264e68452bcb.jsonl",
+     "cut_chars": 379547,
+     "prompt_tokens": 116367,
+     "response_id": "gen-1796776431-kc4w2F8N7j2Xce6dNBXh"
+    },
+    {
+     "domain": "128k-de2-59a0",
+     "session": "--mnt-models-2tb-project-maya-.worktrees-maya-aiperf-sweep--/2026-11-03T00-57-58-401Z_d1702cfb-c694-4fb6-8c6c-595071bf10ec-be73e674-52275de2-59a0.jsonl",
+     "cut_chars": 453517,
+     "prompt_tokens": 121803,
+     "response_id": "gen-1796776436-Uj39iOLEn3wv25z2BXFk"
+    },
+    {
+     "domain": "128k-6a250262",
+     "session": "--mnt-models-2tb-project-maya--/2026-10-29T01-22-03-572Z_01a1853f-f4b3-7031-ba94-83526a250262.jsonl",
+     "cut_chars": 405386,
+     "prompt_tokens": 120011,
+     "response_id": "gen-1796776443-cRDcIDIY2nesnhaEitv8"
+    },
+    {
+     "domain": "128k-b89f7c6f",
+     "session": "--home-will-RYS--/2026-04-12T05-22-06-484Z_4db8bebd-c8a5-45bd-b417-65bcb89f7c6f.jsonl",
+     "cut_chars": 405634,
+     "prompt_tokens": 112922,
+     "response_id": "gen-1796776445-YXnYS01rbjOC6iJMXYvn"
+    },
+    {
+     "domain": "128k-4000986d",
+     "session": "--mnt-models-2tb-project-maya--/2026-10-23T15-12-25-406Z_01a16952-053d-76a8-9274-9ff04000986d.jsonl",
+     "cut_chars": 426338,
+     "prompt_tokens": 121345,
+     "response_id": "gen-1796776448-HjUMOHvy3kkhBQ3ju0tM"
+    }
+   ]
+  }
+ ]
+}

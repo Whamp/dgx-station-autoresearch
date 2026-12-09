@@ -222,9 +222,62 @@ standard deviation of 0.017. At one-sided α = 0.10 and power 0.8
 | Two builds or checkpoints on the same prompts, paired | 0.017 | 3 | 13 | 50 |
 
 So about 13 prompts per depth bucket detect a paired change of 0.01 EAR@10,
-and about 33–72 prompts per bucket pin the absolute level to ±0.01. The
-same spread must be measured again at 32K, 128K and 512K; it may grow with
-depth.
+and about 33–72 prompts per bucket pin the absolute level to ±0.01.
+
+**First depth results (2026-12-09).** Thirteen real Pi sessions from nine
+projects, each rendered as plain text, cut at about 7K, 30K and 120K tokens
+and followed by a fixed request for a status report. DeepSeek (OpenRouter,
+host pinned) wrote 160 tokens after each cut; the engine was scored on the
+first 128, prefill scope, `DS_DRAFTER=none`. The same 13 sessions appear at
+every depth. The bench's tokenizer matched DeepSeek's prompt token count on
+all 39 prompts. References cost $0.11.
+[Manifest](../../evals/quant_quality/layer1-depth-manifest-20261209.json),
+[how to run it](../../evals/quant_quality/README.md).
+
+| Checkpoint | Depth | Mean EAR@10 | Top-1 agreement | SD across sessions | Sessions for ±0.01 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Maya-S | 8K | 0.928 | 91.6% | 0.020 | 19 |
+| Maya-S | 32K | 0.954 | 94.4% | 0.011 | 6 |
+| Maya-S | 128K | **not measured** | | | |
+| Mix-128G (abliterated) | 8K | 0.850 | 83.9% | 0.042 | 80 |
+| Mix-128G (abliterated) | 32K | 0.901 | 89.8% | 0.025 | 28 |
+| Mix-128G (abliterated) | 128K | 0.902 | 89.4% | 0.015 | 11 |
+
+Paired by session, Mix-128G scores 0.078 below Maya-S at 8K (SD 0.025) and
+0.053 below at 32K (SD 0.017); 14–29 sessions detect a paired change of
+0.01.
+
+EAR@10 rises from 8K to 32K on both checkpoints. This is not a depth gain.
+The status reports after a longer context are more predictable: the
+reference's mean top-20 entropy falls from 0.55 nats at 8K to 0.34 at 32K
+and 0.34 at 128K, and agreement is easier on confident tokens. Two readings
+control for this:
+
+- 32K and 128K have the same reference entropy, and Mix-128G scores the same
+  at both (0.901 and 0.902). On these sessions, going from 32K to 128K costs
+  Mix-128G nothing measurable.
+- The disagreement ratio, (1 − EAR@10) of Mix-128G over that of Maya-S, is
+  2.1 at 8K and 2.15 at 32K. Mix-128G disagrees with the original model about
+  twice as often as Maya-S at both depths.
+
+Compare checkpoints and builds at the same depth and on the same sessions.
+Do not read a change across depths as a long-context effect unless the
+reference entropy is matched.
+
+**What the 300-second cycle cap allows.** Each cycle loads the model again:
+about 60 seconds for Mix-128G and 130–200 seconds for Maya-S, whose 166 GiB
+does not fit in the page cache. A 120K prompt takes about 87 seconds of
+prefill on Mix-128G and about twice that on Maya-S. So Mix-128G fits two
+128K samples per cycle, Maya-S fits none, and neither checkpoint fits a 512K
+sample. Measuring Maya-S at 128K and either checkpoint at 512K needs either an
+exception to the cap for these runs or a scorer that keeps the model loaded
+across samples. Both are **not built**.
+
+The bench used to prefill one segment at a time through all four GPUs, at
+about 480 tokens per second. It now sends the unscored prefix through the
+pipelined prefill and keeps segment-at-a-time prefill only for the scored
+tail. The scores were identical to every printed digit on the same samples,
+and a 30K sample dropped from 62 to 21 seconds.
 
 **Getting reference values.** Decision 1 chose the first route, through
 OpenRouter. The other two stay here as alternatives:
@@ -459,12 +512,10 @@ and real throughput. Nothing above is final until it runs.
    against itself (two seeds) and against Maya-S on a 300-item candidate
    pool. This measures the candidate-against-itself ψ, tokens per item and
    throughput.
-2. **Layer 1 at depth.** The short-context part is done (fact 1). Extend
-   `--ear10-external` with a builder that cuts a transcript at depth D and
-   records DeepSeek's continuation, then score 13 or more transcripts per
-   bucket at 32K and 128K, and the four real sessions at 512K. This
-   measures s_T by depth. It sends transcripts to DeepSeek through
-   OpenRouter, which decision 1 allows.
+2. **Layer 1 at depth.** Done at 8K, 32K and 128K for Mix-128G and at 8K
+   and 32K for Maya-S (see [First depth results](#layer-1-divergence-on-real-traces)).
+   Maya-S at 128K and both checkpoints at 512K wait on the cycle-cap
+   question above.
 3. **Reference.** k = 10 samples per pool item on the chosen reference.
    Layer 1 reference values on the selected transcripts. This fixes ψ, r,
    s_T and the band size, and therefore n.
