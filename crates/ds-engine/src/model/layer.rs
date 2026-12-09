@@ -1876,9 +1876,10 @@ impl LayerExecution<'_> {
                     if let Some(dsp) = self.dspark {
                         check_cuda(
                             // SAFETY: `logits` holds the verify rows written by the LM head above,
-                            // `draft_logits` the `DSPARK_BLOCK_SIZE` draft rows, and `d_out_ids +
-                            // 1` the drafts. The pinned params, tokens and count buffers have their
-                            // fixed sizes, and the host reads them only after synchronizing `s`.
+                            // `draft_logits` the `DSPARK_BLOCK_SIZE` draft rows, and
+                            // `d_out_ids + 1` the drafts. The pinned params, tokens and count
+                            // buffers have their fixed sizes, and the host reads them only after
+                            // synchronizing `s`.
                             unsafe {
                                 ffi::ds_dspark_reject_sample_b6_reuse_f32(
                                     scratch.logits.as_ptr(),
