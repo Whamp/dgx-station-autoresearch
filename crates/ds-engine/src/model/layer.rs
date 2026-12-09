@@ -385,11 +385,12 @@ impl LayerExecution<'_> {
                 // output rows. The projection is queued on `s` after the copy or gather that
                 // produced `input`.
                 unsafe {
-                    eng.wkv.project_with_staging(
+                    eng.wkv.project_with_mode(
                         input,
                         engram_projection.as_ptr().cast_mut(),
                         count_i32(b),
                         staging,
+                        self.dense_matmul,
                         s,
                     )
                 },
