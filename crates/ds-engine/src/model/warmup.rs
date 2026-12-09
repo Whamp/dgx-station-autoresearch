@@ -1,13 +1,18 @@
 //! Capture CUDA graphs at startup and while idle, and profile a layer.
 
 use super::{
-    IdleWarmupTask, Instant, Result, RigModelRunner, check_cuda, ds41, ffi,
+    Context, IdleWarmupTask, Instant, Result, RigModelRunner, check_cuda, ds41, ffi,
 };
+use crate::nums::{count_i32, size_f32, size_f64};
 
 impl RigModelRunner {
     /// Fast boot warmup: capture ONLY the critical-path `B=1` + `DSpark` `draft`/`B=6` graphs
     /// (~0.3s with disk-cached cuBLASLt!), and enqueue all remaining batch/prefill graphs to warm
     /// incrementally on idle scheduler ticks *after* the HTTP server is already serving traffic!
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a warmup forward step, draft step or stream operation fails.
     pub fn warmup_real_b1(&mut self) -> Result<()> {
         let pad = self
             .engram_hasher
@@ -38,7 +43,12 @@ impl RigModelRunner {
                     self.dspark_seed_kv(0, 0, 6)?;
                 }
                 let _ = self.dspark_draft_5(0, 0, ds41::BOS_TOKEN_ID)?;
-                let rows = self.dspark.as_ref().unwrap().greedy_proposals + 1;
+                let rows = self
+                    .dspark
+                    .as_ref()
+                    .context("DSpark state missing during warmup")?
+                    .greedy_proposals
+                    + 1;
                 for _ in 0..warmup_passes {
                     let _ = self.forward_real_step(
                         &[ds41::BOS_TOKEN_ID; 6][..rows],
@@ -65,25 +75,15 @@ impl RigModelRunner {
         // Queue remaining CUDA graphs & prefill strip cuBLASLt shapes for post-boot idle warming!
         self.idle_warmup_queue.clear();
         if self.dspark.is_some() {
-            for &sb in &[2usize, 3, 4, 5, 8, 16] {
-                if sb <= max_b {
-                    self.idle_warmup_queue
-                        .push_back(IdleWarmupTask::DsparkSeed(sb));
-                }
-            }
+            let seeds = [2usize, 3, 4, 5, 8, 16].into_iter().filter(|&sb| sb <= max_b);
+            self.idle_warmup_queue.extend(seeds.map(IdleWarmupTask::DsparkSeed));
         }
-        for &wb in &[12usize, 15, 16, 8, 2, 3, 4, 5, 7, 9, 10, 11, 13, 14] {
-            if wb <= max_b && !self.real_graphs.contains_key(&wb) {
-                self.idle_warmup_queue
-                    .push_back(IdleWarmupTask::DecodeGraph(wb));
-            }
-        }
-        for &pb in &[1usize, 2, 4, 8, 16] {
-            if pb <= max_b {
-                self.idle_warmup_queue
-                    .push_back(IdleWarmupTask::PrefillSmallGraph(pb));
-            }
-        }
+        let decode = [12usize, 15, 16, 8, 2, 3, 4, 5, 7, 9, 10, 11, 13, 14]
+            .into_iter()
+            .filter(|wb| *wb <= max_b && !self.real_graphs.contains_key(wb));
+        self.idle_warmup_queue.extend(decode.map(IdleWarmupTask::DecodeGraph));
+        let prefill = [1usize, 2, 4, 8, 16].into_iter().filter(|&pb| pb <= max_b);
+        self.idle_warmup_queue.extend(prefill.map(IdleWarmupTask::PrefillSmallGraph));
         if let Some(max_pm) = self.prefill_scratch.as_ref().map(|p| p.max_m) {
             for &pm in &[8192usize, 4096, 2048, 1024, 512, 256, 128, 64] {
                 if pm <= max_pm {
@@ -123,6 +123,7 @@ impl RigModelRunner {
         Ok(())
     }
 
+    /// Whether deferred post-boot warmup work is still queued.
     #[inline]
     pub fn has_pending_idle_warmup(&self) -> bool {
         !self.idle_warmup_queue.is_empty()
@@ -130,6 +131,11 @@ impl RigModelRunner {
 
     /// Execute ONE deferred post-boot warmup item (~25-40 ms) while the scheduler is idle.
     /// Immediately preemptible between items when any HTTP request arrives.
+    /// Returns `false` when the queue was already empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the warmup step or the cleanup after it fails.
     pub fn warmup_next_idle_task(&mut self) -> Result<bool> {
         let Some(task) = self.idle_warmup_queue.pop_front() else {
             return Ok(false);
@@ -147,7 +153,7 @@ impl RigModelRunner {
                     Ok(())
                 } else {
                     let tids = vec![ds41::BOS_TOKEN_ID; wb];
-                    let pos: Vec<i32> = (0..wb as i32).collect();
+                    let pos: Vec<i32> = (0..count_i32(wb)).collect();
                     let slots = vec![0i32; wb];
                     let hists = vec![[pad, pad, pad]; wb];
                     let temps = vec![0.0f32; wb];
@@ -161,7 +167,7 @@ impl RigModelRunner {
                     Ok(())
                 } else {
                     let tids = vec![ds41::BOS_TOKEN_ID; pb];
-                    let pos: Vec<i32> = (0..pb as i32).collect();
+                    let pos: Vec<i32> = (0..count_i32(pb)).collect();
                     let slots = vec![0i32; pb];
                     let hists = vec![[pad, pad, pad]; pb];
                     self.forward_real_prefill_step(&tids, &pos, &slots, &hists)
@@ -196,14 +202,27 @@ impl RigModelRunner {
     }
 
     /// Per-op microsecond breakdown of Layer 0 for exact bottleneck localization.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the warmup step, a timed kernel or a stream synchronization fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the step arena cannot hold `b` positions.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a flat list of timed kernels; each entry is independent"
+    )]
     pub fn profile_layer0(&mut self, b: usize) -> Result<Vec<(&'static str, f64)>> {
         let tids = vec![100u32; b];
         let pos = vec![64i32; b];
         // Warmup once
         let _ = self.forward_step(&tids, &pos)?;
 
-        let d = ds41::HIDDEN_SIZE as i32;
-        let hc = ds41::HC_MULT as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
+        let rows = count_i32(b);
         let s = self.stream.raw();
         let layer = &self.layers[0];
         let iters = 20usize;
@@ -222,10 +241,13 @@ impl RigModelRunner {
                 self.stream.sync()?;
                 let t0 = Instant::now();
                 for _ in 0..iters {
+                    // SAFETY: The forward step above succeeded, so `b` is within the runner's
+                    // `max_batch` and every scratch buffer and layer 0 weight the kernel uses
+                    // holds `b` rows. All launches are ordered on the runner stream.
                     check_cuda(unsafe { $body }, $label)?;
                 }
                 self.stream.sync()?;
-                out.push(($label, t0.elapsed().as_secs_f64() * 1e6 / iters as f64));
+                out.push(($label, t0.elapsed().as_secs_f64() * 1e6 / size_f64(iters)));
             }};
         }
 
@@ -239,10 +261,10 @@ impl RigModelRunner {
                 self.scratch.next_pre_mix.as_mut_ptr(),
                 self.scratch.post_mix.as_mut_ptr(),
                 self.scratch.comb_mix.as_mut_ptr(),
-                b as i32,
+                rows,
                 d,
                 hc,
-                ds41::HC_SINKHORN_ITERS as i32,
+                count_i32(ds41::HC_SINKHORN_ITERS),
                 ds41::RMS_NORM_EPS,
                 ds41::HC_EPS,
                 s,
@@ -254,7 +276,7 @@ impl RigModelRunner {
                 self.scratch.h_hc.as_ptr(),
                 self.scratch.pre_mix.as_ptr(),
                 self.scratch.h_flat.as_mut_ptr(),
-                b as i32,
+                rows,
                 d,
                 hc,
                 s,
@@ -266,7 +288,7 @@ impl RigModelRunner {
                 self.scratch.h_flat.as_ptr(),
                 layer.attn_norm.as_ptr(),
                 self.scratch.h_norm.as_mut_ptr(),
-                b as i32,
+                rows,
                 d,
                 ds41::RMS_NORM_EPS,
                 s,
@@ -277,7 +299,7 @@ impl RigModelRunner {
             layer.wq_a_kv.project(
                 self.scratch.h_norm.as_ptr(),
                 self.scratch.qr.as_mut_ptr(),
-                b as i32,
+                rows,
                 s,
             )
         );
@@ -285,11 +307,11 @@ impl RigModelRunner {
             "wq_b_lt",
             layer.wq_b.project_normalized(
                 self.scratch.qr.as_ptr(),
-                (ds41::Q_LORA_RANK + ds41::HEAD_DIM) as i32,
+                count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM),
                 layer.q_norm.as_ptr(),
                 self.scratch.qr_norm.as_mut_ptr(),
                 self.scratch.q.as_mut_ptr(),
-                b as i32,
+                rows,
                 ds41::RMS_NORM_EPS,
                 None,
                 s
@@ -303,11 +325,11 @@ impl RigModelRunner {
                 layer.attn_sink.as_ptr(),
                 win_idxs.as_ptr(),
                 self.scratch.attn_out.as_mut_ptr(),
-                b as i32,
-                ds41::NUM_ATTENTION_HEADS as i32,
-                ds41::HEAD_DIM as i32,
+                rows,
+                count_i32(ds41::NUM_ATTENTION_HEADS),
+                count_i32(ds41::HEAD_DIM),
                 8,
-                (ds41::HEAD_DIM as f32).sqrt().recip(),
+                size_f32(ds41::HEAD_DIM).sqrt().recip(),
                 s,
             )
         );
@@ -316,7 +338,7 @@ impl RigModelRunner {
             layer.wo_a.project_grouped(
                 self.scratch.attn_out.as_ptr(),
                 self.scratch.o_lora.as_mut_ptr(),
-                b as i32,
+                rows,
                 s,
             )
         );
@@ -325,7 +347,7 @@ impl RigModelRunner {
             layer.wo_b.project(
                 self.scratch.o_lora.as_ptr(),
                 self.scratch.sub_out.as_mut_ptr(),
-                b as i32,
+                rows,
                 s,
             )
         );
@@ -337,7 +359,7 @@ impl RigModelRunner {
                 self.scratch.post_mix.as_ptr(),
                 self.scratch.comb_mix.as_ptr(),
                 self.scratch.h_hc_alt.as_mut_ptr(),
-                b as i32,
+                rows,
                 d,
                 hc,
                 s,
@@ -349,8 +371,8 @@ impl RigModelRunner {
                 self.scratch.h_norm.as_ptr(),
                 layer.gate_weight.as_ptr(),
                 self.scratch.gate_logits.as_mut_ptr(),
-                b as i32,
-                ds41::N_ROUTED_EXPERTS as i32,
+                rows,
+                count_i32(ds41::N_ROUTED_EXPERTS),
                 d,
                 s,
             )
@@ -360,7 +382,7 @@ impl RigModelRunner {
             layer.shared_w13.project(
                 self.scratch.h_norm.as_ptr(),
                 self.scratch.ffn_gate.as_mut_ptr(),
-                b as i32,
+                rows,
                 s,
             )
         );
@@ -369,8 +391,8 @@ impl RigModelRunner {
             ffi::ds_swiglu_stacked_bf16(
                 self.scratch.ffn_gate.as_ptr(),
                 self.scratch.ffn_act.as_mut_ptr(),
-                b as i32,
-                ds41::MOE_INTERMEDIATE_SIZE as i32,
+                rows,
+                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                 ds41::SWIGLU_LIMIT,
                 s,
             )
@@ -380,7 +402,7 @@ impl RigModelRunner {
             layer.shared_w2.project(
                 self.scratch.ffn_act.as_ptr(),
                 self.scratch.sub_out.as_mut_ptr(),
-                b as i32,
+                rows,
                 s,
             )
         );
@@ -400,10 +422,10 @@ impl RigModelRunner {
             self.stream.sync()?;
             out.push((
                 "moe_routed_gguf",
-                start.elapsed().as_secs_f64() * 1e6 / iters as f64,
+                start.elapsed().as_secs_f64() * 1e6 / size_f64(iters),
             ));
         } else {
-            let n_loaded = layer.n_routed_experts as i32;
+            let n_loaded = count_i32(layer.n_routed_experts);
             time_op!(
                 "moe_grouped_mxfp4",
                 ffi::ds_moe_grouped_mxfp4_forward(
@@ -416,11 +438,11 @@ impl RigModelRunner {
                     self.scratch.moe_w2_partial_f32.as_mut_ptr(),
                     self.scratch.moe_group_ws.as_mut_ptr(),
                     self.scratch.sub_out.as_mut_ptr(),
-                    b as i32,
-                    ds41::NUM_EXPERTS_PER_TOK as i32,
+                    rows,
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
                     n_loaded,
                     d,
-                    ds41::MOE_INTERMEDIATE_SIZE as i32,
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                     ds41::SWIGLU_LIMIT,
                     s,
                 )
