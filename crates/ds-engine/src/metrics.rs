@@ -23,13 +23,21 @@ const LOAD_RING_SECS: usize = 3_600;
 /// Rolling server concurrency statistics for one lookback window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoadWindowSnapshot {
+    /// Window label, such as `"5m"`.
     pub label: &'static str,
+    /// Nominal window length in seconds.
     pub window_seconds: u64,
+    /// Seconds of the window actually covered, capped at the process uptime.
     pub observed_seconds: f64,
+    /// Time-weighted average running plus waiting requests.
     pub avg_concurrency: f64,
+    /// Peak running plus waiting requests in the window.
     pub peak_concurrency: usize,
+    /// Peak running requests in the window.
     pub peak_running: usize,
+    /// Percentage (0 to 100) of the window with at least one running or waiting request.
     pub busy_pct: f64,
+    /// Requests completed in the window.
     pub requests_completed: u64,
 }
 
@@ -37,11 +45,18 @@ pub struct LoadWindowSnapshot {
 /// used by orchestrator agents to size concurrent requests across tool-execution pauses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadSnapshot {
+    /// Configured number of concurrent request slots.
     pub max_slots: usize,
+    /// Seconds since the metrics store was created.
     pub uptime_seconds: f64,
+    /// Requests running now.
     pub running: usize,
+    /// Requests waiting now.
     pub waiting: usize,
+    /// `max_slots` minus the largest of current load, the 1m peak and the rounded-up 5m
+    /// average, floored at zero.
     pub available_slots_estimate: usize,
+    /// Rolling windows in `LOAD_WINDOW_SPECS` order.
     pub windows: [LoadWindowSnapshot; 5],
 }
 
@@ -91,7 +106,7 @@ impl LoadRing {
     }
 
     fn bucket_mut(&mut self, sec: u64) -> &mut LoadBucket {
-        let slot = &mut self.buckets[(sec as usize) % LOAD_RING_SECS];
+        let slot = &mut self.buckets[crate::nums::len_usize(sec) % LOAD_RING_SECS];
         if slot.sec != sec {
             *slot = LoadBucket {
                 sec,
@@ -103,8 +118,8 @@ impl LoadRing {
 
     fn record_instant_peak(&mut self, sec: u64) {
         let total = self.cur_running.saturating_add(self.cur_waiting);
-        let total_u16 = total.min(u16::MAX as usize) as u16;
-        let run_u16 = self.cur_running.min(u16::MAX as usize) as u16;
+        let total_u16 = u16::try_from(total).unwrap_or(u16::MAX);
+        let run_u16 = u16::try_from(self.cur_running).unwrap_or(u16::MAX);
         let b = self.bucket_mut(sec);
         if total_u16 > b.peak_concurrency {
             b.peak_concurrency = total_u16;
@@ -120,7 +135,7 @@ impl LoadRing {
             return;
         }
         let total = self.cur_running.saturating_add(self.cur_waiting);
-        let ring_ms = (LOAD_RING_SECS as u64) * 1_000;
+        let ring_ms = crate::nums::count_u64(LOAD_RING_SECS) * 1_000;
         let mut t = self.last_ms;
         if now_ms.saturating_sub(t) > ring_ms {
             // Fast-forward past stale buckets older than the 1-hour ring window.
@@ -136,13 +151,14 @@ impl LoadRing {
             let _ = self.bucket_mut(now_ms / 1_000);
             return;
         }
-        let total_u32 = total.min(u32::MAX as usize) as u32;
-        let total_u16 = total.min(u16::MAX as usize) as u16;
-        let run_u16 = self.cur_running.min(u16::MAX as usize) as u16;
+        let total_u32 = crate::nums::count_u32(total);
+        let total_u16 = u16::try_from(total).unwrap_or(u16::MAX);
+        let run_u16 = u16::try_from(self.cur_running).unwrap_or(u16::MAX);
         while t < now_ms {
             let sec = t / 1_000;
             let next_t = ((sec + 1) * 1_000).min(now_ms);
-            let dt = (next_t - t) as u32;
+            // At most 1,000 ms: `next_t` is capped at the end of the second that holds `t`.
+            let dt = u32::try_from(next_t - t).unwrap_or(u32::MAX);
             let b = self.bucket_mut(sec);
             b.busy_ms = b.busy_ms.saturating_add(dt).min(1_000);
             b.concurrency_ms = b.concurrency_ms.saturating_add(total_u32.saturating_mul(dt));
@@ -188,7 +204,7 @@ impl LoadRing {
             let mut requests_completed: u64 = 0;
 
             for sec in start_sec..=cur_sec {
-                let b = &self.buckets[(sec as usize) % LOAD_RING_SECS];
+                let b = &self.buckets[crate::nums::len_usize(sec) % LOAD_RING_SECS];
                 if b.sec == sec {
                     busy_ms += u64::from(b.busy_ms);
                     conc_ms += u64::from(b.concurrency_ms);
@@ -199,20 +215,23 @@ impl LoadRing {
             }
 
             let (avg_concurrency, busy_pct) = if span_ms > 0 {
-                let denom = span_ms as f64;
+                let denom = crate::nums::wide_f64(span_ms);
                 (
-                    conc_ms as f64 / denom,
-                    (busy_ms as f64 / denom * 100.0).min(100.0),
+                    crate::nums::wide_f64(conc_ms) / denom,
+                    (crate::nums::wide_f64(busy_ms) / denom * 100.0).min(100.0),
                 )
             } else {
                 let now_total = self.cur_running.saturating_add(self.cur_waiting);
-                (now_total as f64, if now_total > 0 { 100.0 } else { 0.0 })
+                (
+                    crate::nums::size_f64(now_total),
+                    if now_total > 0 { 100.0 } else { 0.0 },
+                )
             };
 
             LoadWindowSnapshot {
                 label,
                 window_seconds: window_secs,
-                observed_seconds: span_ms as f64 / 1_000.0,
+                observed_seconds: crate::nums::wide_f64(span_ms) / 1_000.0,
                 avg_concurrency,
                 peak_concurrency,
                 peak_running,
@@ -223,13 +242,13 @@ impl LoadRing {
 
         let now_total = self.cur_running.saturating_add(self.cur_waiting);
         let peak_1m = windows[0].peak_concurrency;
-        let avg_5m_ceil = windows[1].avg_concurrency.ceil() as usize;
+        let avg_5m_ceil = crate::nums::sat_usize(windows[1].avg_concurrency.ceil());
         let estimated_busy = now_total.max(peak_1m).max(avg_5m_ceil);
         let available_slots_estimate = max_slots.saturating_sub(estimated_busy);
 
         LoadSnapshot {
             max_slots,
-            uptime_seconds: now_ms as f64 / 1_000.0,
+            uptime_seconds: crate::nums::wide_f64(now_ms) / 1_000.0,
             running: self.cur_running,
             waiting: self.cur_waiting,
             available_slots_estimate,
@@ -240,20 +259,33 @@ impl LoadRing {
 
 /// Coarse engine step phase tracked in lock-free atomics for live `/health`, `/metrics`,
 /// and watchdog stall diagnostics even when `ds-engine-core` is blocked inside CUDA.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set; the numeric codes are published in the ds_engine_step_phase help text"
+)]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlightPhase {
+    /// No engine step is running.
     Idle = 0,
+    /// Large chunked prefill.
     PrefillLarge = 1,
+    /// Small prefill.
     PrefillSmall = 2,
+    /// Batched decode.
     DecodeBatched = 3,
+    /// Decode with `DSpark` speculation.
     DecodeDspark = 4,
+    /// Saving a prefix-cache snapshot.
     PrefixSave = 5,
+    /// Restoring a prefix-cache snapshot.
     PrefixRestore = 6,
+    /// Flushing asynchronous prefill work.
     FlushAsyncPrefill = 7,
 }
 
 impl FlightPhase {
+    /// Decodes a stored phase code; unknown codes read as `Idle`.
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::PrefillLarge,
@@ -267,6 +299,16 @@ impl FlightPhase {
         }
     }
 
+    /// Returns the numeric phase code stored in the flight recorder.
+    #[expect(
+        clippy::as_conversions,
+        reason = "reads the #[repr(u8)] discriminant, the single source of the phase codes"
+    )]
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns the snake-case phase name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -282,22 +324,37 @@ impl FlightPhase {
 }
 
 /// Fine-grained sub-operation within an active engine step.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set; the numeric codes are published in the ds_engine_step_subop help text"
+)]
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlightSubop {
+    /// No sub-operation recorded.
     None = 0,
+    /// Engram table gather.
     EngramGather = 1,
+    /// GPU execution.
     GpuExec = 2,
+    /// Waiting for router outputs.
     RoutesSync = 3,
+    /// Staging cold experts.
     ColdStage = 4,
+    /// Stream synchronization.
     StreamSync = 5,
+    /// `DSpark` draft.
     DsparkDraft = 6,
+    /// `DSpark` verification.
     DsparkVerify = 7,
+    /// Expert hot swap.
     HotSwap = 8,
+    /// Draining the window bounce buffer.
     WinBounceDrain = 9,
 }
 
 impl FlightSubop {
+    /// Decodes a stored sub-operation code; unknown codes read as `None`.
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::EngramGather,
@@ -313,6 +370,16 @@ impl FlightSubop {
         }
     }
 
+    /// Returns the numeric sub-operation code stored in the flight recorder.
+    #[expect(
+        clippy::as_conversions,
+        reason = "reads the #[repr(u8)] discriminant, the single source of the sub-operation codes"
+    )]
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns the snake-case sub-operation name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -332,15 +399,25 @@ impl FlightSubop {
 /// Instantaneous, lock-free snapshot of what `ds-engine-core` is doing right now.
 #[derive(Debug, Clone)]
 pub struct FlightSnapshot {
+    /// Current step phase.
     pub phase: FlightPhase,
+    /// Current transformer layer, or `None` outside the layer loop.
     pub layer: Option<u8>,
+    /// Current sub-operation.
     pub subop: FlightSubop,
+    /// Token or sequence batch size of the current step.
     pub batch: usize,
+    /// Engine steps entered since startup.
     pub step_seq: u64,
+    /// Milliseconds the current step has run (0 when idle).
     pub inflight_ms: u64,
+    /// Requests running.
     pub running: usize,
+    /// Requests waiting.
     pub waiting: usize,
+    /// Host RAM available for new allocations, from `/proc/meminfo`.
     pub host_ram_available_bytes: Option<u64>,
+    /// Free VRAM summed over the rig GPUs, from the last refresh.
     pub rig_vram_free_bytes: Option<u64>,
 }
 
@@ -361,10 +438,40 @@ const REQUEST_LATENCY_BUCKETS: &[f64] = &[
 
 const TOKEN_COUNT_BUCKETS: &[f64] = &[
     1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
-    50000.0, 100000.0, 200000.0, 500000.0, 1048576.0,
+    50000.0, 100_000.0, 200_000.0, 500_000.0, 1_048_576.0,
 ];
 
+/// Per-request totals passed to [`EngineMetrics::record_request_finished`].
+#[derive(Debug, Clone, Copy)]
+pub struct FinishedRequest<'a> {
+    /// Prompt tokens of the request.
+    pub prompt_tokens: usize,
+    /// Prompt tokens served from the prefix cache.
+    pub cached_tokens: usize,
+    /// Generated tokens.
+    pub output_tokens: usize,
+    /// Finish reason, such as `"stop"` or `"length"`.
+    pub finish_reason: &'a str,
+    /// Seconds spent waiting for admission.
+    pub queue_secs: f64,
+    /// Seconds spent in prefill.
+    pub prefill_secs: f64,
+    /// Seconds from queueing to the first token.
+    pub ttft_secs: f64,
+    /// Seconds from the first token to completion.
+    pub decode_secs: f64,
+    /// Seconds from queueing to completion.
+    pub e2e_secs: f64,
+    /// `DSpark` speculation steps run for the request.
+    pub dspark_steps: usize,
+    /// Draft tokens proposed for the request.
+    pub dspark_draft_tokens: usize,
+    /// Draft tokens accepted for the request.
+    pub dspark_accepted: usize,
+}
+
 /// Lock-free fixed-bucket Prometheus histogram storing sum in nanoseconds (or micro-units).
+#[derive(Debug)]
 pub struct AtomicHistogram {
     bounds: &'static [f64],
     /// Non-cumulative per-bucket counts (`len == bounds.len()`); `+Inf` is `count`.
@@ -393,10 +500,11 @@ impl AtomicHistogram {
     /// Return the cumulative sum and count for lock-free throughput reporting.
     pub fn sum_and_count(&self) -> (f64, u64) {
         let count = self.count.load(Ordering::Relaxed);
-        let sum = self.sum_scaled.load(Ordering::Relaxed) as f64 / self.scale;
+        let sum = crate::nums::wide_f64(self.sum_scaled.load(Ordering::Relaxed)) / self.scale;
         (sum, count)
     }
 
+    /// Records one observation; negative and non-finite values are ignored.
     #[inline]
     pub fn observe(&self, value: f64) {
         if !value.is_finite() || value < 0.0 {
@@ -407,7 +515,7 @@ impl AtomicHistogram {
             self.buckets[idx].fetch_add(1, Ordering::Relaxed);
         }
         self.count.fetch_add(1, Ordering::Relaxed);
-        let scaled = (value * self.scale).round().max(0.0) as u64;
+        let scaled = crate::nums::sat_u64((value * self.scale).round().max(0.0));
         self.sum_scaled.fetch_add(scaled, Ordering::Relaxed);
     }
 
@@ -423,7 +531,7 @@ impl AtomicHistogram {
             );
         }
         let total_count = self.count.load(Ordering::Relaxed);
-        let total_sum = self.sum_scaled.load(Ordering::Relaxed) as f64 / self.scale;
+        let total_sum = crate::nums::wide_f64(self.sum_scaled.load(Ordering::Relaxed)) / self.scale;
         let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {total_count}");
         let _ = writeln!(out, "{name}_sum{{{labels}}} {total_sum:.6}");
         let _ = writeln!(out, "{name}_count{{{labels}}} {total_count}");
@@ -436,71 +544,126 @@ pub struct EngineMetrics {
     start_unix_secs: f64,
 
     // Live scheduler & KV gauges
+    /// Requests in the running batch.
     pub requests_running: AtomicUsize,
+    /// Requests waiting for admission.
     pub requests_waiting: AtomicUsize,
+    /// KV blocks in use.
     pub kv_blocks_used: AtomicUsize,
+    /// Total KV blocks.
     pub kv_blocks_total: AtomicUsize,
+    /// Resident pinned host prefix KV snapshots.
     pub prefix_cache_snapshots: AtomicUsize,
 
     /// Per GPU: observed backbone routes, VRAM hits, published promotions, and uploaded bytes.
     pub(crate) gguf_expert_counts: [[AtomicU64; 4]; ds_config::hw::NUM_GPUS],
 
     // Token & prefix-cache counters
+    /// Prompt tokens of finished requests.
     pub prompt_tokens_total: AtomicU64,
+    /// Generated tokens of finished requests.
     pub generation_tokens_total: AtomicU64,
+    /// Prompt tokens looked up in the prefix cache.
     pub prefix_cache_queries_total: AtomicU64,
+    /// Prompt tokens served from the prefix cache.
     pub prefix_cache_hits_total: AtomicU64,
 
     // Request completion counters by finish reason
+    /// Requests that finished with reason `stop`.
     pub request_success_stop: AtomicU64,
+    /// Requests that finished with reason `length`.
     pub request_success_length: AtomicU64,
+    /// Requests that finished with any other reason.
     pub request_success_abort: AtomicU64,
+    /// Preemptions (exported for vLLM compatibility).
     pub num_preemptions_total: AtomicU64,
+    /// Admission rejections for exceeding the context limit.
     pub admission_rejections_context: AtomicU64,
+    /// Admission rejections for exhausted KV cache.
     pub admission_rejections_kv_oom: AtomicU64,
+    /// Admission rejections for any other reason.
     pub admission_rejections_other: AtomicU64,
 
     // Speculative decoding (DSpark-5) counters
+    /// Speculative draft steps.
     pub spec_decode_num_drafts_total: AtomicU64,
+    /// Proposed draft tokens.
     pub spec_decode_num_draft_tokens_total: AtomicU64,
+    /// Accepted draft tokens.
     pub spec_decode_num_accepted_tokens_total: AtomicU64,
 
     // Latency & length histograms (exact vLLM V1 names)
+    /// Time to first token, in seconds.
     pub ttft_seconds: AtomicHistogram,
+    /// Inter-token latency, in seconds.
     pub itl_seconds: AtomicHistogram,
+    /// Per-request time per output token, in seconds.
     pub tpot_seconds: AtomicHistogram,
+    /// End-to-end request latency, in seconds.
     pub e2e_latency_seconds: AtomicHistogram,
+    /// Time spent waiting for admission, in seconds.
     pub queue_time_seconds: AtomicHistogram,
+    /// Time spent in prefill, in seconds.
     pub prefill_time_seconds: AtomicHistogram,
+    /// Time spent in decode, in seconds.
     pub decode_time_seconds: AtomicHistogram,
+    /// Prompt tokens per request.
     pub request_prompt_tokens: AtomicHistogram,
+    /// Generated tokens per request.
     pub request_generation_tokens: AtomicHistogram,
 
     // HTTP route counters (responses, chat_completions, models, health, metrics)
+    /// `/v1/responses` replies with a 2xx status.
     pub http_responses_2xx: AtomicU64,
+    /// `/v1/responses` replies with a 4xx status.
     pub http_responses_4xx: AtomicU64,
+    /// `/v1/responses` replies with any other status.
     pub http_responses_5xx: AtomicU64,
+    /// `/v1/chat/completions` replies with a 2xx status.
     pub http_chat_2xx: AtomicU64,
+    /// `/v1/chat/completions` replies with a 4xx status.
     pub http_chat_4xx: AtomicU64,
+    /// `/v1/chat/completions` replies with any other status.
     pub http_chat_5xx: AtomicU64,
+    /// `/v1/models` replies.
     pub http_models_2xx: AtomicU64,
+    /// `/health` replies.
     pub http_health_2xx: AtomicU64,
+    /// `/metrics` replies.
     pub http_metrics_2xx: AtomicU64,
 
     // Lock-free engine step flight recorder (zero CUDA calls; readable during GPU stalls)
+    /// Current [`FlightPhase`] code.
     pub flight_phase: AtomicU8,
+    /// Current layer, or `u8::MAX` outside the layer loop.
     pub flight_layer: AtomicU8,
+    /// Current [`FlightSubop`] code.
     pub flight_subop: AtomicU8,
+    /// Batch size of the current step.
     pub flight_batch: AtomicUsize,
+    /// Engine steps entered since startup.
     pub flight_step_seq: AtomicU64,
+    /// Start of the current step in milliseconds since startup, or 0 when idle.
     pub flight_started_ms: AtomicU64,
+    /// Watchdog stall alerts emitted.
     pub watchdog_stalls_total: AtomicU64,
     rig_vram_free_mib: AtomicU64,
     max_slots: AtomicUsize,
     load_ring: Mutex<LoadRing>,
 }
 
+impl std::fmt::Debug for EngineMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineMetrics")
+            .field("started_at", &self.started_at)
+            .field("requests_running", &self.requests_running)
+            .field("requests_waiting", &self.requests_waiting)
+            .finish_non_exhaustive()
+    }
+}
+
 impl EngineMetrics {
+    /// Creates a metrics store with all counters at zero and the clock started now.
     pub fn new() -> Self {
         let start_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -546,9 +709,9 @@ impl EngineMetrics {
             http_models_2xx: AtomicU64::new(0),
             http_health_2xx: AtomicU64::new(0),
             http_metrics_2xx: AtomicU64::new(0),
-            flight_phase: AtomicU8::new(FlightPhase::Idle as u8),
+            flight_phase: AtomicU8::new(FlightPhase::Idle.code()),
             flight_layer: AtomicU8::new(u8::MAX),
-            flight_subop: AtomicU8::new(FlightSubop::None as u8),
+            flight_subop: AtomicU8::new(FlightSubop::None.code()),
             flight_batch: AtomicUsize::new(0),
             flight_step_seq: AtomicU64::new(0),
             flight_started_ms: AtomicU64::new(0),
@@ -559,6 +722,7 @@ impl EngineMetrics {
         }
     }
 
+    /// Sets the slot count used by load snapshots.
     pub fn set_max_slots(&self, max_slots: usize) {
         self.max_slots.store(max_slots, Ordering::Relaxed);
     }
@@ -567,48 +731,53 @@ impl EngineMetrics {
     pub fn load_snapshot(&self, max_slots_override: Option<usize>) -> LoadSnapshot {
         let max_slots =
             max_slots_override.unwrap_or_else(|| self.max_slots.load(Ordering::Relaxed));
-        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let now_ms = crate::nums::total_u64(self.started_at.elapsed().as_millis());
         self.load_ring.lock().snapshot(now_ms, max_slots)
     }
 
     #[inline]
     fn elapsed_ms_nonzero(&self) -> u64 {
-        (self.started_at.elapsed().as_millis() as u64).max(1)
+        crate::nums::total_u64(self.started_at.elapsed().as_millis()).max(1)
     }
 
+    /// Records the start of an engine step with `phase` and `batch`.
     #[inline]
     pub fn enter_flight(&self, phase: FlightPhase, batch: usize) {
         self.flight_step_seq.fetch_add(1, Ordering::Relaxed);
         self.flight_batch.store(batch, Ordering::Relaxed);
         self.flight_layer.store(u8::MAX, Ordering::Relaxed);
-        self.flight_subop.store(FlightSubop::None as u8, Ordering::Relaxed);
-        self.flight_phase.store(phase as u8, Ordering::Relaxed);
+        self.flight_subop.store(FlightSubop::None.code(), Ordering::Relaxed);
+        self.flight_phase.store(phase.code(), Ordering::Relaxed);
         self.flight_started_ms
             .store(self.elapsed_ms_nonzero(), Ordering::Release);
     }
 
+    /// Records the current layer, or `None` outside the layer loop.
     #[inline]
     pub fn set_flight_layer(&self, layer: Option<u8>) {
         self.flight_layer
             .store(layer.unwrap_or(u8::MAX), Ordering::Relaxed);
     }
 
+    /// Records the current sub-operation.
     #[inline]
     pub fn set_flight_subop(&self, subop: FlightSubop) {
-        self.flight_subop.store(subop as u8, Ordering::Relaxed);
+        self.flight_subop.store(subop.code(), Ordering::Relaxed);
     }
 
+    /// Records the end of the current engine step.
     #[inline]
     pub fn leave_flight(&self) {
         self.flight_started_ms.store(0, Ordering::Release);
         self.flight_phase
-            .store(FlightPhase::Idle as u8, Ordering::Relaxed);
+            .store(FlightPhase::Idle.code(), Ordering::Relaxed);
         self.flight_layer.store(u8::MAX, Ordering::Relaxed);
         self.flight_subop
-            .store(FlightSubop::None as u8, Ordering::Relaxed);
+            .store(FlightSubop::None.code(), Ordering::Relaxed);
         self.flight_batch.store(0, Ordering::Relaxed);
     }
 
+    /// Reads the flight recorder and the passive memory gauges without touching CUDA.
     pub fn flight_snapshot(&self) -> FlightSnapshot {
         let started = self.flight_started_ms.load(Ordering::Acquire);
         let phase = FlightPhase::from_u8(self.flight_phase.load(Ordering::Relaxed));
@@ -650,6 +819,7 @@ impl EngineMetrics {
         (mib != u64::MAX).then_some(mib)
     }
 
+    /// Updates the scheduler and KV gauges and, when the request counts changed, the load ring.
     #[inline]
     pub fn update_scheduler_gauges(
         &self,
@@ -666,11 +836,12 @@ impl EngineMetrics {
         self.prefix_cache_snapshots
             .store(prefix_snapshots, Ordering::Relaxed);
         if prev_running != running || prev_waiting != waiting {
-            let now_ms = self.started_at.elapsed().as_millis() as u64;
+            let now_ms = crate::nums::total_u64(self.started_at.elapsed().as_millis());
             self.load_ring.lock().record_state(now_ms, running, waiting);
         }
     }
 
+    /// Counts one admission rejection, classified by keywords in `reason`.
     #[inline]
     pub fn record_admission_rejection(&self, reason: &str) {
         if reason.contains("context") || reason.contains("max_context") || reason.contains("exceed")
@@ -686,6 +857,7 @@ impl EngineMetrics {
         }
     }
 
+    /// Counts one HTTP reply for `handler` by status class.
     #[inline]
     pub fn record_http(&self, handler: &str, status_code: u16) {
         let bucket = status_code / 100;
@@ -721,30 +893,33 @@ impl EngineMetrics {
         }
     }
 
+    /// Records the counters, histograms and load-ring completion for one finished request.
     #[inline]
-    pub fn record_request_finished(
-        &self,
-        prompt_tokens: usize,
-        cached_tokens: usize,
-        output_tokens: usize,
-        finish_reason: &str,
-        queue_secs: f64,
-        prefill_secs: f64,
-        ttft_secs: f64,
-        decode_secs: f64,
-        e2e_secs: f64,
-        dspark_steps: usize,
-        dspark_draft_tokens: usize,
-        dspark_accepted: usize,
-    ) {
+    pub fn record_request_finished(&self, finished: &FinishedRequest<'_>) {
+        let FinishedRequest {
+            prompt_tokens,
+            cached_tokens,
+            output_tokens,
+            finish_reason,
+            queue_secs,
+            prefill_secs,
+            ttft_secs,
+            decode_secs,
+            e2e_secs,
+            dspark_steps,
+            dspark_draft_tokens,
+            dspark_accepted,
+        } = *finished;
         self.prompt_tokens_total
-            .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
+            .fetch_add(crate::nums::count_u64(prompt_tokens), Ordering::Relaxed);
         self.generation_tokens_total
-            .fetch_add(output_tokens as u64, Ordering::Relaxed);
+            .fetch_add(crate::nums::count_u64(output_tokens), Ordering::Relaxed);
         self.prefix_cache_queries_total
-            .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
-        self.prefix_cache_hits_total
-            .fetch_add(cached_tokens.min(prompt_tokens) as u64, Ordering::Relaxed);
+            .fetch_add(crate::nums::count_u64(prompt_tokens), Ordering::Relaxed);
+        self.prefix_cache_hits_total.fetch_add(
+            crate::nums::count_u64(cached_tokens.min(prompt_tokens)),
+            Ordering::Relaxed,
+        );
 
         match finish_reason {
             "stop" => {
@@ -760,11 +935,11 @@ impl EngineMetrics {
 
         if dspark_steps > 0 {
             self.spec_decode_num_drafts_total
-                .fetch_add(dspark_steps as u64, Ordering::Relaxed);
+                .fetch_add(crate::nums::count_u64(dspark_steps), Ordering::Relaxed);
             self.spec_decode_num_draft_tokens_total
-                .fetch_add(dspark_draft_tokens as u64, Ordering::Relaxed);
+                .fetch_add(crate::nums::count_u64(dspark_draft_tokens), Ordering::Relaxed);
             self.spec_decode_num_accepted_tokens_total
-                .fetch_add(dspark_accepted as u64, Ordering::Relaxed);
+                .fetch_add(crate::nums::count_u64(dspark_accepted), Ordering::Relaxed);
         }
 
         self.queue_time_seconds.observe(queue_secs);
@@ -777,14 +952,16 @@ impl EngineMetrics {
 
         // vLLM V1 spec: TPOT is (e2e - ttft) / (output_tokens - 1), recorded as 0.0 when output_tokens <= 1.
         let tpot = if output_tokens > 1 {
-            (e2e_secs - ttft_secs).max(0.0) / (output_tokens - 1) as f64
+            (e2e_secs - ttft_secs).max(0.0) / crate::nums::size_f64(output_tokens - 1)
         } else {
             0.0
         };
         self.tpot_seconds.observe(tpot);
-        self.request_prompt_tokens.observe(prompt_tokens as f64);
-        self.request_generation_tokens.observe(output_tokens as f64);
-        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        self.request_prompt_tokens
+            .observe(crate::nums::size_f64(prompt_tokens));
+        self.request_generation_tokens
+            .observe(crate::nums::size_f64(output_tokens));
+        let now_ms = crate::nums::total_u64(self.started_at.elapsed().as_millis());
         self.load_ring.lock().record_completion(now_ms);
     }
 
@@ -794,45 +971,29 @@ impl EngineMetrics {
         let labels = format!("engine=\"0\",model_name=\"{escaped_model}\"");
         let mut out = String::with_capacity(16 * 1024);
 
+        self.render_scheduler_gauges(&mut out, &labels);
+        self.render_prefix_cache(&mut out, &labels);
+        self.render_request_counters(&mut out, &labels);
+        self.render_spec_decode(&mut out, &labels);
+        self.render_histograms(&mut out, &labels);
+        self.render_http(&mut out);
+        self.render_process(&mut out);
+        self.render_flight(&mut out, &labels);
+        self.render_load(&mut out, &labels);
+        out
+    }
+
+    /// Writes the running/waiting request and KV-cache usage gauges.
+    fn render_scheduler_gauges(&self, out: &mut String, labels: &str) {
         let running = self.requests_running.load(Ordering::Relaxed);
         let waiting = self.requests_waiting.load(Ordering::Relaxed);
         let kv_used = self.kv_blocks_used.load(Ordering::Relaxed);
         let kv_total = self.kv_blocks_total.load(Ordering::Relaxed);
         let kv_perc = if kv_total > 0 {
-            (kv_used as f64 / kv_total as f64).clamp(0.0, 1.0)
+            (crate::nums::size_f64(kv_used) / crate::nums::size_f64(kv_total)).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let snapshots = self.prefix_cache_snapshots.load(Ordering::Relaxed);
-
-        let prompt_toks = self.prompt_tokens_total.load(Ordering::Relaxed);
-        let gen_toks = self.generation_tokens_total.load(Ordering::Relaxed);
-        let cache_queries = self.prefix_cache_queries_total.load(Ordering::Relaxed);
-        let cache_hits = self.prefix_cache_hits_total.load(Ordering::Relaxed);
-        let cache_hit_rate = if cache_queries > 0 {
-            (cache_hits as f64 / cache_queries as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
-        let drafts = self.spec_decode_num_drafts_total.load(Ordering::Relaxed);
-        let draft_toks = self
-            .spec_decode_num_draft_tokens_total
-            .load(Ordering::Relaxed);
-        let accepted_toks = self
-            .spec_decode_num_accepted_tokens_total
-            .load(Ordering::Relaxed);
-        let accept_rate = if draft_toks > 0 {
-            (accepted_toks as f64 / draft_toks as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let mean_accept_len = if drafts > 0 {
-            1.0 + (accepted_toks as f64 / drafts as f64)
-        } else {
-            1.0
-        };
-
         // --- Live scheduler & KV cache gauges ---
         let _ = writeln!(
             out,
@@ -868,7 +1029,18 @@ impl EngineMetrics {
         );
         let _ = writeln!(out, "# TYPE vllm:gpu_cache_usage_perc gauge");
         let _ = writeln!(out, "vllm:gpu_cache_usage_perc{{{labels}}} {kv_perc:.6}");
+    }
 
+    /// Writes the prefix-cache counters, hit rate, snapshot gauge and expert counters.
+    fn render_prefix_cache(&self, out: &mut String, labels: &str) {
+        let snapshots = self.prefix_cache_snapshots.load(Ordering::Relaxed);
+        let cache_queries = self.prefix_cache_queries_total.load(Ordering::Relaxed);
+        let cache_hits = self.prefix_cache_hits_total.load(Ordering::Relaxed);
+        let cache_hit_rate = if cache_queries > 0 {
+            (crate::nums::wide_f64(cache_hits) / crate::nums::wide_f64(cache_queries)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         // --- Prefix cache hit rate & counters ---
         let _ = writeln!(
             out,
@@ -934,7 +1106,12 @@ impl EngineMetrics {
                 let _ = writeln!(out, "ds_gguf_expert_{name}_total{{gpu=\"{gpu}\"}} {value}");
             }
         }
+    }
 
+    /// Writes the token, request-outcome, preemption and admission counters.
+    fn render_request_counters(&self, out: &mut String, labels: &str) {
+        let prompt_toks = self.prompt_tokens_total.load(Ordering::Relaxed);
+        let gen_toks = self.generation_tokens_total.load(Ordering::Relaxed);
         // --- Token & request counters ---
         let _ = writeln!(
             out,
@@ -1002,7 +1179,27 @@ impl EngineMetrics {
             "vllm:admission_rejections_total{{{labels},reason=\"other\"}} {}",
             self.admission_rejections_other.load(Ordering::Relaxed)
         );
+    }
 
+    /// Writes the speculative-decoding (`DSpark`) counters and rates.
+    fn render_spec_decode(&self, out: &mut String, labels: &str) {
+        let drafts = self.spec_decode_num_drafts_total.load(Ordering::Relaxed);
+        let draft_toks = self
+            .spec_decode_num_draft_tokens_total
+            .load(Ordering::Relaxed);
+        let accepted_toks = self
+            .spec_decode_num_accepted_tokens_total
+            .load(Ordering::Relaxed);
+        let accept_rate = if draft_toks > 0 {
+            (crate::nums::wide_f64(accepted_toks) / crate::nums::wide_f64(draft_toks)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mean_accept_len = if drafts > 0 {
+            1.0 + (crate::nums::wide_f64(accepted_toks) / crate::nums::wide_f64(drafts))
+        } else {
+            1.0
+        };
         // --- Speculative decoding (DSpark-5) metrics ---
         let _ = writeln!(
             out,
@@ -1056,63 +1253,69 @@ impl EngineMetrics {
             out,
             "vllm:spec_decode_mean_acceptance_length{{{labels}}} {mean_accept_len:.6}"
         );
+    }
 
+    /// Writes the latency and token-count histograms.
+    fn render_histograms(&self, out: &mut String, labels: &str) {
         // --- Latency & token-count histograms ---
         self.ttft_seconds.render(
-            &mut out,
+            out,
             "vllm:time_to_first_token_seconds",
             "Histogram of time to first token in seconds.",
-            &labels,
+            labels,
         );
         self.itl_seconds.render(
-            &mut out,
+            out,
             "vllm:inter_token_latency_seconds",
             "Histogram of inter-token latency in seconds.",
-            &labels,
+            labels,
         );
         self.tpot_seconds.render(
-            &mut out,
+            out,
             "vllm:request_time_per_output_token_seconds",
             "Histogram of per-request time per output token in seconds.",
-            &labels,
+            labels,
         );
         self.e2e_latency_seconds.render(
-            &mut out,
+            out,
             "vllm:e2e_request_latency_seconds",
             "Histogram of end to end request latency in seconds.",
-            &labels,
+            labels,
         );
         self.queue_time_seconds.render(
-            &mut out,
+            out,
             "vllm:request_queue_time_seconds",
             "Histogram of time spent in WAITING phase for request.",
-            &labels,
+            labels,
         );
         self.prefill_time_seconds.render(
-            &mut out,
+            out,
             "vllm:request_prefill_time_seconds",
             "Histogram of time spent in PREFILL phase for request.",
-            &labels,
+            labels,
         );
         self.decode_time_seconds.render(
-            &mut out,
+            out,
             "vllm:request_decode_time_seconds",
             "Histogram of time spent in DECODE phase for request.",
-            &labels,
+            labels,
         );
         self.request_prompt_tokens.render(
-            &mut out,
+            out,
             "vllm:request_prompt_tokens",
             "Number of prefill tokens processed per request.",
-            &labels,
+            labels,
         );
         self.request_generation_tokens.render(
-            &mut out,
+            out,
             "vllm:request_generation_tokens",
             "Number of generation tokens processed per request.",
-            &labels,
+            labels,
         );
+    }
 
+    /// Writes the HTTP request counters.
+    fn render_http(&self, out: &mut String) {
         // --- HTTP counters ---
         let _ = writeln!(
             out,
@@ -1164,7 +1367,10 @@ impl EngineMetrics {
             "http_requests_total{{handler=\"/metrics\",method=\"GET\",status=\"2xx\"}} {}",
             self.http_metrics_2xx.load(Ordering::Relaxed)
         );
+    }
 
+    /// Writes the process start time, uptime, RSS and open-file gauges.
+    fn render_process(&self, out: &mut String) {
         // --- Process metrics ---
         let uptime = self.started_at.elapsed().as_secs_f64();
         let _ = writeln!(
@@ -1197,7 +1403,10 @@ impl EngineMetrics {
             let _ = writeln!(out, "# TYPE process_open_fds gauge");
             let _ = writeln!(out, "process_open_fds {open_fds}");
         }
+    }
 
+    /// Writes the engine flight-recorder, watchdog and free-memory gauges.
+    fn render_flight(&self, out: &mut String, labels: &str) {
         // --- Engine flight recorder & NUMA memory telemetry (CUDA-free, live during stalls) ---
         let snap = self.flight_snapshot();
         let _ = writeln!(
@@ -1208,7 +1417,7 @@ impl EngineMetrics {
         let _ = writeln!(
             out,
             "ds_engine_step_inflight_seconds{{{labels}}} {:.3}",
-            snap.inflight_ms as f64 / 1000.0
+            crate::nums::wide_f64(snap.inflight_ms) / 1000.0
         );
         let _ = writeln!(
             out,
@@ -1218,7 +1427,7 @@ impl EngineMetrics {
         let _ = writeln!(
             out,
             "ds_engine_step_phase{{{labels}}} {}",
-            snap.phase as u8
+            snap.phase.code()
         );
         let _ = writeln!(
             out,
@@ -1238,7 +1447,7 @@ impl EngineMetrics {
         let _ = writeln!(
             out,
             "ds_engine_step_subop{{{labels}}} {}",
-            snap.subop as u8
+            snap.subop.code()
         );
         let _ = writeln!(
             out,
@@ -1278,7 +1487,10 @@ impl EngineMetrics {
             let _ = writeln!(out, "# TYPE ds_host_ram_available_bytes gauge");
             let _ = writeln!(out, "ds_host_ram_available_bytes{{{labels}}} {ram_free}");
         }
+    }
 
+    /// Writes the rolling concurrency load gauges.
+    fn render_load(&self, out: &mut String, labels: &str) {
         // --- Rolling concurrency load telemetry (1m, 5m, 15m, 30m, 60m) ---
         let load = self.load_snapshot(None);
         let _ = writeln!(
@@ -1328,8 +1540,6 @@ impl EngineMetrics {
                 w.busy_pct / 100.0
             );
         }
-
-        out
     }
 }
 

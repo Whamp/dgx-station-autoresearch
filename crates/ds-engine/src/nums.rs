@@ -113,3 +113,20 @@ pub(crate) fn wide_f64(v: u64) -> f64 {
 pub(crate) fn sat_usize(v: f64) -> usize {
     v as usize
 }
+
+// ---- lint group engD ----
+
+/// Converts a non-negative float to `u64` with Rust's saturating float-to-int semantics.
+///
+/// `NaN` and negative values become `0`; values above `u64::MAX` saturate. This is exactly
+/// what a bare `as u64` does, made explicit.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::as_conversions,
+    reason = "documented saturating float-to-int conversion, identical to a bare cast"
+)]
+#[inline]
+pub(crate) fn sat_u64(v: f64) -> u64 {
+    v as u64
+}

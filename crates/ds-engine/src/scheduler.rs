@@ -2457,20 +2457,20 @@ fn deliver_step_and_retire(
                 .saturating_duration_since(first_at)
                 .as_secs_f64();
             if let Some(m) = metrics {
-                m.record_request_finished(
-                    done.req.prompt_tokens.len(),
-                    done.cached_tokens,
-                    done.generated,
-                    reason,
+                m.record_request_finished(&crate::metrics::FinishedRequest {
+                    prompt_tokens: done.req.prompt_tokens.len(),
+                    cached_tokens: done.cached_tokens,
+                    output_tokens: done.generated,
+                    finish_reason: reason,
                     queue_secs,
                     prefill_secs,
                     ttft_secs,
                     decode_secs,
                     e2e_secs,
-                    0,
-                    0,
-                    0,
-                );
+                    dspark_steps: 0,
+                    dspark_draft_tokens: 0,
+                    dspark_accepted: 0,
+                });
             }
             if let Some(tx) = stats_tx {
                 tx.send(RequestStats {
@@ -2680,20 +2680,20 @@ fn emit_rig_tokens_and_retire(
         let ds_acc = slot_dspark_accepted[done.seq_slot];
         let ds_draft_tokens = ds_steps * 5;
         let prompt_len = done.req.prompt_tokens.len();
-        metrics.record_request_finished(
-            prompt_len,
-            done.cached_tokens,
-            done.generated,
-            reason,
+        metrics.record_request_finished(&crate::metrics::FinishedRequest {
+            prompt_tokens: prompt_len,
+            cached_tokens: done.cached_tokens,
+            output_tokens: done.generated,
+            finish_reason: reason,
             queue_secs,
             prefill_secs,
             ttft_secs,
             decode_secs,
             e2e_secs,
-            ds_steps,
-            ds_draft_tokens,
-            ds_acc,
-        );
+            dspark_steps: ds_steps,
+            dspark_draft_tokens: ds_draft_tokens,
+            dspark_accepted: ds_acc,
+        });
         let (avg_tok_per_step, draft_ms, verify_ms, seed_ms) = if ds_steps > 0 {
             let us = slot_dspark_us[done.seq_slot];
             let denom = (ds_steps as f64) * 1000.0;
