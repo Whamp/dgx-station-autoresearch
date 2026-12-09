@@ -51,6 +51,7 @@ use crate::model::{
     PREFIX_WIN_BLOCK, RIG_ACTUAL_MAX_CONTEXT_TOKENS, RigModelRunner, WINDOW_RING_CAP,
     init_rng_state, prefill_block_has_dspark_seed,
 };
+use crate::prompt_lookup;
 
 static NEXT_UNSEEDED_RNG: AtomicU64 = AtomicU64::new(0xD1B5_4A32_D192_ED03u64);
 
@@ -314,25 +315,18 @@ struct ActiveSeq {
     encoded_images: Vec<crate::vision::EncodedImage>,
 }
 
-const PROMPT_LOOKUP_PROMPT_TAIL: usize = 32_768;
-const PROMPT_LOOKUP_DECODED_TAIL: usize = 16_384;
+/// Lookup draft length the verify kernels accept (six rows: the current token and five drafts).
+const LOOKUP_DRAFT_TOKENS: usize = 5;
 
-/// A complete five-token continuation after the newest matching eight-token suffix
-/// inside the last `max_tail` tokens of `haystack`.
-fn tail_continuation(haystack: &[u32], recent: &[u32; 8], max_tail: usize) -> Option<[u32; 5]> {
-    let tail = &haystack[haystack.len().saturating_sub(max_tail)..];
-    let last = recent[7];
-    let found = tail
-        .windows(13)
-        .rfind(|w| w[7] == last && w[..8] == recent[..])?;
-    found[8..].try_into().ok()
-}
-
-/// Search the sequence's own decoded output first (capturing `<think>` -> tool/answer
-/// copies), then fall back to the prompt tail (capturing read-file -> edit copies).
-fn prompt_continuation(prompt: &[u32], decoded: &[u32], recent: &[u32; 8]) -> Option<[u32; 5]> {
-    tail_continuation(decoded, recent, PROMPT_LOOKUP_DECODED_TAIL)
-        .or_else(|| tail_continuation(prompt, recent, PROMPT_LOOKUP_PROMPT_TAIL))
+/// A lookup draft for one decoding stream, or `None` when no earlier copy of its newest
+/// output tokens has a complete continuation.
+fn prompt_continuation(
+    prompt: &[u32],
+    decoded: &[u32],
+    recent: &[u32; prompt_lookup::ANCHOR_TOKENS],
+) -> Option<[u32; LOOKUP_DRAFT_TOKENS]> {
+    prompt_lookup::continuation::<LOOKUP_DRAFT_TOKENS>(prompt, decoded, recent)
+        .map(|(draft, _)| draft)
 }
 
 /// Completed decode state queued for post-decode prefix snapshot persistence once the
@@ -2907,47 +2901,6 @@ fn emit_rig_tokens_and_retire(
 mod tests {
     use super::*;
     use std::path::PathBuf;
-
-    #[test]
-    fn prompt_lookup_uses_the_latest_complete_continuation_in_the_search_range() {
-        let anchor = [1, 2, 3, 4, 5, 6, 7, 8];
-        let mut prompt = anchor.to_vec();
-        prompt.extend([10; 5]);
-        prompt.extend(anchor);
-        prompt.extend([20; 5]);
-        prompt.extend(anchor);
-        prompt.extend([30; 4]);
-
-        assert_eq!(prompt_continuation(&prompt, &[], &anchor), Some([20; 5]));
-        assert_eq!(prompt_continuation(&anchor, &[], &anchor), None);
-        assert_eq!(prompt_continuation(&prompt, &[], &[9; 8]), None);
-
-        // Decoded output takes priority over prompt matches (e.g. <think> -> write_file copy),
-        // while a trailing incomplete anchor in decoded output falls back cleanly to prompt.
-        let mut decoded = anchor.to_vec();
-        decoded.extend([40; 5]);
-        decoded.extend([99; 8]);
-        assert_eq!(
-            prompt_continuation(&prompt, &decoded, &anchor),
-            Some([40; 5])
-        );
-        let short_decoded = anchor[..7].to_vec();
-        assert_eq!(
-            prompt_continuation(&prompt, &short_decoded, &anchor),
-            Some([20; 5])
-        );
-
-        // Matches beyond 8,192 tokens (up to 32,768) still hit in the widened prompt tail
-        // (appending zeros completes the trailing [30; 4] continuation into [30, 30, 30, 30, 0]),
-        // while matches older than 32,768 tokens are outside the bounded scan window.
-        prompt.extend(std::iter::repeat_n(0, 12_000));
-        assert_eq!(
-            prompt_continuation(&prompt, &[], &anchor),
-            Some([30, 30, 30, 30, 0])
-        );
-        prompt.extend(std::iter::repeat_n(0, PROMPT_LOOKUP_PROMPT_TAIL));
-        assert_eq!(prompt_continuation(&prompt, &[], &anchor), None);
-    }
 
     #[test]
     fn post_decode_snapshot_tracks_consumed_kv_tokens_and_eligibility() {
