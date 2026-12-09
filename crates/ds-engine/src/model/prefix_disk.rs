@@ -24,6 +24,21 @@ const PREFIX_DISK_DIR: &str = "cache/prefix-snapshots";
 /// `NVMe` bytes the spilled snapshots and window blocks may hold.
 pub(super) const PREFIX_DISK_BYTES: usize = 128 * 1024 * 1024 * 1024;
 
+/// Free space a write must leave on the drive for the checkpoint, builds and other users.
+const DRIVE_FREE_FLOOR: u64 = 64 * 1024 * 1024 * 1024;
+
+/// A spill file could not be read. A restore that meets it prefills from token 0 instead.
+#[derive(Debug)]
+pub(super) struct SpillReadError(String);
+
+impl std::fmt::Display for SpillReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SpillReadError {}
+
 /// One spill file. The last owner removes it.
 struct DiskFile {
     path: PathBuf,
@@ -63,10 +78,13 @@ impl DiskWords {
             self.words
         );
         let bytes = bytes_mut(dest);
-        self.file
-            .file
-            .read_exact_at(bytes, self.offset)
-            .with_context(|| format!("read prefix spill {}", self.file.path.display()))?;
+        if let Err(error) = self.file.file.read_exact_at(bytes, self.offset) {
+            return Err(SpillReadError(format!(
+                "read prefix spill {}: {error}",
+                self.file.path.display()
+            ))
+            .into());
+        }
         drop_cached(&self.file.file, self.offset, bytes.len());
         Ok(())
     }
@@ -169,6 +187,16 @@ impl PrefixDisk {
     ///
     /// Returns an error when the file cannot be written; a partial file is removed.
     pub(super) fn write(&mut self, parts: &[&[u16]]) -> Result<Vec<DiskWords>> {
+        let total: usize = parts.iter().map(|part| size_of_val(*part)).sum();
+        ensure!(
+            self.used_bytes() + total <= PREFIX_DISK_BYTES,
+            "the prefix spill budget is full"
+        );
+        let free = drive_free_bytes(&self.dir)?;
+        ensure!(
+            free >= u64::try_from(total)? + DRIVE_FREE_FLOOR,
+            "the spill drive has only {free} bytes free"
+        );
         let path = self.dir.join(format!("{:016x}.bin", self.next_id));
         self.next_id += 1;
         let file = OpenOptions::new()
@@ -194,12 +222,8 @@ impl PrefixDisk {
             offsets.push(end);
             end += u64::try_from(bytes.len())?;
         }
-        owner
-            .file
-            .sync_data()
-            .with_context(|| format!("sync {}", owner.path.display()))?;
+        start_writeback(&owner.file);
         let bytes = usize::try_from(end)?;
-        drop_cached(&owner.file, 0, bytes);
         owner.bytes = bytes;
         self.used.fetch_add(bytes, Ordering::Relaxed);
         let file = Arc::new(owner);
@@ -241,33 +265,12 @@ impl PrefixDisk {
     /// # Errors
     ///
     /// Returns an error when the block cannot be written.
-    pub(super) fn spill_block(&mut self, block: &Arc<WindowBlock>) -> Result<Arc<WindowBlock>> {
-        if block.approx_bytes == 0 {
-            return Ok(Arc::clone(block));
-        }
-        self.spilled_blocks
-            .retain(|(ram, disk)| ram.strong_count() > 0 && disk.strong_count() > 0);
-        if let Some(disk) = self
-            .spilled_blocks
-            .iter()
-            .find(|(ram, _)| std::ptr::eq(ram.as_ptr(), Arc::as_ptr(block)))
-            .and_then(|(_, disk)| disk.upgrade())
-        {
-            return Ok(disk);
-        }
-        let parts: Vec<&HostWords> = std::iter::once(&block.window_kv)
-            .chain(block.mtp_window_kv.as_ref())
-            .collect();
-        let mut spilled = self.spill_words(&parts)?.into_iter();
-        let window_kv = spilled.next().context("missing spilled window")?;
-        let disk = Arc::new(WindowBlock {
-            window_kv,
-            mtp_window_kv: spilled.next(),
-            approx_bytes: 0,
-        });
-        self.spilled_blocks
-            .push((Arc::downgrade(block), Arc::downgrade(&disk)));
-        Ok(disk)
+    #[cfg(test)]
+    fn spill_block(&mut self, block: &Arc<WindowBlock>) -> Result<Arc<WindowBlock>> {
+        let mut one = [Arc::clone(block)];
+        self.spill_blocks(&mut one)?;
+        let [spilled] = one;
+        Ok(spilled)
     }
 
     /// A new window block written straight from pinned staging.
@@ -276,13 +279,9 @@ impl PrefixDisk {
     ///
     /// Returns an error when the block cannot be written.
     pub(super) fn window_block(&mut self, window_kv: &[u16], mtp: Option<&[u16]>) -> Result<WindowBlock> {
-        let parts: Vec<&[u16]> = std::iter::once(window_kv).chain(mtp).collect();
-        let mut written = self.write(&parts)?.into_iter().map(HostWords::Disk);
-        Ok(WindowBlock {
-            window_kv: written.next().context("missing written window")?,
-            mtp_window_kv: written.next(),
-            approx_bytes: 0,
-        })
+        self.window_blocks(&[(window_kv, mtp)])?
+            .pop()
+            .context("missing written window block")
     }
 
     /// Move every RAM part of `snap` to disk. Each part is replaced only after its
@@ -311,10 +310,82 @@ impl PrefixDisk {
         for words in snap.compress_kv.iter_mut().chain(&mut snap.index_k) {
             words.spill(self)?;
         }
-        for block in &mut snap.window_blocks {
-            *block = self.spill_block(block)?;
+        self.spill_blocks(&mut snap.window_blocks)
+    }
+
+    /// Replace RAM blocks with spilled ones, writing every new block into one file.
+    fn spill_blocks(&mut self, blocks: &mut [Arc<WindowBlock>]) -> Result<()> {
+        self.spilled_blocks
+            .retain(|(ram, disk)| ram.strong_count() > 0 && disk.strong_count() > 0);
+        let mut fresh = Vec::new();
+        for (index, block) in blocks.iter_mut().enumerate() {
+            if block.approx_bytes == 0 {
+                continue;
+            }
+            if let Some(disk) = self.already_spilled(block) {
+                *block = disk;
+            } else {
+                fresh.push(index);
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let mut parts = Vec::with_capacity(2 * fresh.len());
+        for &index in &fresh {
+            let block = &blocks[index];
+            parts.push(&block.window_kv);
+            parts.extend(block.mtp_window_kv.as_ref());
+        }
+        let mut spilled = self.spill_words(&parts)?.into_iter();
+        for index in fresh {
+            let ram = &blocks[index];
+            let window_kv = spilled.next().context("missing spilled window")?;
+            let mtp_window_kv = if ram.mtp_window_kv.is_some() {
+                spilled.next()
+            } else {
+                None
+            };
+            let disk = Arc::new(WindowBlock {
+                window_kv,
+                mtp_window_kv,
+                approx_bytes: 0,
+            });
+            self.spilled_blocks
+                .push((Arc::downgrade(ram), Arc::downgrade(&disk)));
+            blocks[index] = disk;
         }
         Ok(())
+    }
+
+    fn already_spilled(&self, block: &Arc<WindowBlock>) -> Option<Arc<WindowBlock>> {
+        self.spilled_blocks
+            .iter()
+            .find(|(ram, _)| std::ptr::eq(ram.as_ptr(), Arc::as_ptr(block)))
+            .and_then(|(_, disk)| disk.upgrade())
+    }
+
+    /// New window blocks written straight from pinned staging into one file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the blocks cannot be written.
+    pub(super) fn window_blocks(&mut self, blocks: &[(&[u16], Option<&[u16]>)]) -> Result<Vec<WindowBlock>> {
+        let parts: Vec<&[u16]> = blocks
+            .iter()
+            .flat_map(|(window, mtp)| std::iter::once(*window).chain(*mtp))
+            .collect();
+        let mut written = self.write(&parts)?.into_iter().map(HostWords::Disk);
+        blocks
+            .iter()
+            .map(|(_, mtp)| {
+                Ok(WindowBlock {
+                    window_kv: written.next().context("missing written window")?,
+                    mtp_window_kv: if mtp.is_some() { written.next() } else { None },
+                    approx_bytes: 0,
+                })
+            })
+            .collect()
     }
 }
 
@@ -362,6 +433,27 @@ fn bytes_mut(words: &mut [u16]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), size_of_val(words)) }
 }
 
+/// Start writing the file's dirty pages to the drive without waiting, so they become
+/// clean, reclaimable page cache soon. Advice only; failure changes nothing.
+fn start_writeback(file: &File) {
+    // SAFETY: `sync_file_range` reads only its integer arguments, and `file` keeps the
+    // descriptor open for the call.
+    let _ = unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+}
+
+/// Bytes free to this user on the drive holding `dir`.
+fn drive_free_bytes(dir: &Path) -> Result<u64> {
+    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a NUL-terminated string and `info` is writable storage for one
+    // `statvfs`, which the call fills when it returns 0.
+    let rc = unsafe { libc::statvfs(path.as_ptr(), info.as_mut_ptr()) };
+    ensure!(rc == 0, "statvfs {}: {}", dir.display(), std::io::Error::last_os_error());
+    // SAFETY: `statvfs` returned 0, so it initialized `info`.
+    let info = unsafe { info.assume_init() };
+    Ok(info.f_bavail * info.f_frsize)
+}
+
 /// Drop a range from the page cache, so spill traffic does not push out the Engram
 /// tables' pages. Advice only; failure changes nothing.
 fn drop_cached(file: &File, offset: u64, len: usize) {
@@ -374,11 +466,14 @@ fn drop_cached(file: &File, offset: u64, len: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn folder(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("ds-prefix-disk-{name}-{}", std::process::id()))
+    /// A test folder on the build drive; `/tmp` is a RAM disk below the free-space floor.
+    pub(in crate::model) fn folder(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/prefix-disk-tests")
+            .join(format!("{name}-{}", std::process::id()))
     }
 
     fn words(seed: u16, len: usize) -> Vec<u16> {
@@ -407,6 +502,19 @@ mod tests {
         drop(second);
         ensure!(!path.exists());
         ensure!(disk.used_bytes() == 0);
+        fs::remove_dir(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_truncated_spill_fails_with_the_error_restores_turn_into_a_cold_prefill() -> Result<()> {
+        let dir = folder("truncated");
+        let mut disk = PrefixDisk::open_in(&dir)?;
+        let part = disk.write(&[&[1, 2, 3]])?.pop().context("written part")?;
+        part.file.file.set_len(0)?;
+        let error = part.read_into(&mut [0; 3]).err().context("a truncated read must fail")?;
+        ensure!(error.chain().any(<dyn std::error::Error>::is::<SpillReadError>));
+        drop((part, disk));
         fs::remove_dir(&dir)?;
         Ok(())
     }

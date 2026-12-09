@@ -1520,7 +1520,10 @@ impl RigModelRunner {
             * ds41::HEAD_DIM
             + 6 * COMP_STATE_RING * ds41::HEAD_DIM * 2;
         let prefix_bounce_u16 = Some(PinnedHostBuf::<u16>::alloc(prefix_bounce_elems)?);
-        let prefix_disk = Some(super::PrefixDisk::open(store.model_dir())?);
+        // The tier is optional: without it, snapshots stay RAM-only as before.
+        let prefix_disk = super::PrefixDisk::open(store.model_dir())
+            .inspect_err(|error| tracing::warn!(%error, "Prefix snapshots stay in RAM: the NVMe tier did not open"))
+            .ok();
         stream.sync()?;
 
         info!(

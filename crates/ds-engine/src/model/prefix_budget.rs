@@ -79,6 +79,12 @@ fn excess_bytes(cache: &[PrefixSnapshot], incoming: &PrefixSnapshot) -> usize {
 /// Fit `incoming` under the RAM cap and the snapshot count. `spill` moves a snapshot's
 /// RAM parts to `NVMe` and reports success; it is tried, oldest first, before any window
 /// block is discarded or any snapshot dropped.
+/// Return freed heap pages to Linux, so `MemAvailable` shows what a spill released.
+fn release_freed_heap() {
+    // SAFETY: `malloc_trim` only releases free memory that the allocator owns.
+    let _ = unsafe { libc::malloc_trim(0) };
+}
+
 /// Spill one snapshot, logging a failure. Returns whether its RAM parts moved.
 pub(super) fn spill_logged(disk: Option<&mut PrefixDisk>, snap: &mut PrefixSnapshot) -> bool {
     let Some(disk) = disk else {
@@ -235,7 +241,8 @@ impl RigModelRunner {
         let Some(disk) = &self.prefix_disk else {
             return;
         };
-        while disk.used_bytes() > PREFIX_DISK_BYTES {
+        // Keep an eighth of the budget free for the next writes, which refuse to exceed it.
+        while disk.used_bytes() > PREFIX_DISK_BYTES - PREFIX_DISK_BYTES / 8 {
             let Some((index, _)) = self
                 .prefix_cache
                 .iter()
@@ -257,10 +264,14 @@ impl RigModelRunner {
         }
         let mut spill_order: Option<Vec<usize>> = None;
         let mut next_spill = 0;
+        let mut shortfall = None;
+        let mut moved = 0;
         while let Some(available) = crate::metrics::read_host_ram_available_bytes() {
-            if bytes <= prefix_copy_budget(crate::nums::len_usize(available), PREFIX_HOST_HEADROOM) {
+            let budget = prefix_copy_budget(crate::nums::len_usize(available), PREFIX_HOST_HEADROOM);
+            if bytes <= budget {
                 return true;
             }
+            let shortfall = *shortfall.get_or_insert(bytes - budget);
             if let Some(pool) = self.win_bounce.as_mut()
                 && !pool.free_win_bufs.is_empty()
             {
@@ -275,9 +286,19 @@ impl RigModelRunner {
                     order.sort_unstable_by_key(|&i| self.prefix_cache[i].last_used);
                     order
                 });
-                if let Some(&index) = order.get(next_spill) {
+                // Stop once the moved bytes cover the first shortfall: shared blocks and
+                // allocator caching can keep MemAvailable from rising, and spilling every
+                // snapshot would only add NVMe traffic.
+                if moved < shortfall
+                    && let Some(&index) = order.get(next_spill)
+                {
                     next_spill += 1;
-                    spill_logged(Some(disk), &mut self.prefix_cache[index]);
+                    let snap = &mut self.prefix_cache[index];
+                    let before = snap.approx_bytes;
+                    if spill_logged(Some(disk), snap) {
+                        moved += before.saturating_sub(snap.approx_bytes);
+                        release_freed_heap();
+                    }
                     continue;
                 }
                 tracing::info!(bytes, available, "Saving prefix snapshot to NVMe: host RAM is below the reserve");

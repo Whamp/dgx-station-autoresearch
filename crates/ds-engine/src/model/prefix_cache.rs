@@ -7,6 +7,7 @@ use super::{
     PrefixSnapshot, PrefixWords, Result, RigModelRunner, WINDOW_RING_CAP, WindowBlock,
     check_cuda, completed_prompt_logits, ds41, ffi, prefix_budget, window_snapshot_covers,
 };
+use super::prefix_disk::SpillReadError;
 
 impl RigModelRunner {
     /// Save a complete, bit-exact KV + `DSpark` + Engram snapshot for `prefix_tokens` into pinned DDR4 LRU cache.
@@ -233,32 +234,38 @@ impl RigModelRunner {
         let data = buffer.as_slice();
         let blocks = &mut self.slot_win_blocks[capture.slot];
         let pool = self.win_bounce.as_mut().context("missing window pool")?;
-        let mut disk = if to_disk { self.prefix_disk.as_mut() } else { None };
-        for block in capture.first_block..capture.end_block {
-            let offset = (block - capture.first_block) * backbone_elems;
-            let source = &data[offset..offset + backbone_elems];
-            let mtp_source = (block >= draft_first).then(|| {
+        let mtp_source = |block: usize| {
+            (block >= draft_first).then(|| {
                 let offset = backbone_end + (block - draft_first) * draft_elems;
                 &data[offset..offset + draft_elems]
-            });
-            if let Some(disk) = disk.as_deref_mut() {
-                match disk.window_block(source, mtp_source) {
-                    Ok(written) => blocks.push(Arc::new(written)),
-                    // Blocks are optional. A gap stops later captures for that slot.
-                    Err(error) => {
-                        tracing::warn!(%error, "Stopped window block capture: its NVMe spill failed");
-                        break;
-                    }
+            })
+        };
+        let backbone_source = |block: usize| {
+            let offset = (block - capture.first_block) * backbone_elems;
+            &data[offset..offset + backbone_elems]
+        };
+        if to_disk && let Some(disk) = self.prefix_disk.as_mut() {
+            let sources: Vec<_> = (capture.first_block..capture.end_block)
+                .map(|block| (backbone_source(block), mtp_source(block)))
+                .collect();
+            match disk.window_blocks(&sources) {
+                Ok(written) => blocks.extend(written.into_iter().map(Arc::new)),
+                // Blocks are optional. A gap stops later captures for that slot.
+                Err(error) => {
+                    tracing::warn!(%error, "Stopped window block capture: its NVMe spill failed");
                 }
-                continue;
             }
+            return Ok(());
+        }
+        for block in capture.first_block..capture.end_block {
+            let source = backbone_source(block);
             let window_kv = if let Some(mut recycled) = pool.free_win_bufs.pop() {
                 recycled.copy_from_slice(source);
                 recycled
             } else {
                 source.to_vec()
             };
-            let mtp_window_kv = mtp_source.map(<[u16]>::to_vec);
+            let mtp_window_kv = mtp_source(block).map(<[u16]>::to_vec);
             let approx_bytes =
                 (window_kv.len() + mtp_window_kv.as_ref().map_or(0, Vec::len)) * size_of::<u16>();
             blocks.push(Arc::new(WindowBlock {
@@ -469,6 +476,9 @@ impl RigModelRunner {
         let to_disk = !self.has_room_for_prefix_copy(copy_bytes);
         if to_disk && self.prefix_disk.is_none() {
             return Ok(());
+        }
+        if to_disk {
+            self.trim_prefix_disk();
         }
         let window_drain = started.elapsed();
         let n_layers = self.layers.len();
@@ -776,11 +786,33 @@ impl RigModelRunner {
         clippy::fn_params_excessive_bools,
         reason = "selects complete-prompt matching; the two callers in this file pass a literal"
     )]
+    fn restore_snapshot(
+        &mut self,
+        seq_slot: usize,
+        prompt_tokens: &[u32],
+        complete: bool,
+    ) -> Result<Option<(usize, [i64; 3], bool)>> {
+        match self.restore_snapshot_rows(seq_slot, prompt_tokens, complete) {
+            // A cold prefill from token 0 rewrites every row a partial restore touched.
+            Err(error) if error.chain().any(<dyn std::error::Error>::is::<SpillReadError>) => {
+                tracing::warn!(%error, "Prefilling from token 0: a spilled prefix snapshot could not be read");
+                self.finish_prefix_transfers()?;
+                self.reset_slot_prefix_blocks(seq_slot);
+                Ok(None)
+            }
+            restored => restored,
+        }
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "selects complete-prompt matching; restore_snapshot passes it through"
+    )]
     #[expect(
         clippy::too_many_lines,
         reason = "one ordered match, stage and copy sequence that shares the bounce buffer layout with save_snapshot"
     )]
-    fn restore_snapshot(
+    fn restore_snapshot_rows(
         &mut self,
         seq_slot: usize,
         prompt_tokens: &[u32],

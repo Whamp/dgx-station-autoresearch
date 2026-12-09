@@ -109,7 +109,12 @@ impl PrefixWords {
             }
             kept.push(shared);
         }
-        let mut written = disk.write(&fresh)?.into_iter().map(Chunk::Disk);
+        let written = if fresh.is_empty() {
+            Vec::new()
+        } else {
+            disk.write(&fresh)?
+        };
+        let mut written = written.into_iter().map(Chunk::Disk);
         let chunks = kept
             .into_iter()
             .map(|chunk| chunk.or_else(|| written.next()))
@@ -219,7 +224,7 @@ mod tests {
     #[test]
     fn disk_saves_share_equal_chunks_and_restore_every_prefix_exactly() -> anyhow::Result<()> {
         let n = WORDS_PER_CHUNK;
-        let dir = std::env::temp_dir().join(format!("ds-prefix-words-{}", std::process::id()));
+        let dir = super::super::prefix_disk::tests::folder("words");
         let mut disk = PrefixDisk::open_in_for_tests(&dir)?;
         let original: Vec<_> = (0..3 * n + 5).map(|i| u16::try_from(i % 65519).expect("fits in u16")).collect();
         let mut shared = 0;
