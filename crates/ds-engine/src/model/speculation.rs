@@ -12,8 +12,50 @@ use super::{
     load_stacked_projections, load_u16_vram, next_uniform_f32, tensor_meta, uva_store_release,
     validate_forward_real_step_inputs,
 };
+use crate::nums::{count_i32, count_u64, gguf_type_code, id_usize, idx_usize, size_f32, total_u64};
+
+/// Panic message for `self.dspark` accesses on paths that only run with `DSpark` loaded.
+const DSPARK_LOADED: &str = "DSpark weights are loaded before DSpark decoding";
+/// Panic message for launching a CUDA graph right after checking that it was captured.
+const GRAPH_CAPTURED: &str = "CUDA graph is captured: `has_graph` was checked above";
+
+/// One `DSpark` decode step's result for one stream: the emitted tokens, the Engram history
+/// after the last emitted token, the accepted draft count and `[draft_us, verify_us, 0]`.
+type DsparkStepOutput = (Vec<u32>, [i64; 3], usize, [u64; 3]);
+
+/// Where the draft tokens under verification came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DraftSource {
+    /// `DSpark` sampled the drafts, so its draft logits take part in rejection sampling.
+    Dspark,
+    /// A deterministic prompt-lookup proposal supplied the drafts; there are no draft logits.
+    Deterministic,
+}
+
+/// How the `DSpark` head stage picks draft tokens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DraftSampling {
+    /// Greedy argmax drafts.
+    Greedy,
+    /// Sampled drafts whose draft logits are kept for exact rejection sampling.
+    Probabilistic,
+}
+
+/// Whether a draft stage acknowledges its peer copy to the previous stage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandoffAck {
+    /// Do not record the acknowledgement event.
+    Skip,
+    /// Record `ev_prefill_received` after the peer copy and make the previous stage's stream
+    /// wait on it, so the previous stage cannot overwrite its scratch before the copy ends.
+    Signal,
+}
 
 impl DsparkState {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads each DSpark tensor and buffer in one fixed order; splitting would only scatter that sequence"
+    )]
     pub(super) fn load(
         store: &GgufWeightStore,
         max_batch: usize,
@@ -172,9 +214,10 @@ impl RigModelRunner {
             );
             let source = logits.as_ptr();
             let dest = source.wrapping_add((index + 1) * vocab).cast_mut();
-            // SAFETY: Source and destination are disjoint reserved rows. Both head
-            // writes and the subsequent rejection kernel use this same stream.
             check_cuda(
+                // SAFETY: Source and destination are disjoint reserved rows inside `logits`
+                // (checked above). Both head writes and the subsequent rejection kernel use this
+                // same stream.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2d(
                         dest.cast(),
@@ -191,8 +234,8 @@ impl RigModelRunner {
     }
 
     /// Apply the native rejection sampler to consecutive target and draft distributions.
-    /// When `deterministic_draft` is true, `draft_logits` is passed as null so the kernel
-    /// performs exact one-hot rejection sampling (`q_k(y) = 1[y == proposal_k]`), preserving
+    /// When `draft_source` is `DraftSource::Deterministic`, `draft_logits` is passed as null so
+    /// the kernel performs exact one-hot rejection sampling (`q_k(y) = 1[y == proposal_k]`), preserving
     /// the target distribution without running a draft model.
     fn sample_gguf_verified_rows(
         &self,
@@ -200,7 +243,7 @@ impl RigModelRunner {
         first_target: usize,
         draft_range: std::ops::Range<usize>,
         params_offset: usize,
-        deterministic_draft: bool,
+        draft_source: DraftSource,
     ) -> Result<(usize, [u32; 6])> {
         let (draft_logits_ptr, proposals, params, tokens, count) =
             if let Some(draft) = &self.dfly2 {
@@ -230,14 +273,15 @@ impl RigModelRunner {
                 && params_offset + 8 <= params.len(),
             "invalid GGUF rejection-sampling rows"
         );
-        let draft_ptr = if deterministic_draft {
+        let draft_ptr = if draft_source == DraftSource::Deterministic {
             std::ptr::null()
         } else {
             draft_logits_ptr.wrapping_add(draft_range.start * vocab)
         };
-        // SAFETY: These rows were produced in order on the head stream. The native
-        // sampler is the only writer of the mapped result until the stream joins.
         check_cuda(
+            // SAFETY: The `ensure!` above checked the target, draft, proposal and parameter ranges.
+            // These rows were produced in order on the head stream. The native sampler is the only
+            // writer of the mapped result until the stream joins.
             unsafe {
                 ffi::ds_dspark_reject_sample_k_f32(
                     stage
@@ -251,7 +295,7 @@ impl RigModelRunner {
                     tokens.as_ptr().cast_mut(),
                     count.as_ptr().cast_mut(),
                     i32::try_from(k)?,
-                    ds41::VOCAB_SIZE as i32,
+                    count_i32(ds41::VOCAB_SIZE),
                     stage.stream.raw(),
                 )
             },
@@ -269,7 +313,14 @@ impl RigModelRunner {
         Ok((count, output))
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the per-row verify arrays and sampling settings are separate caller-owned inputs"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     fn verify_gguf_speculation(
         &mut self,
         tokens: &[u32; 6],
@@ -279,7 +330,7 @@ impl RigModelRunner {
         temperature: f32,
         top_p: f32,
         rng_state: &mut u64,
-        deterministic_draft: bool,
+        draft_source: DraftSource,
     ) -> Result<(usize, [u32; 6])> {
         let pipelined = self.dfly2.is_none() && self.gguf_verify_proposals().is_some();
         let u_acc = [
@@ -303,11 +354,11 @@ impl RigModelRunner {
             if pipelined {
                 // Rows 0..5: per-proposal rejection params [temp, top_p, u_acc[j], ..., u_tail].
                 // Row 5 (offset 40): bonus-row sampling params [temp, top_p, ..., u_tail].
-                for j in 0..5 {
+                for (j, &u) in u_acc.iter().enumerate() {
                     let base = j * 8;
                     params[base] = temperature;
                     params[base + 1] = top_p;
-                    params[base + 2] = u_acc[j];
+                    params[base + 2] = u;
                     params[base + 7] = u_tail;
                 }
                 params[40] = temperature;
@@ -337,21 +388,23 @@ impl RigModelRunner {
                 let tok_out = draft.d_reject_tokens.as_ptr().cast_mut();
                 let acc_out = draft.d_reject_count.as_ptr().cast_mut();
                 if index < ds41::DSPARK_BLOCK_SIZE {
-                    let draft_row = if deterministic_draft {
+                    let draft_row = if draft_source == DraftSource::Deterministic {
                         std::ptr::null()
                     } else {
                         draft.draft_logits.as_ptr().wrapping_add(index * vocab)
                     };
                     // Reuse precomputed draft DsDistMeta in ws->meta[6 + index] saved by
                     // dspark_draft_5_prob so each row checks only 1 target row (160 CTAs).
-                    let draft_meta_slot = if deterministic_draft {
+                    let draft_meta_slot = if draft_source == DraftSource::Deterministic {
                         -1
                     } else {
-                        (6 + index) as i32
+                        count_i32(6 + index)
                     };
-                    // SAFETY: `stage.scratch.logits[0..vocab]` holds the freshly projected
-                    // target logits for `index` on `GGUF_HEAD_GPU`; stream sync precedes reads.
                     check_cuda(
+                        // SAFETY: `stage.scratch.logits[0..vocab]` holds the freshly projected
+                        // target logits for `index` on `GGUF_HEAD_GPU`; stream sync precedes reads.
+                        // `index < DSPARK_BLOCK_SIZE`, so the draft ID, the 8-value parameter row
+                        // and the token slot stay inside their pinned buffers.
                         unsafe {
                             ffi::ds_dspark_reject_one_f32(
                                 stage.scratch.logits.as_ptr(),
@@ -361,7 +414,7 @@ impl RigModelRunner {
                                 tok_out.wrapping_add(index),
                                 acc_out,
                                 draft_meta_slot,
-                                vocab as i32,
+                                count_i32(vocab),
                                 stage.stream.raw(),
                             )
                         },
@@ -377,6 +430,10 @@ impl RigModelRunner {
                 }
                 // All 5 proposals accepted -> sample exact bonus token directly from row 5 logits.
                 check_cuda(
+                    // SAFETY: `logits[0..vocab]` holds the freshly projected bonus-row target
+                    // logits. Offsets 40, 41 and 47 lie inside the `12 * 8` parameter buffer and
+                    // `tok_out + DSPARK_BLOCK_SIZE` inside the `6 * 6` token buffer. The host reads
+                    // the result only after the stream syncs.
                     unsafe {
                         ffi::ds_sample_top_p_f32(
                             stage.scratch.logits.as_ptr(),
@@ -385,7 +442,7 @@ impl RigModelRunner {
                             params_ptr.wrapping_add(47),
                             tok_out.wrapping_add(ds41::DSPARK_BLOCK_SIZE),
                             1,
-                            vocab as i32,
+                            count_i32(vocab),
                             stage.stream.raw(),
                         )
                     },
@@ -431,7 +488,7 @@ impl RigModelRunner {
                     &stage.stream,
                 )
             }?;
-            self.sample_gguf_verified_rows(stage, 0, 0..5, 0, deterministic_draft)
+            self.sample_gguf_verified_rows(stage, 0, 0..5, 0, draft_source)
         })();
         self.device.set_device(0)?;
         result
@@ -442,7 +499,14 @@ impl RigModelRunner {
     /// - Skips dead `argmax` on Layer 39
     /// - Overlaps `ds_dspark_reject_sample_f32` on `stream` with `dspark_seed_wkv_aux` on `aux_stream`
     /// - Eliminates 1 full CPU-GPU `stream.sync()` + 9 ungraphed kernel launches per decode step!
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the per-row verify arrays and sampling settings are separate caller-owned inputs"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     fn forward_real_verify_prob_b6(
         &mut self,
         token_ids: &[u32; 6],
@@ -452,7 +516,7 @@ impl RigModelRunner {
         temperature: f32,
         top_p: f32,
         rng_state: &mut u64,
-        deterministic_draft: bool,
+        draft_source: DraftSource,
     ) -> Result<(usize, [u32; 6])> {
         if self.gguf_pipeline.is_some() {
             return self.verify_gguf_speculation(
@@ -463,11 +527,11 @@ impl RigModelRunner {
                 temperature,
                 top_p,
                 rng_state,
-                deterministic_draft,
+                draft_source,
             );
         }
         ensure!(
-            !deterministic_draft,
+            draft_source == DraftSource::Dspark,
             "deterministic one-hot rejection sampling is only wired on the GGUF verify path"
         );
         let b = 6usize;
@@ -484,8 +548,8 @@ impl RigModelRunner {
             self.scratch.max_seq_len,
         )?;
         self.flush_async_prefill()?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, b);
-        _flight.set_subop(FlightSubop::GpuExec);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, b);
+        flight.set_subop(FlightSubop::GpuExec);
 
         // 1. Write mapped UVA inputs, epoch, AND rejection sampler params BEFORE graph launch!
         self.engram_epoch = self.engram_epoch.wrapping_add(1);
@@ -507,6 +571,8 @@ impl RigModelRunner {
             p[7] = next_uniform_f32(rng_state);
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        // SAFETY: `d_engram_expected` is a live one-entry pinned `u32` flag that the GPU reads only
+        // atomically, as `uva_store_release` requires.
         unsafe {
             uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
         }
@@ -523,6 +589,8 @@ impl RigModelRunner {
          -> Result<()> {
             let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
                 [..b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
+            // SAFETY: `bf16` has the size and alignment of `u16`, and the new slice reborrows the
+            // exclusive `out_u16` borrow for its whole lifetime.
             let out_bf16: &mut [bf16] = unsafe {
                 std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
             };
@@ -545,13 +613,13 @@ impl RigModelRunner {
             }
             self.dspark
                 .as_ref()
-                .unwrap()
+                .expect(DSPARK_LOADED)
                 .verify_prob_graph_b6
                 .as_ref()
-                .unwrap()
+                .expect(GRAPH_CAPTURED)
                 .launch(&self.stream)?;
             let _ = self.stream.is_idle();
-            _flight.set_subop(FlightSubop::EngramGather);
+            flight.set_subop(FlightSubop::EngramGather);
             if let (Some(tables), Some(hasher)) =
                 (engram_tables.as_ref(), self.engram_hasher.as_deref())
             {
@@ -563,17 +631,20 @@ impl RigModelRunner {
                     done1: false,
                 };
                 gather_engram(0, &tables.tables, hasher, &mut self.scratch.engram_emb_uva)?;
+                // SAFETY: `rp` is the first of the two aligned flags in the pinned `d_engram_ready`
+                // buffer, which the GPU reads only atomically.
                 unsafe {
                     uva_store_release(rp, epoch);
                 }
                 guard.done0 = true;
                 gather_engram(1, &tables.tables, hasher, &mut self.scratch.engram_emb_uva)?;
+                // SAFETY: `rp + 1` is the second aligned flag of the same two-entry pinned buffer.
                 unsafe {
-                    uva_store_release(rp.add(1), epoch);
+                    uva_store_release(rp.wrapping_add(1), epoch);
                 }
                 guard.done1 = true;
             }
-            _flight.set_subop(FlightSubop::StreamSync);
+            flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
         } else {
             if let (Some(tables), Some(hasher)) =
@@ -582,11 +653,12 @@ impl RigModelRunner {
                 gather_engram(0, &tables.tables, hasher, &mut self.scratch.engram_emb_uva)?;
                 gather_engram(1, &tables.tables, hasher, &mut self.scratch.engram_emb_uva)?;
             }
-            unsafe {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                uva_store_release(rp, epoch);
-                uva_store_release(rp.add(1), epoch);
-            }
+            let rp = self.scratch.d_engram_ready.as_mut_ptr();
+            // SAFETY: `rp` is the first of the two aligned flags in the pinned `d_engram_ready`
+            // buffer, which the GPU reads only atomically.
+            unsafe { uva_store_release(rp, epoch) };
+            // SAFETY: `rp + 1` is the second aligned flag of the same two-entry pinned buffer.
+            unsafe { uva_store_release(rp.wrapping_add(1), epoch) };
             let n_layers = self.layers.len();
             for lid in 0..n_layers {
                 self.record_layer_pre_moe(lid, b, true, &self.stream)?;
@@ -600,16 +672,16 @@ impl RigModelRunner {
                 }
                 Ok(())
             })?;
-            self.dspark.as_mut().unwrap().verify_prob_graph_b6 = Some(graph);
+            self.dspark.as_mut().expect(DSPARK_LOADED).verify_prob_graph_b6 = Some(graph);
         }
 
         // Kick async hot-swaps AFTER sync so DMA overlaps behind next step's draft_prob_graph!
-        _flight.set_subop(FlightSubop::HotSwap);
+        flight.set_subop(FlightSubop::HotSwap);
         self.step_async_hot_swap(12, 1)?;
 
         let (cnt, toks) = {
-            let dsp = self.dspark.as_ref().unwrap();
-            let cnt = (dsp.d_reject_count.as_slice()[0] as usize).clamp(1, 6);
+            let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
+            let cnt = id_usize(dsp.d_reject_count.as_slice()[0]).clamp(1, 6);
             let mut toks = [0u32; 6];
             toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
             (cnt, toks)
@@ -647,15 +719,19 @@ impl RigModelRunner {
             return Ok(());
         };
         let s = stream.raw();
-        let d = ds41::HIDDEN_SIZE as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
         check_cuda(
+            // SAFETY: Callers seed at most `WINDOW_RING_CAP` rows (prefill seeds only the last
+            // `WINDOW_RING_CAP`), so `n_tokens` fits the `WINDOW_RING_CAP`-row `DSpark` buffers.
+            // The caller passes `first_row` so that the `n_tokens` rows starting there are
+            // target-hidden rows of `main_hidden` already written on `stream`.
             unsafe {
                 dsp.main_proj.project_with_staging(
                     dsp.main_hidden
                         .as_ptr()
-                        .add(first_row * 3 * ds41::HIDDEN_SIZE),
+                        .wrapping_add(first_row * 3 * ds41::HIDDEN_SIZE),
                     dsp.main_x_raw.as_ptr().cast_mut(),
-                    n_tokens as i32,
+                    count_i32(n_tokens),
                     staging,
                     s,
                 )
@@ -663,12 +739,15 @@ impl RigModelRunner {
             "dspark_main_proj",
         )?;
         check_cuda(
+            // SAFETY: Callers seed at most `WINDOW_RING_CAP` rows (prefill seeds only the last
+            // `WINDOW_RING_CAP`), so `n_tokens` fits the `WINDOW_RING_CAP`-row `DSpark` buffers.
+            // The main projection wrote `main_x_raw` earlier on the same stream.
             unsafe {
                 ffi::ds_rmsnorm_bf16(
                     dsp.main_x_raw.as_ptr(),
                     dsp.main_norm.as_ptr(),
                     dsp.main_x.as_ptr().cast_mut(),
-                    n_tokens as i32,
+                    count_i32(n_tokens),
                     d,
                     ds41::RMS_NORM_EPS,
                     s,
@@ -701,11 +780,15 @@ impl RigModelRunner {
                 )?;
             }
             check_cuda(
+                // SAFETY: Callers seed at most `WINDOW_RING_CAP` rows (prefill seeds only the last
+                // `WINDOW_RING_CAP`), so `n_tokens` fits the `WINDOW_RING_CAP`-row `DSpark`
+                // buffers. The peer copy above filled `seed_hidden` on `stage_stream`, and the
+                // stage's own dequantization scratch is only used on that stream.
                 unsafe {
                     layer.wkv.project_with_staging(
                         layer.seed_hidden.as_ptr(),
                         layer.seed_kv.as_ptr().cast_mut(),
-                        n_tokens as i32,
+                        count_i32(n_tokens),
                         Some(&stage.dequant_bf16_scratch),
                         stage_stream.raw(),
                     )
@@ -713,19 +796,22 @@ impl RigModelRunner {
                 "dspark_seed_wkv",
             )?;
             check_cuda(
+                // SAFETY: `seed_kv` holds the `n_tokens` rows written above on `stage_stream`. The
+                // caller's positions and slots cover rows `first_row..first_row + n_tokens`, and
+                // each `DSpark` layer's `window_kv` is a ring of `WINDOW_RING_CAP` rows per slot.
                 unsafe {
                     ffi::ds_kv_norm_rope_scatter_strided_bf16(
                         layer.seed_kv.as_ptr(),
-                        ds41::HEAD_DIM as i32,
+                        count_i32(ds41::HEAD_DIM),
                         layer.kv_norm.as_ptr(),
                         self.rope_cos_sin_sw.as_ptr(),
-                        positions.add(first_row),
-                        slots.add(first_row),
+                        positions.wrapping_add(first_row),
+                        slots.wrapping_add(first_row),
                         layer.window_kv.as_ptr().cast_mut(),
-                        WINDOW_RING_CAP as i32,
-                        n_tokens as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(WINDOW_RING_CAP),
+                        count_i32(n_tokens),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
                         stage_stream.raw(),
                     )
@@ -742,41 +828,52 @@ impl RigModelRunner {
     }
 
     /// Seed `DSpark` MTP sliding-window KV caches for `n_tokens` accepted backbone positions.
+    ///
+    /// Does nothing when `DSpark` is not loaded or `n_tokens` is zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a CUDA launch, stream synchronization or graph capture fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `DSpark` state disappears between the early check and its use, which
+    /// `&mut self` rules out.
     pub fn dspark_seed_kv(&mut self, seq_slot: i32, start_pos: i32, n_tokens: usize) -> Result<()> {
         if self.dspark.is_none() || n_tokens == 0 {
             return Ok(());
         }
         {
-            let dsp = self.dspark.as_mut().unwrap();
+            let dsp = self.dspark.as_mut().expect(DSPARK_LOADED);
             let pos_sl = dsp.d_seed_pos.as_mut_slice();
             let slot_sl = dsp.d_seed_slots.as_mut_slice();
             for i in 0..n_tokens {
-                pos_sl[i] = start_pos + i as i32;
+                pos_sl[i] = start_pos + count_i32(i);
                 slot_sl[i] = seq_slot;
             }
         }
-        let has_graph = self.dspark.as_ref().unwrap().seed_graphs.contains_key(&n_tokens);
+        let has_graph = self.dspark.as_ref().expect(DSPARK_LOADED).seed_graphs.contains_key(&n_tokens);
         if has_graph {
-            self.dspark.as_ref().unwrap().seed_graphs[&n_tokens].launch(&self.stream)?;
+            self.dspark.as_ref().expect(DSPARK_LOADED).seed_graphs[&n_tokens].launch(&self.stream)?;
         } else {
             self.record_dspark_seed(n_tokens, &self.stream)?;
             self.stream.sync()?;
             let graph = CudaGraphExec::capture(&self.stream, |st| {
                 self.record_dspark_seed(n_tokens, st)
             })?;
-            self.dspark.as_mut().unwrap().seed_graphs.insert(n_tokens, graph);
+            self.dspark.as_mut().expect(DSPARK_LOADED).seed_graphs.insert(n_tokens, graph);
         }
         Ok(())
     }
 
     fn enqueue_dspark_draft_stages(&mut self) -> Result<()> {
-        self.enqueue_dspark_draft_stages_bank(0, false)
+        self.enqueue_dspark_draft_stages_bank(0, HandoffAck::Skip)
     }
 
     fn enqueue_dspark_draft_stages_bank(
         &mut self,
         bank: usize,
-        signal_received: bool,
+        handoff_ack: HandoffAck,
     ) -> Result<()> {
         for (m_lid, gpu) in DSPARK_STAGE_GPUS.into_iter().enumerate() {
             self.device.set_device(gpu)?;
@@ -802,6 +899,9 @@ impl RigModelRunner {
                         rows * ds41::HC_MULT * ds41::HIDDEN_SIZE * size_of::<u16>(),
                         &stage.stream,
                     )?;
+                }
+                // SAFETY: As above, for the `pre_mix` rows of the same draft block.
+                unsafe {
                     self.device.memcpy_peer_async(
                         stage.scratch.pre_mix.as_ptr().cast_mut().cast(),
                         gpu,
@@ -810,6 +910,9 @@ impl RigModelRunner {
                         rows * ds41::HC_MULT * size_of::<f32>(),
                         &stage.stream,
                     )?;
+                }
+                // SAFETY: As above, for the `h_norm` rows of the same draft block.
+                unsafe {
                     self.device.memcpy_peer_async(
                         stage.scratch.h_norm.as_ptr().cast_mut().cast(),
                         gpu,
@@ -819,7 +922,7 @@ impl RigModelRunner {
                         &stage.stream,
                     )?;
                 }
-                if signal_received {
+                if handoff_ack == HandoffAck::Signal {
                     stage.ev_prefill_received.record(&stage.stream)?;
                     self.device.set_device(previous_gpu)?;
                     stage.ev_prefill_received.wait_on(&previous.stream)?;
@@ -838,7 +941,7 @@ impl RigModelRunner {
                 let graph = CudaGraphExec::capture(&stage.stream, |stream| {
                     self.record_dspark_draft_stage(m_lid, bank, stream)
                 })?;
-                self.dspark.as_mut().unwrap().draft_stage_graphs[bank][m_lid] = Some(graph);
+                self.dspark.as_mut().expect(DSPARK_LOADED).draft_stage_graphs[bank][m_lid] = Some(graph);
             }
             stage.ev_handoff.record(&stage.stream)?;
         }
@@ -863,7 +966,7 @@ impl RigModelRunner {
                 &head_stage.stream,
             )?;
         }
-        if signal_received {
+        if handoff_ack == HandoffAck::Signal {
             head_stage.ev_prefill_received.record(&head_stage.stream)?;
             self.device.set_device(DSPARK_GPU)?;
             head_stage.ev_prefill_received.wait_on(&prev_stage.stream)?;
@@ -872,6 +975,10 @@ impl RigModelRunner {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     fn record_dspark_draft_stage(
         &self,
         m_lid: usize,
@@ -890,18 +997,21 @@ impl RigModelRunner {
         let scratch = &stage.scratch;
         let b = ds41::DSPARK_BLOCK_SIZE;
         let tok_base = bank * b;
-        let d = ds41::HIDDEN_SIZE as i32;
-        let hc = ds41::HC_MULT as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
         let s = stream.raw();
         let h_a = scratch.h_hc.as_ptr().cast_mut();
         let h_b = scratch.h_hc_alt.as_ptr().cast_mut();
         let pm_a = scratch.pre_mix.as_ptr().cast_mut();
         let pm_b = scratch.next_pre_mix.as_ptr().cast_mut();
-        let qr_kv_stride = (ds41::Q_LORA_RANK + ds41::HEAD_DIM) as i32;
+        let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = self.rope_cos_sin_sw.as_ptr();
 
         if m_lid == 0 {
             check_cuda(
+                // SAFETY: `b` is the five-row `DSpark` block on this stage's scratch, and
+                // `tok_base = bank * b` stays inside the per-bank pinned draft arrays. `pre_mix`
+                // and `d_init_pre` hold `HC_MULT` f32 mixes per row, and the copy is queued on `s`.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2d(
                         pm_a.cast(),
@@ -913,16 +1023,19 @@ impl RigModelRunner {
                 "dspark_init_pre_mix",
             )?;
             check_cuda(
+                // SAFETY: `b` is the five-row `DSpark` block on this stage's scratch, and
+                // `tok_base = bank * b` stays inside the per-bank pinned draft arrays. The checked
+                // kernel rejects IDs outside `VOCAB_SIZE`, and `h_a` holds `b` HC rows.
                 unsafe {
                     ffi::ds_gguf_embed_expand_hc_bf16_checked(
-                        pipeline.embed.format as i32,
-                        dsp.d_draft_tids.as_ptr().add(tok_base),
+                        gguf_type_code(pipeline.embed.format),
+                        dsp.d_draft_tids.as_ptr().wrapping_add(tok_base),
                         pipeline.embed.packed.as_ptr(),
                         h_a,
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
-                        ds41::VOCAB_SIZE as u64,
+                        count_u64(ds41::VOCAB_SIZE),
                         s,
                     )
                 },
@@ -930,13 +1043,15 @@ impl RigModelRunner {
             )?;
         }
         check_cuda(
+            // SAFETY: `bank < DSPARK_DRAFT_BANKS`, so `d_start_pos + bank` is inside its pinned
+            // array, and `topk_indices` holds the window indices for the `b` draft rows.
             unsafe {
                 ffi::ds_build_dspark_topk_idxs(
-                    dsp.d_start_pos.as_ptr().add(bank),
+                    dsp.d_start_pos.as_ptr().wrapping_add(bank),
                     layer.topk_indices.as_ptr().cast_mut(),
-                    ds41::SLIDING_WINDOW as i32,
-                    WINDOW_RING_CAP as i32,
-                    b as i32,
+                    count_i32(ds41::SLIDING_WINDOW),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(b),
                     s,
                 )
             },
@@ -945,13 +1060,17 @@ impl RigModelRunner {
 
         if m_lid == 0 {
             check_cuda(
+                // SAFETY: `b` is the five-row `DSpark` block on this stage's scratch, and
+                // `tok_base = bank * b` stays inside the per-bank pinned draft arrays. `h_a`,
+                // `pm_a` and `h_norm` hold `b` rows and `attn_norm` has the hidden size. It is
+                // queued on `s` after the embedding expansion.
                 unsafe {
                     ffi::ds_hc_pre_rmsnorm_bf16(
                         h_a,
                         pm_a,
                         layer.attn_norm.as_ptr(),
                         scratch.h_norm.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
                         ds41::RMS_NORM_EPS,
@@ -961,14 +1080,16 @@ impl RigModelRunner {
                 "dspark_l0_pre_attn_norm",
             )?;
         }
-        let mega_lid = (ds41::NUM_HIDDEN_LAYERS + m_lid) as i32;
+        let mega_lid = count_i32(ds41::NUM_HIDDEN_LAYERS + m_lid);
 
         check_cuda(
+            // SAFETY: `h_norm` and `qr` hold the `b` complete draft rows for this projection,
+            // queued on `s` after the norm.
             unsafe {
                 layer.wq_a_kv.project(
                     scratch.h_norm.as_ptr(),
                     scratch.qr.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     s,
                 )
             },
@@ -977,18 +1098,22 @@ impl RigModelRunner {
         stage.ev_fork_attn.record(stream)?;
         stage.ev_fork_attn.wait_on(&stage.aux_stream)?;
         check_cuda(
+            // SAFETY: `b` is the five-row `DSpark` block on this stage's scratch, and
+            // `tok_base = bank * b` stays inside the per-bank pinned draft arrays. The KV half of
+            // each `qr` row starts at `Q_LORA_RANK`, and `self_kv` holds `DSPARK_BLOCK_SIZE` rows.
+            // `aux_stream` waited on `ev_fork_attn`, recorded after `wq_a_kv`.
             unsafe {
                 ffi::ds_kv_norm_rope_write_strided_bf16(
-                    scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                    scratch.qr.as_ptr().wrapping_add(ds41::Q_LORA_RANK),
                     qr_kv_stride,
                     layer.kv_norm.as_ptr(),
                     rope_ptr,
-                    dsp.d_draft_pos.as_ptr().add(tok_base),
+                    dsp.d_draft_pos.as_ptr().wrapping_add(tok_base),
                     layer.self_kv.as_ptr().cast_mut(),
                     std::ptr::null_mut(),
-                    b as i32,
-                    ds41::HEAD_DIM as i32,
-                    ds41::QK_ROPE_HEAD_DIM as i32,
+                    count_i32(b),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
                     ds41::RMS_NORM_EPS,
                     stage.aux_stream.raw(),
                 )
@@ -998,6 +1123,8 @@ impl RigModelRunner {
         stage.ev_join_kv.record(&stage.aux_stream)?;
 
         check_cuda(
+            // SAFETY: `qr`, `qr_norm` and `q` hold the `b` draft rows; the query half of `qr` was
+            // written by `wq_a_kv` on `s`, and `aux_stream` only reads the KV half.
             unsafe {
                 layer.wq_b.project_normalized(
                     scratch.qr.as_ptr(),
@@ -1005,7 +1132,7 @@ impl RigModelRunner {
                     layer.q_norm.as_ptr(),
                     scratch.qr_norm.as_ptr().cast_mut(),
                     scratch.q.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     ds41::RMS_NORM_EPS,
                     None,
                     s,
@@ -1018,32 +1145,39 @@ impl RigModelRunner {
         stage.ev_fork_shared.record(stream)?;
         stage.ev_fork_shared.wait_on(&stage.aux_stream)?;
         check_cuda(
+            // SAFETY: `b` is the five-row `DSpark` block on this stage's scratch, and
+            // `tok_base = bank * b` stays inside the per-bank pinned draft arrays. `q` and
+            // `attention_output` hold `b` rows, and `window_kv` holds a `WINDOW_RING_CAP` ring per
+            // slot. `s` waited on `ev_join_kv`, so `self_kv` from `aux_stream` is complete.
             unsafe {
                 ffi::ds_sparse_mla_attn_rope_dual_bf16(
                     scratch.q.as_ptr(),
                     layer.window_kv.as_ptr(),
                     layer.self_kv.as_ptr(),
-                    dsp.d_draft_slots.as_ptr().add(tok_base),
+                    dsp.d_draft_slots.as_ptr().wrapping_add(tok_base),
                     layer.attn_sink.as_ptr(),
                     layer.topk_indices.as_ptr(),
                     rope_ptr,
-                    dsp.d_draft_pos.as_ptr().add(tok_base),
+                    dsp.d_draft_pos.as_ptr().wrapping_add(tok_base),
                     scratch.attention_output().cast_mut(),
-                    b as i32,
-                    ds41::NUM_ATTENTION_HEADS as i32,
-                    ds41::HEAD_DIM as i32,
-                    ds41::QK_ROPE_HEAD_DIM as i32,
-                    WINDOW_RING_CAP as i32,
+                    count_i32(b),
+                    count_i32(ds41::NUM_ATTENTION_HEADS),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                    count_i32(WINDOW_RING_CAP),
                     0,
                     // comp_kv_seq = dsp.self_kv directly!
-                    (ds41::SLIDING_WINDOW + b) as i32,
-                    (ds41::HEAD_DIM as f32).sqrt().recip(),
+                    count_i32(ds41::SLIDING_WINDOW + b),
+                    size_f32(ds41::HEAD_DIM).sqrt().recip(),
                     s,
                 )
             },
             "dspark_mla",
         )?;
         check_cuda(
+            // SAFETY: `h_a`, `pm_b` and the mixes hold the `b` draft rows. `aux_stream` waited on
+            // `ev_fork_shared`, recorded after `h_a` was final, and `s` reads the outputs only
+            // after `ev_join_attn`.
             unsafe {
                 ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                     h_a,
@@ -1054,7 +1188,7 @@ impl RigModelRunner {
                     scratch.post_mix.as_ptr().cast_mut(),
                     scratch.comb_mix.as_ptr().cast_mut(),
                     mega_lid,
-                    b as i32,
+                    count_i32(b),
                     ds41::RMS_NORM_EPS,
                     ds41::HC_EPS,
                     stage.aux_stream.raw(),
@@ -1065,22 +1199,26 @@ impl RigModelRunner {
         stage.ev_join_attn.record(&stage.aux_stream)?;
 
         check_cuda(
+            // SAFETY: `attention_output` and `o_lora` hold the `b` draft rows for the grouped
+            // projection, queued on `s` after attention.
             unsafe {
                 layer.wo_a.project_grouped(
                     scratch.attention_output(),
                     scratch.o_lora.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     s,
                 )
             },
             "dspark_wo_a",
         )?;
         check_cuda(
+            // SAFETY: `o_lora` and `sub_out` hold the `b` draft rows for this projection, queued on
+            // `s` after `wo_a`.
             unsafe {
                 layer.wo_b.project(
                     scratch.o_lora.as_ptr(),
                     scratch.sub_out.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     s,
                 )
             },
@@ -1090,6 +1228,8 @@ impl RigModelRunner {
 
         // Fuse the attention residual update with the draft FFN norm.
         check_cuda(
+            // SAFETY: `sub_out`, `h_a`, `h_b`, `pm_b`, `h_norm` and the mixes hold the `b` draft
+            // rows. `s` waited on `ev_join_attn`, so the mixes from `aux_stream` are complete.
             unsafe {
                 ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                     scratch.sub_out.as_ptr(),
@@ -1101,7 +1241,7 @@ impl RigModelRunner {
                     pm_b,
                     layer.ffn_norm.as_ptr(),
                     scratch.h_norm.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     0,
                     0,
                     1,
@@ -1116,23 +1256,27 @@ impl RigModelRunner {
 
         // Shared expert (zero act_quant!) + hc_ffn_mixes on aux_stream || 128-expert top-3 MoE on main stream
         check_cuda(
+            // SAFETY: `h_norm` and `ffn_gate` hold the `b` draft rows for this projection.
+            // `aux_stream` waited on `ev_fork_shared`, recorded after `h_norm` was written.
             unsafe {
                 layer.shared_w13.project(
                     scratch.h_norm.as_ptr(),
                     scratch.ffn_gate.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     stage.aux_stream.raw(),
                 )
             },
             "dspark_shared_w13_aux",
         )?;
         check_cuda(
+            // SAFETY: `ffn_gate` holds the `b` stacked gate and up rows written above on
+            // `aux_stream`, and `ffn_act` holds `b` rows of `MOE_INTERMEDIATE_SIZE`.
             unsafe {
                 ffi::ds_swiglu_stacked_bf16(
                     scratch.ffn_gate.as_ptr(),
                     scratch.ffn_act.as_ptr().cast_mut(),
-                    b as i32,
-                    ds41::MOE_INTERMEDIATE_SIZE as i32,
+                    count_i32(b),
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                     ds41::SWIGLU_LIMIT,
                     stage.aux_stream.raw(),
                 )
@@ -1140,17 +1284,22 @@ impl RigModelRunner {
             "dspark_shared_swiglu_aux",
         )?;
         check_cuda(
+            // SAFETY: `ffn_act` and `sub_out` hold the `b` draft rows for this projection; it
+            // follows the SwiGLU on `aux_stream`, and `s` reads `sub_out` only after `ev_join_ffn`.
             unsafe {
                 layer.shared_w2.project(
                     scratch.ffn_act.as_ptr(),
                     scratch.sub_out.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     stage.aux_stream.raw(),
                 )
             },
             "dspark_shared_w2_aux",
         )?;
         check_cuda(
+            // SAFETY: `h_b`, `pm_a` and the mixes hold the `b` draft rows. `aux_stream` waited on
+            // `ev_fork_shared`, recorded after `h_b` was final, and `s` reads the outputs only
+            // after `ev_join_ffn`.
             unsafe {
                 ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                     h_b,
@@ -1161,7 +1310,7 @@ impl RigModelRunner {
                     scratch.post_mix.as_ptr().cast_mut(),
                     scratch.comb_mix.as_ptr().cast_mut(),
                     mega_lid,
-                    b as i32,
+                    count_i32(b),
                     ds41::RMS_NORM_EPS,
                     ds41::HC_EPS,
                     stage.aux_stream.raw(),
@@ -1172,13 +1321,16 @@ impl RigModelRunner {
         stage.ev_join_ffn.record(&stage.aux_stream)?;
 
         check_cuda(
+            // SAFETY: `h_norm` holds the `b` draft rows written on `s`, and `gate_logits` holds
+            // `N_ROUTED_EXPERTS` logits per row, more than the `DSPARK_N_ROUTED_EXPERTS` written
+            // here.
             unsafe {
                 ffi::ds_bf16_gate_coop_f32(
                     scratch.h_norm.as_ptr(),
                     layer.gate_weight.as_ptr(),
                     scratch.gate_logits.as_ptr().cast_mut(),
-                    b as i32,
-                    ds41::DSPARK_N_ROUTED_EXPERTS as i32,
+                    count_i32(b),
+                    count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
                     d,
                     s,
                 )
@@ -1186,15 +1338,18 @@ impl RigModelRunner {
             "dspark_router_logits",
         )?;
         check_cuda(
+            // SAFETY: `gate_logits` holds the `b` router rows written above on `s`, and the routing
+            // outputs hold `NUM_EXPERTS_PER_TOK` entries per row, at least
+            // `DSPARK_NUM_EXPERTS_PER_TOK`.
             unsafe {
                 ffi::ds_moe_gate_topk(
                     scratch.gate_logits.as_ptr(),
                     layer.gate_bias.as_ptr(),
                     scratch.moe_weights.as_ptr().cast_mut(),
                     scratch.moe_indices.as_ptr().cast_mut(),
-                    b as i32,
-                    ds41::DSPARK_N_ROUTED_EXPERTS as i32,
-                    ds41::DSPARK_NUM_EXPERTS_PER_TOK as i32,
+                    count_i32(b),
+                    count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                    count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                     ds41::ROUTED_SCALING_FACTOR,
                     s,
                 )
@@ -1222,6 +1377,9 @@ impl RigModelRunner {
             layer.next_attn_norm.as_ptr()
         };
         check_cuda(
+            // SAFETY: `sub_out`, `sub_out_f32`, `h_a`, `h_b`, `pm_a`, `h_norm` and the mixes hold
+            // the `b` draft rows, and `norm_w` has the hidden size. `s` waited on `ev_join_ffn`, so
+            // the shared expert and mixes from `aux_stream` are complete.
             unsafe {
                 ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                     scratch.sub_out.as_ptr(),
@@ -1233,7 +1391,7 @@ impl RigModelRunner {
                     pm_a,
                     norm_w,
                     scratch.h_norm.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     1,
                     0,
                     0,
@@ -1248,7 +1406,7 @@ impl RigModelRunner {
 
     fn record_dspark_head_stage(
         &self,
-        probabilistic: bool,
+        sampling: DraftSampling,
         k_steps: usize,
         bank: usize,
         stream: &CudaStream,
@@ -1266,6 +1424,8 @@ impl RigModelRunner {
         let rng_base = bank * b;
         let s = stream.raw();
         let logits_dst = dsp.draft_logits.as_ptr().cast_mut();
+        // SAFETY: `h_norm` on the head stage holds the `b` final draft rows written on `stream`,
+        // and `draft_logits` holds `DSPARK_BLOCK_SIZE` full vocabulary rows.
         unsafe {
             pipeline.project_logits(
                 head_stage.scratch.h_norm.as_ptr(),
@@ -1276,21 +1436,25 @@ impl RigModelRunner {
             )
         }?;
         for i in 0..k_steps.min(b) {
-            if probabilistic {
+            if sampling == DraftSampling::Probabilistic {
                 check_cuda(
+                    // SAFETY: `i < b`, so `logits_dst + i * VOCAB_SIZE` is a `draft_logits` row.
+                    // `out_base + i + 1 <= bank * (b + 1) + b` and `rng_base + i` stay inside this
+                    // bank's pinned slots, and `bank < DSPARK_DRAFT_BANKS` indexes the sampling
+                    // settings. The steps run in order on `s`.
                     unsafe {
                         ffi::ds_dspark_markov_add_sample_save_meta_f32(
-                            logits_dst.add(i * ds41::VOCAB_SIZE),
+                            logits_dst.wrapping_add(i * ds41::VOCAB_SIZE),
                             dsp.markov_embed.as_ptr(),
                             dsp.markov_head.as_ptr(),
-                            dsp.d_out_ids.as_ptr().add(out_base + i),
-                            dsp.d_prob_temp.as_ptr().add(bank),
-                            dsp.d_prob_top_p.as_ptr().add(bank),
-                            dsp.d_prob_rng_u.as_ptr().add(rng_base + i),
-                            dsp.d_out_ids.as_ptr().cast_mut().add(out_base + i + 1),
-                            ds41::VOCAB_SIZE as i32,
-                            ds41::DSPARK_MARKOV_RANK as i32,
-                            (6 + i) as i32,
+                            dsp.d_out_ids.as_ptr().wrapping_add(out_base + i),
+                            dsp.d_prob_temp.as_ptr().wrapping_add(bank),
+                            dsp.d_prob_top_p.as_ptr().wrapping_add(bank),
+                            dsp.d_prob_rng_u.as_ptr().wrapping_add(rng_base + i),
+                            dsp.d_out_ids.as_ptr().cast_mut().wrapping_add(out_base + i + 1),
+                            count_i32(ds41::VOCAB_SIZE),
+                            count_i32(ds41::DSPARK_MARKOV_RANK),
+                            count_i32(6 + i),
                             s,
                         )
                     },
@@ -1298,15 +1462,17 @@ impl RigModelRunner {
                 )?;
             } else {
                 check_cuda(
+                    // SAFETY: Same rows and slots as the probabilistic branch above, without the
+                    // sampling settings.
                     unsafe {
                         ffi::ds_dspark_markov_add_argmax_f32(
-                            logits_dst.add(i * ds41::VOCAB_SIZE),
+                            logits_dst.wrapping_add(i * ds41::VOCAB_SIZE),
                             dsp.markov_embed.as_ptr(),
                             dsp.markov_head.as_ptr(),
-                            dsp.d_out_ids.as_ptr().add(out_base + i),
-                            dsp.d_out_ids.as_ptr().cast_mut().add(out_base + i + 1),
-                            ds41::VOCAB_SIZE as i32,
-                            ds41::DSPARK_MARKOV_RANK as i32,
+                            dsp.d_out_ids.as_ptr().wrapping_add(out_base + i),
+                            dsp.d_out_ids.as_ptr().cast_mut().wrapping_add(out_base + i + 1),
+                            count_i32(ds41::VOCAB_SIZE),
+                            count_i32(ds41::DSPARK_MARKOV_RANK),
                             s,
                         )
                     },
@@ -1337,6 +1503,9 @@ impl RigModelRunner {
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         check_cuda(
+            // SAFETY: The loop above wrote `b` entries into each pinned sampling buffer, so they
+            // hold at least `b` rows, and `logits` and `out_ids` hold `b` rows of the step that
+            // just ran on `self.stream`.
             unsafe {
                 ffi::ds_sample_top_p_f32(
                     self.scratch.logits.as_ptr(),
@@ -1344,8 +1513,8 @@ impl RigModelRunner {
                     self.scratch.d_sample_top_ps.as_ptr(),
                     self.scratch.d_sample_rng_u.as_ptr(),
                     self.scratch.out_ids.as_mut_ptr(),
-                    b as i32,
-                    ds41::VOCAB_SIZE as i32,
+                    count_i32(b),
+                    count_i32(ds41::VOCAB_SIZE),
                     self.stream.raw(),
                 )
             },
@@ -1360,7 +1529,7 @@ impl RigModelRunner {
     /// Zero overhead on healthy steps (only copies `self.scratch.logits` on error).
     pub(super) fn validate_output_tokens(&self, stage: &str, out_ids: &[u32]) -> Result<()> {
         let vocab = ds41::VOCAB_SIZE;
-        if out_ids.iter().all(|&t| (t as usize) < vocab) {
+        if out_ids.iter().all(|&t| id_usize(t) < vocab) {
             return Ok(());
         }
         let mut host_logits = vec![0.0f32; out_ids.len() * vocab];
@@ -1371,7 +1540,7 @@ impl RigModelRunner {
             .is_ok();
         let mut details = Vec::new();
         for (i, &tok) in out_ids.iter().enumerate() {
-            if (tok as usize) >= vocab {
+            if id_usize(tok) >= vocab {
                 if logits_ok {
                     let row = &host_logits[i * vocab..(i + 1) * vocab];
                     let nan = row.iter().filter(|v| v.is_nan()).count();
@@ -1391,7 +1560,18 @@ impl RigModelRunner {
         );
     }
 
-    /// Generate greedy DSpark proposals, leaving the unused fifth output zero in four-proposal mode.
+    /// Generate greedy `DSpark` proposals, leaving the unused fifth output zero in four-proposal
+    /// mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `first_tok` is outside the vocabulary, `DSpark` is not loaded, a
+    /// CUDA launch or graph capture fails, or the GPU emits an out-of-vocabulary token.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `DSpark` state disappears after the loaded check at the start, which
+    /// `&mut self` rules out.
     pub fn dspark_draft_5(
         &mut self,
         seq_slot: i32,
@@ -1399,7 +1579,7 @@ impl RigModelRunner {
         first_tok: u32,
     ) -> Result<[u32; 5]> {
         ensure!(
-            (first_tok as usize) < ds41::VOCAB_SIZE,
+            id_usize(first_tok) < ds41::VOCAB_SIZE,
             "dspark_draft_5 first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
@@ -1407,13 +1587,11 @@ impl RigModelRunner {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let tids = dsp.d_draft_tids.as_mut_slice();
             tids[0] = first_tok;
-            for i in 1..5 {
-                tids[i] = ds41::DSPARK_NOISE_TOKEN_ID;
-            }
+            tids[1..5].fill(ds41::DSPARK_NOISE_TOKEN_ID);
             let pos = dsp.d_draft_pos.as_mut_slice();
             let slots = dsp.d_draft_slots.as_mut_slice();
             for i in 0..5 {
-                pos[i] = start_pos + 1 + i as i32;
+                pos[i] = start_pos + 1 + count_i32(i);
                 slots[i] = seq_slot;
             }
             dsp.d_start_pos.as_mut_slice()[0] = start_pos;
@@ -1422,29 +1600,29 @@ impl RigModelRunner {
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         self.enqueue_dspark_draft_stages()?;
         let stream = self.dspark_stream();
-        let state = self.dspark.as_ref().unwrap();
+        let state = self.dspark.as_ref().expect(DSPARK_LOADED);
         let proposals = state.greedy_proposals;
         let has_graph = state.draft_graph[0].is_some();
         if has_graph {
             self.dspark
                 .as_ref()
-                .unwrap()
+                .expect(DSPARK_LOADED)
                 .draft_graph[0]
                 .as_ref()
-                .unwrap()
+                .expect(GRAPH_CAPTURED)
                 .launch(stream)?;
             stream.sync()?;
         } else {
-            self.record_dspark_head_stage(false, proposals, 0, stream)?;
+            self.record_dspark_head_stage(DraftSampling::Greedy, proposals, 0, stream)?;
             stream.sync()?;
             let graph = CudaGraphExec::capture(stream, |st| {
-                self.record_dspark_head_stage(false, proposals, 0, st)
+                self.record_dspark_head_stage(DraftSampling::Greedy, proposals, 0, st)
             })?;
-            self.dspark.as_mut().unwrap().draft_graph[0] = Some(graph);
+            self.dspark.as_mut().expect(DSPARK_LOADED).draft_graph[0] = Some(graph);
         }
         self.device.set_device(0)?;
         let draft = {
-            let out = self.dspark.as_ref().unwrap().d_out_ids.as_slice();
+            let out = self.dspark.as_ref().expect(DSPARK_LOADED).d_out_ids.as_slice();
             let mut draft = [0; 5];
             draft[..proposals].copy_from_slice(&out[1..=proposals]);
             draft
@@ -1456,6 +1634,10 @@ impl RigModelRunner {
     /// Generate 5 probabilistic draft tokens (`J-M-Recipes` Card BR4) in ONE CUDA graph launch,
     /// leaving Markov-augmented `[5, vocab]` F32 draft logits in `dsp.draft_logits` for exact
     /// on-GPU speculative rejection sampling against the backbone target logits!
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::dspark_draft_k_prob`].
     pub fn dspark_draft_5_prob(
         &mut self,
         seq_slot: i32,
@@ -1468,6 +1650,30 @@ impl RigModelRunner {
         self.dspark_draft_k_prob(seq_slot, start_pos, first_tok, temperature, top_p, rng_state, 5, None)
     }
 
+    /// Generate probabilistic `DSpark` draft tokens with a graph that runs `k_steps` steps (five
+    /// steps for any `k_steps` other than 1, 2 or 3), leaving the draft logits in
+    /// `draft_logits` for rejection sampling.
+    ///
+    /// When `stash_batch_idx` is set, the first `k_steps` draft-logit rows and their draft
+    /// metadata are also copied into that stream's slot of the batched buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `first_tok` is outside the vocabulary, `DSpark` is not loaded, a
+    /// CUDA launch or graph capture fails, or the GPU emits an out-of-vocabulary token.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `DSpark` state disappears after the loaded check at the start, which
+    /// `&mut self` rules out.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public draft entry point mirroring `dspark_draft_5_prob`; each argument is a separate per-stream input"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     pub fn dspark_draft_k_prob(
         &mut self,
         seq_slot: i32,
@@ -1480,7 +1686,7 @@ impl RigModelRunner {
         stash_batch_idx: Option<usize>,
     ) -> Result<[u32; 5]> {
         ensure!(
-            (first_tok as usize) < ds41::VOCAB_SIZE,
+            id_usize(first_tok) < ds41::VOCAB_SIZE,
             "dspark_draft_5_prob first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
@@ -1488,13 +1694,11 @@ impl RigModelRunner {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let tids = dsp.d_draft_tids.as_mut_slice();
             tids[0] = first_tok;
-            for i in 1..5 {
-                tids[i] = ds41::DSPARK_NOISE_TOKEN_ID;
-            }
+            tids[1..5].fill(ds41::DSPARK_NOISE_TOKEN_ID);
             let pos = dsp.d_draft_pos.as_mut_slice();
             let slots = dsp.d_draft_slots.as_mut_slice();
             for i in 0..5 {
-                pos[i] = start_pos + 1 + i as i32;
+                pos[i] = start_pos + 1 + count_i32(i);
                 slots[i] = seq_slot;
             }
             dsp.d_start_pos.as_mut_slice()[0] = start_pos;
@@ -1502,8 +1706,8 @@ impl RigModelRunner {
             dsp.d_prob_temp.as_mut_slice()[0] = temperature;
             dsp.d_prob_top_p.as_mut_slice()[0] = top_p;
             let rng_u = dsp.d_prob_rng_u.as_mut_slice();
-            for i in 0..5 {
-                rng_u[i] = next_uniform_f32(rng_state);
+            for u in &mut rng_u[..5] {
+                *u = next_uniform_f32(rng_state);
             }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
@@ -1516,7 +1720,7 @@ impl RigModelRunner {
         self.enqueue_dspark_draft_stages()?;
         let stream = self.dspark_stream();
         let has_graph = {
-            let dsp = self.dspark.as_ref().unwrap();
+            let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
             match ks {
                 1 => dsp.draft_prob_graph_k1.is_some(),
                 2 => dsp.draft_prob_graph_k2.is_some(),
@@ -1525,20 +1729,21 @@ impl RigModelRunner {
             }
         };
         if has_graph {
-            let dsp = self.dspark.as_ref().unwrap();
+            let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
             let g = match ks {
-                1 => dsp.draft_prob_graph_k1.as_ref().unwrap(),
-                2 => dsp.draft_prob_graph_k2.as_ref().unwrap(),
-                3 => dsp.draft_prob_graph_k3.as_ref().unwrap(),
-                _ => dsp.draft_prob_graph[0].as_ref().unwrap(),
+                1 => dsp.draft_prob_graph_k1.as_ref().expect(GRAPH_CAPTURED),
+                2 => dsp.draft_prob_graph_k2.as_ref().expect(GRAPH_CAPTURED),
+                3 => dsp.draft_prob_graph_k3.as_ref().expect(GRAPH_CAPTURED),
+                _ => dsp.draft_prob_graph[0].as_ref().expect(GRAPH_CAPTURED),
             };
             g.launch(stream)?;
             if let Some(s_idx) = stash_batch_idx {
                 let vocab = ds41::VOCAB_SIZE;
-                let dst = unsafe {
-                    dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
-                };
+                let dst = dsp.draft_logits_batch.as_ptr().cast_mut().wrapping_add(s_idx * k_steps * vocab);
                 check_cuda(
+                    // SAFETY: Batched callers use at most 12 draft rows in all
+                    // (`nb * k_steps <= 12`), so this stream's `k_steps` rows fit
+                    // `draft_logits_batch`, and the copy follows the draft graph on `stream`.
                     unsafe {
                         ffi::ds_cuda_memcpy_d2d(
                             dst.cast(),
@@ -1550,10 +1755,13 @@ impl RigModelRunner {
                     "dspark_batch_save_draft_logits",
                 )?;
                 check_cuda(
+                    // SAFETY: The kernel stashes `k_steps` draft metadata slots from slot
+                    // `12 + s_idx * k_steps` in its own device workspace, after the draft graph on
+                    // `stream`.
                     unsafe {
                         ffi::ds_dspark_stash_draft_meta(
-                            (12 + s_idx * k_steps) as i32,
-                            k_steps as i32,
+                            count_i32(12 + s_idx * k_steps),
+                            count_i32(k_steps),
                             stream.raw(),
                         )
                     },
@@ -1562,12 +1770,12 @@ impl RigModelRunner {
             }
             stream.sync()?;
         } else {
-            self.record_dspark_head_stage(true, ks, 0, stream)?;
+            self.record_dspark_head_stage(DraftSampling::Probabilistic, ks, 0, stream)?;
             stream.sync()?;
             let graph = CudaGraphExec::capture(stream, |st| {
-                self.record_dspark_head_stage(true, ks, 0, st)
+                self.record_dspark_head_stage(DraftSampling::Probabilistic, ks, 0, st)
             })?;
-            let dsp = self.dspark.as_mut().unwrap();
+            let dsp = self.dspark.as_mut().expect(DSPARK_LOADED);
             match ks {
                 1 => dsp.draft_prob_graph_k1 = Some(graph),
                 2 => dsp.draft_prob_graph_k2 = Some(graph),
@@ -1576,12 +1784,13 @@ impl RigModelRunner {
             }
             if let Some(s_idx) = stash_batch_idx {
                 let stream = self.dspark_stream();
-                let dsp = self.dspark.as_ref().unwrap();
+                let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
                 let vocab = ds41::VOCAB_SIZE;
-                let dst = unsafe {
-                    dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
-                };
+                let dst = dsp.draft_logits_batch.as_ptr().cast_mut().wrapping_add(s_idx * k_steps * vocab);
                 check_cuda(
+                    // SAFETY: Batched callers use at most 12 draft rows in all
+                    // (`nb * k_steps <= 12`), so this stream's `k_steps` rows fit
+                    // `draft_logits_batch`, and the copy follows the draft head on `stream`.
                     unsafe {
                         ffi::ds_cuda_memcpy_d2d(
                             dst.cast(),
@@ -1593,10 +1802,13 @@ impl RigModelRunner {
                     "dspark_batch_save_draft_logits",
                 )?;
                 check_cuda(
+                    // SAFETY: The kernel stashes `k_steps` draft metadata slots from slot
+                    // `12 + s_idx * k_steps` in its own device workspace, after the draft head on
+                    // `stream`.
                     unsafe {
                         ffi::ds_dspark_stash_draft_meta(
-                            (12 + s_idx * k_steps) as i32,
-                            k_steps as i32,
+                            count_i32(12 + s_idx * k_steps),
+                            count_i32(k_steps),
                             stream.raw(),
                         )
                     },
@@ -1607,7 +1819,7 @@ impl RigModelRunner {
         }
         self.device.set_device(0)?;
         let draft = {
-            let out = self.dspark.as_ref().unwrap().d_out_ids.as_slice();
+            let out = self.dspark.as_ref().expect(DSPARK_LOADED).d_out_ids.as_slice();
             [out[1], out[2], out[3], out[4], out[5]]
         };
         self.validate_output_tokens("dspark_draft_5_prob", &draft[..k_steps.min(5)])?;
@@ -1617,19 +1829,19 @@ impl RigModelRunner {
     fn enqueue_dspark_head_bank(
         &mut self,
         bank: usize,
-        probabilistic: bool,
+        sampling: DraftSampling,
         k_steps: usize,
         stash_batch_idx: Option<usize>,
     ) -> Result<()> {
         let stream = self.dspark_stream();
         let (proposals, has_graph) = {
             let dsp = self.dspark.as_ref().context("dspark not loaded")?;
-            let p = if probabilistic {
+            let p = if sampling == DraftSampling::Probabilistic {
                 ds41::DSPARK_BLOCK_SIZE
             } else {
                 dsp.greedy_proposals
             };
-            let warm = if probabilistic {
+            let warm = if sampling == DraftSampling::Probabilistic {
                 dsp.draft_prob_graph[bank].is_some()
             } else {
                 dsp.draft_graph[bank].is_some()
@@ -1637,21 +1849,21 @@ impl RigModelRunner {
             (p, warm)
         };
         if has_graph {
-            let dsp = self.dspark.as_ref().unwrap();
-            let graph = if probabilistic {
-                dsp.draft_prob_graph[bank].as_ref().unwrap()
+            let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
+            let graph = if sampling == DraftSampling::Probabilistic {
+                dsp.draft_prob_graph[bank].as_ref().expect(GRAPH_CAPTURED)
             } else {
-                dsp.draft_graph[bank].as_ref().unwrap()
+                dsp.draft_graph[bank].as_ref().expect(GRAPH_CAPTURED)
             };
             graph.launch(stream)?;
         } else {
-            self.record_dspark_head_stage(probabilistic, proposals, bank, stream)?;
+            self.record_dspark_head_stage(sampling, proposals, bank, stream)?;
             stream.sync()?;
             let graph = CudaGraphExec::capture(stream, |st| {
-                self.record_dspark_head_stage(probabilistic, proposals, bank, st)
+                self.record_dspark_head_stage(sampling, proposals, bank, st)
             })?;
-            let dsp = self.dspark.as_mut().unwrap();
-            if probabilistic {
+            let dsp = self.dspark.as_mut().expect(DSPARK_LOADED);
+            if sampling == DraftSampling::Probabilistic {
                 dsp.draft_prob_graph[bank] = Some(graph);
             } else {
                 dsp.draft_graph[bank] = Some(graph);
@@ -1659,17 +1871,15 @@ impl RigModelRunner {
         }
         if let Some(s_idx) = stash_batch_idx {
             let stream = self.dspark_stream();
-            let dsp = self.dspark.as_ref().unwrap();
+            let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
             let vocab = ds41::VOCAB_SIZE;
-            // SAFETY: `draft_logits_batch` has 12 rows (`2 * 5 <= 12`) and `ws->meta[12..22]`
-            // has 10 disjoint slots; executed sequentially on `GGUF_HEAD_GPU`'s stream.
-            let dst = unsafe {
-                dsp.draft_logits_batch
-                    .as_ptr()
-                    .cast_mut()
-                    .add(s_idx * k_steps * vocab)
-            };
+            let dst = dsp.draft_logits_batch
+                .as_ptr()
+                .cast_mut()
+                .wrapping_add(s_idx * k_steps * vocab);
             check_cuda(
+                // SAFETY: `draft_logits_batch` has 12 rows (`2 * 5 <= 12`) and `ws->meta[12..22]`
+                // has 10 disjoint slots; executed sequentially on `GGUF_HEAD_GPU`'s stream.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2d(
                         dst.cast(),
@@ -1681,10 +1891,12 @@ impl RigModelRunner {
                 "dspark_pair_save_draft_logits",
             )?;
             check_cuda(
+                // SAFETY: As above: the pair path stashes at most 10 disjoint metadata slots,
+                // `ws->meta[12..22]`, in order on this stream.
                 unsafe {
                     ffi::ds_dspark_stash_draft_meta(
-                        (12 + s_idx * k_steps) as i32,
-                        k_steps as i32,
+                        count_i32(12 + s_idx * k_steps),
+                        count_i32(k_steps),
                         stream.raw(),
                     )
                 },
@@ -1694,9 +1906,13 @@ impl RigModelRunner {
         Ok(())
     }
 
-    /// Draft proposals for two paired C=2 GGUF streams, skipping DSpark for any stream
+    /// Draft proposals for two paired C=2 GGUF streams, skipping `DSpark` for any stream
     /// with a prompt-lookup hit and pipelining `mtp.0 -> mtp.1 -> mtp.2 -> head` across
-    /// GPUs 0..3 when both streams run DSpark.
+    /// GPUs 0..3 when both streams run `DSpark`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     fn draft_dspark_pair(
         &mut self,
         items: &mut [DsparkBatchItem],
@@ -1722,7 +1938,7 @@ impl RigModelRunner {
                 let d_gpu = if it.temperature > 1e-4 {
                     self.dspark_draft_k_prob(
                         it.seq_slot,
-                        (it.pos - 1) as i32,
+                        count_i32(it.pos - 1),
                         it.tok_cur,
                         it.temperature,
                         it.top_p,
@@ -1731,7 +1947,7 @@ impl RigModelRunner {
                         Some(draft_idx),
                     )?
                 } else {
-                    self.dspark_draft_5(it.seq_slot, (it.pos - 1) as i32, it.tok_cur)?
+                    self.dspark_draft_5(it.seq_slot, count_i32(it.pos - 1), it.tok_cur)?
                 };
                 let mut drafts = [[0u32; 5]; 2];
                 drafts[hit_idx] = d_hit;
@@ -1749,20 +1965,27 @@ impl RigModelRunner {
             [None, None] => {
                 for (s_idx, it) in items.iter().enumerate() {
                     ensure!(
-                        (it.tok_cur as usize) < ds41::VOCAB_SIZE,
+                        id_usize(it.tok_cur) < ds41::VOCAB_SIZE,
                         "draft_dspark_pair[{s_idx}] tok_cur ({:#x}) out of vocab bounds [0, {})",
                         it.tok_cur,
                         ds41::VOCAB_SIZE
                     );
                 }
                 let stoch = [items[0].temperature > 1e-4, items[1].temperature > 1e-4];
+                let sampling = stoch.map(|s| {
+                    if s {
+                        DraftSampling::Probabilistic
+                    } else {
+                        DraftSampling::Greedy
+                    }
+                });
                 {
                     let dsp = self.dspark.as_mut().context("dspark not loaded")?;
                     let b = ds41::DSPARK_BLOCK_SIZE;
                     for (bank, it) in items.iter_mut().enumerate() {
                         let tok_base = bank * b;
                         let out_base = bank * (b + 1);
-                        let start_pos = (it.pos - 1) as i32;
+                        let start_pos = count_i32(it.pos - 1);
                         let tids = dsp.d_draft_tids.as_mut_slice();
                         tids[tok_base] = it.tok_cur;
                         for i in 1..b {
@@ -1771,7 +1994,7 @@ impl RigModelRunner {
                         let pos = dsp.d_draft_pos.as_mut_slice();
                         let slots = dsp.d_draft_slots.as_mut_slice();
                         for i in 0..b {
-                            pos[tok_base + i] = start_pos + 1 + i as i32;
+                            pos[tok_base + i] = start_pos + 1 + count_i32(i);
                             slots[tok_base + i] = it.seq_slot;
                         }
                         dsp.d_start_pos.as_mut_slice()[bank] = start_pos;
@@ -1792,7 +2015,7 @@ impl RigModelRunner {
                 // CUDA graphs are captured; on the single cold capture call, sync
                 // stream 0 first so graph capture always runs with idle peer streams.
                 let overlap_warm = {
-                    let dsp = self.dspark.as_ref().unwrap();
+                    let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
                     let head_warm = |bank: usize| {
                         if stoch[bank] {
                             dsp.draft_prob_graph[bank].is_some()
@@ -1806,20 +2029,25 @@ impl RigModelRunner {
                         && head_warm(1)
                 };
 
-                self.enqueue_dspark_draft_stages_bank(0, overlap_warm)?;
-                self.enqueue_dspark_head_bank(0, stoch[0], k_drafts, stoch[0].then_some(0))?;
+                let handoff_ack = if overlap_warm {
+                    HandoffAck::Signal
+                } else {
+                    HandoffAck::Skip
+                };
+                self.enqueue_dspark_draft_stages_bank(0, handoff_ack)?;
+                self.enqueue_dspark_head_bank(0, sampling[0], k_drafts, stoch[0].then_some(0))?;
                 if !overlap_warm {
                     self.dspark_stream().sync()?;
                 }
-                self.enqueue_dspark_draft_stages_bank(1, false)?;
-                self.enqueue_dspark_head_bank(1, stoch[1], k_drafts, stoch[1].then_some(1))?;
+                self.enqueue_dspark_draft_stages_bank(1, HandoffAck::Skip)?;
+                self.enqueue_dspark_head_bank(1, sampling[1], k_drafts, stoch[1].then_some(1))?;
                 self.dspark_stream().sync()?;
                 self.device.set_device(0)?;
 
-                let greedy_proposals = self.dspark.as_ref().unwrap().greedy_proposals;
+                let greedy_proposals = self.dspark.as_ref().expect(DSPARK_LOADED).greedy_proposals;
                 let mut drafts = [[0u32; 5]; 2];
                 {
-                    let dsp = self.dspark.as_ref().unwrap();
+                    let dsp = self.dspark.as_ref().expect(DSPARK_LOADED);
                     let out = dsp.d_out_ids.as_slice();
                     let stride_out = ds41::DSPARK_BLOCK_SIZE + 1;
                     for s_idx in 0..2 {
@@ -1841,7 +2069,7 @@ impl RigModelRunner {
                     self.validate_output_tokens("draft_dspark_pair", &drafts[s_idx][..check_len])?;
                 }
                 {
-                    let dsp = self.dspark.as_mut().unwrap();
+                    let dsp = self.dspark.as_mut().expect(DSPARK_LOADED);
                     let b_ids = dsp.d_batch_draft_ids.as_mut_slice();
                     for s_idx in 0..2 {
                         if stoch[s_idx] {
@@ -1921,8 +2149,19 @@ impl RigModelRunner {
     /// - `temperature <= 1e-4`: greedy drafting + exact argmax verification (bit-identical).
     /// - `temperature > 1e-4`: probabilistic drafting (`J-M-Recipes` Card BR4) + on-GPU exact
     ///   FP64-guarded speculative rejection sampling (`vLLM #60945`/`#61161` guards).
+    ///
     /// Returns `(emitted_tokens (1..=6), updated_engram_hist, n_accepted_drafts, [draft_us, verify_us, 0])`.
-    #[expect(clippy::too_many_arguments)]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `pos` is zero or leaves no room for the six verify rows, a required weight set
+    /// is missing, a CUDA launch or synchronization fails, or the GPU emits an out-of-vocabulary
+    /// token.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "public decode entry point called from model/tests.rs; bundling the arguments or replacing `ignore_eos` would change a shared signature"
+    )]
     pub fn forward_real_dspark_decode_b1(
         &mut self,
         seq_slot: i32,
@@ -1934,14 +2173,22 @@ impl RigModelRunner {
         temperature: f32,
         top_p: f32,
         rng_state: &mut u64,
-    ) -> Result<(Vec<u32>, [i64; 3], usize, [u64; 3])> {
+    ) -> Result<DsparkStepOutput> {
         self.forward_dspark_with_prompt_proposal(
             seq_slot, pos, tok_cur, init_hist, max_emit, ignore_eos, temperature,
             top_p, rng_state, None,
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "called from scheduler.rs; bundling the arguments or replacing `ignore_eos` would change a shared signature"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     pub(crate) fn forward_dspark_with_prompt_proposal(
         &mut self,
         seq_slot: i32,
@@ -1954,11 +2201,11 @@ impl RigModelRunner {
         top_p: f32,
         rng_state: &mut u64,
         prompt_draft: Option<[u32; 5]>,
-    ) -> Result<(Vec<u32>, [i64; 3], usize, [u64; 3])> {
+    ) -> Result<DsparkStepOutput> {
         ensure!(pos > 0 && pos + 6 < self.scratch.max_seq_len);
         self.flush_async_prefill()?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, 6);
-        _flight.set_subop(FlightSubop::DsparkDraft);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, 6);
+        flight.set_subop(FlightSubop::DsparkDraft);
         let t0 = Instant::now();
         let stochastic = temperature > 1e-4;
         let dfly2 = self.has_dfly2();
@@ -1984,7 +2231,11 @@ impl RigModelRunner {
                 .engram
                 .submit(self.engram_epoch, &[tok_cur], &[init_hist], None)?;
         }
-        let deterministic_draft = prompt_draft.is_some();
+        let draft_source = if prompt_draft.is_some() {
+            DraftSource::Deterministic
+        } else {
+            DraftSource::Dspark
+        };
         let draft = if let Some(tokens) = prompt_draft {
             ensure!(!dfly2, "prompt proposals require DSpark");
             if stochastic {
@@ -1998,18 +2249,18 @@ impl RigModelRunner {
             }
             Ok(tokens)
         } else if dfly2 {
-            self.dfly2_propose(seq_slot as usize, pos, tok_cur, temperature, top_p, rng_state)
+            self.dfly2_propose(idx_usize(seq_slot), pos, tok_cur, temperature, top_p, rng_state)
         } else if stochastic {
             self.dspark_draft_5_prob(
                 seq_slot,
-                (pos - 1) as i32,
+                count_i32(pos - 1),
                 tok_cur,
                 temperature,
                 top_p,
                 rng_state,
             )
         } else {
-            self.dspark_draft_5(seq_slot, (pos - 1) as i32, tok_cur)
+            self.dspark_draft_5(seq_slot, count_i32(pos - 1), tok_cur)
         };
         if let Some(pipeline) = self
             .gguf_pipeline
@@ -2019,17 +2270,17 @@ impl RigModelRunner {
             pipeline.engram.finish()?;
         }
         let draft = draft?;
-        _flight.set_subop(FlightSubop::DsparkVerify);
-        let draft_us = t0.elapsed().as_micros() as u64;
+        flight.set_subop(FlightSubop::DsparkVerify);
+        let draft_us = total_u64(t0.elapsed().as_micros());
         let t1 = Instant::now();
         let verify_tids = [tok_cur, draft[0], draft[1], draft[2], draft[3], draft[4]];
         let verify_pos = [
-            pos as i32,
-            (pos + 1) as i32,
-            (pos + 2) as i32,
-            (pos + 3) as i32,
-            (pos + 4) as i32,
-            (pos + 5) as i32,
+            count_i32(pos),
+            count_i32(pos + 1),
+            count_i32(pos + 2),
+            count_i32(pos + 3),
+            count_i32(pos + 4),
+            count_i32(pos + 5),
         ];
         let verify_slots = [seq_slot; 6];
         let pad_cid = self
@@ -2059,10 +2310,9 @@ impl RigModelRunner {
                 temperature,
                 top_p,
                 rng_state,
-                deterministic_draft,
+                draft_source,
             )?;
-            for k in 0..raw_count {
-                let tok = raw_tokens[k];
+            for (k, &tok) in raw_tokens[..raw_count].iter().enumerate() {
                 emitted.push(tok);
                 let is_eos = !ignore_eos && tok == ds41::EOS_TOKEN_ID;
                 n_accepted += usize::from(k + 1 < raw_count);
@@ -2105,7 +2355,7 @@ impl RigModelRunner {
                 }
             }
         }
-        let verify_us = t1.elapsed().as_micros() as u64;
+        let verify_us = total_u64(t1.elapsed().as_micros());
         let consumed = emitted.len();
         // The next anchor is the last emitted token. Its predecessor is the
         // verification row at consumed - 1, including when no proposal matched.
@@ -2124,11 +2374,22 @@ impl RigModelRunner {
     ///   - `B = 4`: `k = 3` drafts/seq (`16` verify tokens in `real_graphs[&16]`)
     ///   - `B = 5`: `k = 2` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
     ///   - `B = 6`: `k = 1` draft/seq  (`12` verify tokens in `real_graphs[&12]`)
+    ///
     /// Preserves exact greedy (`T <= 1e-4`) and exact probabilistic rejection (`T > 1e-4`) per stream!
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `items` does not hold two to six streams, the verify rows exceed
+    /// the scratch batch, a required weight set is missing, a CUDA launch or synchronization
+    /// fails, or the GPU emits an out-of-vocabulary token.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line launch sequence on the decode hot path; splitting it risks reordering kernel launches and stream waits"
+    )]
     pub fn forward_real_dspark_decode_batch(
         &mut self,
         items: &mut [DsparkBatchItem],
-    ) -> Result<Vec<(Vec<u32>, [i64; 3], usize, [u64; 3])>> {
+    ) -> Result<Vec<DsparkStepOutput>> {
         let nb = items.len();
         ensure!(
             (2..=6).contains(&nb),
@@ -2147,8 +2408,8 @@ impl RigModelRunner {
         let total_toks = nb * stride;
         ensure!(pair_wave.is_some() || total_toks <= self.scratch.max_batch);
         self.flush_async_prefill()?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_toks);
-        _flight.set_subop(FlightSubop::DsparkDraft);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_toks);
+        flight.set_subop(FlightSubop::DsparkDraft);
 
         let t0 = Instant::now();
         let vocab = ds41::VOCAB_SIZE;
@@ -2186,7 +2447,7 @@ impl RigModelRunner {
                 let draft = if it.temperature > 1e-4 {
                     let d = self.dspark_draft_k_prob(
                         it.seq_slot,
-                        (it.pos - 1) as i32,
+                        count_i32(it.pos - 1),
                         it.tok_cur,
                         it.temperature,
                         it.top_p,
@@ -2199,15 +2460,15 @@ impl RigModelRunner {
                     b_ids[s_idx * k_drafts..(s_idx + 1) * k_drafts].copy_from_slice(&d[..k_drafts]);
                     d
                 } else {
-                    self.dspark_draft_5(it.seq_slot, (it.pos - 1) as i32, it.tok_cur)?
+                    self.dspark_draft_5(it.seq_slot, count_i32(it.pos - 1), it.tok_cur)?
                 };
                 drafts.push(draft);
             }
             drafts
         };
-        let draft_us = t0.elapsed().as_micros() as u64;
+        let draft_us = total_u64(t0.elapsed().as_micros());
 
-        _flight.set_subop(FlightSubop::DsparkVerify);
+        flight.set_subop(FlightSubop::DsparkVerify);
         let t1 = Instant::now();
         let pad_cid = self
             .engram_hasher
@@ -2228,7 +2489,7 @@ impl RigModelRunner {
                     all_drafts[s_idx][j - 1]
                 };
                 verify_tids.push(tid);
-                verify_pos.push((it.pos + j) as i32);
+                verify_pos.push(count_i32(it.pos + j));
                 verify_slots.push(it.seq_slot);
                 hists.push(cur_h);
                 let cid = self
@@ -2257,11 +2518,11 @@ impl RigModelRunner {
                             next_uniform_f32(&mut it.rng_state),
                         ];
                         let u_tail = next_uniform_f32(&mut it.rng_state);
-                        for j in 0..k_drafts {
+                        for (j, &u) in u_acc[..k_drafts].iter().enumerate() {
                             let base = (s_idx * 6 + j) * 8;
                             params[base] = it.temperature;
                             params[base + 1] = it.top_p;
-                            params[base + 2] = u_acc[j];
+                            params[base + 2] = u;
                             params[base + 7] = u_tail;
                         }
                         let bonus_base = (s_idx * 6 + 5) * 8;
@@ -2318,11 +2579,11 @@ impl RigModelRunner {
                     if pruned[row.slot] {
                         continue;
                     }
-                    let s_idx = usize::from(row.slot as i32 == stream_slots[1]);
+                    let s_idx = usize::from(count_i32(row.slot) == stream_slots[1]);
                     if !stream_stochastic[s_idx] {
                         continue;
                     }
-                    let step_j = (row.position as usize) - base_pos[s_idx];
+                    let step_j = idx_usize(row.position) - base_pos[s_idx];
                     let target_row = stage.scratch.logits.as_ptr().wrapping_add(local_i * vocab);
                     let tok_out = draft
                         .d_reject_tokens
@@ -2355,12 +2616,12 @@ impl RigModelRunner {
                         let draft_meta_slot = if deterministic {
                             -1
                         } else {
-                            (12 + s_idx * k_drafts + step_j) as i32
+                            count_i32(12 + s_idx * k_drafts + step_j)
                         };
-                        // SAFETY: `stage.scratch.logits[local_i]` holds freshly projected
-                        // target logits; `draft_logits_batch` and `ws->meta[12..22]` hold
-                        // disjoint pre-stashed per-stream draft distributions on GPU 3.
                         check_cuda(
+                            // SAFETY: `stage.scratch.logits[local_i]` holds freshly projected
+                            // target logits; `draft_logits_batch` and `ws->meta[12..22]` hold
+                            // disjoint pre-stashed per-stream draft distributions on GPU 3.
                             unsafe {
                                 ffi::ds_dspark_reject_one_f32(
                                     target_row,
@@ -2370,7 +2631,7 @@ impl RigModelRunner {
                                     tok_out,
                                     acc_out,
                                     draft_meta_slot,
-                                    vocab as i32,
+                                    count_i32(vocab),
                                     stage.stream.raw(),
                                 )
                             },
@@ -2383,6 +2644,10 @@ impl RigModelRunner {
                             .as_ptr()
                             .wrapping_add((s_idx * 6 + 5) * 8);
                         check_cuda(
+                            // SAFETY: `target_row` holds the freshly projected bonus-row logits.
+                            // The parameter row `(s_idx * 6 + 5) * 8` and offsets 1 and 7 lie
+                            // inside the `12 * 8` parameter buffer, and `tok_out` is this stream's
+                            // token slot.
                             unsafe {
                                 ffi::ds_sample_top_p_f32(
                                     target_row,
@@ -2391,7 +2656,7 @@ impl RigModelRunner {
                                     params_ptr.wrapping_add(7),
                                     tok_out,
                                     1,
-                                    vocab as i32,
+                                    count_i32(vocab),
                                     stage.stream.raw(),
                                 )
                             },
@@ -2410,8 +2675,8 @@ impl RigModelRunner {
                     if pruned[row.slot] {
                         continue;
                     }
-                    let s_idx = usize::from(row.slot as i32 == stream_slots[1]);
-                    let step_j = (row.position as usize) - base_pos[s_idx];
+                    let s_idx = usize::from(count_i32(row.slot) == stream_slots[1]);
+                    let step_j = idx_usize(row.position) - base_pos[s_idx];
                     if let Some((j, is_bonus)) = launched_stochastic[s_idx] {
                         let tok = draft.d_reject_tokens.as_slice()[s_idx * 6 + j];
                         runner.validate_output_tokens("paired row-by-row speculative", &[tok])?;
@@ -2442,7 +2707,7 @@ impl RigModelRunner {
                 Ok(())
             })?;
 
-            let verify_us = t1.elapsed().as_micros() as u64;
+            let verify_us = total_u64(t1.elapsed().as_micros());
             let mut results = Vec::with_capacity(2);
             for s_idx in 0..2 {
                 let emitted = std::mem::take(&mut emitted_pair[s_idx]);
@@ -2491,17 +2756,22 @@ impl RigModelRunner {
             for (s_idx, it) in items.iter().enumerate() {
                 if it.temperature > 1e-4 {
                     check_cuda(
+                        // SAFETY: `forward_real_step` validated
+                        // `total_toks = nb * stride <= max_batch` and wrote that many `logits`
+                        // rows. `nb * k_drafts <= 12` rows fit `draft_logits_batch` and the 12
+                        // batch draft IDs, and `s_idx < nb <= 6` keeps the parameter, token and
+                        // count offsets inside their pinned buffers.
                         unsafe {
                             ffi::ds_dspark_reject_sample_k_reuse_f32(
-                                self.scratch.logits.as_ptr().add(s_idx * stride * vocab),
-                                dsp.draft_logits_batch.as_ptr().add(s_idx * k_drafts * vocab),
-                                dsp.d_batch_draft_ids.as_ptr().add(s_idx * k_drafts),
-                                dsp.d_reject_params.as_ptr().add(s_idx * 8),
-                                dsp.d_reject_tokens.as_mut_ptr().add(s_idx * 6),
-                                dsp.d_reject_count.as_mut_ptr().add(s_idx),
-                                k_drafts as i32,
-                                (12 + s_idx * k_drafts) as i32,
-                                vocab as i32,
+                                self.scratch.logits.as_ptr().wrapping_add(s_idx * stride * vocab),
+                                dsp.draft_logits_batch.as_ptr().wrapping_add(s_idx * k_drafts * vocab),
+                                dsp.d_batch_draft_ids.as_ptr().wrapping_add(s_idx * k_drafts),
+                                dsp.d_reject_params.as_ptr().wrapping_add(s_idx * 8),
+                                dsp.d_reject_tokens.as_mut_ptr().wrapping_add(s_idx * 6),
+                                dsp.d_reject_count.as_mut_ptr().wrapping_add(s_idx),
+                                count_i32(k_drafts),
+                                count_i32(12 + s_idx * k_drafts),
+                                count_i32(vocab),
                                 self.stream.raw(),
                             )
                         },
@@ -2519,14 +2789,13 @@ impl RigModelRunner {
             if it.temperature > 1e-4 {
                 let (raw_count, raw_tokens) = {
                     let dsp = self.dspark.as_ref().context("dspark not loaded")?;
-                    let cnt = (dsp.d_reject_count.as_slice()[s_idx] as usize).clamp(1, stride);
+                    let cnt = id_usize(dsp.d_reject_count.as_slice()[s_idx]).clamp(1, stride);
                     let mut toks = [0u32; 6];
                     toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[s_idx * 6..(s_idx + 1) * 6]);
                     (cnt, toks)
                 };
                 self.validate_output_tokens("dspark_batch_reject", &raw_tokens[..raw_count])?;
-                for k in 0..raw_count {
-                    let tok = raw_tokens[k];
+                for (k, &tok) in raw_tokens[..raw_count].iter().enumerate() {
                     emitted.push(tok);
                     let is_eos = !it.ignore_eos && tok == ds41::EOS_TOKEN_ID;
                     if is_eos || emitted.len() >= it.max_emit {
@@ -2556,7 +2825,7 @@ impl RigModelRunner {
             let consumed = emitted.len();
             results.push((emitted, after_hists[s_idx][consumed - 1], n_accepted, [draft_us, 0, 0]));
         }
-        let verify_us = t1.elapsed().as_micros() as u64;
+        let verify_us = total_u64(t1.elapsed().as_micros());
         for r in &mut results {
             r.3[1] = verify_us;
         }
@@ -2569,6 +2838,15 @@ impl RigModelRunner {
         self.dspark.as_ref().map(|draft| draft.greedy_proposals)
     }
 
+    /// Return whether to verify two paired streams in one GGUF pipeline pass.
+    ///
+    /// Uses the pipeline's fixed `pair_verify` choice when it is set. Otherwise pairs when both
+    /// streams have prompt-lookup drafts or `pair_draft_pays` says the draft windows pay off.
+    /// Returns `false` without a GGUF pipeline.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "called from scheduler.rs; replacing `both_lookup` with an enum would change a shared signature"
+    )]
     pub(crate) fn gguf_pair_verify_enabled(
         &self,
         windows: [crate::lane::PairDraftWindow; 2],
@@ -2586,6 +2864,7 @@ impl RigModelRunner {
             && self.dspark.as_ref().is_some_and(|d| d.prompt_lookup)
     }
 
+    /// Return whether the `DSpark` draft weights are loaded.
     pub fn has_dspark(&self) -> bool {
         self.dspark.is_some()
     }

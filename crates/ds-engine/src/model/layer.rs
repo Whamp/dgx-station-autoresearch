@@ -9,11 +9,15 @@ use super::{
     PrefillKvViews, PrefillWindowCapture, Result, RigModelRunner, ScratchBuffers,
     WINDOW_RING_CAP, check_cuda, ds41, ffi, peer_rows,
 };
+use crate::nums::{count_i32, count_u64, gguf_type_code, idx_usize, size_f32};
 
 impl LayerExecution<'_> {
     /// Queue a copy of the causal prefix for a single slot. Later layers of
     /// this chunk can read the same view until the stream queues another copy.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a distinct buffer, shape or cache handle of one copy; a parameter struct would only rename them"
+    )]
     fn copy_prefill_kv_view(
         stage: &GpuExecCtx,
         device: &DeviceBuf<u16>,
@@ -39,24 +43,25 @@ impl LayerExecution<'_> {
         if slots.iter().any(|&row_slot| row_slot != slot) {
             return Ok(None);
         }
-        let last_position = stage.scratch.d_pos_ids.as_slice()[rows]
+        let max_position = stage.scratch.d_pos_ids.as_slice()[rows]
             .iter()
             .copied()
             .max()
-            .context("empty native GGUF prefill KV copy")? as usize;
+            .context("empty native GGUF prefill KV copy")?;
+        let last_position = idx_usize(max_position);
         let compressed_rows = (last_position + 1) / ratio;
         let elems = compressed_rows * row_elems;
         if compressed_rows < min_compressed_rows || elems > device.len() {
             return Ok(None);
         }
-        // SAFETY: Slot and positions were validated before submitting the
-        // prefill. The producer's event (local KV join or upstream handoff)
-        // has been queued on this stream. Later writes target later rows.
         check_cuda(
+            // SAFETY: `elems <= device.len()` was checked above. Slot and positions were validated
+            // before submitting the prefill. The producer's event (local KV join or upstream
+            // handoff) has been queued on this stream. Later writes target later rows.
             unsafe {
                 ffi::ds_cuda_memcpy_default(
                     device.as_ptr().cast_mut().cast(),
-                    source_base.add(slot as usize * slot_elems).cast(),
+                    source_base.wrapping_add(idx_usize(slot) * slot_elems).cast(),
                     elems * size_of::<u16>(),
                     stream.raw(),
                 )
@@ -67,6 +72,10 @@ impl LayerExecution<'_> {
         Ok(Some(device.as_ptr()))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "called from pipeline.rs; bundling the arguments would change a shared signature"
+    )]
     pub(super) fn record_gguf_prefill_wave(
         &self,
         gpu: usize,
@@ -89,9 +98,9 @@ impl LayerExecution<'_> {
         let profile = profile.filter(|_| chunks[0].start == 0);
         let total_start = GgufStepProfile::start(profile, &stage.stream)?;
         let copy = |dst, src, bytes| {
-            // SAFETY: All accesses to per-chunk residuals, including peer
-            // transfer waits, are ordered alongside compute on this stream.
             check_cuda(
+                // SAFETY: All accesses to per-chunk residuals, including peer transfer waits, are
+                // ordered alongside compute on this stream.
                 unsafe { ffi::ds_cuda_memcpy_d2d(dst, src, bytes, stage.stream.raw()) },
                 "copy GGUF prefill wave residual",
             )
@@ -161,7 +170,15 @@ impl LayerExecution<'_> {
         stage.ev_handoff.record(&stage.stream)
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "called from model.rs and pipeline.rs; bundling the arguments or replacing the bool flags would change a shared signature"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line per-layer launch sequence on the decode hot path; splitting it risks reordering kernel launches"
+    )]
     pub(super) fn record_layer_pre_moe_with_images(
         &self,
         lid: usize,
@@ -175,8 +192,8 @@ impl LayerExecution<'_> {
         vision: Option<&crate::vision::VisionState>,
         cold_bank: Option<&GgufColdExpertBank>,
     ) -> Result<()> {
-        let d = ds41::HIDDEN_SIZE as i32;
-        let hc = ds41::HC_MULT as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
         let s = stream.raw();
         let layer = &self.layers[lid];
         let stage = self
@@ -222,6 +239,9 @@ impl LayerExecution<'_> {
         let mut dense_start = GgufStepProfile::start(profile, stream)?;
         if lid == 0 {
             check_cuda(
+                // SAFETY: `pre_mix` and `d_init_pre` both hold `HC_MULT` f32 mixes per scratch row,
+                // and callers keep `b` within the scratch row capacity. The copy is queued on `s`
+                // before any kernel of this layer reads `pm_a`.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2d(
                         pm_a.cast(),
@@ -233,31 +253,37 @@ impl LayerExecution<'_> {
                 "init_pre_mix_d2d",
             )?;
             if let Some(embed) = self.gguf_embed {
-                // SAFETY: IDs were checked against the vocabulary and the embedding shape at load.
                 check_cuda(
+                    // SAFETY: IDs were checked against the vocabulary and the embedding shape at
+                    // load. `token_ids` holds `b` IDs and `h_a` holds `b` HC rows; callers keep `b`
+                    // within the scratch row capacity.
                     unsafe {
                         ffi::ds_gguf_embed_expand_hc_bf16_checked(
-                            embed.format as i32,
+                            gguf_type_code(embed.format),
                             token_ids,
                             embed.packed.as_ptr(),
                             h_a,
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
-                            ds41::VOCAB_SIZE as u64,
+                            count_u64(ds41::VOCAB_SIZE),
                             s,
                         )
                     },
                     "gguf_embed_expand_hc",
                 )?;
-            } else if let Some(ref embed) = self.embed_weight {
+            } else if let Some(embed) = self.embed_weight {
                 check_cuda(
+                    // SAFETY: `validate_forward_real_step_inputs` checked every ID in `token_ids`
+                    // against the vocabulary, the BF16 table has a hidden-size row per vocabulary
+                    // entry, and `h_a` holds `b` HC rows; callers keep `b` within the scratch row
+                    // capacity.
                     unsafe {
                         ffi::ds_embed_expand_hc_bf16(
                             token_ids,
                             embed.as_ptr(),
                             h_a,
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             s,
@@ -290,9 +316,12 @@ impl LayerExecution<'_> {
                 GgufStepProfile::finish(profile, dense_start, GgufProfilePhase::Dense, stream)?;
                 let wait_start = GgufStepProfile::start(profile, stream)?;
                 check_cuda(
+                    // SAFETY: `ready` points at this row range's Engram ready flags (one per Engram
+                    // layer, two in all) and `layer_hash_idx` selects this layer's flag. The kernel
+                    // only reads the flag and `d_engram_expected` while `s` waits.
                     unsafe {
                         ffi::ds_wait_uva_flag_u32(
-                            ready.add(eng.layer_hash_idx),
+                            ready.wrapping_add(eng.layer_hash_idx),
                             self.scratch.d_engram_expected.as_ptr(),
                             s,
                         )
@@ -317,11 +346,14 @@ impl LayerExecution<'_> {
             );
             if self.gguf_engram.is_some_and(|engram| engram.stage_input) {
                 let elems = b * ENGRAM_ROW_ELEMS;
-                debug_assert!(scratch.o_lora.len() >= elems);
-                // SAFETY: Engram input is pinned and ready before the copy.
-                // The same stream consumes the copy before attention reuses
-                // the output projection workspace.
+                debug_assert!(
+                    scratch.o_lora.len() >= elems,
+                    "o_lora scratch is too small for the Engram rows"
+                );
                 check_cuda(
+                    // SAFETY: Engram input is pinned and ready before the copy. The same stream
+                    // consumes the copy before attention reuses the output projection workspace.
+                    // `elems` is `b` Engram rows, which fit `o_lora` (debug-asserted above).
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
                             scratch.o_lora.as_ptr().cast_mut().cast(),
@@ -335,11 +367,14 @@ impl LayerExecution<'_> {
                 input = scratch.o_lora.as_ptr();
             }
             check_cuda(
+                // SAFETY: `input` holds `b` complete Engram rows and `engram_projection` holds `b`
+                // output rows. The projection is queued on `s` after the copy or gather that
+                // produced `input`.
                 unsafe {
                     eng.wkv.project_with_staging(
                         input,
                         engram_projection.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         staging,
                         s,
                     )
@@ -347,7 +382,10 @@ impl LayerExecution<'_> {
                 "engram_wkv",
             )?;
             check_cuda(
-                unsafe { eng.apply_gate(h_a, engram_projection.as_ptr(), b as i32, s) },
+                // SAFETY: `h_a` holds `b` HC rows and `engram_projection` holds the `b` rows that
+                // the `wkv` projection wrote on `s`. The gate weights were loaded on this GPU with
+                // the model shapes.
+                unsafe { eng.apply_gate(h_a, engram_projection.as_ptr(), count_i32(b), s) },
                 "engram_gate",
             )?;
             GgufStepProfile::finish(
@@ -366,13 +404,17 @@ impl LayerExecution<'_> {
                 .position(|&layer| layer == lid)
         {
             check_cuda(
+                // SAFETY: `main_hidden` holds `NUM_MTP_LAYERS` hidden slots per `DSpark` stage row,
+                // `index < NUM_MTP_LAYERS`, and `h_a` holds `b` HC rows on this GPU. The extract is
+                // queued on `s` after the kernels that wrote `h_a`. Callers keep `b` within the
+                // stage rows.
                 unsafe {
                     ffi::ds_extract_hc_mean_bf16(
                         h_a,
                         draft.main_hidden.as_ptr().cast_mut(),
-                        index as i32,
-                        ds41::NUM_MTP_LAYERS as i32,
-                        b as i32,
+                        count_i32(index),
+                        count_i32(ds41::NUM_MTP_LAYERS),
+                        count_i32(b),
                         d,
                         hc,
                         s,
@@ -388,13 +430,16 @@ impl LayerExecution<'_> {
         let attn_norm_prefused = lid > 0 && !begins_stage && !(real_kv && layer.engram.is_some());
         if !attn_norm_prefused {
             check_cuda(
+                // SAFETY: `h_a`, `pm_a` and `h_norm` hold `b` rows and `attn_norm` has the hidden
+                // size; callers keep `b` within the scratch row capacity. The norm is queued on `s`
+                // after the kernels that wrote `h_a` and `pm_a`.
                 unsafe {
                     ffi::ds_hc_pre_rmsnorm_bf16(
                         h_a,
                         pm_a,
                         layer.attn_norm.as_ptr(),
                         scratch.h_norm.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
                         ds41::RMS_NORM_EPS,
@@ -412,18 +457,21 @@ impl LayerExecution<'_> {
             * scratch.max_batch
             * window_ring_cap
             * ds41::HEAD_DIM;
-        let qr_kv_stride = (ds41::Q_LORA_RANK + ds41::HEAD_DIM) as i32;
+        let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = if real_kv && layer.compress_ratio == 0 {
             self.rope_cos_sin_sw.as_ptr()
         } else {
             self.rope_cos_sin.as_ptr()
         };
         check_cuda(
+            // SAFETY: `h_norm` and `qr` hold `b` complete rows for this projection (callers keep
+            // `b` within the scratch row capacity). It is queued on `s` after the norm, and the
+            // main stream finishes its projections before the shared FFN borrows `staging`.
             unsafe {
                 layer.wq_a_kv.project_with_mode(
                     scratch.h_norm.as_ptr(),
                     scratch.qr.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     staging,
                     self.dense_matmul,
                     s,
@@ -435,19 +483,24 @@ impl LayerExecution<'_> {
         ev_fork_attn.wait_on(aux_stream)?;
         if real_kv {
             check_cuda(
+                // SAFETY: The KV half of each `qr` row starts at `Q_LORA_RANK` within the
+                // `qr_kv_stride` row. `win_layer_off` selects this layer's slice of `window_kv`,
+                // which has a ring of `window_ring_cap` rows per slot, and the caller validated
+                // `positions` and `slots`. `aux_stream` waited on `ev_fork_attn`, recorded after
+                // `wq_a_kv` wrote `qr`.
                 unsafe {
                     ffi::ds_kv_norm_rope_scatter_strided_bf16(
-                        scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                        scratch.qr.as_ptr().wrapping_add(ds41::Q_LORA_RANK),
                         qr_kv_stride,
                         layer.kv_norm.as_ptr(),
                         rope_ptr,
                         positions,
                         slots,
-                        scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
-                        window_ring_cap as i32,
-                        b as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        scratch.window_kv.as_ptr().cast_mut().wrapping_add(win_layer_off),
+                        count_i32(window_ring_cap),
+                        count_i32(b),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
                         aux_stream.raw(),
                     )
@@ -459,11 +512,14 @@ impl LayerExecution<'_> {
             if let Some(ref idx) = layer.indexer {
                 if let Some(ref comp) = layer.compressor {
                     check_cuda(
+                        // SAFETY: `h_norm` and `comp_kv_f32` hold `b` rows for this projection
+                        // (callers keep `b` within the scratch row capacity). `aux_stream` waited
+                        // on `ev_fork_attn`, recorded after `h_norm` was written on `s`.
                         unsafe {
                             comp.wkv.project_f32(
                                 scratch.h_norm.as_ptr(),
                                 scratch.comp_kv_f32.as_ptr().cast_mut(),
-                                b as i32,
+                                count_i32(b),
                                 aux_stream.raw(),
                             )
                         },
@@ -471,11 +527,13 @@ impl LayerExecution<'_> {
                     )?;
                     let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
                         check_cuda(
+                            // SAFETY: As for the `wkv` projection above, this writes the `b` score
+                            // rows of `comp_sc_f32` on `aux_stream`.
                             unsafe {
                                 wg.project_f32(
                                     scratch.h_norm.as_ptr(),
                                     scratch.comp_sc_f32.as_ptr().cast_mut(),
-                                    b as i32,
+                                    count_i32(b),
                                     aux_stream.raw(),
                                 )
                             },
@@ -490,26 +548,26 @@ impl LayerExecution<'_> {
                         (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
                     };
                     let compress = |first: usize, count: usize| {
-                        // SAFETY: The input and workspace rows were reserved for
-                        // this stage. Both launches use the same compressor stream.
                         check_cuda(
+                            // SAFETY: The input and workspace rows were reserved for this stage.
+                            // Both launches use the same compressor stream.
                             unsafe {
                                 ffi::ds_compressor_pool_norm_bf16(
-                                    scratch.comp_kv_f32.as_ptr().add(first * ds41::HEAD_DIM),
+                                    scratch.comp_kv_f32.as_ptr().wrapping_add(first * ds41::HEAD_DIM),
                                     sc_ptr.wrapping_add(first * ds41::HEAD_DIM),
                                     comp.norm.as_ptr(),
                                     kv_st_ptr,
                                     sc_st_ptr,
-                                    positions.add(first),
-                                    slots.add(first),
+                                    positions.wrapping_add(first),
+                                    slots.wrapping_add(first),
                                     scratch
                                         .comp_latent
                                         .as_ptr()
                                         .cast_mut()
-                                        .add(first * ds41::HEAD_DIM),
-                                    count as i32,
-                                    ds41::HEAD_DIM as i32,
-                                    comp.ratio as i32,
+                                        .wrapping_add(first * ds41::HEAD_DIM),
+                                    count_i32(count),
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(comp.ratio),
                                     ds41::RMS_NORM_EPS,
                                     aux_stream.raw(),
                                 )
@@ -535,20 +593,28 @@ impl LayerExecution<'_> {
                     let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
                     let kn = idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
                     check_cuda(
+                        // SAFETY: `comp_latent` and `idx_k_raw_f32` hold `b` rows of `HEAD_DIM` and
+                        // `INDEX_HEAD_DIM`, matching the shape of this indexer's `wk`. The GEMM
+                        // follows the compression above on `aux_stream`.
                         unsafe {
                             ffi::ds_cublaslt_bf16_gemm_f32(
                                 scratch.comp_latent.as_ptr(),
                                 wk.as_ptr(),
                                 scratch.idx_k_raw_f32.as_ptr().cast_mut(),
-                                b as i32,
-                                ds41::INDEX_HEAD_DIM as i32,
-                                ds41::HEAD_DIM as i32,
+                                count_i32(b),
+                                count_i32(ds41::INDEX_HEAD_DIM),
+                                count_i32(ds41::HEAD_DIM),
                                 aux_stream.raw(),
                             )
                         },
                         "indexer_wk_aux",
                     )?;
                     check_cuda(
+                        // SAFETY: `idx_k_raw_f32` and `comp_latent` hold the `b` rows written above
+                        // on `aux_stream`. The index-key, mirror and compressed-KV caches of source
+                        // `kv_src_idx` hold `compress_max_lens[kv_src_idx]` rows per slot, and the
+                        // caller validated `positions` and `slots`. The main stream reads these
+                        // caches only after `ev_join_kv`.
                         unsafe {
                             ffi::ds_indexer_append_k_and_rope_latent_mirrored_bf16(
                                 scratch.idx_k_raw_f32.as_ptr(),
@@ -562,12 +628,12 @@ impl LayerExecution<'_> {
                                 self.scratch.compress_kv[comp.kv_src_idx]
                                     .as_ptr()
                                     .cast_mut(),
-                                self.scratch.compress_max_lens[comp.kv_src_idx] as i32,
-                                b as i32,
-                                comp.ratio as i32,
-                                ds41::HEAD_DIM as i32,
-                                ds41::INDEX_HEAD_DIM as i32,
-                                ds41::QK_ROPE_HEAD_DIM as i32,
+                                count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
+                                count_i32(b),
+                                count_i32(comp.ratio),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::INDEX_HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
                                 aux_stream.raw(),
                             )
@@ -576,13 +642,16 @@ impl LayerExecution<'_> {
                     )?;
                 }
                 check_cuda(
+                    // SAFETY: `h_norm` and `idx_w_f32` hold `b` rows of the hidden size and
+                    // `INDEX_N_HEADS`, matching `weights_proj` (callers keep `b` within the scratch
+                    // row capacity). The GEMM runs on `aux_stream` after `ev_fork_attn`.
                     unsafe {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             scratch.h_norm.as_ptr(),
                             idx.weights_proj.as_ptr(),
                             scratch.idx_w_f32.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::INDEX_N_HEADS as i32,
+                            count_i32(b),
+                            count_i32(ds41::INDEX_N_HEADS),
                             d,
                             aux_stream.raw(),
                         )
@@ -592,18 +661,22 @@ impl LayerExecution<'_> {
             }
         } else {
             check_cuda(
+                // SAFETY: The KV half of each `qr` row starts at `Q_LORA_RANK` within the
+                // `qr_kv_stride` row. `kv_cur` holds `b` rows and `win_layer_off` selects this
+                // layer's slice of `window_kv`. `aux_stream` waited on `ev_fork_attn`, recorded
+                // after `wq_a_kv` wrote `qr`.
                 unsafe {
                     ffi::ds_kv_norm_rope_write_strided_bf16(
-                        scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                        scratch.qr.as_ptr().wrapping_add(ds41::Q_LORA_RANK),
                         qr_kv_stride,
                         layer.kv_norm.as_ptr(),
                         rope_ptr,
                         positions,
                         scratch.kv_cur.as_ptr().cast_mut(),
-                        scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
-                        b as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        scratch.window_kv.as_ptr().cast_mut().wrapping_add(win_layer_off),
+                        count_i32(b),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
                         aux_stream.raw(),
                     )
@@ -615,14 +688,18 @@ impl LayerExecution<'_> {
 
         // Both projections consume the same normalized query, including the peer rows.
         check_cuda(
+            // SAFETY: `qr` holds `b` rows of `qr_kv_stride` values and `qr_norm` holds `b` rows of
+            // `Q_LORA_RANK` (callers keep `b` within the scratch row capacity). The norm is queued
+            // on `s` after `wq_a_kv` and only reads the query half, which `aux_stream` does not
+            // write.
             unsafe {
                 ffi::ds_rmsnorm_strided_bf16(
                     scratch.qr.as_ptr(),
                     qr_kv_stride,
                     layer.q_norm.as_ptr(),
                     scratch.qr_norm.as_ptr().cast_mut(),
-                    b as i32,
-                    ds41::Q_LORA_RANK as i32,
+                    count_i32(b),
+                    count_i32(ds41::Q_LORA_RANK),
                     ds41::RMS_NORM_EPS,
                     s,
                 )
@@ -641,6 +718,8 @@ impl LayerExecution<'_> {
                     )
             });
         if let Some(peer) = peer {
+            // SAFETY: `qr_norm` and `q` are this stage's complete BF16 rows, and the peer lane
+            // orders every reuse with the stage stream and its return event.
             unsafe {
                 peer.project(
                     lid,
@@ -653,11 +732,15 @@ impl LayerExecution<'_> {
             }
         } else {
             check_cuda(
+                // SAFETY: `qr_norm` and `q` hold `b` complete rows for this projection (callers
+                // keep `b` within the scratch row capacity). It is queued on `s` after the query
+                // norm, and the main stream finishes its projections before the shared FFN borrows
+                // `staging`.
                 unsafe {
                     layer.wq_b.project_with_mode(
                         scratch.qr_norm.as_ptr(),
                         scratch.q.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         staging,
                         self.dense_matmul,
                         s,
@@ -668,11 +751,14 @@ impl LayerExecution<'_> {
         }
         if let Some(idx) = layer.indexer.as_ref().filter(|_| real_kv) {
             check_cuda(
+                // SAFETY: `qr_norm` and `idx_q_bf16` hold `b` complete rows for this projection
+                // (callers keep `b` within the scratch row capacity). It is queued on `s` after the
+                // query norm.
                 unsafe {
                     idx.wq_b.project_with_staging(
                         scratch.qr_norm.as_ptr(),
                         scratch.idx_q_bf16.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         staging,
                         s,
                     )
@@ -680,15 +766,18 @@ impl LayerExecution<'_> {
                 "indexer_wq_b",
             )?;
             check_cuda(
+                // SAFETY: `idx_q_bf16` holds `b` rows of `INDEX_N_HEADS` heads, `positions` holds
+                // `b` validated positions and `rope_ptr` covers the supported context. The rotation
+                // is queued on `s` after the projection that wrote `idx_q_bf16`.
                 unsafe {
                     ffi::ds_rope_bf16(
                         scratch.idx_q_bf16.as_ptr().cast_mut(),
                         rope_ptr,
                         positions,
-                        b as i32,
-                        ds41::INDEX_N_HEADS as i32,
-                        ds41::INDEX_HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(b),
+                        count_i32(ds41::INDEX_N_HEADS),
+                        count_i32(ds41::INDEX_HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         0,
                         s,
                     )
@@ -697,12 +786,10 @@ impl LayerExecution<'_> {
             )?;
             // Join aux_stream (kv_norm_rope_scatter + compressor + indexer_append_k + weights_proj) before scoring!
             ev_join_kv.wait_on(stream)?;
-            let cand_mode = if lid == ds41::CANDIDATE_SOURCE_LAYER_ID {
-                1
-            } else if lid > ds41::CANDIDATE_SOURCE_LAYER_ID {
-                2
-            } else {
-                0
+            let cand_mode = match lid.cmp(&ds41::CANDIDATE_SOURCE_LAYER_ID) {
+                std::cmp::Ordering::Equal => 1,
+                std::cmp::Ordering::Greater => 2,
+                std::cmp::Ordering::Less => 0,
             };
             let max_cand_blocks = self
                 .scratch
@@ -742,37 +829,41 @@ impl LayerExecution<'_> {
             for first in (0..b).step_by(GGUF_INDEXER_ROWS) {
                 let rows = (b - first).min(GGUF_INDEXER_ROWS);
                 check_cuda(
+                    // SAFETY: Rows `first..first + rows` lie inside `b`, so every row offset stays
+                    // inside `idx_q_bf16`, `idx_w_f32`, `cand_blocks` and `d_active_topk_idxs`. The
+                    // index keys cover `max_comp_len` rows per slot. `s` waited on `ev_join_kv`, so
+                    // the keys and weights written on `aux_stream` are complete.
                     unsafe {
                         ffi::ds_indexer_score_topk_candidates_ring_bf16(
-                            scratch.idx_q_bf16.as_ptr().add(first * index_q_width),
-                            scratch.idx_w_f32.as_ptr().add(first * ds41::INDEX_N_HEADS),
+                            scratch.idx_q_bf16.as_ptr().wrapping_add(first * index_q_width),
+                            scratch.idx_w_f32.as_ptr().wrapping_add(first * ds41::INDEX_N_HEADS),
                             index_keys,
-                            positions.add(first),
-                            index_slots.unwrap_or_else(|| slots.add(first)),
+                            positions.wrapping_add(first),
+                            index_slots.unwrap_or_else(|| slots.wrapping_add(first)),
                             scratch.idx_score_scratch.as_ptr().cast_mut(),
                             scratch.cand_block_scores.as_ptr().cast_mut(),
                             scratch
                                 .cand_blocks
                                 .as_ptr()
-                                .add(first * cand_stride)
+                                .wrapping_add(first * cand_stride)
                                 .cast_mut(),
                             scratch
                                 .d_active_topk_idxs
                                 .as_ptr()
-                                .add(first * active_stride)
+                                .wrapping_add(first * active_stride)
                                 .cast_mut(),
-                            rows as i32,
-                            ds41::SLIDING_WINDOW as i32,
-                            window_ring_cap as i32,
-                            ds41::INDEX_TOPK as i32,
-                            idx.ratio as i32,
-                            max_comp_len as i32,
-                            max_cand_blocks as i32,
-                            ds41::CANDIDATE_TOPK_BLOCKS as i32,
-                            ds41::CANDIDATE_BLOCK_SIZE as i32,
+                            count_i32(rows),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(window_ring_cap),
+                            count_i32(ds41::INDEX_TOPK),
+                            count_i32(idx.ratio),
+                            count_i32(max_comp_len),
+                            count_i32(max_cand_blocks),
+                            count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                            count_i32(ds41::CANDIDATE_BLOCK_SIZE),
                             cand_mode,
-                            ds41::INDEX_N_HEADS as i32,
-                            ds41::INDEX_HEAD_DIM as i32,
+                            count_i32(ds41::INDEX_N_HEADS),
+                            count_i32(ds41::INDEX_HEAD_DIM),
                             s,
                         )
                     },
@@ -786,13 +877,16 @@ impl LayerExecution<'_> {
         } else {
             if real_kv && layer.compress_ratio == 0 {
                 check_cuda(
+                    // SAFETY: `positions` holds `b` validated positions and `d_active_topk_idxs`
+                    // has `SLIDING_WINDOW + INDEX_TOPK` entries per row (callers keep `b` within
+                    // the scratch row capacity). The kernel is queued on `s`.
                     unsafe {
                         ffi::ds_build_window_topk_idxs_ring(
                             positions,
                             scratch.d_active_topk_idxs.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::SLIDING_WINDOW as i32,
-                            window_ring_cap as i32,
+                            count_i32(b),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(window_ring_cap),
                             s,
                         )
                     },
@@ -831,15 +925,15 @@ impl LayerExecution<'_> {
                     // The attention kernels use this stride only for the slot base.
                     (ptr, 0)
                 } else {
-                    (mapped.as_ptr(), max_comp_len as i32)
+                    (mapped.as_ptr(), count_i32(max_comp_len))
                 };
                 (
                     ptr,
                     stride,
-                    (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) as i32,
+                    count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
                 )
             } else {
-                (std::ptr::null(), 0, ds41::SLIDING_WINDOW as i32)
+                (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
             };
             let original_ids = scratch.d_active_topk_idxs.as_ptr();
             let (values, value_stride, attention_ids) = if let Some(selected) =
@@ -854,6 +948,11 @@ impl LayerExecution<'_> {
                     ds_config::hw::PIPELINE_LAYER_RANGES[ds_config::hw::layer_gpu_index(lid)];
                 if lid == first || layer.indexer.is_some() {
                     check_cuda(
+                        // SAFETY: This branch requires `b <= GGUF_DECODE_ROWS` and a non-null
+                        // `comp_ptr` with `max_comp` compressed rows per slot. `selected` holds
+                        // values and indices for `GGUF_DECODE_ROWS` decode rows, and `original_ids`
+                        // holds the `b` index rows that `s` produced or received. `s` waited on
+                        // `ev_join_kv` before this point.
                         unsafe {
                             ffi::ds_gather_decode_compressed_rows(
                                 comp_ptr,
@@ -861,9 +960,9 @@ impl LayerExecution<'_> {
                                 original_ids,
                                 selected.values.as_ptr().cast_mut(),
                                 selected.indices.as_ptr().cast_mut(),
-                                window_ring_cap as i32,
+                                count_i32(window_ring_cap),
                                 max_comp,
-                                b as i32,
+                                count_i32(b),
                                 s,
                             )
                         },
@@ -875,10 +974,14 @@ impl LayerExecution<'_> {
                 (comp_ptr, max_comp, original_ids)
             };
             check_cuda(
+                // SAFETY: `q` and `attention_output` hold `b` rows (callers keep `b` within the
+                // scratch row capacity), `win_layer_off` selects this layer's window ring, and
+                // `values`, `value_stride` and `attention_ids` describe the compressed rows chosen
+                // above. `s` waited on `ev_join_kv`, so the KV written on `aux_stream` is complete.
                 unsafe {
                     ffi::ds_sparse_mla_attn_rope_dual_bf16(
                         scratch.q.as_ptr(),
-                        scratch.window_kv.as_ptr().add(win_layer_off),
+                        scratch.window_kv.as_ptr().wrapping_add(win_layer_off),
                         values,
                         slots,
                         layer.attn_sink.as_ptr(),
@@ -886,14 +989,14 @@ impl LayerExecution<'_> {
                         rope_ptr,
                         positions,
                         scratch.attention_output().cast_mut(),
-                        b as i32,
-                        ds41::NUM_ATTENTION_HEADS as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
-                        window_ring_cap as i32,
+                        count_i32(b),
+                        count_i32(ds41::NUM_ATTENTION_HEADS),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                        count_i32(window_ring_cap),
                         value_stride,
                         topk,
-                        (ds41::HEAD_DIM as f32).sqrt().recip(),
+                        size_f32(ds41::HEAD_DIM).sqrt().recip(),
                         s,
                     )
                 },
@@ -901,21 +1004,25 @@ impl LayerExecution<'_> {
             )?;
         } else {
             check_cuda(
+                // SAFETY: `q`, `attention_output` and `d_win_idxs` (eight per row) hold `b` rows
+                // (callers keep `b` within the scratch row capacity), and `win_layer_off` selects
+                // this layer's window ring. `s` waited on `ev_join_kv`, so the window KV written on
+                // `aux_stream` is complete.
                 unsafe {
                     ffi::ds_sparse_mla_attn_rope_bf16(
                         scratch.q.as_ptr(),
-                        scratch.window_kv.as_ptr().add(win_layer_off),
+                        scratch.window_kv.as_ptr().wrapping_add(win_layer_off),
                         layer.attn_sink.as_ptr(),
                         scratch.d_win_idxs.as_ptr(),
                         rope_ptr,
                         positions,
                         scratch.attention_output().cast_mut(),
-                        b as i32,
-                        ds41::NUM_ATTENTION_HEADS as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(b),
+                        count_i32(ds41::NUM_ATTENTION_HEADS),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         8,
-                        (ds41::HEAD_DIM as f32).sqrt().recip(),
+                        size_f32(ds41::HEAD_DIM).sqrt().recip(),
                         s,
                     )
                 },
@@ -923,8 +1030,12 @@ impl LayerExecution<'_> {
             )?;
         }
         check_cuda(
-            unsafe {
-                if b <= 16 {
+            if b <= 16 {
+                // SAFETY: `h_a`, `pm_b` and the mixes hold `b` rows (callers keep `b` within the
+                // scratch row capacity) and the HC weights have the model shapes. `aux_stream`
+                // waited on `ev_fork_shared`, so it sees the final `h_a`, and `s` reads the outputs
+                // only after `ev_join_attn`.
+                unsafe {
                     ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                         h_a,
                         layer.hc_attn_fn.as_ptr(),
@@ -933,13 +1044,16 @@ impl LayerExecution<'_> {
                         pm_b,
                         scratch.post_mix.as_ptr().cast_mut(),
                         scratch.comb_mix.as_ptr().cast_mut(),
-                        lid as i32,
-                        b as i32,
+                        count_i32(lid),
+                        count_i32(b),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         aux_stream.raw(),
                     )
-                } else {
+                }
+            } else {
+                // SAFETY: Same buffers and stream order as the fused branch above.
+                unsafe {
                     ffi::ds_hc_mixes_sinkhorn_bf16(
                         h_a,
                         layer.hc_attn_fn.as_ptr(),
@@ -948,10 +1062,10 @@ impl LayerExecution<'_> {
                         pm_b,
                         scratch.post_mix.as_ptr().cast_mut(),
                         scratch.comb_mix.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
-                        ds41::HC_SINKHORN_ITERS as i32,
+                        count_i32(ds41::HC_SINKHORN_ITERS),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         aux_stream.raw(),
@@ -970,11 +1084,15 @@ impl LayerExecution<'_> {
         ev_join_attn.record(aux_stream)?;
         // Apply the first output projection independently to each attention group.
         check_cuda(
+            // SAFETY: `attention_output` and `o_lora` hold `b` rows for the grouped projection
+            // (callers keep `b` within the scratch row capacity). It is queued on `s` after
+            // attention, and the main stream finishes its projections before the shared FFN borrows
+            // `staging`.
             unsafe {
                 layer.wo_a.project_grouped_with_mode(
                     scratch.attention_output(),
                     scratch.o_lora.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     staging,
                     self.dense_matmul,
                     s,
@@ -983,6 +1101,8 @@ impl LayerExecution<'_> {
             "grouped_wo_a",
         )?;
         if let Some(peer) = peer {
+            // SAFETY: `o_lora` and `sub_out` are this stage's complete BF16 rows, and the peer lane
+            // orders every reuse with the stage stream and its return event.
             unsafe {
                 peer.project(
                     lid,
@@ -995,11 +1115,15 @@ impl LayerExecution<'_> {
             }
         } else {
             check_cuda(
+                // SAFETY: `o_lora` and `sub_out` hold `b` complete rows for this projection
+                // (callers keep `b` within the scratch row capacity). It is queued on `s` after
+                // `wo_a`, and the main stream finishes its projections before the shared FFN
+                // borrows `staging`.
                 unsafe {
                     layer.wo_b.project_with_mode(
                         scratch.o_lora.as_ptr(),
                         scratch.sub_out.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         staging,
                         self.dense_matmul,
                         s,
@@ -1012,13 +1136,17 @@ impl LayerExecution<'_> {
         // Wait for hc_attn_mixes (finished ~28us ago!) before hc_post_attn
         ev_join_attn.wait_on(stream)?;
 
-        let n_loaded = layer.n_routed_experts as i32;
+        let n_loaded = count_i32(layer.n_routed_experts);
         let use_router_hc_mega =
-            layer.gguf_experts.is_none() && b <= 16 && n_loaded == ds41::N_ROUTED_EXPERTS as i32;
+            layer.gguf_experts.is_none() && b <= 16 && n_loaded == count_i32(ds41::N_ROUTED_EXPERTS);
 
         // 4+5. Fused hc_post_attn + hc_pre_ffn_norm when use_router_hc_mega (saves 40 launches + 40x 40KB*B round-trips!)
         if use_router_hc_mega {
             check_cuda(
+                // SAFETY: `sub_out`, `h_a`, `h_b`, `h_norm`, the mixes and `pm_b` hold `b` rows
+                // (callers keep `b` within the scratch row capacity), and `ffn_norm` has the hidden
+                // size. `s` waited on `ev_join_attn`, so the mixes from `aux_stream` are complete,
+                // and `wo_b` wrote `sub_out` earlier on `s`.
                 unsafe {
                     ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                         scratch.sub_out.as_ptr(),
@@ -1030,10 +1158,10 @@ impl LayerExecution<'_> {
                         pm_b,
                         layer.ffn_norm.as_ptr(),
                         scratch.h_norm.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         0,
                         0,
-                        if b >= 2 { 1 } else { 0 },
+                        i32::from(b >= 2),
                         ds41::RMS_NORM_EPS,
                         s,
                     )
@@ -1042,6 +1170,9 @@ impl LayerExecution<'_> {
             )?;
         } else {
             check_cuda(
+                // SAFETY: `sub_out`, `h_a`, `h_b` and the mixes hold `b` rows (callers keep `b`
+                // within the scratch row capacity). `s` waited on `ev_join_attn`, so the mixes from
+                // `aux_stream` are complete, and `wo_b` wrote `sub_out` earlier on `s`.
                 unsafe {
                     ffi::ds_hc_post_bf16(
                         scratch.sub_out.as_ptr(),
@@ -1049,7 +1180,7 @@ impl LayerExecution<'_> {
                         scratch.post_mix.as_ptr(),
                         scratch.comb_mix.as_ptr(),
                         h_b,
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
                         s,
@@ -1060,26 +1191,33 @@ impl LayerExecution<'_> {
             ev_fork_ffn.record(stream)?;
             ev_fork_ffn.wait_on(aux_stream)?;
             check_cuda(
-                unsafe {
-                    if layer.gguf_experts.is_none() && (2..=16).contains(&b) {
+                if layer.gguf_experts.is_none() && (2..=16).contains(&b) {
+                    // SAFETY: `h_b`, `pm_b` and `h_norm` hold `b` rows (callers keep `b` within the
+                    // scratch row capacity) and `ffn_norm` has the hidden size. It is queued on `s`
+                    // after `hc_post` wrote `h_b`; `aux_stream` only reads `h_b` after
+                    // `ev_fork_ffn`.
+                    unsafe {
                         ffi::ds_hc_pre_rmsnorm_bf16_and_moe_f16(
                             h_b,
                             pm_b,
                             layer.ffn_norm.as_ptr(),
                             scratch.h_norm.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
                             s,
                         )
-                    } else {
+                    }
+                } else {
+                    // SAFETY: Same buffers and stream order as the fused branch above.
+                    unsafe {
                         ffi::ds_hc_pre_rmsnorm_bf16(
                             h_b,
                             pm_b,
                             layer.ffn_norm.as_ptr(),
                             scratch.h_norm.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
@@ -1090,6 +1228,10 @@ impl LayerExecution<'_> {
                 "hc_pre_ffn_norm",
             )?;
             check_cuda(
+                // SAFETY: `h_b`, `pm_a` and the mixes hold `b` rows (callers keep `b` within the
+                // scratch row capacity) and the HC weights have the model shapes. `aux_stream`
+                // waited on `ev_fork_ffn`, recorded after `h_b` was final and after `s` consumed
+                // the attention mixes.
                 unsafe {
                     ffi::ds_hc_mixes_sinkhorn_bf16(
                         h_b,
@@ -1099,10 +1241,10 @@ impl LayerExecution<'_> {
                         pm_a,
                         scratch.post_mix.as_ptr().cast_mut(),
                         scratch.comb_mix.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
-                        ds41::HC_SINKHORN_ITERS as i32,
+                        count_i32(ds41::HC_SINKHORN_ITERS),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         aux_stream.raw(),
@@ -1119,9 +1261,13 @@ impl LayerExecution<'_> {
             // Launch router-only (384 CTAs, h_b_hc=null) on high-priority main stream so MoE starts ~5-11us earlier,
             // while hc_ffn_mixes_sinkhorn (200 CTAs) runs completely hidden on aux_stream behind MoE w13+w2!
             check_cuda(
+                // SAFETY: `h_norm` holds the `b` normalized rows written on `s`, and the routing
+                // outputs hold `b` rows (`b <= 16` on this path). `moe_group_ws` is a fixed
+                // 4096-entry workspace. The miss counters and used masks hold 8 and 6 entries per
+                // layer, so `lid * 8` and `lid * 6` select this layer's entries.
                 unsafe {
-                    let miss_ptr = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8);
-                    let used_ptr = self.scratch.d_layer_used_mask.as_ptr().cast_mut().add(lid * 6);
+                    let miss_ptr = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().wrapping_add(lid * 8);
+                    let used_ptr = self.scratch.d_layer_used_mask.as_ptr().cast_mut().wrapping_add(lid * 6);
                     ffi::ds_ffn_router_hc_megakernel(
                         scratch.h_norm.as_ptr(),
                         layer.gate_weight.as_ptr(),
@@ -1141,8 +1287,8 @@ impl LayerExecution<'_> {
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
-                        lid as i32,
-                        b as i32,
+                        count_i32(lid),
+                        count_i32(b),
                         ds41::ROUTED_SCALING_FACTOR,
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
@@ -1169,11 +1315,15 @@ impl LayerExecution<'_> {
         let shared_staging = if overlap_shared_ffn { None } else { staging };
         let shared_start = GgufStepProfile::start(profile, aux_stream)?;
         check_cuda(
+            // SAFETY: `h_norm` and `ffn_gate` hold `b` complete rows for this projection (callers
+            // keep `b` within the scratch row capacity). `aux_stream` waited on `ev_fork_shared`,
+            // recorded after `h_norm` was written, and the main stream finishes its projections
+            // before the shared FFN borrows `staging`.
             unsafe {
                 layer.shared_w13.project_with_mode(
                     scratch.h_norm.as_ptr(),
                     scratch.ffn_gate.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     shared_staging,
                     self.dense_matmul,
                     aux_stream.raw(),
@@ -1182,12 +1332,14 @@ impl LayerExecution<'_> {
             "shared_w13_aux",
         )?;
         check_cuda(
+            // SAFETY: `ffn_gate` holds the `b` stacked gate and up rows that `shared_w13` wrote on
+            // `aux_stream`, and `ffn_act` holds `b` rows of `MOE_INTERMEDIATE_SIZE`.
             unsafe {
                 ffi::ds_swiglu_stacked_bf16(
                     scratch.ffn_gate.as_ptr(),
                     scratch.ffn_act.as_ptr().cast_mut(),
-                    b as i32,
-                    ds41::MOE_INTERMEDIATE_SIZE as i32,
+                    count_i32(b),
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                     ds41::SWIGLU_LIMIT,
                     aux_stream.raw(),
                 )
@@ -1195,11 +1347,14 @@ impl LayerExecution<'_> {
             "shared_swiglu_aux",
         )?;
         check_cuda(
+            // SAFETY: `ffn_act` and `sub_out` hold `b` complete rows for this projection (callers
+            // keep `b` within the scratch row capacity). It follows the SwiGLU on `aux_stream`; `s`
+            // reads `sub_out` only after `ev_join_ffn`.
             unsafe {
                 layer.shared_w2.project_with_mode(
                     scratch.ffn_act.as_ptr(),
                     scratch.sub_out.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     shared_staging,
                     self.dense_matmul,
                     aux_stream.raw(),
@@ -1215,6 +1370,9 @@ impl LayerExecution<'_> {
         )?;
         if use_router_hc_mega {
             check_cuda(
+                // SAFETY: `h_b`, `pm_a` and the mixes hold `b` rows (callers keep `b` within the
+                // scratch row capacity) and the HC weights have the model shapes. `aux_stream`
+                // waited on `ev_fork_shared`, recorded after `h_b` was final.
                 unsafe {
                     ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                         h_b,
@@ -1224,8 +1382,8 @@ impl LayerExecution<'_> {
                         pm_a,
                         scratch.post_mix.as_ptr().cast_mut(),
                         scratch.comb_mix.as_ptr().cast_mut(),
-                        lid as i32,
-                        b as i32,
+                        count_i32(lid),
+                        count_i32(b),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         aux_stream.raw(),
@@ -1241,26 +1399,33 @@ impl LayerExecution<'_> {
             let router_width = if layer.gguf_experts.is_some() {
                 n_loaded
             } else {
-                ds41::N_ROUTED_EXPERTS as i32
+                count_i32(ds41::N_ROUTED_EXPERTS)
             };
             check_cuda(
-                unsafe {
-                    if b <= 8 {
+                if b <= 8 {
+                    // SAFETY: `h_norm` holds `b` rows (callers keep `b` within the scratch row
+                    // capacity), `gate_logits` holds `N_ROUTED_EXPERTS` logits per row and
+                    // `router_width` is at most that, and the gate weight has a hidden-size row per
+                    // routed expert. It is queued on `s` after the norm that wrote `h_norm`.
+                    unsafe {
                         ffi::ds_bf16_gate_coop_f32(
                             scratch.h_norm.as_ptr(),
                             layer.gate_weight.as_ptr(),
                             scratch.gate_logits.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             router_width,
                             d,
                             s,
                         )
-                    } else {
+                    }
+                } else {
+                    // SAFETY: Same buffers and stream order as the cooperative branch above.
+                    unsafe {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             scratch.h_norm.as_ptr(),
                             layer.gate_weight.as_ptr(),
                             scratch.gate_logits.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             router_width,
                             d,
                             s,
@@ -1271,8 +1436,12 @@ impl LayerExecution<'_> {
             )?;
             if layer.gguf_experts.is_none() && (2..=16).contains(&b) {
                 check_cuda(
+                    // SAFETY: `gate_logits` holds the `b` logit rows that the gate projection wrote
+                    // on `s`, and the routing outputs hold `b` rows (`b <= 16` on this path).
+                    // `moe_group_ws` is a fixed 4096-entry workspace, and `lid * 8` selects this
+                    // layer's 8 miss counters.
                     unsafe {
-                        let miss_ptr = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8);
+                        let miss_ptr = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().wrapping_add(lid * 8);
                         ffi::ds_moe_gate_topk_and_group(
                             scratch.gate_logits.as_ptr(),
                             layer.gate_bias.as_ptr(),
@@ -1282,10 +1451,10 @@ impl LayerExecution<'_> {
                             scratch.moe_weights.as_ptr().cast_mut(),
                             scratch.moe_indices.as_ptr().cast_mut(),
                             scratch.moe_group_ws.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             router_width,
                             n_loaded,
-                            ds41::NUM_EXPERTS_PER_TOK as i32,
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             ds41::ROUTED_SCALING_FACTOR,
                             s,
                         )
@@ -1366,6 +1535,10 @@ impl LayerExecution<'_> {
             return Ok(());
         }
         check_cuda(
+            // SAFETY: `h_norm`, `moe_indices`, `moe_weights`, `moe_act`, `sub_out_f32` and
+            // `moe_w2_partial_f32` hold `b` rows (callers keep `b` within the scratch row
+            // capacity), and the expert pointer table covers every routed expert. The forward is
+            // queued on `s` after the routing kernels that wrote its inputs.
             unsafe {
                 ffi::ds_moe_grouped_mxfp4_forward(
                     if (2..=16).contains(&b) { std::ptr::null() } else { scratch.h_norm.as_ptr() },
@@ -1377,11 +1550,11 @@ impl LayerExecution<'_> {
                     scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                     scratch.moe_group_ws.as_ptr().cast_mut(),
                     std::ptr::null_mut(),
-                    b as i32,
-                    ds41::NUM_EXPERTS_PER_TOK as i32,
+                    count_i32(b),
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
                     n_loaded,
                     d,
-                    ds41::MOE_INTERMEDIATE_SIZE as i32,
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                     ds41::SWIGLU_LIMIT,
                     s,
                 )
@@ -1408,28 +1581,34 @@ impl LayerExecution<'_> {
             .filter(|_| !self.prefill && rows <= GGUF_DECODE_ROWS && self.router_audit.is_none());
         let run = |first: usize, end: usize, bias: &DeviceBuf<f32>| {
             let topk = ds41::NUM_EXPERTS_PER_TOK;
-            // SAFETY: Each run covers contiguous, initialized logit rows and
-            // writes to the corresponding nonoverlapping routing rows.
-            let status = unsafe {
-                let logits = scratch
-                    .gate_logits
-                    .as_ptr()
-                    .add(first * router_width as usize);
-                let weights = scratch.moe_weights.as_ptr().cast_mut().add(first * topk);
-                let indices = scratch.moe_indices.as_ptr().cast_mut().add(first * topk);
-                let count = (end - first) as i32;
-                if let Some(cache) = live {
+            let logits = scratch
+                .gate_logits
+                .as_ptr()
+                .wrapping_add(first * idx_usize(router_width));
+            let weights = scratch.moe_weights.as_ptr().cast_mut().wrapping_add(first * topk);
+            let indices = scratch.moe_indices.as_ptr().cast_mut().wrapping_add(first * topk);
+            let count = count_i32(end - first);
+            let status = if let Some(cache) = live {
+                // SAFETY: Each run covers contiguous, initialized logit rows and
+                // writes to the corresponding nonoverlapping routing rows. The
+                // live route cache holds a `topk` row for every decode row
+                // (`rows <= GGUF_DECODE_ROWS` gates this branch).
+                unsafe {
                     ffi::ds_moe_gate_topk_live(
                         logits,
                         bias.as_ptr(),
                         weights,
                         indices,
-                        cache.route_output().add(first * topk),
+                        cache.route_output().wrapping_add(first * topk),
                         count,
                         ds41::ROUTED_SCALING_FACTOR,
                         stream.raw(),
                     )
-                } else {
+                }
+            } else {
+                // SAFETY: Each run covers contiguous, initialized logit rows and
+                // writes to the corresponding nonoverlapping routing rows.
+                unsafe {
                     ffi::ds_moe_gate_topk(
                         logits,
                         bias.as_ptr(),
@@ -1437,7 +1616,7 @@ impl LayerExecution<'_> {
                         indices,
                         count,
                         router_width,
-                        topk as i32,
+                        count_i32(topk),
                         ds41::ROUTED_SCALING_FACTOR,
                         stream.raw(),
                     )
@@ -1466,6 +1645,14 @@ impl LayerExecution<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "called from model.rs and speculation.rs; replacing the bool flags would change a shared signature"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one straight-line per-layer launch sequence on the decode hot path; splitting it risks reordering kernel launches"
+    )]
     pub(super) fn record_layer_post_moe_opts(
         &self,
         lid: usize,
@@ -1474,8 +1661,8 @@ impl LayerExecution<'_> {
         fuse_dspark_reject_b6: bool,
         stream: &CudaStream,
     ) -> Result<()> {
-        let d = ds41::HIDDEN_SIZE as i32;
-        let hc = ds41::HC_MULT as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
         let s = stream.raw();
         let stage = self
             .gguf_gpus
@@ -1492,13 +1679,13 @@ impl LayerExecution<'_> {
         let ends_stage = stage.is_some()
             && ds_config::hw::layer_gpu_index(lid) != ds_config::hw::layer_gpu_index(lid + 1);
         let fuse_next_attn =
-            !is_last && !ends_stage && !(real_kv && self.layers[lid + 1].engram.is_some());
+            !(is_last || ends_stage || (real_kv && self.layers[lid + 1].engram.is_some()));
         let use_legacy_partials = self.layers[lid].gguf_experts.is_none() && b <= 16;
         let (f32_ptr, add_mode, topk_p) = if use_legacy_partials {
             (
                 scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                 2,
-                ds41::NUM_EXPERTS_PER_TOK as i32,
+                count_i32(ds41::NUM_EXPERTS_PER_TOK),
             )
         } else {
             (scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
@@ -1511,6 +1698,10 @@ impl LayerExecution<'_> {
                 self.layers[lid + 1].attn_norm.as_ptr()
             };
             check_cuda(
+                // SAFETY: `sub_out`, `f32_ptr`, `h_a`, `h_b`, `pm_a`, `h_norm` and the mixes hold
+                // `b` rows (callers keep `b` within the scratch row capacity), and `norm_w` has the
+                // hidden size. `s` already waited on `ev_join_ffn`, so the shared-expert rows and
+                // the mixes from `aux_stream` are complete.
                 unsafe {
                     ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                         scratch.sub_out.as_ptr(),
@@ -1522,7 +1713,7 @@ impl LayerExecution<'_> {
                         pm_a,
                         norm_w,
                         scratch.h_norm.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         add_mode,
                         topk_p,
                         0,
@@ -1534,8 +1725,12 @@ impl LayerExecution<'_> {
             )?;
         } else {
             check_cuda(
-                unsafe {
-                    if use_legacy_partials {
+                if use_legacy_partials {
+                    // SAFETY: `sub_out`, `moe_w2_partial_f32` (`NUM_EXPERTS_PER_TOK` partials per
+                    // row), `h_a`, `h_b` and the mixes hold `b` rows (callers keep `b` within the
+                    // scratch row capacity). `s` already waited on `ev_join_ffn`, so the
+                    // shared-expert rows and the mixes from `aux_stream` are complete.
+                    unsafe {
                         ffi::ds_hc_post_add_moe_partials_batch_bf16(
                             scratch.sub_out.as_ptr(),
                             scratch.moe_w2_partial_f32.as_ptr(),
@@ -1543,13 +1738,17 @@ impl LayerExecution<'_> {
                             scratch.post_mix.as_ptr(),
                             scratch.comb_mix.as_ptr(),
                             h_a,
-                            b as i32,
-                            ds41::NUM_EXPERTS_PER_TOK as i32,
+                            count_i32(b),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             d,
                             hc,
                             s,
                         )
-                    } else {
+                    }
+                } else {
+                    // SAFETY: Same buffers and stream order as the partials branch above, with
+                    // `sub_out_f32` holding `b` f32 rows.
+                    unsafe {
                         ffi::ds_hc_post_add_f32_bf16(
                             scratch.sub_out.as_ptr(),
                             scratch.sub_out_f32.as_ptr().cast_mut(),
@@ -1557,7 +1756,7 @@ impl LayerExecution<'_> {
                             scratch.post_mix.as_ptr(),
                             scratch.comb_mix.as_ptr(),
                             h_a,
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             s,
@@ -1575,28 +1774,37 @@ impl LayerExecution<'_> {
             let overlap_dspark_seed =
                 real_kv && self.dspark.is_some() && matches!(b, 1 | 2 | 3 | 4 | 6 | 12 | 15 | 16);
             if overlap_dspark_seed {
-                let dsp = self.dspark.as_ref().unwrap();
+                let dsp = self
+                    .dspark
+                    .expect("DSpark is loaded: `overlap_dspark_seed` checked `self.dspark.is_some()`");
                 let aux = aux_stream.raw();
                 ev_fork_shared.record(stream)?;
                 ev_fork_shared.wait_on(aux_stream)?;
                 check_cuda(
+                    // SAFETY: `b` is at most 16 here (`overlap_dspark_seed`), within the
+                    // `WINDOW_RING_CAP` rows of `main_x_raw`. `main_hidden` holds the target-hidden
+                    // rows that layers 37 to 39 wrote on `s`, and `aux_stream` waited on
+                    // `ev_fork_shared`, recorded after them.
                     unsafe {
                         dsp.main_proj.project(
                             dsp.main_hidden.as_ptr(),
                             dsp.main_x_raw.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             aux,
                         )
                     },
                     "dspark_main_proj_aux",
                 )?;
                 check_cuda(
+                    // SAFETY: `main_x_raw` and `main_x` hold `WINDOW_RING_CAP` hidden rows, more
+                    // than the `b <= 16` rows used here, and the main projection wrote `main_x_raw`
+                    // earlier on `aux_stream`.
                     unsafe {
                         ffi::ds_rmsnorm_bf16(
                             dsp.main_x_raw.as_ptr(),
                             dsp.main_norm.as_ptr(),
                             dsp.main_x.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             ds41::RMS_NORM_EPS,
                             aux,
@@ -1606,30 +1814,36 @@ impl LayerExecution<'_> {
                 )?;
                 for dlayer in &dsp.layers {
                     check_cuda(
+                        // SAFETY: `main_x` holds the `b <= 16` normalized rows written above on
+                        // `aux_stream`, and `seed_kv` holds `WINDOW_RING_CAP` rows of `HEAD_DIM`.
                         unsafe {
                             dlayer.wkv.project(
                                 dsp.main_x.as_ptr(),
                                 dlayer.seed_kv.as_ptr().cast_mut(),
-                                b as i32,
+                                count_i32(b),
                                 aux,
                             )
                         },
                         "dspark_seed_wkv_aux",
                     )?;
                     check_cuda(
+                        // SAFETY: `seed_kv` holds the `b` rows written above on `aux_stream`, the
+                        // caller validated the positions and slots, and each `DSpark` layer's
+                        // `window_kv` is a ring of `WINDOW_RING_CAP` rows per slot. `s` reads the
+                        // result only after `ev_join_ffn`.
                         unsafe {
                             ffi::ds_kv_norm_rope_scatter_strided_bf16(
                                 dlayer.seed_kv.as_ptr(),
-                                ds41::HEAD_DIM as i32,
+                                count_i32(ds41::HEAD_DIM),
                                 dlayer.kv_norm.as_ptr(),
                                 self.rope_cos_sin_sw.as_ptr(),
                                 self.scratch.d_pos_ids.as_ptr(),
                                 self.scratch.d_seq_slots.as_ptr(),
                                 dlayer.window_kv.as_ptr().cast_mut(),
-                                WINDOW_RING_CAP as i32,
-                                b as i32,
-                                ds41::HEAD_DIM as i32,
-                                ds41::QK_ROPE_HEAD_DIM as i32,
+                                count_i32(WINDOW_RING_CAP),
+                                count_i32(b),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
                                 aux,
                             )
@@ -1639,15 +1853,19 @@ impl LayerExecution<'_> {
                 }
                 ev_join_ffn.record(aux_stream)?;
             }
-            if let Some(ref head) = self.head_weight {
+            if let Some(head) = self.head_weight {
                 check_cuda(
+                    // SAFETY: `h_norm` holds the `b` final normalized rows written on `s`, the head
+                    // has a hidden-size row per vocabulary entry, and this single-device `logits`
+                    // buffer holds `VOCAB_SIZE` values per scratch row (callers keep `b` within the
+                    // scratch row capacity).
                     unsafe {
                         ffi::ds_cublaslt_bf16_gemm_f32(
                             scratch.h_norm.as_ptr(),
                             head.as_ptr(),
                             scratch.logits.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::VOCAB_SIZE as i32,
+                            count_i32(b),
+                            count_i32(ds41::VOCAB_SIZE),
                             d,
                             s,
                         )
@@ -1655,17 +1873,22 @@ impl LayerExecution<'_> {
                     "lm_head",
                 )?;
                 if fuse_dspark_reject_b6 {
-                    if let Some(ref dsp) = self.dspark {
+                    if let Some(dsp) = self.dspark {
                         check_cuda(
+                            // SAFETY: `logits` holds the verify rows written by the LM head above,
+                            // `draft_logits` the `DSPARK_BLOCK_SIZE` draft rows, and
+                            // `d_out_ids + 1` the drafts. The pinned params, tokens and count
+                            // buffers have their fixed sizes, and the host reads them only after
+                            // synchronizing `s`.
                             unsafe {
                                 ffi::ds_dspark_reject_sample_b6_reuse_f32(
                                     scratch.logits.as_ptr(),
                                     dsp.draft_logits.as_ptr(),
-                                    dsp.d_out_ids.as_ptr().add(1),
+                                    dsp.d_out_ids.as_ptr().wrapping_add(1),
                                     dsp.d_reject_params.as_ptr(),
                                     dsp.d_reject_tokens.as_ptr().cast_mut(),
                                     dsp.d_reject_count.as_ptr().cast_mut(),
-                                    ds41::VOCAB_SIZE as i32,
+                                    count_i32(ds41::VOCAB_SIZE),
                                     s,
                                 )
                             },
@@ -1674,12 +1897,15 @@ impl LayerExecution<'_> {
                     }
                 } else {
                     check_cuda(
+                        // SAFETY: `logits` holds `b` rows of `VOCAB_SIZE` written by the LM head
+                        // above, and `out_ids` has an entry per scratch row (callers keep `b`
+                        // within the scratch row capacity).
                         unsafe {
                             ffi::ds_argmax_f32(
                                 scratch.logits.as_ptr(),
                                 self.scratch.out_ids.as_ptr().cast_mut(),
-                                b as i32,
-                                ds41::VOCAB_SIZE as i32,
+                                count_i32(b),
+                                count_i32(ds41::VOCAB_SIZE),
                                 s,
                             )
                         },
