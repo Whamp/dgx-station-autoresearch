@@ -1340,6 +1340,7 @@ impl LayerExecution<'_> {
                     stream: &gpu.cold_stage_stream,
                     ev_start: &gpu.ev_cold_stage_start,
                     ev_done: &gpu.ev_cold_stage_done,
+                    ring: gpu.decode_ring.as_ref().and_then(|ring| ring.layer(lid)),
                 }),
                 profile: profile.is_some_and(|profile| profile.rows >= 16),
                 staged: cold_bank.is_some(),

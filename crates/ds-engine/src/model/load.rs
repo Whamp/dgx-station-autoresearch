@@ -1341,6 +1341,23 @@ impl RigModelRunner {
             }
             device.set_device(0)?;
         }
+        // Maya-S decode reuses recently staged cold experts per layer. The rings are
+        // reserved before expert placement, so the knapsack spends only what remains.
+        // Eight slots per layer (about 1 GiB per GPU) measured 59.4 ms per drafted
+        // step against 59.9 ms with four and 62.1 ms without a ring.
+        const DECODE_RING_SLOTS: i32 = 8;
+        if head.dtype == DType::Q8_0 && !exact_reference && cold_banks == 0 {
+            for (gpu, stage) in gpus.iter_mut().enumerate() {
+                device.set_device(gpu)?;
+                let (first, end) = ds_config::hw::PIPELINE_LAYER_RANGES[gpu];
+                stage.decode_ring = Some(super::GgufDecodeRing::alloc(
+                    end - first,
+                    DECODE_RING_SLOTS,
+                    &stage.stream,
+                )?);
+            }
+            device.set_device(0)?;
+        }
         let (layers, hbm_total, uva_total) = std::thread::scope(|scope| -> Result<_> {
             let mut dspark_by_gpu: [Option<(usize, &mut DsparkLayerWeights)>; ds_config::hw::NUM_GPUS] =
                 std::array::from_fn(|_| None);

@@ -521,11 +521,17 @@ pub mod ffi {
             partials: *mut f32,
             staging_scratch: *mut c_void,
             staging_bytes: usize,
+            ring: *mut c_void,
+            ring_slots: i32,
             stream: DsStream,
             stage_stream: DsStream,
             ev_start: *mut c_void,
             ev_done: *mut c_void,
         ) -> i32;
+        /// Bytes for one layer's decode ring with `slots` expert slots (0 if out of range).
+        pub fn ds_gguf_decode_ring_layer_bytes(slots: i32) -> usize;
+        /// Initialize `layers` consecutive decode rings at `base` as empty.
+        pub fn ds_gguf_decode_ring_init(base: *mut c_void, layers: i32, slots: i32, stream: DsStream) -> i32;
         /// Queue eager grouped MoE prefill with a pinned route-descriptor buffer per stream.
         pub fn ds_gguf_moe_routed_prefill(
             input: *const u16,
@@ -6960,6 +6966,183 @@ mod tests {
     }
 
     #[test]
+    fn gguf_iq3_decode_ring_reuses_staged_experts_bit_exactly() {
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        rig.set_device(0).unwrap();
+        let stream = rig.create_stream().unwrap();
+        let stage_stream = rig.create_stream().unwrap();
+        let ev_start = CudaEvent::new().unwrap();
+        let ev_done = CudaEvent::new().unwrap();
+
+        const HIDDEN: usize = 5120;
+        const INTER: usize = 2304;
+        const TOP_K: usize = 6;
+        const N_VRAM: usize = 16;
+        const N_COLD: usize = 12;
+        const N_EXP: usize = N_VRAM + N_COLD;
+        const BLOCKS: usize = HIDDEN * INTER / 256;
+        const GATE_BYTES: usize = BLOCKS * 82; // IQ2_S
+        const DOWN_BYTES: usize = BLOCKS * 110; // IQ3_S
+        const EXP_BYTES: usize = 2 * GATE_BYTES + DOWN_BYTES;
+        const RING_SLOTS: i32 = 2;
+
+        // Distinct contents per expert so a wrong slot mapping changes the output.
+        let expert_bytes = |seed: usize| -> Vec<u8> {
+            let mut out = vec![0u8; EXP_BYTES];
+            for (part, (offset, len, block)) in [
+                (0, GATE_BYTES, 82usize),
+                (GATE_BYTES, DOWN_BYTES, 110),
+                (GATE_BYTES + DOWN_BYTES, GATE_BYTES, 82),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for b in 0..len / block {
+                    let base = offset + b * block;
+                    out[base] = 0x10;
+                    out[base + 1] = 0x18;
+                    for j in 2..block {
+                        out[base + j] = ((b * 31 + j * 17 + seed * 53 + part * 7) & 0xff) as u8;
+                    }
+                }
+            }
+            out
+        };
+        let vram_slab = DeviceBuf::<u8>::alloc(N_VRAM * EXP_BYTES).unwrap();
+        let mut host_slab = PinnedHostBuf::<u8>::alloc(N_COLD * EXP_BYTES).unwrap();
+        for e in 0..N_VRAM {
+            let bytes = expert_bytes(e);
+            unsafe {
+                check_cuda(
+                    ffi::ds_cuda_memcpy_h2d(
+                        vram_slab.as_ptr().add(e * EXP_BYTES).cast_mut().cast(),
+                        bytes.as_ptr().cast(),
+                        EXP_BYTES,
+                        stream.raw(),
+                    ),
+                    "copy vram expert",
+                )
+                .unwrap();
+            }
+            stream.sync().unwrap();
+        }
+        for e in 0..N_COLD {
+            host_slab.as_mut_slice()[e * EXP_BYTES..(e + 1) * EXP_BYTES]
+                .copy_from_slice(&expert_bytes(N_VRAM + e));
+        }
+        let table_host: Vec<_> = (0..N_EXP)
+            .map(|e| {
+                let (base, is_vram) = if e < N_VRAM {
+                    (unsafe { vram_slab.as_ptr().add(e * EXP_BYTES) }, 1)
+                } else {
+                    (unsafe { host_slab.as_ptr().add((e - N_VRAM) * EXP_BYTES) }, 0)
+                };
+                ffi::DsGgufExpertPtrs {
+                    w1: base,
+                    w2: unsafe { base.add(GATE_BYTES) },
+                    w3: unsafe { base.add(GATE_BYTES + DOWN_BYTES) },
+                    is_vram,
+                    dtype_w1: DsGgufType::IQ2_S as i32,
+                    dtype_w2: DsGgufType::IQ3_S as i32,
+                    dtype_w3: DsGgufType::IQ2_S as i32,
+                }
+            })
+            .collect();
+        let table_dev = DeviceBuf::from_slice(&table_host, &stream).unwrap();
+        let staging_bytes = 64 * 1024 * 1024usize;
+        let staging = DeviceBuf::<u8>::alloc(staging_bytes).unwrap();
+        let ring_bytes = unsafe { ffi::ds_gguf_decode_ring_layer_bytes(RING_SLOTS) };
+        assert!(ring_bytes >= RING_SLOTS as usize * EXP_BYTES);
+        let ring = DeviceBuf::<u8>::alloc(ring_bytes).unwrap();
+        unsafe {
+            check_cuda(
+                ffi::ds_gguf_decode_ring_init(ring.as_ptr().cast_mut().cast(), 1, RING_SLOTS, stream.raw()),
+                "init ring",
+            )
+            .unwrap();
+        }
+        let mut scratch = DeviceBuf::<u16>::alloc(8 * TOP_K * INTER).unwrap();
+        let mut out_ref = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
+        let mut out_ring = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
+        let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(8, TOP_K as i32, N_EXP as i32) };
+        let mut plan = DeviceBuf::<i32>::alloc(plan_elems).unwrap();
+        let mut partials = DeviceBuf::<f32>::alloc(8 * TOP_K * HIDDEN).unwrap();
+        let x_dev = DeviceBuf::from_slice(&gguf_test_input(8 * HIDDEN), &stream).unwrap();
+
+        let run = |ids_dev: &DeviceBuf<i32>, w_dev: &DeviceBuf<f32>, m: usize, out: &mut DeviceBuf<f32>,
+                   scratch: &mut DeviceBuf<u16>, plan: &mut DeviceBuf<i32>, partials: &mut DeviceBuf<f32>,
+                   ring_ptr: *mut c_void, slots: i32| unsafe {
+            check_cuda(
+                ffi::ds_gguf_moe_routed_decode_overlapped(
+                    x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), table_dev.as_ptr(),
+                    scratch.as_mut_ptr(), out.as_mut_ptr(),
+                    m as i32, TOP_K as i32, HIDDEN as i32, INTER as i32, 7.0, 1.0, 1,
+                    N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
+                    plan.as_mut_ptr(), partials.as_mut_ptr(),
+                    staging.as_ptr().cast_mut().cast(), staging_bytes,
+                    ring_ptr, slots,
+                    stream.raw(), stage_stream.raw(), ev_start.raw(), ev_done.raw(),
+                ),
+                "overlapped decode",
+            )
+            .unwrap();
+        };
+        // Steps cover a miss, a hit, eviction of the least recently used slot,
+        // a re-miss after eviction, and M=6 overflow from the ring into the buffer.
+        let c = |i: usize| (N_VRAM + i) as i32;
+        let steps: Vec<Vec<i32>> = vec![
+            vec![0, 1, 2, c(0), 4, 5],
+            vec![0, c(0), 2, 3, 4, 5],
+            vec![c(1), 1, c(0), 3, 4, 5],
+            vec![0, 1, 2, c(2), 4, 5],
+            vec![c(1), 1, 2, 3, 4, 5],
+            vec![0, c(0), 2, 3, 4, 5],
+            (0..36).map(|r| if r % 5 == 0 { c(3 + (r / 5) % 8) } else { (r % N_VRAM) as i32 }).collect(),
+            vec![0, c(0), c(1), c(3), 4, 5, 6, 7, c(4), 9, 10, 11],
+        ];
+        for (step, ids) in steps.iter().enumerate() {
+            let m = ids.len() / TOP_K;
+            let weights: Vec<f32> = (0..ids.len()).map(|r| 0.15 + 0.02 * ((r % TOP_K) as f32)).collect();
+            let ids_dev = DeviceBuf::from_slice(ids, &stream).unwrap();
+            let w_dev = DeviceBuf::from_slice(&weights, &stream).unwrap();
+            run(&ids_dev, &w_dev, m, &mut out_ref, &mut scratch, &mut plan, &mut partials,
+                std::ptr::null_mut(), 0);
+            run(&ids_dev, &w_dev, m, &mut out_ring, &mut scratch, &mut plan, &mut partials,
+                ring.as_ptr().cast_mut().cast(), RING_SLOTS);
+            stream.sync().unwrap();
+            let mut a = vec![0.0f32; 8 * HIDDEN];
+            let mut b = vec![0.0f32; 8 * HIDDEN];
+            out_ref.copy_to_host(&mut a, &stream).unwrap();
+            out_ring.copy_to_host(&mut b, &stream).unwrap();
+            let n = m * HIDDEN;
+            assert!(
+                a[..n].iter().zip(&b[..n]).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "ring output differs at step {step} (M={m}): max_diff={}",
+                gguf_max_abs(&a[..n], &b[..n])
+            );
+        }
+
+        // Repeated single-row cold expert: every call after the first is a ring hit.
+        let ids = vec![0, 1, c(5), 3, 4, 5];
+        let weights: Vec<f32> = (0..TOP_K).map(|r| 0.15 + 0.02 * r as f32).collect();
+        let ids_dev = DeviceBuf::from_slice(&ids, &stream).unwrap();
+        let w_dev = DeviceBuf::from_slice(&weights, &stream).unwrap();
+        let mut time = |ring_ptr: *mut c_void, slots: i32| {
+            run(&ids_dev, &w_dev, 1, &mut out_ring, &mut scratch, &mut plan, &mut partials, ring_ptr, slots);
+            stream.sync().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                run(&ids_dev, &w_dev, 1, &mut out_ring, &mut scratch, &mut plan, &mut partials, ring_ptr, slots);
+            }
+            stream.sync().unwrap();
+            t.elapsed().as_secs_f64() * 1e6 / 20.0
+        };
+        let no_ring_us = time(std::ptr::null_mut(), 0);
+        let ring_us = time(ring.as_ptr().cast_mut().cast(), RING_SLOTS);
+        eprintln!("MAYA_S_RING M=1 repeated cold=1: no_ring={no_ring_us:.1}us ring_hit={ring_us:.1}us speedup={:.2}x", no_ring_us / ring_us);
+    }
+
+    #[test]
     fn gguf_iq3_decode_overlapped_matches_sequential_and_measures_speedup() {
         let rig = RigCluster::init().expect("initialize RTX 3090 rig");
         rig.set_device(0).unwrap();
@@ -7128,6 +7311,7 @@ mod tests {
                         N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
                         plan.as_mut_ptr(), partials.as_mut_ptr(),
                         staging.as_ptr().cast_mut().cast(), staging_bytes,
+                        std::ptr::null_mut(), 0,
                         stream.raw(), stage_stream.raw(), ev_start.raw(), ev_done.raw(),
                     ),
                     "ovl fwd",
@@ -7180,6 +7364,7 @@ mod tests {
                         N_EXP as i32, DsGgufType::IQ2_S as i32, DsGgufType::IQ3_S as i32,
                         plan.as_mut_ptr(), partials.as_mut_ptr(),
                         staging.as_ptr().cast_mut().cast(), staging_bytes,
+                        std::ptr::null_mut(), 0,
                         stream.raw(), stage_stream.raw(), ev_start.raw(), ev_done.raw(),
                     );
                 }

@@ -1056,6 +1056,58 @@ struct GpuExecCtx {
     ev_join_ffn: CudaEvent,
     ev_cold_stage_start: CudaEvent,
     ev_cold_stage_done: CudaEvent,
+    decode_ring: Option<GgufDecodeRing>,
+}
+
+/// Per-layer rings of recently staged Maya-S decode experts for one GPU's
+/// backbone layers, laid out back to back in pipeline-layer order.
+struct GgufDecodeRing {
+    buf: DeviceBuf<u8>,
+    layer_bytes: usize,
+    slots: i32,
+}
+
+impl GgufDecodeRing {
+    fn alloc(layers: usize, slots: i32, stream: &CudaStream) -> Result<Self> {
+        // SAFETY: Pure size query.
+        let layer_bytes = unsafe { ffi::ds_gguf_decode_ring_layer_bytes(slots) };
+        ensure!(layer_bytes > 0, "invalid GGUF decode ring size {slots}");
+        let buf = DeviceBuf::<u8>::alloc(layers * layer_bytes)?;
+        check_cuda(
+            // SAFETY: The buffer holds `layers` rings of `layer_bytes` on this device.
+            unsafe {
+                ffi::ds_gguf_decode_ring_init(
+                    buf.as_ptr().cast_mut().cast(),
+                    i32::try_from(layers)?,
+                    slots,
+                    stream.raw(),
+                )
+            },
+            "initialize GGUF decode rings",
+        )?;
+        stream.sync()?;
+        Ok(Self {
+            buf,
+            layer_bytes,
+            slots,
+        })
+    }
+
+    /// The ring for a backbone layer owned by this GPU.
+    fn layer(&self, lid: usize) -> Option<(*mut std::ffi::c_void, i32)> {
+        if lid >= ds41::NUM_HIDDEN_LAYERS {
+            return None;
+        }
+        let first = ds_config::hw::PIPELINE_LAYER_RANGES[ds_config::hw::layer_gpu_index(lid)].0;
+        Some((
+            self.buf
+                .as_ptr()
+                .wrapping_add((lid - first) * self.layer_bytes)
+                .cast_mut()
+                .cast(),
+            self.slots,
+        ))
+    }
 }
 
 impl GpuExecCtx {
@@ -1151,6 +1203,7 @@ impl GpuExecCtx {
             ev_join_ffn: CudaEvent::new()?,
             ev_cold_stage_start: CudaEvent::new()?,
             ev_cold_stage_done: CudaEvent::new()?,
+            decode_ring: None,
         })
     }
 }
@@ -3655,6 +3708,7 @@ struct GgufDecodeStage<'a> {
     stream: &'a CudaStream,
     ev_start: &'a CudaEvent,
     ev_done: &'a CudaEvent,
+    ring: Option<(*mut std::ffi::c_void, i32)>,
 }
 
 struct GgufExpertPrefill<'a> {
@@ -4140,6 +4194,8 @@ impl GgufExperts {
                                     partials,
                                     work.staging.as_ptr().cast_mut().cast(),
                                     work.staging.len() * size_of::<u16>(),
+                                    ds.ring.map_or(std::ptr::null_mut(), |r| r.0),
+                                    ds.ring.map_or(0, |r| r.1),
                                     stream.raw(),
                                     ds.stream.raw(),
                                     ds.ev_start.raw(),

@@ -196,7 +196,12 @@ int ds_gguf_moe_routed_decode_overlapped(
     int m, int top_k, int hidden_size, int moe_inter, float swiglu_limit,
     float routed_scaling_factor, int zero_out, int n_experts, int dtype_w13, int dtype_w2,
     int32_t* route_plan, float* partials, void* staging_scratch, size_t staging_bytes,
+    void* ring, int ring_slots,
     ds_stream_t stream, ds_stream_t stage_stream, void* ev_start, void* ev_done);
+// Per-layer decode ring of recently staged Maya-S experts: bytes for one layer, and
+// metadata initialization for `layers` consecutive rings of that size.
+size_t ds_gguf_decode_ring_layer_bytes(int slots);
+int ds_gguf_decode_ring_init(void* base, int layers, int slots, ds_stream_t stream);
 // Auxiliary stream copies packed weights into banks that the compute stream
 // recycles only after signaling the corresponding consumed event.
 typedef struct DsGgufPrefillTransfer {

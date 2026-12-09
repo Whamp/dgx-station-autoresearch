@@ -4137,6 +4137,196 @@ __global__ void stage_iq3_decode_experts_fast(
     }
 }
 
+// Decode ring layout: a small metadata header, then slots sized for the
+// largest Maya-S expert (IQ2_S w1/w3 + IQ3_S w2 at 5120 x 2304).
+constexpr int kDecodeRingMaxSlots = 8;
+constexpr size_t kDecodeRingHeaderBytes = 256;
+constexpr int kDecodePlanMaxCopies = 16;
+constexpr size_t kDecodePlanBytes = 256;
+constexpr size_t kDecodeRingSlotBytes = static_cast<size_t>(5120 * 2304 / 256) * (2 * 82 + 110);
+
+// Per-layer ring of recently staged Maya-S decode experts. Consecutive decode
+// steps often route to the same cold expert at a layer; a ring hit reuses the
+// already-copied weights instead of another PCIe transfer. Bytes are copied
+// unchanged, so results are bit-identical. Each ring belongs to one backbone
+// layer on one GPU and is only touched in that GPU's stream order.
+struct DsGgufDecodeRingMeta {
+    int32_t owner[kDecodeRingMaxSlots];
+    uint32_t stamp[kDecodeRingMaxSlots];
+    uint32_t clock;
+};
+static_assert(sizeof(DsGgufDecodeRingMeta) <= kDecodeRingHeaderBytes);
+
+struct Iq3DecodePlan {
+    int32_t num_cold;
+    int32_t n_copy;
+    int32_t copy_ids[kDecodePlanMaxCopies];
+    uint4* copy_dst[kDecodePlanMaxCopies];
+};
+static_assert(sizeof(Iq3DecodePlan) <= kDecodePlanBytes);
+
+__global__ void init_decode_rings(uint8_t* base, int layers, size_t layer_bytes) {
+    const int layer = blockIdx.x;
+    if (layer >= layers || threadIdx.x != 0) return;
+    auto* meta = reinterpret_cast<DsGgufDecodeRingMeta*>(base + static_cast<size_t>(layer) * layer_bytes);
+    for (int s = 0; s < kDecodeRingMaxSlots; ++s) {
+        meta->owner[s] = -1;
+        meta->stamp[s] = 0;
+    }
+    meta->clock = 0;
+}
+
+// One block plans the step: ring hits need no copy; misses fill the least
+// recently used ring slot not needed by this step, then the shared buffer.
+// Highest-multiplicity cold experts are placed first.
+__global__ void __launch_bounds__(64) stage_iq3_decode_plan(
+    const int32_t* __restrict__ ids, int n_routes,
+    const DsGgufExpertPtrs* __restrict__ source, DsGgufExpertPtrs* __restrict__ selected,
+    uint4* __restrict__ buffer, int capacity, uint8_t* __restrict__ ring, int ring_slots,
+    int count, int gate_words, int down_words, Iq3DecodePlan* __restrict__ plan) {
+    __shared__ int32_t s_ids[64];
+    __shared__ int32_t s_uniq[64];
+    __shared__ int8_t s_hits[64];
+    __shared__ uint4* s_dst[64];
+    __shared__ int s_n_cold;
+
+    const int tx = threadIdx.x;
+    if (tx < n_routes) s_ids[tx] = ids[tx];
+    __syncthreads();
+    if (tx == 0) {
+        int n_cold = 0;
+        for (int i = 0; i < n_routes; ++i) {
+            const int eid = s_ids[i];
+            if (eid < 0 || eid >= count || source[eid].is_vram) continue;
+            int found = -1;
+            for (int c = 0; c < n_cold; ++c) {
+                if (s_uniq[c] == eid) { found = c; break; }
+            }
+            if (found >= 0) {
+                s_hits[found]++;
+            } else {
+                s_uniq[n_cold] = eid;
+                s_hits[n_cold] = 1;
+                ++n_cold;
+            }
+        }
+        for (int ord = 0; ord < n_cold; ++ord) {
+            int best = ord;
+            for (int c = ord + 1; c < n_cold; ++c) {
+                if (s_hits[c] > s_hits[best]) best = c;
+            }
+            if (best != ord) {
+                const int32_t t_id = s_uniq[ord]; s_uniq[ord] = s_uniq[best]; s_uniq[best] = t_id;
+                const int8_t t_h = s_hits[ord]; s_hits[ord] = s_hits[best]; s_hits[best] = t_h;
+            }
+            s_dst[ord] = nullptr;
+        }
+        const size_t exp_words = static_cast<size_t>(2 * gate_words + down_words);
+        auto* meta = reinterpret_cast<DsGgufDecodeRingMeta*>(ring);
+        auto* slots = reinterpret_cast<uint4*>(ring + kDecodeRingHeaderBytes);
+        const uint32_t now = meta->clock + 1;
+        meta->clock = now;
+        unsigned used = 0;
+        for (int c = 0; c < n_cold; ++c) {
+            for (int s = 0; s < ring_slots; ++s) {
+                if (meta->owner[s] == s_uniq[c]) {
+                    s_dst[c] = slots + static_cast<size_t>(s) * exp_words;
+                    meta->stamp[s] = now;
+                    used |= 1u << s;
+                    break;
+                }
+            }
+        }
+        int n_copy = 0;
+        int next_buffer = 0;
+        for (int c = 0; c < n_cold && n_copy < kDecodePlanMaxCopies; ++c) {
+            if (s_dst[c]) continue;
+            int victim = -1;
+            for (int s = 0; s < ring_slots; ++s) {
+                if ((used >> s) & 1u) continue;
+                if (victim < 0 || meta->stamp[s] < meta->stamp[victim]) victim = s;
+            }
+            if (victim >= 0) {
+                meta->owner[victim] = s_uniq[c];
+                meta->stamp[victim] = now;
+                used |= 1u << victim;
+                s_dst[c] = slots + static_cast<size_t>(victim) * exp_words;
+            } else if (next_buffer < capacity) {
+                s_dst[c] = buffer + static_cast<size_t>(next_buffer++) * exp_words;
+            } else {
+                continue;
+            }
+            plan->copy_ids[n_copy] = s_uniq[c];
+            plan->copy_dst[n_copy] = s_dst[c];
+            ++n_copy;
+        }
+        plan->num_cold = n_cold;
+        plan->n_copy = n_copy;
+        s_n_cold = n_cold;
+    }
+    __syncthreads();
+    if (tx < n_routes) {
+        const int id = s_ids[tx];
+        if (id < 0 || id >= count) return;
+        for (int j = 0; j < tx; ++j) {
+            if (s_ids[j] == id) return;
+        }
+        auto expert = source[id];
+        if (!expert.is_vram) {
+            for (int c = 0; c < s_n_cold; ++c) {
+                if (s_uniq[c] != id) continue;
+                if (uint4* base = s_dst[c]) {
+                    expert.w1 = reinterpret_cast<const uint8_t*>(base);
+                    expert.w2 = reinterpret_cast<const uint8_t*>(base + gate_words);
+                    expert.w3 = reinterpret_cast<const uint8_t*>(base + gate_words + down_words);
+                    expert.is_vram = 1;
+                }
+                break;
+            }
+        }
+        selected[id] = expert;
+    }
+}
+
+// Copy the planned experts over PCIe (16 CTAs saturate PCIe 4.0 x16 on RTX 3090).
+__global__ void stage_iq3_decode_copy(
+    const DsGgufExpertPtrs* __restrict__ source, const Iq3DecodePlan* __restrict__ plan,
+    int gate_words, int down_words) {
+    const int n = plan->n_copy;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int k = 0; k < n; ++k) {
+        const auto expert = source[plan->copy_ids[k]];
+        uint4* dst_w1 = plan->copy_dst[k];
+        uint4* dst_w2 = dst_w1 + gate_words;
+        uint4* dst_w3 = dst_w2 + down_words;
+        const auto* src_w1 = reinterpret_cast<const uint4*>(expert.w1);
+        const auto* src_w2 = reinterpret_cast<const uint4*>(expert.w2);
+        const auto* src_w3 = reinterpret_cast<const uint4*>(expert.w3);
+        for (int i = tid; i < gate_words; i += stride) {
+            uint4 v;
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(src_w1 + i));
+            dst_w1[i] = v;
+        }
+        for (int i = tid; i < down_words; i += stride) {
+            uint4 v;
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(src_w2 + i));
+            dst_w2[i] = v;
+        }
+        for (int i = tid; i < gate_words; i += stride) {
+            uint4 v;
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(src_w3 + i));
+            dst_w3[i] = v;
+        }
+    }
+}
+
 struct ExpertGroup {
     int expert;
     int start;
@@ -6851,8 +7041,13 @@ int ds_gguf_moe_routed_decode_overlapped(
     int m, int top_k, int hidden, int inter, float swiglu_limit, float routed_scaling_factor,
     int zero_out, int n_experts, int dtype_w13, int dtype_w2,
     int32_t* route_plan, float* partials, void* staging_scratch, size_t staging_bytes,
+    void* ring, int ring_slots,
     ds_stream_t stream, ds_stream_t stage_stream, void* ev_start, void* ev_done) {
     if (!valid_moe(input, topk_ids, topk_weights, source_experts, scratch, output, m, top_k, hidden, inter, n_experts)) {
+        return cudaErrorInvalidValue;
+    }
+    if (ring && (ring_slots < 1 || ring_slots > kDecodeRingMaxSlots ||
+                 reinterpret_cast<uintptr_t>(ring) % alignof(uint4) != 0)) {
         return cudaErrorInvalidValue;
     }
     const bool eligible = !gguf_exact_reference() &&
@@ -6881,15 +7076,18 @@ int ds_gguf_moe_routed_decode_overlapped(
     constexpr size_t blocks = 5120 * 2304 / 256;
     const int gate = blocks * (dtype_w13 == DS_GGUF_IQ2_S ? block_bytes<DS_GGUF_IQ2_S> : block_bytes<DS_GGUF_IQ2_XXS>) / sizeof(uint4);
     const int down = blocks * (dtype_w2 == DS_GGUF_IQ3_S ? block_bytes<DS_GGUF_IQ3_S> : block_bytes<DS_GGUF_IQ3_XXS>) / sizeof(uint4);
+    static_assert(kDecodeRingSlotBytes == blocks * (2 * block_bytes<DS_GGUF_IQ2_S> + block_bytes<DS_GGUF_IQ3_S>));
     const size_t header = (static_cast<size_t>(n_experts) * sizeof(DsGgufExpertPtrs) + 15) & ~size_t(15);
-    if (staging_bytes <= header + 16) {
+    // The ring path keeps its step plan (with the cold count first) between the table and buffer.
+    const size_t plan_bytes = ring ? kDecodePlanBytes : 16;
+    if (staging_bytes <= header + plan_bytes) {
         return ds_gguf_moe_routed_forward_typed(
             input, topk_ids, topk_weights, source_experts, scratch, output, m, top_k, hidden, inter,
             swiglu_limit, routed_scaling_factor, zero_out, n_experts, dtype_w13, dtype_w2,
             route_plan, partials, stream);
     }
-    const int capacity = min(size_t(8), (staging_bytes - header - 16) / ((2 * gate + down) * sizeof(uint4)));
-    if (capacity == 0) {
+    const int capacity = min(size_t(8), (staging_bytes - header - plan_bytes) / ((2 * gate + down) * sizeof(uint4)));
+    if (capacity == 0 && !ring) {
         return ds_gguf_moe_routed_forward_typed(
             input, topk_ids, topk_weights, source_experts, scratch, output, m, top_k, hidden, inter,
             swiglu_limit, routed_scaling_factor, zero_out, n_experts, dtype_w13, dtype_w2,
@@ -6903,7 +7101,7 @@ int ds_gguf_moe_routed_decode_overlapped(
     auto* base = static_cast<uint8_t*>(staging_scratch);
     auto* selected = reinterpret_cast<DsGgufExpertPtrs*>(base);
     auto* d_num_cold = reinterpret_cast<int32_t*>(base + header);
-    auto* buffer = reinterpret_cast<uint4*>(base + header + 16);
+    auto* buffer = reinterpret_cast<uint4*>(base + header + plan_bytes);
     const size_t routes = static_cast<size_t>(m) * top_k;
 
     // Fork PCIe staging of cold experts onto stage_stream (16 CTAs saturate PCIe Gen4 x16
@@ -6912,9 +7110,19 @@ int ds_gguf_moe_routed_decode_overlapped(
     if (err != cudaSuccess) return err;
     err = cudaStreamWaitEvent(stage_st, start_ev, 0);
     if (err != cudaSuccess) return err;
-    stage_iq3_decode_experts_fast<<<16, 256, 0, stage_st>>>(
-        topk_ids, static_cast<int>(routes), source_experts, selected, buffer,
-        n_experts, capacity, gate, down, d_num_cold);
+    if (ring) {
+        auto* step_plan = reinterpret_cast<Iq3DecodePlan*>(base + header);
+        stage_iq3_decode_plan<<<1, 64, 0, stage_st>>>(
+            topk_ids, static_cast<int>(routes), source_experts, selected, buffer, capacity,
+            static_cast<uint8_t*>(ring), ring_slots, n_experts, gate, down, step_plan);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+        stage_iq3_decode_copy<<<16, 256, 0, stage_st>>>(source_experts, step_plan, gate, down);
+    } else {
+        stage_iq3_decode_experts_fast<<<16, 256, 0, stage_st>>>(
+            topk_ids, static_cast<int>(routes), source_experts, selected, buffer,
+            n_experts, capacity, gate, down, d_num_cold);
+    }
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
     err = cudaEventRecord(done_ev, stage_st);
@@ -7030,6 +7238,19 @@ int ds_gguf_moe_routed_forward(
     return ds_gguf_moe_routed_forward_checked(
         input, topk_ids, topk_weights, experts, scratch, output, m, top_k, hidden, inter,
         swiglu_limit, routed_scaling_factor, zero_out, INT_MAX, stream);
+}
+
+size_t ds_gguf_decode_ring_layer_bytes(int slots) {
+    if (slots < 1 || slots > kDecodeRingMaxSlots) return 0;
+    return kDecodeRingHeaderBytes + static_cast<size_t>(slots) * kDecodeRingSlotBytes;
+}
+
+int ds_gguf_decode_ring_init(void* base, int layers, int slots, ds_stream_t stream) {
+    const size_t layer_bytes = ds_gguf_decode_ring_layer_bytes(slots);
+    if (!base || layers < 1 || layer_bytes == 0) return cudaErrorInvalidValue;
+    init_decode_rings<<<layers, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<uint8_t*>(base), layers, layer_bytes);
+    return cudaGetLastError();
 }
 
 } // extern "C"
