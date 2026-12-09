@@ -20,7 +20,7 @@ Link an existing Project Maya DeepSeek-V4.1-Flash-1017 GGUF directory at ./model
 ln -s /mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G models/deepseek-4.1-flash-1017\n\
 (or point to DeepSeek-V4.1-Flash-1017-GGUF/Maya-S). Preserve valid existing links.";
 
-/// Verified UUIDs of `server60`'s four NVIDIA GeForce RTX 3090 GPUs (Ampere SM 8.6, 24 GiB GDDR6X each).
+/// Verified UUIDs of `server60`'s four NVIDIA `GeForce` RTX 3090 GPUs (Ampere SM 8.6, 24 GiB GDDR6X each).
 pub const RTX3090_UUIDS: [&str; 4] = [
     "GPU-b7d91730-fe96-db79-403e-14436f8d5a4e", // NVML 0, PCIe 0000:01:00.0, Gen4 x16 (~26.2 GB/s)
     "GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017", // NVML 1, PCIe 0000:2B:00.0, Gen4 x16
@@ -49,9 +49,9 @@ pub mod hw {
     pub const TOTAL_VRAM_BYTES: usize = TOTAL_VRAM_MIB * 1024 * 1024;
     /// Per-GPU safety headroom reserved for CUDA context, cuBLASLt, and activation scratch (MiB).
     pub const VRAM_SAFETY_RESERVE_MIB: usize = 768;
-    /// Per-GPU PCIe Gen4 link width.
+    /// Per-GPU `PCIe` Gen4 link width.
     pub const PCIE_LANES: [u8; 4] = [16, 16, 16, 16];
-    /// Measured per-GPU host↔device PCIe Gen4 bandwidth in GB/s.
+    /// Measured per-GPU host↔device `PCIe` Gen4 bandwidth in GB/s.
     pub const PCIE_BW_GBS: [f32; 4] = [26.2, 26.3, 26.3, 26.3];
     /// AMD Ryzen Threadripper PRO 3945WX physical cores (Zen 2, 1 NUMA node, slow microcode `pdep`).
     pub const CPU_CORES: usize = 12;
@@ -59,7 +59,7 @@ pub mod hw {
     pub const CPU_THREADS: usize = 24;
     /// Usable Linux DDR4 system RAM on `server60` (~123 GiB out of 128 GB physical, 0 swap).
     pub const HOST_RAM_GIB: usize = 123;
-    /// Default target per-request context matching Project Maya's live 512K DeepSeek config.
+    /// Default target per-request context matching Project Maya's live 512K `DeepSeek` config.
     pub const DEFAULT_CONTEXT_TOKENS: usize = 524_288;
     /// Full native per-request context capacity (1,048,576 tokens, matching Project Maya 1M configs).
     pub const MAX_CONTEXT_TOKENS: usize = 1_048_576;
@@ -74,10 +74,10 @@ pub mod hw {
     pub const PIPELINE_LAYER_RANGES: [(usize, usize); NUM_GPUS] =
         [(0, 10), (10, 20), (20, 30), (30, 40)];
 
-    /// Device ordinals for the three DSpark draft stages in execution order.
+    /// Device ordinals for the three `DSpark` draft stages in execution order.
     pub const DSPARK_STAGE_GPUS: [usize; super::ds41::NUM_MTP_LAYERS] = [0, 1, 2];
 
-    /// Device ordinals for the three DFly2 draft stages in execution order.
+    /// Device ordinals for the three `DFly2` draft stages in execution order.
     pub const DFLY2_STAGE_GPUS: [usize; 3] = [0, 1, 2];
 
     /// Return the owning RTX 3090 ordinal (`0..4`) for backbone layer `layer_id`.
@@ -96,179 +96,313 @@ pub mod hw {
 }
 
 /// Compile-time exact architecture constants for DeepSeek-V4.1-Flash-1017.
-#[allow(missing_docs, reason = "self-documenting architecture constants")]
 pub mod ds41 {
+    /// Token vocabulary size of the embedding table and LM head.
     pub const VOCAB_SIZE: usize = 129_280;
+    /// Residual stream (model) width.
     pub const HIDDEN_SIZE: usize = 5_120;
+    /// Intermediate width of each routed or shared expert FFN.
     pub const MOE_INTERMEDIATE_SIZE: usize = 2_304;
+    /// Number of backbone transformer layers.
     pub const NUM_HIDDEN_LAYERS: usize = 40;
+    /// Number of `DSpark` multi-token-prediction draft layers.
     pub const NUM_MTP_LAYERS: usize = 3;
+    /// Attention heads per layer.
     pub const NUM_ATTENTION_HEADS: usize = 64;
+    /// Width of one attention head.
     pub const HEAD_DIM: usize = 512;
+    /// Part of each query/key head that carries rotary position encoding.
     pub const QK_ROPE_HEAD_DIM: usize = 64;
+    /// Rank of the low-rank query projection.
     pub const Q_LORA_RANK: usize = 1_280;
+    /// Rank of each group of the low-rank output projection.
     pub const O_LORA_RANK: usize = 1_024;
+    /// Number of head groups in the low-rank output projection.
     pub const O_GROUPS: usize = 8;
+    /// Sliding attention window in tokens.
     pub const SLIDING_WINDOW: usize = 128;
+    /// Clamp limit applied inside the `SwiGLU` expert activation.
     pub const SWIGLU_LIMIT: f32 = 10.0;
+    /// Epsilon of the backbone RMS norms.
     pub const RMS_NORM_EPS: f32 = 1e-20;
+    /// Routed experts per `MoE` layer.
     pub const N_ROUTED_EXPERTS: usize = 384;
+    /// Always-active shared experts per `MoE` layer.
     pub const N_SHARED_EXPERTS: usize = 1;
+    /// Routed experts selected per token.
     pub const NUM_EXPERTS_PER_TOK: usize = 6;
+    /// Scale applied to the combined routed-expert output.
     pub const ROUTED_SCALING_FACTOR: f32 = 1.5;
+    /// Hyper-connection multiplier: residual streams carried per token.
     pub const HC_MULT: usize = 4;
+    /// Sinkhorn iterations used to normalize the hyper-connection mixing matrix.
     pub const HC_SINKHORN_ITERS: usize = 20;
+    /// Epsilon used by the hyper-connection normalization.
     pub const HC_EPS: f32 = 1e-6;
+    /// Hyper-connection mixing coefficients per token: `(2 + HC_MULT) * HC_MULT`.
     pub const MIX_HC: usize = (2 + HC_MULT) * HC_MULT; // 24
 
+    /// Elements per scale block of FP8 weights.
     pub const FP8_BLOCK_SIZE: usize = 32;
+    /// Elements per scale block of FP4 (MXFP4) weights.
     pub const FP4_BLOCK_SIZE: usize = 32;
+    /// Elements per scale block of FP4 compressed-KV data.
     pub const COMPRESSED_KV_FP4_BLOCK_SIZE: usize = 16;
 
+    /// Layers that own the four compressed MLA KV caches.
     pub const KV_SOURCE_LAYER_IDS: [usize; 4] = [2, 8, 14, 20];
+    /// Layers that own the eight Lightning Indexer key projections.
     pub const INDEX_SOURCE_LAYER_IDS: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
+    /// Lightning Indexer heads.
     pub const INDEX_N_HEADS: usize = 32;
+    /// Width of one Lightning Indexer head.
     pub const INDEX_HEAD_DIM: usize = 128;
+    /// Positions kept by the Lightning Indexer top-k selection.
     pub const INDEX_TOPK: usize = 512;
+    /// Layer that produces the candidate block list used by later layers.
     pub const CANDIDATE_SOURCE_LAYER_ID: usize = 20;
+    /// Candidate blocks kept per row by the candidate selection.
     pub const CANDIDATE_TOPK_BLOCKS: usize = 2_048;
+    /// Compressed positions per candidate block.
     pub const CANDIDATE_BLOCK_SIZE: usize = 8;
 
+    /// Layers that have an Engram lookup table.
     pub const ENGRAM_LAYER_IDS: [usize; 2] = [1, 14];
+    /// Rows in each Engram table, in `ENGRAM_LAYER_IDS` order.
     pub const ENGRAM_NUM_EMBEDDINGS: [usize; 2] = [384_006_168, 384_016_682];
+    /// Largest n-gram hashed by Engram.
     pub const ENGRAM_MAX_NGRAM_SIZE: usize = 4;
+    /// Base Engram hash vocabulary size from the checkpoint.
     pub const ENGRAM_VOCAB_SIZE: usize = 16_000_000;
+    /// Engram hash heads per n-gram size.
     pub const ENGRAM_N_HEADS: usize = 8;
+    /// Width of one Engram embedding row.
     pub const ENGRAM_HEAD_DIM: usize = 256;
+    /// Token id used to pad Engram n-gram windows.
     pub const ENGRAM_PAD_TOKEN_ID: u32 = 2;
+    /// Size of the normalized (compressed) token vocabulary Engram hashes.
     pub const ENGRAM_COMPRESSED_VOCAB_SIZE: usize = 99_092;
+    /// Engram hash columns per token: one per head for each n-gram size from 2 up.
     pub const ENGRAM_HASH_COLS: usize = (ENGRAM_MAX_NGRAM_SIZE - 1) * ENGRAM_N_HEADS; // 24
 
+    /// Tokens drafted per `DSpark` block.
     pub const DSPARK_BLOCK_SIZE: usize = 5;
+    /// `DSpark` noise token id from the checkpoint metadata.
     pub const DSPARK_NOISE_TOKEN_ID: u32 = 128_799;
+    /// Backbone layers whose hidden states feed the `DSpark` drafter.
     pub const DSPARK_TARGET_LAYER_IDS: [usize; 3] = [37, 38, 39];
+    /// Rank of the `DSpark` Markov bigram head.
     pub const DSPARK_MARKOV_RANK: usize = 256;
+    /// Routed experts per `DSpark` draft layer.
     pub const DSPARK_N_ROUTED_EXPERTS: usize = 128;
+    /// Routed experts selected per token in `DSpark` draft layers.
     pub const DSPARK_NUM_EXPERTS_PER_TOK: usize = 3;
 
     // Native DeepSeek-V4.1 ViT + 3x3 Aligner vision encoder
+    /// Vision encoder transformer layers.
     pub const VISION_NUM_LAYERS: usize = 32;
+    /// Vision encoder hidden width.
     pub const VISION_HIDDEN_SIZE: usize = 1024;
+    /// Vision encoder attention heads.
     pub const VISION_NUM_HEADS: usize = 16;
+    /// Width of one vision encoder attention head.
     pub const VISION_HEAD_DIM: usize = 64;
+    /// Vision encoder MLP intermediate width.
     pub const VISION_INTERMEDIATE_SIZE: usize = 2816;
+    /// Vision patch edge length in pixels.
     pub const VISION_PATCH_SIZE: usize = 14;
+    /// Values per flattened RGB patch.
     pub const VISION_PATCH_DIM: usize = 3 * VISION_PATCH_SIZE * VISION_PATCH_SIZE; // 588
+    /// Rotary embedding base of the vision encoder.
     pub const VISION_ROPE_THETA: f32 = 10_000.0;
+    /// Patch-grid downsampling factor (per side) of the vision aligner.
     pub const VISION_DOWNSAMPLE_RATIO: usize = 3;
+    /// Input width of the vision aligner after downsampling.
     pub const VISION_ALIGNER_IN_DIM: usize =
         VISION_HIDDEN_SIZE * VISION_DOWNSAMPLE_RATIO * VISION_DOWNSAMPLE_RATIO; // 9216
+    /// Maximum image tokens produced for one image.
     pub const VISION_MAX_IMAGE_TOKENS: usize = 1024;
+    /// Minimum pixel count an image is resized to (544 x 544).
     pub const VISION_MIN_PIXELS: usize = 295_936; // 544 * 544
+    /// Epsilon of the vision encoder RMS norms.
     pub const VISION_RMS_NORM_EPS: f32 = 1e-6;
 
+    /// Beginning-of-sequence token id.
     pub const BOS_TOKEN_ID: u32 = 0;
+    /// End-of-sequence token id.
     pub const EOS_TOKEN_ID: u32 = 1;
+    /// Padding token id.
     pub const PAD_TOKEN_ID: u32 = 2;
+    /// System role marker token id.
     pub const SYSTEM_TOKEN_ID: u32 = 128_799;
+    /// User role marker token id.
     pub const USER_TOKEN_ID: u32 = 128_803;
+    /// Assistant role marker token id.
     pub const ASSISTANT_TOKEN_ID: u32 = 128_804;
+    /// `<think>` token id.
     pub const THINK_START_TOKEN_ID: u32 = 128_821;
+    /// `</think>` token id.
     pub const THINK_END_TOKEN_ID: u32 = 128_822;
+    /// DSML tool-call marker token id.
     pub const DSML_TOKEN_ID: u32 = 128_825;
+    /// Image placeholder token id.
     pub const IMAGE_TOKEN_ID: u32 = 129_264;
 }
 
 /// Top-level model configuration loaded from Project Maya's `maya-ds4/ds4.txt` or `config.json`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[allow(missing_docs, reason = "mirrors checkpoint schema fields")]
 pub struct ModelConfig {
+    /// Checkpoint `model_type` string.
     pub model_type: String,
+    /// Beginning-of-sequence token id.
     pub bos_token_id: u32,
+    /// End-of-sequence token id.
     pub eos_token_id: u32,
+    /// Padding token id.
     pub pad_token_id: u32,
     #[serde(default)]
+    /// Image placeholder token id, if the checkpoint has one.
     pub image_token_id: Option<u32>,
+    /// Checkpoint quantization metadata.
     pub quantization_config: QuantizationConfig,
+    /// Text backbone configuration.
     pub text_config: TextConfig,
 }
 
 /// Quantization metadata for the checkpoint.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[allow(missing_docs, reason = "mirrors checkpoint schema fields")]
 pub struct QuantizationConfig {
+    /// Quantization method name (for example `gguf`).
     pub quant_method: String,
+    /// Activation precision scheme.
     pub activation_scheme: String,
+    /// Weight quantization block shape.
     pub weight_block_size: [usize; 2],
+    /// Quantization scale format name.
     pub scale_fmt: String,
+    /// Routed-expert weight data type, if different from the dense weights.
     pub expert_dtype: Option<String>,
 }
 
-/// YaRN RoPE scaling parameters for 1M context.
+/// `YaRN` `RoPE` scaling parameters for 1M context.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[allow(missing_docs, reason = "mirrors checkpoint schema fields")]
 pub struct RopeScalingConfig {
+    /// Scaling type (for example `yarn`).
     pub rope_type: String,
+    /// Context extension factor.
     pub factor: f32,
+    /// `YaRN` fast-rotation boundary.
     pub beta_fast: f32,
+    /// `YaRN` slow-rotation boundary.
     pub beta_slow: f32,
+    /// Context length the base model was trained with.
     pub original_max_position_embeddings: usize,
 }
 
 /// DeepSeek-V4.1 text backbone configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[allow(missing_docs, reason = "mirrors checkpoint schema fields")]
 pub struct TextConfig {
+    /// Token vocabulary size of the embedding table and LM head. See [`ds41::VOCAB_SIZE`].
     pub vocab_size: usize,
+    /// Residual stream (model) width. See [`ds41::HIDDEN_SIZE`].
     pub hidden_size: usize,
+    /// Intermediate width of each routed or shared expert FFN. See [`ds41::MOE_INTERMEDIATE_SIZE`].
     pub moe_intermediate_size: usize,
+    /// Number of backbone transformer layers. See [`ds41::NUM_HIDDEN_LAYERS`].
     pub num_hidden_layers: usize,
+    /// Attention heads per layer. See [`ds41::NUM_ATTENTION_HEADS`].
     pub num_attention_heads: usize,
+    /// Key/value heads per layer (equal to the attention heads for this model).
     pub num_key_value_heads: usize,
+    /// Width of one attention head. See [`ds41::HEAD_DIM`].
     pub head_dim: usize,
+    /// Part of each query/key head that carries rotary position encoding. See [`ds41::QK_ROPE_HEAD_DIM`].
     pub qk_rope_head_dim: usize,
+    /// Rank of the low-rank query projection. See [`ds41::Q_LORA_RANK`].
     pub q_lora_rank: usize,
+    /// Rank of each group of the low-rank output projection. See [`ds41::O_LORA_RANK`].
     pub o_lora_rank: usize,
+    /// Number of head groups in the low-rank output projection. See [`ds41::O_GROUPS`].
     pub o_groups: usize,
+    /// Clamp limit applied inside the `SwiGLU` expert activation. See [`ds41::SWIGLU_LIMIT`].
     pub swiglu_limit: f32,
+    /// Epsilon of the backbone RMS norms. See [`ds41::RMS_NORM_EPS`].
     pub rms_norm_eps: f32,
+    /// Maximum supported position (context length).
     pub max_position_embeddings: usize,
+    /// Rotary embedding base of the sliding-window attention.
     pub rope_theta: f32,
+    /// `YaRN` rotary scaling parameters.
     pub rope_scaling: RopeScalingConfig,
+    /// Routed experts per `MoE` layer. See [`ds41::N_ROUTED_EXPERTS`].
     pub n_routed_experts: usize,
+    /// Always-active shared experts per `MoE` layer. See [`ds41::N_SHARED_EXPERTS`].
     pub n_shared_experts: usize,
+    /// Routed experts selected per token. See [`ds41::NUM_EXPERTS_PER_TOK`].
     pub num_experts_per_tok: usize,
+    /// Router scoring function name (for example `sigmoid`).
     pub scoring_func: String,
+    /// Whether the selected routing weights are renormalized to sum to one.
     pub norm_topk_prob: bool,
+    /// Scale applied to the combined routed-expert output. See [`ds41::ROUTED_SCALING_FACTOR`].
     pub routed_scaling_factor: f32,
+    /// Sliding attention window in tokens. See [`ds41::SLIDING_WINDOW`].
     pub sliding_window: usize,
+    /// Per-layer KV compression ratio (`0`, `1` or `2`), indexed by layer id.
     pub compress_ratios: Vec<usize>,
+    /// Rotary embedding base of the compressed KV attention.
     pub compress_rope_theta: f32,
+    /// Layers that own the four compressed MLA KV caches. See [`ds41::KV_SOURCE_LAYER_IDS`].
     pub kv_source_layer_ids: Vec<usize>,
+    /// Layers that own the eight Lightning Indexer key projections. See [`ds41::INDEX_SOURCE_LAYER_IDS`].
     pub index_source_layer_ids: Vec<usize>,
+    /// Lightning Indexer heads. See [`ds41::INDEX_N_HEADS`].
     pub index_n_heads: usize,
+    /// Width of one Lightning Indexer head. See [`ds41::INDEX_HEAD_DIM`].
     pub index_head_dim: usize,
+    /// Positions kept by the Lightning Indexer top-k selection. See [`ds41::INDEX_TOPK`].
     pub index_topk: usize,
+    /// Layer that produces the candidate block list used by later layers. See [`ds41::CANDIDATE_SOURCE_LAYER_ID`].
     pub candidate_source_layer_id: usize,
+    /// Candidate blocks kept per row by the candidate selection. See [`ds41::CANDIDATE_TOPK_BLOCKS`].
     pub candidate_topk_blocks: usize,
+    /// Compressed positions per candidate block. See [`ds41::CANDIDATE_BLOCK_SIZE`].
     pub candidate_block_size: usize,
+    /// Hyper-connection multiplier: residual streams carried per token. See [`ds41::HC_MULT`].
     pub hc_mult: usize,
+    /// Sinkhorn iterations used to normalize the hyper-connection mixing matrix. See [`ds41::HC_SINKHORN_ITERS`].
     pub hc_sinkhorn_iters: usize,
+    /// Epsilon used by the hyper-connection normalization. See [`ds41::HC_EPS`].
     pub hc_eps: f32,
+    /// Layers that have an Engram lookup table. See [`ds41::ENGRAM_LAYER_IDS`].
     pub engram_layer_ids: Vec<usize>,
+    /// Rows in each Engram table, in `ENGRAM_LAYER_IDS` order. See [`ds41::ENGRAM_NUM_EMBEDDINGS`].
     pub engram_num_embeddings: Vec<usize>,
+    /// Largest n-gram hashed by Engram. See [`ds41::ENGRAM_MAX_NGRAM_SIZE`].
     pub engram_max_ngram_size: usize,
+    /// Base Engram hash vocabulary size from the checkpoint. See [`ds41::ENGRAM_VOCAB_SIZE`].
     pub engram_vocab_size: usize,
+    /// Engram hash heads per n-gram size. See [`ds41::ENGRAM_N_HEADS`].
     pub engram_n_heads: usize,
+    /// Width of one Engram embedding row. See [`ds41::ENGRAM_HEAD_DIM`].
     pub engram_head_dim: usize,
+    /// Token id used to pad Engram n-gram windows. See [`ds41::ENGRAM_PAD_TOKEN_ID`].
     pub engram_pad_token_id: u32,
+    /// Size of the normalized (compressed) token vocabulary Engram hashes. See [`ds41::ENGRAM_COMPRESSED_VOCAB_SIZE`].
     pub engram_compressed_vocab_size: usize,
+    /// Number of `DSpark` multi-token-prediction draft layers. See [`ds41::NUM_MTP_LAYERS`].
     pub num_nextn_predict_layers: usize,
+    /// Tokens drafted per `DSpark` block. See [`ds41::DSPARK_BLOCK_SIZE`].
     pub dspark_block_size: usize,
+    /// `DSpark` noise token id from the checkpoint metadata. See [`ds41::DSPARK_NOISE_TOKEN_ID`].
     pub dspark_noise_token_id: u32,
+    /// Backbone layers whose hidden states feed the `DSpark` drafter. See [`ds41::DSPARK_TARGET_LAYER_IDS`].
     pub dspark_target_layer_ids: Vec<usize>,
+    /// Rank of the `DSpark` Markov bigram head. See [`ds41::DSPARK_MARKOV_RANK`].
     pub dspark_markov_rank: usize,
+    /// Routed experts per `DSpark` draft layer. See [`ds41::DSPARK_N_ROUTED_EXPERTS`].
     pub dspark_n_routed_experts: usize,
+    /// Routed experts selected per token in `DSpark` draft layers. See [`ds41::DSPARK_NUM_EXPERTS_PER_TOK`].
     pub dspark_num_experts_per_tok: usize,
 }
 
@@ -393,156 +527,59 @@ impl ModelConfig {
     pub fn load_from_maya_ds4_txt(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let mut kv: BTreeMap<&str, &str> = BTreeMap::new();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = trimmed.split_once(char::is_whitespace) {
-                kv.insert(k.trim(), v.trim());
-            }
-        }
+        let ds4 = Ds4Txt::parse(&raw, path);
         let mut cfg = Self::deepseek_v41_gguf_default();
-        let parse_usize = |key: &str, dst: &mut usize| -> Result<()> {
-            if let Some(v) = kv.get(key) {
-                *dst = v
-                    .parse::<usize>()
-                    .with_context(|| format!("invalid usize for {key}={v} in {}", path.display()))?;
-            }
-            Ok(())
-        };
-        let parse_u32 = |key: &str, dst: &mut u32| -> Result<()> {
-            if let Some(v) = kv.get(key) {
-                *dst = v
-                    .parse::<u32>()
-                    .with_context(|| format!("invalid u32 for {key}={v} in {}", path.display()))?;
-            }
-            Ok(())
-        };
-        let parse_f32 = |key: &str, dst: &mut f32| -> Result<()> {
-            if let Some(v) = kv.get(key) {
-                *dst = v
-                    .parse::<f32>()
-                    .with_context(|| format!("invalid f32 for {key}={v} in {}", path.display()))?;
-            }
-            Ok(())
-        };
-        let parse_csv_usize = |key: &str, dst: &mut Vec<usize>| -> Result<()> {
-            if let Some(v) = kv.get(key) {
-                let mut out = Vec::new();
-                for part in v.split(',').filter(|s| !s.is_empty()) {
-                    out.push(part.trim().parse::<usize>().with_context(|| {
-                        format!("invalid list item '{part}' for {key} in {}", path.display())
-                    })?);
-                }
-                *dst = out;
-            }
-            Ok(())
-        };
+        let tc = &mut cfg.text_config;
 
-        parse_usize("vocab_size", &mut cfg.text_config.vocab_size)?;
-        parse_usize("hidden_size", &mut cfg.text_config.hidden_size)?;
-        parse_usize("num_hidden_layers", &mut cfg.text_config.num_hidden_layers)?;
-        parse_usize(
-            "num_attention_heads",
-            &mut cfg.text_config.num_attention_heads,
-        )?;
-        cfg.text_config.num_key_value_heads = cfg.text_config.num_attention_heads;
-        parse_usize("head_dim", &mut cfg.text_config.head_dim)?;
-        parse_usize("qk_rope_head_dim", &mut cfg.text_config.qk_rope_head_dim)?;
-        parse_usize("q_lora_rank", &mut cfg.text_config.q_lora_rank)?;
-        parse_usize("o_lora_rank", &mut cfg.text_config.o_lora_rank)?;
-        parse_usize("o_groups", &mut cfg.text_config.o_groups)?;
-        parse_usize("n_routed_experts", &mut cfg.text_config.n_routed_experts)?;
-        parse_usize(
-            "num_experts_per_tok",
-            &mut cfg.text_config.num_experts_per_tok,
-        )?;
-        parse_usize(
-            "moe_intermediate_size",
-            &mut cfg.text_config.moe_intermediate_size,
-        )?;
-        parse_usize("sliding_window", &mut cfg.text_config.sliding_window)?;
-        parse_usize("hc_mult", &mut cfg.text_config.hc_mult)?;
-        parse_usize("hc_sinkhorn_iters", &mut cfg.text_config.hc_sinkhorn_iters)?;
-        parse_f32("hc_eps", &mut cfg.text_config.hc_eps)?;
-        parse_usize("index_n_heads", &mut cfg.text_config.index_n_heads)?;
-        parse_usize("index_head_dim", &mut cfg.text_config.index_head_dim)?;
-        parse_usize("index_topk", &mut cfg.text_config.index_topk)?;
-        parse_usize(
-            "candidate_source_layer_id",
-            &mut cfg.text_config.candidate_source_layer_id,
-        )?;
-        parse_usize(
-            "candidate_topk_blocks",
-            &mut cfg.text_config.candidate_topk_blocks,
-        )?;
-        parse_usize(
-            "candidate_block_size",
-            &mut cfg.text_config.candidate_block_size,
-        )?;
-        parse_usize(
+        ds4.usize("vocab_size", &mut tc.vocab_size)?;
+        ds4.usize("hidden_size", &mut tc.hidden_size)?;
+        ds4.usize("num_hidden_layers", &mut tc.num_hidden_layers)?;
+        ds4.usize("num_attention_heads", &mut tc.num_attention_heads)?;
+        tc.num_key_value_heads = tc.num_attention_heads;
+        ds4.usize("head_dim", &mut tc.head_dim)?;
+        ds4.usize("qk_rope_head_dim", &mut tc.qk_rope_head_dim)?;
+        ds4.usize("q_lora_rank", &mut tc.q_lora_rank)?;
+        ds4.usize("o_lora_rank", &mut tc.o_lora_rank)?;
+        ds4.usize("o_groups", &mut tc.o_groups)?;
+        ds4.usize("n_routed_experts", &mut tc.n_routed_experts)?;
+        ds4.usize("num_experts_per_tok", &mut tc.num_experts_per_tok)?;
+        ds4.usize("moe_intermediate_size", &mut tc.moe_intermediate_size)?;
+        ds4.usize("sliding_window", &mut tc.sliding_window)?;
+        ds4.usize("hc_mult", &mut tc.hc_mult)?;
+        ds4.usize("hc_sinkhorn_iters", &mut tc.hc_sinkhorn_iters)?;
+        ds4.float("hc_eps", &mut tc.hc_eps)?;
+        ds4.usize("index_n_heads", &mut tc.index_n_heads)?;
+        ds4.usize("index_head_dim", &mut tc.index_head_dim)?;
+        ds4.usize("index_topk", &mut tc.index_topk)?;
+        ds4.usize("candidate_source_layer_id", &mut tc.candidate_source_layer_id)?;
+        ds4.usize("candidate_topk_blocks", &mut tc.candidate_topk_blocks)?;
+        ds4.usize("candidate_block_size", &mut tc.candidate_block_size)?;
+        let rope = &mut tc.rope_scaling;
+        ds4.usize(
             "rope_scaling.original_max_position_embeddings",
-            &mut cfg.text_config.rope_scaling.original_max_position_embeddings,
+            &mut rope.original_max_position_embeddings,
         )?;
-        parse_f32("rope_scaling.factor", &mut cfg.text_config.rope_scaling.factor)?;
-        parse_f32(
-            "rope_scaling.beta_fast",
-            &mut cfg.text_config.rope_scaling.beta_fast,
-        )?;
-        parse_f32(
-            "rope_scaling.beta_slow",
-            &mut cfg.text_config.rope_scaling.beta_slow,
-        )?;
-        parse_u32("eos_token_id", &mut cfg.eos_token_id)?;
-        parse_f32("rms_norm_eps", &mut cfg.text_config.rms_norm_eps)?;
-        parse_f32(
-            "routed_scaling_factor",
-            &mut cfg.text_config.routed_scaling_factor,
-        )?;
-        parse_f32("swiglu_limit", &mut cfg.text_config.swiglu_limit)?;
-        parse_f32("rope_theta", &mut cfg.text_config.rope_theta)?;
-        parse_f32(
-            "compress_rope_theta",
-            &mut cfg.text_config.compress_rope_theta,
-        )?;
-        parse_csv_usize("compress_ratios", &mut cfg.text_config.compress_ratios)?;
-        parse_csv_usize(
-            "kv_source_layer_ids",
-            &mut cfg.text_config.kv_source_layer_ids,
-        )?;
-        parse_csv_usize(
-            "index_source_layer_ids",
-            &mut cfg.text_config.index_source_layer_ids,
-        )?;
-        parse_csv_usize("engram_layer_ids", &mut cfg.text_config.engram_layer_ids)?;
-        parse_usize(
-            "max_position_embeddings",
-            &mut cfg.text_config.max_position_embeddings,
-        )?;
-        parse_usize("dspark_block_size", &mut cfg.text_config.dspark_block_size)?;
-        parse_u32(
-            "dspark_noise_token_id",
-            &mut cfg.text_config.dspark_noise_token_id,
-        )?;
-        parse_usize(
-            "dspark_markov_rank",
-            &mut cfg.text_config.dspark_markov_rank,
-        )?;
-        parse_usize(
-            "dspark_n_routed_experts",
-            &mut cfg.text_config.dspark_n_routed_experts,
-        )?;
-        parse_usize(
-            "dspark_num_experts_per_tok",
-            &mut cfg.text_config.dspark_num_experts_per_tok,
-        )?;
-        parse_csv_usize(
-            "dspark_target_layer_ids",
-            &mut cfg.text_config.dspark_target_layer_ids,
-        )?;
-        if let Some(v) = kv.get("image_token_id") {
+        ds4.float("rope_scaling.factor", &mut rope.factor)?;
+        ds4.float("rope_scaling.beta_fast", &mut rope.beta_fast)?;
+        ds4.float("rope_scaling.beta_slow", &mut rope.beta_slow)?;
+        ds4.u32("eos_token_id", &mut cfg.eos_token_id)?;
+        ds4.float("rms_norm_eps", &mut tc.rms_norm_eps)?;
+        ds4.float("routed_scaling_factor", &mut tc.routed_scaling_factor)?;
+        ds4.float("swiglu_limit", &mut tc.swiglu_limit)?;
+        ds4.float("rope_theta", &mut tc.rope_theta)?;
+        ds4.float("compress_rope_theta", &mut tc.compress_rope_theta)?;
+        ds4.csv_usize("compress_ratios", &mut tc.compress_ratios)?;
+        ds4.csv_usize("kv_source_layer_ids", &mut tc.kv_source_layer_ids)?;
+        ds4.csv_usize("index_source_layer_ids", &mut tc.index_source_layer_ids)?;
+        ds4.csv_usize("engram_layer_ids", &mut tc.engram_layer_ids)?;
+        ds4.usize("max_position_embeddings", &mut tc.max_position_embeddings)?;
+        ds4.usize("dspark_block_size", &mut tc.dspark_block_size)?;
+        ds4.u32("dspark_noise_token_id", &mut tc.dspark_noise_token_id)?;
+        ds4.usize("dspark_markov_rank", &mut tc.dspark_markov_rank)?;
+        ds4.usize("dspark_n_routed_experts", &mut tc.dspark_n_routed_experts)?;
+        ds4.usize("dspark_num_experts_per_tok", &mut tc.dspark_num_experts_per_tok)?;
+        ds4.csv_usize("dspark_target_layer_ids", &mut tc.dspark_target_layer_ids)?;
+        if let Some(v) = ds4.kv.get("image_token_id") {
             cfg.image_token_id = Some(v.parse::<u32>().with_context(|| {
                 format!("invalid u32 for image_token_id={v} in {}", path.display())
             })?);
@@ -580,10 +617,80 @@ impl ModelConfig {
     }
 }
 
+/// Parsed `key value` pairs of a `ds4.txt` file, with the file path for error messages.
+struct Ds4Txt<'a> {
+    kv: BTreeMap<&'a str, &'a str>,
+    path: &'a Path,
+}
+
+impl<'a> Ds4Txt<'a> {
+    /// Collect whitespace-separated `key value` lines, skipping blank lines and `#` comments.
+    fn parse(raw: &'a str, path: &'a Path) -> Self {
+        let mut kv: BTreeMap<&str, &str> = BTreeMap::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once(char::is_whitespace) {
+                kv.insert(k.trim(), v.trim());
+            }
+        }
+        Self { kv, path }
+    }
+
+    /// Overwrite `dst` with the `usize` value of `key`, if present.
+    fn usize(&self, key: &str, dst: &mut usize) -> Result<()> {
+        if let Some(v) = self.kv.get(key) {
+            *dst = v.parse::<usize>().with_context(|| {
+                format!("invalid usize for {key}={v} in {}", self.path.display())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite `dst` with the `u32` value of `key`, if present.
+    fn u32(&self, key: &str, dst: &mut u32) -> Result<()> {
+        if let Some(v) = self.kv.get(key) {
+            *dst = v.parse::<u32>().with_context(|| {
+                format!("invalid u32 for {key}={v} in {}", self.path.display())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite `dst` with the `f32` value of `key`, if present.
+    fn float(&self, key: &str, dst: &mut f32) -> Result<()> {
+        if let Some(v) = self.kv.get(key) {
+            *dst = v.parse::<f32>().with_context(|| {
+                format!("invalid f32 for {key}={v} in {}", self.path.display())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite `dst` with the comma-separated `usize` list of `key`, if present.
+    fn csv_usize(&self, key: &str, dst: &mut Vec<usize>) -> Result<()> {
+        if let Some(v) = self.kv.get(key) {
+            let mut out = Vec::new();
+            for part in v.split(',').filter(|s| !s.is_empty()) {
+                out.push(part.trim().parse::<usize>().with_context(|| {
+                    format!(
+                        "invalid list item '{part}' for {key} in {}",
+                        self.path.display()
+                    )
+                })?);
+            }
+            *dst = out;
+        }
+        Ok(())
+    }
+}
+
 /// Optional Hugging Face safetensors index (retained only for legacy reference tooling).
 #[derive(Debug, Clone, Deserialize)]
-#[allow(missing_docs, reason = "mirrors safetensors index schema")]
 pub struct SafetensorsIndex {
+    /// Map from tensor name to the safetensors shard file that holds it.
     pub weight_map: BTreeMap<String, String>,
 }
 
@@ -662,7 +769,7 @@ pub fn require_model_dir() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Resolve the DFly2 GGUF through the fixed drafter symlink.
+/// Resolve the `DFly2` GGUF through the fixed drafter symlink.
 ///
 /// # Errors
 /// Returns an error if the directory symlink or the expected GGUF is missing or invalid.
@@ -706,7 +813,6 @@ fn validate_model_symlink(path: &Path, help: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "unit tests")]
 mod tests {
     use super::*;
 
@@ -738,14 +844,14 @@ mod tests {
 
     #[test]
     fn model_entry_must_be_a_live_directory_symlink() {
-        let root = std::env::temp_dir().join(format!("ds-config-path-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
+        let root = std::env::temp_dir().join(format!("ds-config-path-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
         let _cleanup = Cleanup(root.clone());
         let entry = root.join("model");
         assert!(

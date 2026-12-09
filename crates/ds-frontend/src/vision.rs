@@ -7,10 +7,17 @@ use half::bf16;
 use image::imageops::FilterType;
 use image::{Rgb, RgbImage};
 
+use crate::nums::{count_u32, id_usize, sat_u32, sat_usize, size_f64};
+
+/// Prompt placeholder token that marks where an image goes.
 pub const IMAGE_TOKEN_ID: u32 = ds41::IMAGE_TOKEN_ID;
+/// Token type of the first token of an image span.
 pub const IMAGE_START: u8 = 0;
+/// Token type of an image content token (one aligner output row).
 pub const IMAGE: u8 = 1;
+/// Token type of the delimiter that ends each row of image tokens.
 pub const IMAGE_NEW_LINE: u8 = 2;
+/// Token type of the last token of an image span.
 pub const IMAGE_END: u8 = 3;
 
 /// One preprocessed image ready for `ViT + Aligner` encoding and LLM token-span injection.
@@ -20,9 +27,13 @@ pub struct PreparedImage {
     pub start: usize,
     /// Flattened BF16 patches `[n_vit_h * n_vit_w, 3 * 14 * 14]` stored as raw `u16` bits.
     pub patches_bf16: Vec<u16>,
+    /// Patch rows seen by the `ViT` (`best_h / VISION_PATCH_SIZE`).
     pub n_vit_h: usize,
+    /// Patch columns seen by the `ViT` (`best_w / VISION_PATCH_SIZE`).
     pub n_vit_w: usize,
+    /// Image token rows after aligner downsampling.
     pub n_llm_h: usize,
+    /// Image token columns after aligner downsampling.
     pub n_llm_w: usize,
     /// Per-token type inside the image span: `IMAGE_START`, `IMAGE`, `IMAGE_NEW_LINE`, `IMAGE_END`.
     pub types: Vec<u8>,
@@ -31,12 +42,15 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
+    /// Number of prompt tokens in this image span, delimiters included.
     #[inline]
     pub fn num_tokens(&self) -> usize {
         self.types.len()
     }
 }
 
+/// Prompt tokens for an `n_llm_h` x `n_llm_w` image grid: one per cell, one newline per row,
+/// plus the start and end tokens.
 #[inline]
 pub fn num_image_tokens(n_llm_h: usize, n_llm_w: usize) -> usize {
     n_llm_h * (n_llm_w + 1) + 2
@@ -56,23 +70,28 @@ fn solve_resize_ratio(
     r: usize,
     max_n_token: usize,
 ) -> (usize, usize) {
-    let ratio = height as f64 / width as f64;
-    let max_w_float = ((max_n_token as f64 - 2.0) / ratio + 0.25).sqrt() - 0.5;
-    let max_h_float = max_w_float * ratio;
+    let ratio = size_f64(height) / size_f64(width);
+    let max_width_cells = ((size_f64(max_n_token) - 2.0) / ratio + 0.25).sqrt() - 0.5;
+    let max_height_cells = max_width_cells * ratio;
     let cell = p * r;
-    if max_w_float < 1.0 {
+    if max_width_cells < 1.0 {
         return (((max_n_token - 2) / 2) * cell, cell);
     }
-    if max_h_float < 1.0 {
+    if max_height_cells < 1.0 {
         return (cell, (max_n_token - 3) * cell);
     }
-    let beta = (max_w_float.floor() * cell as f64 / width as f64)
-        .min(max_h_float.floor() * cell as f64 / height as f64);
-    let bh = ((height as f64 * beta / p as f64).floor() as usize).max(1) * p;
-    let bw = ((width as f64 * beta / p as f64).floor() as usize).max(1) * p;
+    let beta = (max_width_cells.floor() * size_f64(cell) / size_f64(width))
+        .min(max_height_cells.floor() * size_f64(cell) / size_f64(height));
+    let bh = sat_usize((size_f64(height) * beta / size_f64(p)).floor()).max(1) * p;
+    let bw = sat_usize((size_f64(width) * beta / size_f64(p)).floor()).max(1) * p;
     (bh, bw)
 }
 
+/// Plan the vision grid for an `orig_w` x `orig_h` image.
+///
+/// Small images are scaled up to `VISION_MIN_PIXELS`, sizes are rounded up to whole patches,
+/// and images that would exceed `VISION_MAX_IMAGE_TOKENS` are scaled down. Returns
+/// `(n_llm_h, n_llm_w, best_h, best_w)`: the image token grid and the padded pixel size.
 pub fn plan_image_grid(orig_w: usize, orig_h: usize) -> (usize, usize, usize, usize) {
     let p = ds41::VISION_PATCH_SIZE;
     let r = ds41::VISION_DOWNSAMPLE_RATIO;
@@ -82,9 +101,9 @@ pub fn plan_image_grid(orig_w: usize, orig_h: usize) -> (usize, usize, usize, us
     let mut w = orig_w.max(1);
     let mut h = orig_h.max(1);
     if w * h < min_px {
-        let ratio = (min_px as f64 / (w * h) as f64).sqrt();
-        w = ((w as f64) * ratio) as usize;
-        h = ((h as f64) * ratio) as usize;
+        let ratio = (size_f64(min_px) / size_f64(w * h)).sqrt();
+        w = sat_usize(size_f64(w) * ratio);
+        h = sat_usize(size_f64(h) * ratio);
     }
     let mut best_w = w.div_ceil(p) * p;
     let mut best_h = h.div_ceil(p) * p;
@@ -101,6 +120,10 @@ pub fn plan_image_grid(orig_w: usize, orig_h: usize) -> (usize, usize, usize, us
 }
 
 /// Decode an image from a `data:...;base64,...` URI, `http(s)://` URL, or raw base64 string.
+///
+/// # Errors
+/// Returns an error for a malformed or non-base64 data URL, invalid base64, or a failed HTTP
+/// fetch or body read.
 pub fn decode_image_url(url: &str) -> Result<Vec<u8>> {
     if let Some(rest) = url.strip_prefix("data:") {
         let (header, payload) = rest
@@ -128,21 +151,25 @@ pub fn decode_image_url(url: &str) -> Result<Vec<u8>> {
 }
 
 /// Preprocess raw encoded image bytes (PNG/JPEG/WebP/GIF/BMP) into `ViT` BF16 patches.
+///
+/// # Errors
+/// Returns an error if the bytes cannot be decoded as an image.
 pub fn preprocess_image_bytes(bytes: &[u8]) -> Result<PreparedImage> {
     let dyn_img = image::load_from_memory(bytes).context("failed to decode image bytes")?;
     let rgb = dyn_img.to_rgb8();
     let (orig_w, orig_h) = rgb.dimensions();
-    let (n_llm_h, n_llm_w, best_h, best_w) = plan_image_grid(orig_w as usize, orig_h as usize);
+    let (n_llm_h, n_llm_w, best_h, best_w) = plan_image_grid(id_usize(orig_w), id_usize(orig_h));
 
     // Aspect-preserving pad centered on (127, 127, 127), matching PIL ImageOps.pad!
-    let scale = (best_w as f64 / f64::from(orig_w)).min(best_h as f64 / f64::from(orig_h));
-    let new_w = ((f64::from(orig_w) * scale).round() as u32).clamp(1, best_w as u32);
-    let new_h = ((f64::from(orig_h) * scale).round() as u32).clamp(1, best_h as u32);
+    let scale = (size_f64(best_w) / f64::from(orig_w)).min(size_f64(best_h) / f64::from(orig_h));
+    let new_w = sat_u32((f64::from(orig_w) * scale).round()).clamp(1, count_u32(best_w));
+    let new_h = sat_u32((f64::from(orig_h) * scale).round()).clamp(1, count_u32(best_h));
     let resized = image::imageops::resize(&rgb, new_w, new_h, FilterType::Triangle);
 
-    let mut canvas = RgbImage::from_pixel(best_w as u32, best_h as u32, Rgb([127, 127, 127]));
-    let off_x = (best_w as u32 - new_w) / 2;
-    let off_y = (best_h as u32 - new_h) / 2;
+    let mut canvas =
+        RgbImage::from_pixel(count_u32(best_w), count_u32(best_h), Rgb([127, 127, 127]));
+    let off_x = (count_u32(best_w) - new_w) / 2;
+    let off_y = (count_u32(best_h) - new_h) / 2;
     image::imageops::overlay(&mut canvas, &resized, i64::from(off_x), i64::from(off_y));
 
     let p = ds41::VISION_PATCH_SIZE;
@@ -155,9 +182,9 @@ pub fn preprocess_image_bytes(bytes: &[u8]) -> Result<PreparedImage> {
         for vw in 0..n_vit_w {
             for c in 0..3 {
                 for py in 0..p {
-                    let y = (vh * p + py) as u32;
+                    let y = count_u32(vh * p + py);
                     for px in 0..p {
-                        let x = (vw * p + px) as u32;
+                        let x = count_u32(vw * p + px);
                         let v = f32::from(canvas.get_pixel(x, y)[c]) / 255.0;
                         let norm = (v - 0.5) / 0.5;
                         patches_bf16.push(bf16::from_f32(norm).to_bits());

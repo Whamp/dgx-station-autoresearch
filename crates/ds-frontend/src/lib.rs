@@ -1,6 +1,7 @@
 //! Direct DeepSeek-V4.1 frontend: Responses API types, arena-backed hardcoded template
 //! formatter (no template parser), streaming `<think>` + DSML parser, and tokenizer.
 
+mod nums;
 pub mod parser;
 pub mod template;
 pub mod tokenizer;

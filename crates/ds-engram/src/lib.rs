@@ -21,46 +21,82 @@ use rayon::prelude::{
 use tokenizers::Tokenizer;
 use unicode_normalization::UnicodeNormalization;
 
+/// Integer width conversions for ids, lengths and row counts.
+///
+/// This engine only runs on a 64-bit host, where `usize` and `u64` have the same width, so
+/// every conversion here is lossless. The fallbacks saturate instead of wrapping and are
+/// unreachable on that host.
+mod nums {
+    /// Widen a `u32` token id to a `usize` index.
+    #[inline]
+    pub(crate) fn usize_from_u32(value: u32) -> usize {
+        usize::try_from(value).unwrap_or(usize::MAX)
+    }
+
+    /// Convert a `u64` row id to a `usize` index.
+    #[inline]
+    pub(crate) fn usize_from_u64(value: u64) -> usize {
+        usize::try_from(value).unwrap_or(usize::MAX)
+    }
+
+    /// Convert a `usize` count to `u64`.
+    #[inline]
+    pub(crate) fn u64_from_usize(value: usize) -> u64 {
+        u64::try_from(value).unwrap_or(u64::MAX)
+    }
+
+    /// Convert a `usize` count to `i64`.
+    #[inline]
+    pub(crate) fn i64_from_usize(value: usize) -> i64 {
+        i64::try_from(value).unwrap_or(i64::MAX)
+    }
+}
+
 /// Exact hash multipliers matching `engram.py` (`np.random.default_rng(10007 * layer_id)`)
 /// for DeepSeek-V4.1-Flash-1017 (`engram_layer_ids = [1, 14]`, `engram_compressed_vocab_size = 99092`).
 pub const ENGRAM_MULTIPLIERS: [[i64; ds41::ENGRAM_MAX_NGRAM_SIZE]; 2] = [
     [
-        76632096046245,
-        4839876093313,
-        35959672319349,
-        73987337458391,
+        76_632_096_046_245,
+        4_839_876_093_313,
+        35_959_672_319_349,
+        73_987_337_458_391,
     ],
     [
-        67716810739261,
-        51510806800915,
-        30921347202721,
-        82619226485591,
+        67_716_810_739_261,
+        51_510_806_800_915,
+        30_921_347_202_721,
+        82_619_226_485_591,
     ],
 ];
 
 /// Precomputed 256-entry FP8 E4M3FN -> f32 lookup table.
 pub fn fp8_e4m3_to_f32_lut() -> [f32; 256] {
     let mut lut = [0.0f32; 256];
-    for b in 0..256usize {
+    for (b, slot) in (0..=u8::MAX).zip(lut.iter_mut()) {
         let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
-        let exp = ((b >> 3) & 0x0F) as i32;
-        let mant = (b & 0x07) as f32;
+        let exp = i32::from((b >> 3) & 0x0F);
+        let mant_bits = b & 0x07;
+        let mant = f32::from(mant_bits);
         let val = if exp == 0 {
             // Subnormal: (-1)^s * 2^-6 * (mant / 8)
             sign * (mant / 8.0) * 2.0f32.powi(-6)
-        } else if exp == 15 && mant == 7.0 {
+        } else if exp == 15 && mant_bits == 7 {
             // NaN in E4M3FN -> treat as 0 for safety
             0.0
         } else {
             // Normal: (-1)^s * 2^(exp - 7) * (1 + mant / 8)
             sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
         };
-        lut[b] = val;
+        *slot = val;
     }
     lut
 }
 
 /// Decode UE8M0 scale byte (`float8_e8m0fnu`) to f32 via IEEE-754 exponent shift.
+#[expect(
+    clippy::inline_always,
+    reason = "per-block dequant helper; keep the existing forced inlining on the gather path"
+)]
 #[inline(always)]
 pub fn ue8m0_to_f32(byte: u8) -> f32 {
     if byte == 0xFF {
@@ -108,10 +144,13 @@ pub struct EngramLayout {
     pub primes: [[[u64; ds41::ENGRAM_N_HEADS]; ds41::ENGRAM_MAX_NGRAM_SIZE - 1]; 2],
     /// Cumulative bucket offsets `[layer_idx][col]` for `col` in `0..24`.
     pub offsets: [[u64; ds41::ENGRAM_HASH_COLS]; 2],
+    /// Total rows of each layer's Engram table (sum of its 24 prime bucket sizes).
     pub total_rows: [u64; 2],
 }
 
 impl EngramLayout {
+    /// Build the layout: each column takes the next unused prime above
+    /// `ENGRAM_VOCAB_SIZE - 1`, and columns are packed back to back.
     pub fn deepseek_v41() -> Self {
         let mut seen = HashSet::new();
         let mut primes = [[[0u64; ds41::ENGRAM_N_HEADS]; ds41::ENGRAM_MAX_NGRAM_SIZE - 1]; 2];
@@ -121,11 +160,11 @@ impl EngramLayout {
         for l in 0..2 {
             let mut acc = 0u64;
             let mut col = 0usize;
-            for ng in 0..(ds41::ENGRAM_MAX_NGRAM_SIZE - 1) {
-                let mut cur = (ds41::ENGRAM_VOCAB_SIZE - 1) as u64;
-                for h in 0..ds41::ENGRAM_N_HEADS {
+            for ngram_primes in &mut primes[l] {
+                let mut cur = nums::u64_from_usize(ds41::ENGRAM_VOCAB_SIZE - 1);
+                for prime in ngram_primes.iter_mut() {
                     cur = find_next_prime(cur, &mut seen);
-                    primes[l][ng][h] = cur;
+                    *prime = cur;
                     offsets[l][col] = acc;
                     acc += cur;
                     col += 1;
@@ -179,7 +218,7 @@ fn normalize_engram_token(text: &str) -> String {
 
 #[inline]
 fn is_combining_mark(c: char) -> bool {
-    let cp = c as u32;
+    let cp = u32::from(c);
     matches!(
         cp,
         0x0300..=0x036F
@@ -208,7 +247,9 @@ fn prefetch_engram_bytes(bytes: &[u8]) {
             unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) };
         }
         if let Some(last) = bytes.last() {
-            // SAFETY: An unaligned row can end in a cache line that the loop did not cover.
+            // An unaligned row can end in a cache line that the loop did not cover.
+            // SAFETY: `last` borrows a byte of `bytes`, so the pointer is valid; SSE is part of
+            // the `x86_64` baseline and a prefetch is only a cache hint.
             unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(last).cast()) };
         }
     }
@@ -255,11 +296,17 @@ fn dequant_block32(
 /// Compressed token lookup table and Engram hasher for DeepSeek-V4.1.
 #[derive(Debug)]
 pub struct EngramHasher {
+    /// Prime bucket layout of both Engram tables.
     pub layout: EngramLayout,
+    /// Compressed id of each tokenizer token id.
     pub token_map: Vec<i64>,
+    /// Number of distinct compressed ids.
     pub compressed_vocab_size: usize,
+    /// Compressed id of the Engram pad token.
     pub pad_compressed_id: i64,
+    /// FP8 E4M3FN to `f32` lookup table.
     pub fp8_lut: [f32; 256],
+    /// FP8 E4M3FN to BF16 bit-pattern lookup table.
     pub fp8_bf16_lut: [u16; 256],
 }
 
@@ -368,24 +415,24 @@ impl EngramHasher {
         let mut key_to_new: HashMap<String, i64> = HashMap::with_capacity(100_000);
         let mut token_map = vec![0i64; vocab_size];
 
-        for tid in 0..vocab_size {
-            let decoded = tokenizer.decode(&[tid as u32], false).unwrap_or_default();
+        for (tid, slot) in (0u32..).zip(token_map.iter_mut()) {
+            let decoded = tokenizer.decode(&[tid], false).unwrap_or_default();
             let key = if decoded.contains('\u{FFFD}') {
                 tokenizer
-                    .id_to_token(tid as u32)
+                    .id_to_token(tid)
                     .unwrap_or_else(|| decoded.clone())
             } else {
                 let norm = normalize_engram_token(&decoded);
                 if norm.is_empty() { decoded } else { norm }
             };
-            let next_id = key_to_new.len() as i64;
+            let next_id = nums::i64_from_usize(key_to_new.len());
             let new_id = *key_to_new.entry(key).or_insert(next_id);
-            token_map[tid] = new_id;
+            *slot = new_id;
         }
 
         let compressed_vocab_size = key_to_new.len();
         let pad_compressed_id = token_map
-            .get(ds41::ENGRAM_PAD_TOKEN_ID as usize)
+            .get(nums::usize_from_u32(ds41::ENGRAM_PAD_TOKEN_ID))
             .copied()
             .unwrap_or(0);
 
@@ -416,14 +463,16 @@ impl EngramHasher {
         }
     }
 
+    /// Compressed id of token `tid`, or the pad id for an unknown token.
     #[inline]
     pub fn compress_id(&self, tid: u32) -> i64 {
         self.token_map
-            .get(tid as usize)
+            .get(nums::usize_from_u32(tid))
             .copied()
             .unwrap_or(self.pad_compressed_id)
     }
 
+    /// Compressed id of the Engram pad token.
     #[inline]
     pub fn pad_compressed_id(&self) -> i64 {
         self.pad_compressed_id
@@ -440,9 +489,9 @@ impl EngramHasher {
         let mut col = 0usize;
         for ng in 1..ds41::ENGRAM_MAX_NGRAM_SIZE {
             rolling ^= ring[ng].wrapping_mul(mult[ng]);
-            let rolling_u = rolling as u64;
-            for h in 0..ds41::ENGRAM_N_HEADS {
-                out[col] = (rolling_u % primes[ng - 1][h]) + offsets[col];
+            let rolling_u = rolling.cast_unsigned();
+            for &prime in &primes[ng - 1] {
+                out[col] = (rolling_u % prime) + offsets[col];
                 col += 1;
             }
         }
@@ -475,7 +524,7 @@ impl EngramHasher {
         for &tid in tokens {
             let cid = self
                 .token_map
-                .get(tid as usize)
+                .get(nums::usize_from_u32(tid))
                 .copied()
                 .unwrap_or(self.pad_compressed_id);
             ring[0] = cid;
@@ -485,9 +534,9 @@ impl EngramHasher {
             for ng in 1..ds41::ENGRAM_MAX_NGRAM_SIZE {
                 rolling ^= ring[ng].wrapping_mul(mult[ng]);
                 // Python `%` on non-negative int64: `ring[k] >= 0`, `mult[k] > 0`, bounded so product >= 0.
-                let rolling_u = rolling as u64;
-                for h in 0..ds41::ENGRAM_N_HEADS {
-                    let row = (rolling_u % primes[ng - 1][h]) + offsets[col];
+                let rolling_u = rolling.cast_unsigned();
+                for &prime in &primes[ng - 1] {
+                    let row = (rolling_u % prime) + offsets[col];
                     out.push(row);
                     col += 1;
                 }
@@ -553,7 +602,8 @@ impl EngramHasher {
             return;
         };
         let mut misses = [false; ds41::ENGRAM_HASH_COLS];
-        for ((dst, &row), miss) in output.chunks_exact_mut(HEAD_DIM).zip(rows).zip(&mut misses) {
+        let (output_rows, _) = output.as_chunks_mut::<HEAD_DIM>();
+        for ((dst, &row), miss) in output_rows.iter_mut().zip(rows).zip(&mut misses) {
             *miss = !cache.copy_row(row, dst);
         }
         if misses.contains(&true) {
@@ -793,8 +843,9 @@ impl EngramRowCache {
     }
 
     fn with_row<T>(&self, id: u64, access: impl FnOnce(&mut CachedEngramRow) -> T) -> T {
-        let shard = id as usize % ENGRAM_CACHE_SHARDS;
-        let slot = (id as usize / ENGRAM_CACHE_SHARDS) % ENGRAM_CACHE_ROWS_PER_SHARD;
+        let index = nums::usize_from_u64(id);
+        let shard = index % ENGRAM_CACHE_SHARDS;
+        let slot = (index / ENGRAM_CACHE_SHARDS) % ENGRAM_CACHE_ROWS_PER_SHARD;
         let mut rows = self.shards[shard]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -879,7 +930,7 @@ impl<'a> EngramTables<'a> {
         })
     }
 
-    /// Enable a bounded decoded-row cache for each mapped Q6_K table.
+    /// Enable a bounded decoded-row cache for each mapped `Q6_K` table.
     #[must_use]
     pub fn with_row_caches(mut self) -> Self {
         for table in &mut self.tables {
@@ -942,12 +993,12 @@ mod tests {
         let layout = EngramLayout::deepseek_v41();
         // Verify exact row counts match DeepSeek-V4.1-Flash-1017 config.json!
         assert_eq!(
-            layout.total_rows[0] as usize,
-            ds41::ENGRAM_NUM_EMBEDDINGS[0]
+            layout.total_rows[0],
+            u64::try_from(ds41::ENGRAM_NUM_EMBEDDINGS[0]).unwrap()
         );
         assert_eq!(
-            layout.total_rows[1] as usize,
-            ds41::ENGRAM_NUM_EMBEDDINGS[1]
+            layout.total_rows[1],
+            u64::try_from(ds41::ENGRAM_NUM_EMBEDDINGS[1]).unwrap()
         );
     }
 
@@ -960,19 +1011,18 @@ mod tests {
 
         for s_byte in 0u8..=255u8 {
             let scale = ue8m0_to_f32(s_byte);
-            for chunk in 0..8usize {
-                for i in 0..32usize {
-                    w_blk[i] = (chunk * 32 + i) as u8;
+            for chunk in 0..8u8 {
+                for (w, i) in w_blk.iter_mut().zip(0u8..) {
+                    *w = chunk * 32 + i;
                 }
                 dequant_block32(&w_blk, s_byte, &mut dst_blk, &f32_lut, &bf16_lut);
-                for i in 0..32usize {
-                    let w = w_blk[i];
-                    let expected = bf16::from_f32(f32_lut[w as usize] * scale);
+                for (&w, dst) in w_blk.iter().zip(&dst_blk) {
+                    let expected = bf16::from_f32(f32_lut[usize::from(w)] * scale);
                     assert_eq!(
-                        dst_blk[i].to_bits(),
+                        dst.to_bits(),
                         expected.to_bits(),
                         "mismatch for w={w:#04x}, s={s_byte:#04x}: got {:#06x}, expected {:#06x}",
-                        dst_blk[i].to_bits(),
+                        dst.to_bits(),
                         expected.to_bits()
                     );
                 }
@@ -1010,6 +1060,7 @@ mod tests {
     #[test]
     fn cached_q6_k_rows_match_scalar_bits_after_direct_mapped_collision() {
         let collision = ENGRAM_CACHE_SHARDS * ENGRAM_CACHE_ROWS_PER_SHARD;
+        let collision_id = u64::try_from(collision).unwrap();
         let mut weights = vec![0; (collision + 1) * Q6_K_ROW_BYTES];
         let mut first = [0x55; Q6_K_ROW_BYTES];
         let mut second = [0x33; Q6_K_ROW_BYTES];
@@ -1025,15 +1076,15 @@ mod tests {
         let hasher = EngramHasher::with_token_map(EngramLayout::deepseek_v41(), vec![0], 1, 0);
         let mut output = [bf16::ZERO; HEAD_DIM];
 
-        for (id, block) in [(0, first), (0, first), (collision, second), (0, first)] {
+        for (id, block) in [(0, first), (0, first), (collision_id, second), (0, first)] {
             hasher
-                .gather_dequant_table_bf16(&table, &[id as u64], &mut output)
+                .gather_dequant_table_bf16(&table, &[id], &mut output)
                 .expect("gather cached Q6_K row");
             let expected = scalar_q6_k_reference(&block).map(bf16::to_bits);
             assert_eq!(output.map(bf16::to_bits), expected);
             let cache = table.row_cache.as_ref().expect("row cache enabled");
             output.fill(bf16::ZERO);
-            assert!(cache.copy_row(id as u64, &mut output));
+            assert!(cache.copy_row(id, &mut output), "cached row {id} present");
             assert_eq!(output.map(bf16::to_bits), expected);
         }
     }

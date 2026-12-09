@@ -12,13 +12,21 @@ use crate::types::{
     ResponsesRequest,
 };
 
+/// Beginning-of-sentence marker that opens every prompt.
 pub const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
+/// End-of-sentence marker that closes each completed assistant turn.
 pub const EOS_TOKEN: &str = "<｜end▁of▁sentence｜>";
+/// System role marker.
 pub const SYSTEM_TOKEN: &str = "<｜System｜>";
+/// User role marker.
 pub const USER_TOKEN: &str = "<｜User｜>";
+/// Assistant role marker.
 pub const ASSISTANT_TOKEN: &str = "<｜Assistant｜>";
+/// Opens a reasoning section.
 pub const THINK_START: &str = "<think>";
+/// Closes a reasoning section.
 pub const THINK_END: &str = "</think>";
+/// Marker inside DSML tool-call tags, such as `<｜DSML｜ calls>`.
 pub const DSML_TOKEN: &str = "｜DSML｜";
 /// The placeholder the template writes for each image part of a message.
 const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
@@ -114,7 +122,7 @@ pub fn resolve_v41_reasoning_effort(effort: Option<&str>) -> (bool, u8) {
         "max" => (true, 100),
         other => match other.parse::<i64>() {
             Ok(n) if n <= 0 => (false, 0),
-            Ok(n) => (true, n.clamp(1, 100) as u8),
+            Ok(n) => (true, u8::try_from(n.clamp(1, 100)).unwrap_or(100)),
             Err(_) => (true, 75),
         },
     }
@@ -152,19 +160,7 @@ pub fn render_deepseek_v41_prompt<'a>(
     // 1. Determine whether index-0 system header `<｜System｜>` is needed
     //    (matching encoding.py:625: emitted when reasoning_effort_prompt or leading system/tools exist).
     let has_instr = req.instructions.as_deref().is_some_and(|s| !s.is_empty());
-    let mut start_idx = 0usize;
-    if let ResponsesInput::Items(items) = &req.input {
-        while start_idx < items.len() {
-            match &items[start_idx] {
-                ResponseInputItem::Message { role, .. }
-                    if role == "system" || role == "developer" =>
-                {
-                    start_idx += 1;
-                }
-                _ => break,
-            }
-        }
-    }
+    let start_idx = leading_system_count(&req.input);
     let has_leading_system = start_idx > 0;
     let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let has_tools = tools_allowed && !req.tools.is_empty();
@@ -182,30 +178,8 @@ pub fn render_deepseek_v41_prompt<'a>(
     }
 
     // Initial instructions + leading system/developer messages
-    let mut wrote_system = false;
-    if let Some(instr) = req.instructions.as_deref().filter(|s| !s.is_empty()) {
-        out.data(instr);
-        wrote_system = true;
-    }
-
-    if let ResponsesInput::Items(items) = &req.input {
-        for item in &items[..start_idx] {
-            if let ResponseInputItem::Message { content, .. } = item {
-                if wrote_system {
-                    out.push_str("\n\n");
-                }
-                write_message_content(&mut out, content);
-                wrote_system = true;
-            }
-        }
-    }
-
-    if has_tools {
-        if wrote_system {
-            out.push_str("\n\n");
-        }
-        write_v41_tools_block(&mut out, &req.tools);
-    }
+    let tools: &[ResponseTool] = if has_tools { &req.tools } else { &[] };
+    write_system_preamble(&mut out, req, start_idx, tools);
 
     // 2. Conversation turns
     match &req.input {
@@ -240,59 +214,10 @@ pub fn render_deepseek_v41_prompt<'a>(
                         i += 1;
                     }
                     ResponseInputItem::Message { role, .. } if role == "user" => {
-                        // Merge consecutive user + function_call_output items under one <｜User｜>
-                        out.push_str(USER_TOKEN);
-                        let mut first = true;
-                        while i < slice.len() {
-                            match &slice[i] {
-                                ResponseInputItem::Message { role, content } if role == "user" => {
-                                    if !first {
-                                        out.push_str("\n\n");
-                                    }
-                                    write_message_content(&mut out, content);
-                                    first = false;
-                                    i += 1;
-                                }
-                                ResponseInputItem::FunctionCallOutput { output, .. } => {
-                                    if !first {
-                                        out.push_str("\n\n");
-                                    }
-                                    out.push_str("<tool_result>");
-                                    write_tool_output(&mut out, output);
-                                    out.push_str("</tool_result>");
-                                    first = false;
-                                    i += 1;
-                                }
-                                _ => break,
-                            }
-                        }
+                        i = write_user_turn(&mut out, slice, i);
                     }
                     ResponseInputItem::FunctionCallOutput { .. } => {
-                        out.push_str(USER_TOKEN);
-                        let mut first = true;
-                        while i < slice.len() {
-                            match &slice[i] {
-                                ResponseInputItem::FunctionCallOutput { output, .. } => {
-                                    if !first {
-                                        out.push_str("\n\n");
-                                    }
-                                    out.push_str("<tool_result>");
-                                    write_tool_output(&mut out, output);
-                                    out.push_str("</tool_result>");
-                                    first = false;
-                                    i += 1;
-                                }
-                                ResponseInputItem::Message { role, content } if role == "user" => {
-                                    if !first {
-                                        out.push_str("\n\n");
-                                    }
-                                    write_message_content(&mut out, content);
-                                    first = false;
-                                    i += 1;
-                                }
-                                _ => break,
-                            }
-                        }
+                        i = write_user_turn(&mut out, slice, i);
                     }
                     // Assistant turn: coalesce consecutive Reasoning + assistant Message + FunctionCall items
                     ResponseInputItem::Reasoning { .. }
@@ -300,18 +225,7 @@ pub fn render_deepseek_v41_prompt<'a>(
                     | ResponseInputItem::Message { .. } => {
                         out.push_str(ASSISTANT_TOKEN);
                         let turn_start = i;
-                        while i < slice.len() {
-                            match &slice[i] {
-                                ResponseInputItem::Reasoning { .. }
-                                | ResponseInputItem::FunctionCall { .. } => {
-                                    i += 1;
-                                }
-                                ResponseInputItem::Message { role, .. } if role == "assistant" => {
-                                    i += 1;
-                                }
-                                _ => break,
-                            }
-                        }
+                        i = assistant_turn_end(slice, i);
                         let turn = &slice[turn_start..i];
                         // encoding.py writes <think>{reasoning}</think> for every kept turn, an empty
                         // reasoning included; only a dropped turn gets the bare </think>.
@@ -319,56 +233,10 @@ pub fn render_deepseek_v41_prompt<'a>(
                             thinking_enabled && (!drop_thinking || turn_start > last_user_idx);
                         if keep_turn_thinking {
                             out.push_str(THINK_START);
-                            for item in turn {
-                                if let ResponseInputItem::Reasoning { content, summary, .. } = item {
-                                    // The reasoning text, else its summary: clients may send both.
-                                    let parts = if content.is_empty() { summary } else { content };
-                                    for p in parts {
-                                        out.data(&p.text);
-                                    }
-                                }
-                            }
-                            out.push_str(THINK_END);
-                        } else {
-                            out.push_str(THINK_END);
+                            write_turn_reasoning(&mut out, turn);
                         }
-
-                        // Assistant visible text
-                        let mut wrote_text = false;
-                        for item in turn {
-                            if let ResponseInputItem::Message { role, content } = item
-                                && role == "assistant"
-                            {
-                                if wrote_text {
-                                    out.push_str("\n\n");
-                                }
-                                write_message_content(&mut out, content);
-                                wrote_text = true;
-                            }
-                        }
-
-                        // Assistant DSML tool calls
-                        let calls: Vec<(&str, &str)> = turn
-                            .iter()
-                            .filter_map(|item| match item {
-                                ResponseInputItem::FunctionCall {
-                                    name, arguments, ..
-                                } => Some((name.as_str(), arguments.as_str())),
-                                _ => None,
-                            })
-                            .collect();
-                        if !calls.is_empty() {
-                            let _ = write!(out, "\n\n<{DSML_TOKEN} calls>\n");
-                            for (idx, (name, arguments)) in calls.iter().enumerate() {
-                                if idx > 0 {
-                                    out.push('\n');
-                                }
-                                write_v41_dsml_invoke(&mut out, name, arguments);
-                            }
-                            let _ = write!(out, "\n</{DSML_TOKEN} calls>");
-                        }
-
-                        out.push_str(EOS_TOKEN);
+                        out.push_str(THINK_END);
+                        write_assistant_reply(&mut out, turn);
                     }
                 }
             }
@@ -388,6 +256,159 @@ pub fn render_deepseek_v41_prompt<'a>(
         thinking_enabled,
         data: out.data,
     }
+}
+
+/// Number of leading system/developer messages, which go into the index-0 system header.
+fn leading_system_count(input: &ResponsesInput) -> usize {
+    let mut start_idx = 0usize;
+    if let ResponsesInput::Items(items) = input {
+        while start_idx < items.len() {
+            match &items[start_idx] {
+                ResponseInputItem::Message { role, .. }
+                    if role == "system" || role == "developer" =>
+                {
+                    start_idx += 1;
+                }
+                _ => break,
+            }
+        }
+    }
+    start_idx
+}
+
+/// Write the index-0 system text: instructions, the first `start_idx` (system/developer)
+/// messages, then the tools block when `tools` is not empty, separated by blank lines.
+fn write_system_preamble(
+    out: &mut PromptText<'_>,
+    req: &ResponsesRequest,
+    start_idx: usize,
+    tools: &[ResponseTool],
+) {
+    let mut wrote_system = false;
+    if let Some(instr) = req.instructions.as_deref().filter(|s| !s.is_empty()) {
+        out.data(instr);
+        wrote_system = true;
+    }
+
+    if let ResponsesInput::Items(items) = &req.input {
+        for item in &items[..start_idx] {
+            if let ResponseInputItem::Message { content, .. } = item {
+                if wrote_system {
+                    out.push_str("\n\n");
+                }
+                write_message_content(out, content);
+                wrote_system = true;
+            }
+        }
+    }
+
+    if !tools.is_empty() {
+        if wrote_system {
+            out.push_str("\n\n");
+        }
+        write_v41_tools_block(out, tools);
+    }
+}
+
+/// Write one user turn: the consecutive user messages and tool outputs starting at
+/// `slice[start]`, merged under one `<｜User｜>`. Returns the index after the turn.
+fn write_user_turn(out: &mut PromptText<'_>, slice: &[ResponseInputItem], start: usize) -> usize {
+    out.push_str(USER_TOKEN);
+    let mut i = start;
+    let mut first = true;
+    while i < slice.len() {
+        match &slice[i] {
+            ResponseInputItem::Message { role, content } if role == "user" => {
+                if !first {
+                    out.push_str("\n\n");
+                }
+                write_message_content(out, content);
+            }
+            ResponseInputItem::FunctionCallOutput { output, .. } => {
+                if !first {
+                    out.push_str("\n\n");
+                }
+                out.push_str("<tool_result>");
+                write_tool_output(out, output);
+                out.push_str("</tool_result>");
+            }
+            _ => break,
+        }
+        first = false;
+        i += 1;
+    }
+    i
+}
+
+/// Index after the assistant turn that starts at `slice[start]`: the run of reasoning items,
+/// function calls and assistant messages.
+fn assistant_turn_end(slice: &[ResponseInputItem], start: usize) -> usize {
+    let mut i = start;
+    while i < slice.len() {
+        match &slice[i] {
+            ResponseInputItem::Reasoning { .. } | ResponseInputItem::FunctionCall { .. } => {
+                i += 1;
+            }
+            ResponseInputItem::Message { role, .. } if role == "assistant" => {
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
+/// Write the reasoning of an assistant turn as request data.
+fn write_turn_reasoning(out: &mut PromptText<'_>, turn: &[ResponseInputItem]) {
+    for item in turn {
+        if let ResponseInputItem::Reasoning { content, summary, .. } = item {
+            // The reasoning text, else its summary: clients may send both.
+            let parts = if content.is_empty() { summary } else { content };
+            for p in parts {
+                out.data(&p.text);
+            }
+        }
+    }
+}
+
+/// Write the visible text and DSML tool calls of an assistant turn, then `<｜end▁of▁sentence｜>`.
+fn write_assistant_reply(out: &mut PromptText<'_>, turn: &[ResponseInputItem]) {
+    // Assistant visible text
+    let mut wrote_text = false;
+    for item in turn {
+        if let ResponseInputItem::Message { role, content } = item
+            && role == "assistant"
+        {
+            if wrote_text {
+                out.push_str("\n\n");
+            }
+            write_message_content(out, content);
+            wrote_text = true;
+        }
+    }
+
+    // Assistant DSML tool calls
+    let calls: Vec<(&str, &str)> = turn
+        .iter()
+        .filter_map(|item| match item {
+            ResponseInputItem::FunctionCall {
+                name, arguments, ..
+            } => Some((name.as_str(), arguments.as_str())),
+            _ => None,
+        })
+        .collect();
+    if !calls.is_empty() {
+        let _ = write!(out, "\n\n<{DSML_TOKEN} calls>\n");
+        for (idx, (name, arguments)) in calls.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            write_v41_dsml_invoke(out, name, arguments);
+        }
+        let _ = write!(out, "\n</{DSML_TOKEN} calls>");
+    }
+
+    out.push_str(EOS_TOKEN);
 }
 
 /// Write message content: text parts are request data, and each image part is the template's
@@ -706,16 +727,126 @@ mod tests {
         out
     }
 
-    #[test]
-    fn everystate_conform_prefix_cache_thinking_trace() {
-        use std::collections::BTreeSet;
+    /// Abstract prefix-cache state mirrored step by step into the
+    /// `PrefixCacheThinking.tla` trace.
+    struct PrefixCacheTrace {
+        has_tools: bool,
+        client_echoes_think: bool,
+        snaps: std::collections::BTreeSet<Vec<&'static str>>,
+        last_prompt: Vec<&'static str>,
+        prev_prompt_len: usize,
+        last_cached_len: usize,
+        last_restore_exact: bool,
+        last_restore_snap: Vec<&'static str>,
+        lines: Vec<Value>,
+    }
+
+    impl PrefixCacheTrace {
+        fn state(&self, phase: &str, turn: usize) -> Value {
+            json!({
+                "phase": phase,
+                "turn": turn,
+                "hasTools": self.has_tools,
+                "clientEchoesThink": self.client_echoes_think,
+                "snaps": self.snaps.iter().collect::<Vec<_>>(),
+                "lastPrompt": self.last_prompt,
+                "prevPromptLen": self.prev_prompt_len,
+                "lastCachedLen": self.last_cached_len,
+                "lastRestoreExact": self.last_restore_exact,
+                "lastRestoreSnap": self.last_restore_snap,
+            })
+        }
+
+        fn record(&mut self, action: &str, phase: &str, turn: usize) {
+            let state = self.state(phase, turn);
+            self.lines.push(json!({ "action": action, "state": state }));
+        }
+
+        /// Model a prefill of `sym`: restore the longest usable snapshot, then snapshot the
+        /// prompt without its final token.
+        fn prefill(&mut self, sym: Vec<&'static str>) {
+            let max_strict = sym.len() - 1;
+            let mut best_len = 0usize;
+            let mut best_exact = false;
+            let mut best_snap: Vec<&'static str> = Vec::new();
+            for s in &self.snaps {
+                let lcp = s
+                    .iter()
+                    .zip(sym.iter())
+                    .take(max_strict)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let (mlen, exact) = if lcp == s.len() {
+                    (lcp, true)
+                } else {
+                    (lcp & !1, false)
+                };
+                if mlen > best_len {
+                    best_len = mlen;
+                    best_exact = exact;
+                    best_snap = s.clone();
+                }
+            }
+            self.prev_prompt_len = self.last_prompt.len();
+            self.last_prompt = sym;
+            self.last_cached_len = best_len;
+            self.last_restore_exact = best_exact;
+            self.last_restore_snap = best_snap;
+            self.snaps
+                .insert(self.last_prompt[..self.last_prompt.len() - 1].to_vec());
+        }
+    }
+
+    /// Check `trace` against `specs/PrefixCacheThinking.tla` when the spec and `everystate`
+    /// exist.
+    fn check_prefix_cache_conformance(trace: &PrefixCacheTrace) {
         use std::io::Write as _;
 
+        let (has_tools, client_echoes_think) = (trace.has_tools, trace.client_echoes_think);
         let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../specs/PrefixCacheThinking.tla");
         let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../specs/PrefixCacheThinking.cfg");
+        if !(spec_path.exists()
+            && cfg_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok())
+        {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "ds-prefix-cache-thinking-{}-{}-{}.jsonl",
+            has_tools,
+            client_echoes_think,
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            for line in &trace.lines {
+                writeln!(f, "{line}").unwrap();
+            }
+        }
+        let out = std::process::Command::new("everystate")
+            .args(["conform", "-config"])
+            .arg(&cfg_path)
+            .arg("-trace")
+            .arg(&tmp)
+            .arg(&spec_path)
+            .output()
+            .expect("run everystate conform");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "everystate conform failed (has_tools={has_tools}, echo={client_echoes_think}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
+    #[test]
+    fn everystate_conform_prefix_cache_thinking_trace() {
         for (has_tools, client_echoes_think) in [
             (false, false),
             (false, true),
@@ -723,42 +854,19 @@ mod tests {
             (true, true),
         ] {
             let arena = BumpArena::new(1024 * 1024);
-            let mut snaps: BTreeSet<Vec<&'static str>> = BTreeSet::new();
-            let mut last_prompt: Vec<&'static str> = Vec::new();
-            let mut prev_prompt_len = 0usize;
-            let mut last_cached_len = 0usize;
-            let mut last_restore_exact = false;
-            let mut last_restore_snap: Vec<&'static str> = Vec::new();
-            let mut trace = Vec::new();
-
-            let state_json = |phase: &str,
-                              turn: usize,
-                              snaps: &BTreeSet<Vec<&'static str>>,
-                              last_prompt: &[&'static str],
-                              prev_prompt_len: usize,
-                              last_cached_len: usize,
-                              last_restore_exact: bool,
-                              last_restore_snap: &[&'static str]| {
-                json!({
-                    "phase": phase,
-                    "turn": turn,
-                    "hasTools": has_tools,
-                    "clientEchoesThink": client_echoes_think,
-                    "snaps": snaps.iter().collect::<Vec<_>>(),
-                    "lastPrompt": last_prompt,
-                    "prevPromptLen": prev_prompt_len,
-                    "lastCachedLen": last_cached_len,
-                    "lastRestoreExact": last_restore_exact,
-                    "lastRestoreSnap": last_restore_snap,
-                })
+            let mut trace = PrefixCacheTrace {
+                has_tools,
+                client_echoes_think,
+                snaps: std::collections::BTreeSet::new(),
+                last_prompt: Vec::new(),
+                prev_prompt_len: 0,
+                last_cached_len: 0,
+                last_restore_exact: false,
+                last_restore_snap: Vec::new(),
+                lines: Vec::new(),
             };
-
-            trace.push(json!({
-                "state": state_json(
-                    "init", 0, &snaps, &last_prompt, prev_prompt_len,
-                    last_cached_len, last_restore_exact, &last_restore_snap
-                )
-            }));
+            let init = trace.state("init", 0);
+            trace.lines.push(json!({ "state": init }));
 
             let mut history: Vec<Value> = vec![json!({"role": "system", "content": "Be concise."})];
             let tools_json = if has_tools {
@@ -782,55 +890,14 @@ mod tests {
                 .unwrap();
                 let (prompt_str, thinking) = format_deepseek_v41_prompt(&req, &arena);
                 assert!(thinking);
-                let sym = project_prompt_to_tla_tokens(prompt_str.as_str());
+                trace.prefill(project_prompt_to_tla_tokens(prompt_str.as_str()));
+                trace.record("PrefillTurn", "prefilled", turn);
 
-                let max_strict = sym.len() - 1;
-                let mut best_len = 0usize;
-                let mut best_exact = false;
-                let mut best_snap: Vec<&'static str> = Vec::new();
-                for s in &snaps {
-                    let lcp = s
-                        .iter()
-                        .zip(sym.iter())
-                        .take(max_strict)
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    let (mlen, exact) = if lcp == s.len() {
-                        (lcp, true)
-                    } else {
-                        (lcp & !1, false)
-                    };
-                    if mlen > best_len {
-                        best_len = mlen;
-                        best_exact = exact;
-                        best_snap = s.clone();
-                    }
-                }
-                prev_prompt_len = last_prompt.len();
-                last_prompt = sym;
-                last_cached_len = best_len;
-                last_restore_exact = best_exact;
-                last_restore_snap = best_snap;
-                snaps.insert(last_prompt[..last_prompt.len() - 1].to_vec());
-                trace.push(json!({
-                    "action": "PrefillTurn",
-                    "state": state_json(
-                        "prefilled", turn, &snaps, &last_prompt, prev_prompt_len,
-                        last_cached_len, last_restore_exact, &last_restore_snap
-                    )
-                }));
-
-                let mut post_snap = last_prompt.clone();
+                let mut post_snap = trace.last_prompt.clone();
                 post_snap.extend_from_slice(&["REASON", "THK_CLOSE", "ANS", "EOS"]);
-                snaps.insert(post_snap);
+                trace.snaps.insert(post_snap);
                 let next_phase = if turn == 3 { "done" } else { "decoded" };
-                trace.push(json!({
-                    "action": "DecodeTurn",
-                    "state": state_json(
-                        next_phase, turn, &snaps, &last_prompt, prev_prompt_len,
-                        last_cached_len, last_restore_exact, &last_restore_snap
-                    )
-                }));
+                trace.record("DecodeTurn", next_phase, turn);
 
                 if client_echoes_think {
                     history.push(json!({
@@ -841,41 +908,7 @@ mod tests {
                 history.push(json!({"role": "assistant", "content": format!("Answer {turn}")}));
             }
 
-            if spec_path.exists()
-                && cfg_path.exists()
-                && std::process::Command::new("everystate")
-                    .arg("--version")
-                    .output()
-                    .is_ok()
-            {
-                let tmp = std::env::temp_dir().join(format!(
-                    "ds-prefix-cache-thinking-{}-{}-{}.jsonl",
-                    has_tools,
-                    client_echoes_think,
-                    std::process::id()
-                ));
-                {
-                    let mut f = std::fs::File::create(&tmp).unwrap();
-                    for line in &trace {
-                        writeln!(f, "{line}").unwrap();
-                    }
-                }
-                let out = std::process::Command::new("everystate")
-                    .args(["conform", "-config"])
-                    .arg(&cfg_path)
-                    .arg("-trace")
-                    .arg(&tmp)
-                    .arg(&spec_path)
-                    .output()
-                    .expect("run everystate conform");
-                let _ = std::fs::remove_file(&tmp);
-                assert!(
-                    out.status.success(),
-                    "everystate conform failed (has_tools={has_tools}, echo={client_echoes_think}):\nstdout: {}\nstderr: {}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
+            check_prefix_cache_conformance(&trace);
         }
     }
 

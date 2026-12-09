@@ -173,7 +173,7 @@ const HEAD_TENSORS: &[(&str, DType, &[usize])] = &[
 ];
 
 impl GgufWeightStore {
-    /// Map and validate the fixed DeepSeek-V4.1-Flash DFly2 GGUF without allocating GPU memory.
+    /// Map and validate the fixed DeepSeek-V4.1-Flash `DFly2` GGUF without allocating GPU memory.
     ///
     /// # Errors
     /// Returns an error if the symlink, metadata, tensor layout, or tensor ranges are invalid.
@@ -251,8 +251,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires the installed DFly2 GGUF and repository root as working directory"]
-    fn installed_dfly2_checkpoint() -> Result<()> {
-        let store = GgufWeightStore::open_dfly2()?;
+    fn installed_dfly2_checkpoint() {
+        let store = GgufWeightStore::open_dfly2().expect("open the installed DFly2 GGUF");
         let summary = store.residency_summary();
         assert_eq!(summary.total_tensors, 94);
         assert_eq!(
@@ -261,6 +261,5 @@ mod tests {
         );
         assert_eq!(summary.vram_bytes[1], 0);
         println!("encoded bytes by GPU: {:?}", summary.vram_bytes);
-        Ok(())
     }
 }
