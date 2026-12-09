@@ -2,7 +2,7 @@
 
 use super::{
     compressor_gpu, dspark_layer_gpu,
-    Arc, COMP_STATE_RING, Context, FlightGuard, FlightPhase, GGUF_HEAD_GPU, GgufSampling,
+    Arc, COMP_STATE_RING, Context, FlightGuard, FlightPhase, GGUF_HEAD_GPU, GgufSampling, HostWords,
     Instant, MAX_PREFIX_SNAPSHOT_BYTES, PREFIX_WIN_BLOCK, PendingWinBlock, PrefillWindowCapture,
     PrefixSnapshot, PrefixWords, Result, RigModelRunner, WINDOW_RING_CAP, WindowBlock,
     check_cuda, completed_prompt_logits, ds41, ffi, prefix_budget, window_snapshot_covers,
@@ -28,8 +28,10 @@ impl RigModelRunner {
 
     /// Drain all in-flight pinned bounce banks into plain DDR4 `WindowBlock`s in strict order.
     pub(super) fn flush_pending_win_blocks(&mut self) -> Result<()> {
+        let to_disk = self.window_blocks_to_disk();
         if let Some(ref mut pool) = self.win_bounce {
-            pool.drain_all(&mut self.slot_win_blocks)?;
+            let disk = if to_disk { self.prefix_disk.as_mut() } else { None };
+            pool.drain_all(&mut self.slot_win_blocks, disk)?;
         }
         Ok(())
     }
@@ -82,11 +84,13 @@ impl RigModelRunner {
         {
             return Ok(());
         }
+        let to_disk = self.window_blocks_to_disk();
         let Some(ref mut pool) = self.win_bounce else {
             return Ok(());
         };
         let bank_idx = pool.next_bank;
-        pool.drain_bank(bank_idx, &mut self.slot_win_blocks)?;
+        let disk = if to_disk { self.prefix_disk.as_mut() } else { None };
+        pool.drain_bank(bank_idx, &mut self.slot_win_blocks, disk)?;
         pool.next_bank = bank_idx ^ 1;
 
         let n_layers = self.layers.len();
@@ -225,27 +229,41 @@ impl RigModelRunner {
             transfer?;
             drained?;
         }
+        let to_disk = self.window_blocks_to_disk();
         let data = buffer.as_slice();
         let blocks = &mut self.slot_win_blocks[capture.slot];
         let pool = self.win_bounce.as_mut().context("missing window pool")?;
+        let mut disk = if to_disk { self.prefix_disk.as_mut() } else { None };
         for block in capture.first_block..capture.end_block {
             let offset = (block - capture.first_block) * backbone_elems;
             let source = &data[offset..offset + backbone_elems];
+            let mtp_source = (block >= draft_first).then(|| {
+                let offset = backbone_end + (block - draft_first) * draft_elems;
+                &data[offset..offset + draft_elems]
+            });
+            if let Some(disk) = disk.as_deref_mut() {
+                match disk.window_block(source, mtp_source) {
+                    Ok(written) => blocks.push(Arc::new(written)),
+                    // Blocks are optional. A gap stops later captures for that slot.
+                    Err(error) => {
+                        tracing::warn!(%error, "Stopped window block capture: its NVMe spill failed");
+                        break;
+                    }
+                }
+                continue;
+            }
             let window_kv = if let Some(mut recycled) = pool.free_win_bufs.pop() {
                 recycled.copy_from_slice(source);
                 recycled
             } else {
                 source.to_vec()
             };
-            let mtp_window_kv = (block >= draft_first).then(|| {
-                let offset = backbone_end + (block - draft_first) * draft_elems;
-                data[offset..offset + draft_elems].to_vec()
-            });
+            let mtp_window_kv = mtp_source.map(<[u16]>::to_vec);
             let approx_bytes =
                 (window_kv.len() + mtp_window_kv.as_ref().map_or(0, Vec::len)) * size_of::<u16>();
             blocks.push(Arc::new(WindowBlock {
-                window_kv,
-                mtp_window_kv,
+                window_kv: HostWords::Ram(window_kv),
+                mtp_window_kv: mtp_window_kv.map(HostWords::Ram),
                 approx_bytes,
             }));
         }
@@ -447,7 +465,9 @@ impl RigModelRunner {
             save_mtp && self.has_dspark(),
             logits.as_ref().map_or(0, Vec::len),
         );
-        if !self.has_room_for_prefix_copy(copy_bytes) {
+        // `false` with the NVMe tier means "save this snapshot to disk".
+        let to_disk = !self.has_room_for_prefix_copy(copy_bytes);
+        if to_disk && self.prefix_disk.is_none() {
             return Ok(());
         }
         let window_drain = started.elapsed();
@@ -588,8 +608,6 @@ impl RigModelRunner {
             .as_ref()
             .expect("prefix_bounce_u16 allocated for full runner")
             .as_slice();
-        let window_kv = bounce_sl[..win_total].to_vec();
-        let mtp_window_kv = has_mtp.then(|| bounce_sl[win_total..win_total + mtp_total].to_vec());
         let mut comp_kv_state = Vec::with_capacity(3);
         let mut comp_sc_state = Vec::with_capacity(3);
         for src in 0..3 {
@@ -621,16 +639,6 @@ impl RigModelRunner {
             comp_sc_state.push(scs);
         }
 
-        let mut compress_kv = Vec::with_capacity(4);
-        let mut index_k = Vec::with_capacity(4);
-        let mut approx_bytes = win_total * 2
-            + 6 * st_elems * 4
-            + logits
-                .as_ref()
-                .map_or(0, |row| row.len() * size_of::<f32>());
-        if mtp_window_kv.is_some() {
-            approx_bytes += mtp_total * 2;
-        }
         // Use matching prompt tokens only to choose a candidate. The immutable
         // chunks themselves must match exactly, including every BF16 bit.
         let first_page = prefix_tokens.get(..crate::kv_cache::KV_BLOCK_TOKENS);
@@ -640,20 +648,48 @@ impl RigModelRunner {
             .filter(|snap| snap.prefix_tokens.get(..crate::kv_cache::KV_BLOCK_TOKENS) == first_page)
             .max_by_key(|snap| snap.last_used);
         let mut shared_bytes = 0;
-        for src in 0..4 {
-            let (c_rows, i_rows) = self.scratch.prefix_compressed_ranges(src, seq_slot, len);
-            approx_bytes += (c_rows.len() + i_rows.len()) * size_of::<u16>();
-            compress_kv.push(PrefixWords::save(
-                &self.scratch.compress_kv[src].as_slice()[c_rows],
-                related.map(|s| &s.compress_kv[src]),
-                &mut shared_bytes,
-            ));
-            index_k.push(PrefixWords::save(
-                &self.scratch.index_k[src].as_slice()[self.scratch.host_index_range(i_rows)],
-                related.map(|s| &s.index_k[src]),
-                &mut shared_bytes,
-            ));
-        }
+        let scratch = &self.scratch;
+        let mut disk = if to_disk { self.prefix_disk.as_mut() } else { None };
+        // With RAM below the reserve, rings and rows go from pinned memory straight to NVMe.
+        let packed = (|| -> Result<_> {
+            let rings = [
+                &bounce_sl[..win_total],
+                &bounce_sl[win_total..win_total + mtp_total],
+            ];
+            let rings = &rings[..if has_mtp { 2 } else { 1 }];
+            let mut rings: Vec<HostWords> = match disk.as_deref_mut() {
+                Some(disk) => disk.write(rings)?.into_iter().map(HostWords::Disk).collect(),
+                None => rings.iter().map(|ring| HostWords::Ram(ring.to_vec())).collect(),
+            };
+            let mtp_window_kv = has_mtp.then(|| rings.pop()).flatten();
+            let window_kv = rings.pop().context("missing saved window ring")?;
+            let mut compress_kv = Vec::with_capacity(4);
+            let mut index_k = Vec::with_capacity(4);
+            for src in 0..4 {
+                let (c_rows, i_rows) = scratch.prefix_compressed_ranges(src, seq_slot, len);
+                let kv = &scratch.compress_kv[src].as_slice()[c_rows];
+                let keys = &scratch.index_k[src].as_slice()[scratch.host_index_range(i_rows)];
+                for (words, previous, out) in [
+                    (kv, related.map(|s| &s.compress_kv[src]), &mut compress_kv),
+                    (keys, related.map(|s| &s.index_k[src]), &mut index_k),
+                ] {
+                    out.push(match disk.as_deref_mut() {
+                        Some(disk) => {
+                            PrefixWords::save_to_disk(words, previous, disk, &mut shared_bytes)?
+                        }
+                        None => PrefixWords::save(words, previous, &mut shared_bytes),
+                    });
+                }
+            }
+            Ok((window_kv, mtp_window_kv, compress_kv, index_k))
+        })();
+        let (window_kv, mtp_window_kv, compress_kv, index_k) = match packed {
+            Ok(parts) => parts,
+            Err(error) => {
+                tracing::warn!(%error, prefix_tokens = len, "Skipped a prefix snapshot: its NVMe spill failed");
+                return Ok(());
+            }
+        };
 
         let want_blocks = len / PREFIX_WIN_BLOCK;
         let window_blocks: Vec<Arc<WindowBlock>> =
@@ -664,9 +700,6 @@ impl RigModelRunner {
                     v.clone()
                 }
             });
-        for blk in &window_blocks {
-            approx_bytes = approx_bytes.saturating_add(blk.approx_bytes);
-        }
 
         self.prefix_cache_clock += 1;
         let mut incoming = PrefixSnapshot {
@@ -681,17 +714,30 @@ impl RigModelRunner {
             comp_kv_state,
             comp_sc_state,
             ring_written_end: ring_written_end.max(len),
-            approx_bytes,
+            approx_bytes: 0,
             last_used: self.prefix_cache_clock,
         };
-        prefix_budget::make_snapshot_space(&mut self.prefix_cache, &mut incoming);
+        // A snapshot saved to disk must not pin the slot's RAM window blocks either.
+        if to_disk
+            && let Some(disk) = self.prefix_disk.as_mut()
+            && let Err(error) = disk.spill_snapshot(&mut incoming)
+        {
+            tracing::warn!(%error, "Kept a prefix snapshot's window blocks in RAM: their NVMe spill failed");
+        }
+        incoming.approx_bytes = incoming.ram_bytes();
+        let disk = &mut self.prefix_disk;
+        prefix_budget::make_snapshot_space(&mut self.prefix_cache, &mut incoming, &mut |snap| {
+            prefix_budget::spill_logged(disk.as_mut(), snap)
+        });
         let approx_bytes = incoming.approx_bytes;
         if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
             self.prefix_cache.push(incoming);
         }
+        self.trim_prefix_disk();
         tracing::debug!(
             prefix_tokens = len,
             snapshot_bytes = approx_bytes,
+            on_disk = to_disk,
             shared_bytes,
             window_drain_us = crate::nums::total_u64(window_drain.as_micros()),
             dma_us = crate::nums::total_u64(dma_done.saturating_sub(window_drain).as_micros()),
@@ -871,9 +917,9 @@ impl RigModelRunner {
             .expect("prefix_bounce_u16 allocated for full runner")
             .as_mut_slice();
         if use_tail_ring {
-            bounce_sl[..win_total].copy_from_slice(&snap.window_kv);
+            snap.window_kv.read_into(&mut bounce_sl[..win_total])?;
             if let Some(ref mtp_buf) = snap.mtp_window_kv {
-                bounce_sl[win_total..win_total + mtp_total].copy_from_slice(mtp_buf);
+                mtp_buf.read_into(&mut bounce_sl[win_total..win_total + mtp_total])?;
             } else {
                 dspark_restored = false;
             }
@@ -970,6 +1016,19 @@ impl RigModelRunner {
             // Reconstruct the exact 128-token sliding window `[win_start .. best_len)` across
             // at most two contiguous 128-token `WindowBlock`s into their ring slots.
             let win_start = best_len.saturating_sub(PREFIX_WIN_BLOCK);
+            // A spilled block is read into pinned staging, one half per block, so the second
+            // read never overwrites rows that the first block's copies are still reading.
+            let stage_elems = (n_layers + ds41::NUM_MTP_LAYERS) * blk_elems;
+            let stage = self
+                .prefix_bounce_u16
+                .as_mut()
+                .context("missing GGUF prefix buffer")?
+                .as_mut_slice();
+            anyhow::ensure!(
+                stage.len() >= 2 * stage_elems,
+                "prefix staging holds fewer than two window blocks"
+            );
+            let mut stage_halves = stage.chunks_exact_mut(stage_elems);
             let mut cur_p = win_start;
             while cur_p < best_len {
                 let b_idx = cur_p / PREFIX_WIN_BLOCK;
@@ -979,6 +1038,16 @@ impl RigModelRunner {
                 let dst_ring_off = cur_p % window_ring_cap;
                 let copy_bytes = n_tok * ds41::HEAD_DIM * 2;
                 let blk = &snap.window_blocks[b_idx];
+                let staged = stage_halves
+                    .next()
+                    .context("the restored window spans more than two blocks")?;
+                let (staged_win, staged_mtp) = staged.split_at_mut(n_layers * blk_elems);
+                let win_src = staged_source(&blk.window_kv, staged_win)?;
+                let mtp_src = blk
+                    .mtp_window_kv
+                    .as_ref()
+                    .map(|words| staged_source(words, staged_mtp))
+                    .transpose()?;
 
                 for lid in 0..n_layers {
                     let (scratch, layer_stream) = Self::cache_gpu(
@@ -990,11 +1059,12 @@ impl RigModelRunner {
                         + dst_ring_off * ds41::HEAD_DIM;
                     let src_off = lid * blk_elems + src_tok_off * ds41::HEAD_DIM;
                     let dst = scratch.window_kv.as_ptr().cast_mut().wrapping_add(dst_off);
-                    let src = blk.window_kv.as_ptr().wrapping_add(src_off);
+                    let src = win_src.wrapping_add(src_off);
                     check_cuda(
                         // SAFETY: The `n_tok` rows stay inside one block and inside one ring
-                        // segment of this slot. The block is kept alive by `snap` until the
-                        // transfers are joined below.
+                        // segment of this slot. A RAM block is kept alive by `snap`, and a
+                        // spilled block's staging half is not reused, until the transfers are
+                        // joined below.
                         unsafe {
                             ffi::ds_cuda_memcpy_h2d(
                                 dst.cast(),
@@ -1006,7 +1076,7 @@ impl RigModelRunner {
                         "prefix_restore_blk_win_kv",
                     )?;
                 }
-                if let (Some(dsp), Some(mtp_buf)) = (&self.dspark, &blk.mtp_window_kv) {
+                if let (Some(dsp), Some(mtp_src)) = (&self.dspark, mtp_src) {
                     for (m_lid, layer) in dsp.layers.iter().enumerate() {
                         let (_, draft_stream) = Self::cache_gpu(
                             self.gguf_pipeline.as_ref(),
@@ -1019,7 +1089,7 @@ impl RigModelRunner {
                             seq_slot * mtp_win_elems + (cur_p % WINDOW_RING_CAP) * ds41::HEAD_DIM;
                         let src_off = m_lid * blk_elems + src_tok_off * ds41::HEAD_DIM;
                         let dst = layer.window_kv.as_ptr().cast_mut().wrapping_add(dst_off);
-                        let src = mtp_buf.as_ptr().wrapping_add(src_off);
+                        let src = mtp_src.wrapping_add(src_off);
                         check_cuda(
                             // SAFETY: As above, for the draft layer's block and ring.
                             unsafe {
@@ -1072,10 +1142,10 @@ impl RigModelRunner {
                 .prefix_compressed_ranges(src, seq_slot, best_len);
             let i_elems = i_rows.len();
             snap.compress_kv[src]
-                .restore(&mut self.scratch.compress_kv[src].as_mut_slice()[c_rows]);
+                .restore(&mut self.scratch.compress_kv[src].as_mut_slice()[c_rows])?;
             let index_start = i_rows.start;
             let host_rows = self.scratch.host_index_range(i_rows);
-            snap.index_k[src].restore(&mut self.scratch.index_k[src].as_mut_slice()[host_rows]);
+            snap.index_k[src].restore(&mut self.scratch.index_k[src].as_mut_slice()[host_rows])?;
             if let Some(keys) = self.scratch.device_index_keys.get(src) {
                 let (_, stream) = Self::cache_gpu(
                     self.gguf_pipeline.as_ref(),
@@ -1162,5 +1232,20 @@ impl RigModelRunner {
         }
         self.finish_prefix_transfers()?;
         Ok(Some((best_len, hist, dspark_restored)))
+    }
+}
+
+/// Host rows of a window block for an H2D copy: the block's own RAM, or `staging` after
+/// reading a spilled block into it.
+fn staged_source(words: &HostWords, staging: &mut [u16]) -> Result<*const u16> {
+    match words {
+        HostWords::Ram(words) => Ok(words.as_ptr()),
+        HostWords::Disk(_) => {
+            let part = staging
+                .get_mut(..words.len())
+                .context("window block larger than its staging")?;
+            words.read_into(part)?;
+            Ok(part.as_ptr())
+        }
     }
 }

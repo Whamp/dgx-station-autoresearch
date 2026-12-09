@@ -13,6 +13,7 @@ ds-engram.workspace = true
 ds-frontend.workspace = true
 ds-weights.workspace = true
 half.workspace = true
+libc.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true
 flume.workspace = true

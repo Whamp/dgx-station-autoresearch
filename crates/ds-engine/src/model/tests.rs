@@ -553,7 +553,8 @@ fn rig_four_chunk_prefill_matches_serial_logits() -> Result<()> {
         .enumerate()
     {
         ensure!(
-            expected.window_kv == actual.window_kv,
+            expected.window_kv.as_ram().is_some()
+                && expected.window_kv.as_ram() == actual.window_kv.as_ram(),
             "rolling prefix block {index} differs"
         );
     }
@@ -694,11 +695,30 @@ fn decode_window_block_and_speculative_dirty_tail_bounds() {
 
 #[test]
 #[ignore = "requires an operator-approved four-GPU window, DS_GGUF_EXACT_REF=1, and DS_GGUF_PREFILL_STAGE_ROWS=256"]
+fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<()> {
+    post_decode_snapshot_parity(SnapshotTier::Ram)
+}
+
+#[test]
+#[ignore = "requires an operator-approved four-GPU window, DS_GGUF_EXACT_REF=1, and DS_GGUF_PREFILL_STAGE_ROWS=256"]
+fn rig_post_decode_snapshot_from_nvme_matches_fresh_prefill_logits_bit_exact() -> Result<()> {
+    post_decode_snapshot_parity(SnapshotTier::Disk)
+}
+
+/// Where the parity scenario keeps its prefix snapshots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapshotTier {
+    Ram,
+    Disk,
+}
+
+/// Decode, snapshot, then restore exactly and partially. With `SnapshotTier::Disk`, every
+/// snapshot part and window block goes through the `NVMe` tier.
 #[expect(
     clippy::too_many_lines,
     reason = "one end-to-end rig scenario: decode, snapshot, then exact and partial restores"
 )]
-fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<()> {
+fn post_decode_snapshot_parity(tier: SnapshotTier) -> Result<()> {
     ensure!(
         std::env::var_os("DS_GGUF_EXACT_REF").as_deref() == Some(std::ffi::OsStr::new("1"))
             && std::env::var_os("DS_GGUF_PREFILL_STAGE_ROWS").as_deref()
@@ -716,6 +736,7 @@ fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<(
     let engram_hasher = Some(Arc::new(EngramHasher::from_model_dir(&dir)?));
     let mut runner = RigModelRunner::load_full_with_engram(store, engram_hasher, 4, |_| {})?;
     ensure!(runner.scratch.window_ring_cap == ds41::SLIDING_WINDOW + 256);
+    runner.prefix_disk.as_mut().context("missing NVMe prefix tier")?.force = tier == SnapshotTier::Disk;
 
     let read_logits = |runner: &RigModelRunner| -> Result<Vec<f32>> {
         let gpu = ds_config::hw::NUM_GPUS - 1;
@@ -806,6 +827,15 @@ fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<(
         runner.capture_decode_window_blocks(0, pos, dirty_end, true)?;
     }
     runner.save_post_decode_snapshot(0, &full_tokens, hist, true, dirty_end)?;
+    if tier == SnapshotTier::Disk {
+        let snap = runner.prefix_cache.last().context("post-decode snapshot was not saved")?;
+        ensure!(
+            snap.ram_bytes() < 2 * 1024 * 1024
+                && snap.window_blocks.iter().all(|block| block.approx_bytes == 0),
+            "the forced snapshot must live on NVMe: {} RAM bytes",
+            snap.ram_bytes()
+        );
+    }
 
     let followup = tokenizer.encode(
         "<｜end▁of▁sentence｜><｜User｜>List the top 3 invariants.<｜Assistant｜><think>",

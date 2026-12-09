@@ -19,6 +19,7 @@ mod pipeline;
 mod prefill;
 mod prefix_budget;
 mod prefix_cache;
+mod prefix_disk;
 mod prefix_words;
 mod speculation;
 mod warmup;
@@ -47,6 +48,7 @@ use half::bf16;
 use rayon::prelude::*;
 use tracing::info;
 use live_experts::LiveExperts;
+use prefix_disk::{HostWords, PrefixDisk};
 use prefix_words::PrefixWords;
 
 struct FlightGuard {
@@ -3117,8 +3119,9 @@ const MAX_WIN_BOUNCE_SLOTS: usize = PREFILL_MAX_M / PREFIX_WIN_BLOCK; // 64 bloc
 const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_DSPARK_TAIL_M / PREFIX_WIN_BLOCK; // 4 blocks in trailing 512
 
 struct WindowBlock {
-    window_kv: Vec<u16>, // [40, 128, 512] = 5.24 MiB plain DDR4 (0 cudaHostAlloc!)
-    mtp_window_kv: Option<Vec<u16>>, // [3, 128, 512] = 0.39 MiB plain DDR4
+    window_kv: HostWords, // [40, 128, 512] = 5.24 MiB in plain DDR4 or an NVMe spill file
+    mtp_window_kv: Option<HostWords>, // [3, 128, 512] = 0.39 MiB
+    /// Host RAM the block holds; 0 once spilled.
     approx_bytes: usize,
 }
 
@@ -3182,17 +3185,21 @@ impl WinBlockBouncePool {
                 break;
             }
             if let Ok(wb) = Arc::try_unwrap(blk)
-                && wb.window_kv.len() == want_elems
+                && let HostWords::Ram(buf) = wb.window_kv
+                && buf.len() == want_elems
             {
-                self.free_win_bufs.push(wb.window_kv);
+                self.free_win_bufs.push(buf);
             }
         }
     }
 
+    /// Move a bank's finished blocks into their slots: into RAM, or with `disk` straight
+    /// from pinned staging into spill files.
     fn drain_bank(
         &mut self,
         bank_idx: usize,
         slot_win_blocks: &mut [Vec<Arc<WindowBlock>>],
+        disk: Option<&mut PrefixDisk>,
     ) -> Result<()> {
         let bank = &mut self.banks[bank_idx];
         if bank.dma_in_flight {
@@ -3213,8 +3220,7 @@ impl WinBlockBouncePool {
                 expected_len[i] = v.len();
             }
         }
-        let mut jobs: Vec<(PendingWinBlock, Vec<u16>, Option<Vec<u16>>)> =
-            Vec::with_capacity(bank.pending.len());
+        let mut accepted = Vec::with_capacity(bank.pending.len());
         for p in bank.pending.drain(..) {
             if p.seq_slot >= slot_win_blocks.len() {
                 continue;
@@ -3230,6 +3236,31 @@ impl WinBlockBouncePool {
             if p.seq_slot < expected_len.len() {
                 expected_len[p.seq_slot] = cur_len + 1;
             }
+            accepted.push(p);
+        }
+        let win_sl = bank.window_kv.as_slice();
+        let mtp_sl = bank.mtp_window_kv.as_slice();
+        if let Some(disk) = disk {
+            for p in accepted {
+                let win_start = p.bounce_slot * win_blk_elems;
+                let mtp = p.mtp_bounce_slot.map(|slot| {
+                    let start = slot * mtp_blk_elems;
+                    &mtp_sl[start..start + mtp_blk_elems]
+                });
+                match disk.window_block(&win_sl[win_start..win_start + win_blk_elems], mtp) {
+                    Ok(block) => slot_win_blocks[p.seq_slot].push(Arc::new(block)),
+                    // Blocks are optional. A gap stops later captures for that slot.
+                    Err(error) => {
+                        tracing::warn!(%error, "Stopped window block capture: its NVMe spill failed");
+                        return Ok(());
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut jobs: Vec<(PendingWinBlock, Vec<u16>, Option<Vec<u16>>)> =
+            Vec::with_capacity(accepted.len());
+        for p in accepted {
             let window_kv = self
                 .free_win_bufs
                 .pop()
@@ -3238,8 +3269,6 @@ impl WinBlockBouncePool {
             jobs.push((p, window_kv, mtp_window_kv));
         }
 
-        let win_sl = bank.window_kv.as_slice();
-        let mtp_sl = bank.mtp_window_kv.as_slice();
         for (p, window_kv, mtp_window_kv) in &mut jobs {
             let win_start = p.bounce_slot * win_blk_elems;
             window_kv.copy_from_slice(&win_sl[win_start..win_start + win_blk_elems]);
@@ -3257,8 +3286,8 @@ impl WinBlockBouncePool {
                     0
                 };
             slot_win_blocks[p.seq_slot].push(Arc::new(WindowBlock {
-                window_kv,
-                mtp_window_kv,
+                window_kv: HostWords::Ram(window_kv),
+                mtp_window_kv: mtp_window_kv.map(HostWords::Ram),
                 approx_bytes,
             }));
         }
@@ -3266,11 +3295,15 @@ impl WinBlockBouncePool {
     }
 
     /// Drain both banks in strict chronological order (oldest `next_bank` first, newest `next_bank ^ 1` second).
-    fn drain_all(&mut self, slot_win_blocks: &mut [Vec<Arc<WindowBlock>>]) -> Result<()> {
+    fn drain_all(
+        &mut self,
+        slot_win_blocks: &mut [Vec<Arc<WindowBlock>>],
+        mut disk: Option<&mut PrefixDisk>,
+    ) -> Result<()> {
         let oldest = self.next_bank;
         let newest = oldest ^ 1;
-        self.drain_bank(oldest, slot_win_blocks)?;
-        self.drain_bank(newest, slot_win_blocks)?;
+        self.drain_bank(oldest, slot_win_blocks, disk.as_deref_mut())?;
+        self.drain_bank(newest, slot_win_blocks, disk)?;
         Ok(())
     }
 
@@ -3296,8 +3329,8 @@ struct PrefixSnapshot {
     logits: Option<Vec<f32>>,
     prefix_tokens: Vec<u32>,
     engram_hist: [i64; 3],
-    window_kv: Vec<u16>,             // [40, min(prefix length, main ring capacity), 512]
-    mtp_window_kv: Option<Vec<u16>>, // [3, min(prefix length, draft ring capacity), 512]
+    window_kv: HostWords,             // [40, min(prefix length, main ring capacity), 512]
+    mtp_window_kv: Option<HostWords>, // [3, min(prefix length, draft ring capacity), 512]
     /// 128-token block history covering `[0 .. window_blocks.len() * 128)` for arbitrary partial-prefix reuse!
     window_blocks: Vec<Arc<WindowBlock>>,
     compress_kv: Vec<PrefixWords>,   // 4 x [comp_len, 512]
@@ -3468,6 +3501,8 @@ pub struct RigModelRunner {
     /// Bounded LRU pinned DDR4 shared-prefix KV cache.
     prefix_cache: Vec<PrefixSnapshot>,
     prefix_cache_clock: u64,
+    /// `NVMe` tier for snapshots and window blocks when host RAM is short; `None` in probes.
+    prefix_disk: Option<PrefixDisk>,
     /// Per-slot incremental 128-token window blocks captured during prefill for arbitrary-prefix reuse.
     slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
     /// Pre-allocated 2-bank pinned bounce pool for zero-cudaHostAlloc async `WindowBlock` capture (0 HBM).

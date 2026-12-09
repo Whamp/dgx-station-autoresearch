@@ -23,6 +23,9 @@ benchmark_results.json*
 # Local checkpoint links and any model directory contents are never versioned.
 /models
 
+# Prefix snapshots spilled to NVMe during a server run.
+/cache
+
 # Python / LightEval virtualenvs, caches, and eval logs
 .venv/
 __pycache__/

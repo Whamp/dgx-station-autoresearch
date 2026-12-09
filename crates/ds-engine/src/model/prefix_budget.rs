@@ -1,12 +1,17 @@
 //! Bound optional host copies independently of the live KV allocation.
+use super::prefix_disk::{PREFIX_DISK_BYTES, PrefixDisk};
+use super::prefix_words::Chunk;
 use super::{
     COMP_STATE_RING, MAX_PREFIX_SNAPSHOT_BYTES, MAX_PREFIX_SNAPSHOTS,
-    MAX_PREFIX_WIN_BLOCKS_PER_SNAP, PREFIX_WIN_BLOCK, PrefixSnapshot, PrefixWords, RigModelRunner,
-    WINDOW_RING_CAP, WindowBlock, ds41,
+    MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, PREFIX_WIN_BLOCK, PrefixSnapshot,
+    PrefixWords, RigModelRunner, WINDOW_RING_CAP, WindowBlock, ds41,
 };
 
 // Reserve Linux memory for active requests and non-cache work on the zero-swap rig.
 const PREFIX_HOST_HEADROOM: usize = 6 * 1024 * 1024 * 1024;
+
+// A snapshot worth moving to NVMe holds more RAM than its compressor states and logits.
+const SPILL_MIN_BYTES: usize = 16 * 1024 * 1024;
 
 // gdp: law allocations stay within available memory: result <= available
 // gdp: law a depleted reserve admits no copy: available <= reserved implies result == 0
@@ -54,7 +59,9 @@ fn excess_bytes(cache: &[PrefixSnapshot], incoming: &PrefixSnapshot) -> usize {
         for words in snap.compress_kv.iter().chain(&snap.index_k) {
             if let PrefixWords::Chunks(chunks) = words {
                 for chunk in chunks {
-                    if !seen_words.insert(chunk.as_ptr()) {
+                    if let Chunk::Ram(chunk) = chunk
+                        && !seen_words.insert(chunk.as_ptr())
+                    {
                         duplicate_bytes += size_of_val(chunk.as_ref());
                     }
                 }
@@ -69,8 +76,43 @@ fn excess_bytes(cache: &[PrefixSnapshot], incoming: &PrefixSnapshot) -> usize {
     (logical - duplicate_bytes).saturating_sub(MAX_PREFIX_SNAPSHOT_BYTES)
 }
 
-pub(super) fn make_snapshot_space(cache: &mut Vec<PrefixSnapshot>, incoming: &mut PrefixSnapshot) {
+/// Fit `incoming` under the RAM cap and the snapshot count. `spill` moves a snapshot's
+/// RAM parts to `NVMe` and reports success; it is tried, oldest first, before any window
+/// block is discarded or any snapshot dropped.
+/// Spill one snapshot, logging a failure. Returns whether its RAM parts moved.
+pub(super) fn spill_logged(disk: Option<&mut PrefixDisk>, snap: &mut PrefixSnapshot) -> bool {
+    let Some(disk) = disk else {
+        return false;
+    };
+    match disk.spill_snapshot(snap) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "Could not move a prefix snapshot to NVMe");
+            false
+        }
+    }
+}
+
+pub(super) fn make_snapshot_space(
+    cache: &mut Vec<PrefixSnapshot>,
+    incoming: &mut PrefixSnapshot,
+    spill: &mut dyn FnMut(&mut PrefixSnapshot) -> bool,
+) {
     let mut excess = excess_bytes(cache, incoming);
+    if excess > 0 {
+        let mut oldest: Vec<usize> = (0..cache.len())
+            .filter(|&i| cache[i].approx_bytes > SPILL_MIN_BYTES)
+            .collect();
+        oldest.sort_unstable_by_key(|&i| cache[i].last_used);
+        for idx in oldest {
+            if spill(&mut cache[idx]) {
+                excess = excess_bytes(cache, incoming);
+                if excess == 0 {
+                    break;
+                }
+            }
+        }
+    }
     if excess > 0 {
         let mut oldest: Vec<usize> = (0..cache.len())
             .filter(|&i| !cache[i].window_blocks.is_empty())
@@ -130,7 +172,11 @@ impl RigModelRunner {
     }
 
     pub(super) fn window_capture_limit(&self, existing: usize, prompt_len: usize) -> usize {
-        if prompt_len < PREFIX_WIN_BLOCK || existing >= MAX_PREFIX_WIN_BLOCKS_PER_SNAP {
+        // With the NVMe tier, blocks that RAM cannot take go to disk as they drain.
+        if self.prefix_disk.is_some()
+            || prompt_len < PREFIX_WIN_BLOCK
+            || existing >= MAX_PREFIX_WIN_BLOCKS_PER_SNAP
+        {
             return MAX_PREFIX_WIN_BLOCKS_PER_SNAP;
         }
         let Some(available) = crate::metrics::read_host_ram_available_bytes() else {
@@ -164,7 +210,53 @@ impl RigModelRunner {
         true
     }
 
+    /// Whether RAM above the reserve cannot take `bytes` more while the `NVMe` tier exists.
+    pub(super) fn prefix_ram_short(&self, bytes: usize) -> bool {
+        let Some(disk) = &self.prefix_disk else {
+            return false;
+        };
+        disk.force
+            || crate::metrics::read_host_ram_available_bytes().is_some_and(|available| {
+                prefix_copy_budget(crate::nums::len_usize(available), PREFIX_HOST_HEADROOM) < bytes
+            })
+    }
+
+    /// Whether drained window blocks go to the `NVMe` tier: RAM cannot take one more bank.
+    pub(super) fn window_blocks_to_disk(&self) -> bool {
+        let block_bytes = (self.layers.len() + ds41::NUM_MTP_LAYERS)
+            * PREFIX_WIN_BLOCK
+            * ds41::HEAD_DIM
+            * size_of::<u16>();
+        self.prefix_ram_short(MAX_WIN_BOUNCE_SLOTS * block_bytes)
+    }
+
+    /// Drop the oldest spilled snapshots while the spill files exceed their disk budget.
+    pub(super) fn trim_prefix_disk(&mut self) {
+        let Some(disk) = &self.prefix_disk else {
+            return;
+        };
+        while disk.used_bytes() > PREFIX_DISK_BYTES {
+            let Some((index, _)) = self
+                .prefix_cache
+                .iter()
+                .enumerate()
+                .filter(|(_, snap)| snap.on_disk())
+                .min_by_key(|(_, snap)| snap.last_used)
+            else {
+                break;
+            };
+            self.prefix_cache.swap_remove(index);
+        }
+    }
+
+    /// Make RAM room for a `bytes` snapshot copy. With the `NVMe` tier, older snapshots move
+    /// to disk instead of being dropped, and `false` means "save this one to disk".
     pub(super) fn has_room_for_prefix_copy(&mut self, bytes: usize) -> bool {
+        if self.prefix_disk.as_ref().is_some_and(|disk| disk.force) {
+            return false;
+        }
+        let mut spill_order: Option<Vec<usize>> = None;
+        let mut next_spill = 0;
         while let Some(available) = crate::metrics::read_host_ram_available_bytes() {
             if bytes <= prefix_copy_budget(crate::nums::len_usize(available), PREFIX_HOST_HEADROOM) {
                 return true;
@@ -174,6 +266,22 @@ impl RigModelRunner {
             {
                 pool.free_win_bufs.clear();
                 continue;
+            }
+            if let Some(disk) = self.prefix_disk.as_mut() {
+                let order = spill_order.get_or_insert_with(|| {
+                    let mut order: Vec<usize> = (0..self.prefix_cache.len())
+                        .filter(|&i| self.prefix_cache[i].approx_bytes > SPILL_MIN_BYTES)
+                        .collect();
+                    order.sort_unstable_by_key(|&i| self.prefix_cache[i].last_used);
+                    order
+                });
+                if let Some(&index) = order.get(next_spill) {
+                    next_spill += 1;
+                    spill_logged(Some(disk), &mut self.prefix_cache[index]);
+                    continue;
+                }
+                tracing::info!(bytes, available, "Saving prefix snapshot to NVMe: host RAM is below the reserve");
+                return false;
             }
             if !self.evict_oldest_prefix() {
                 tracing::info!(
@@ -191,13 +299,14 @@ impl RigModelRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::HostWords;
     const GIB: usize = 1 << 30;
 
     fn snapshot(key: u32, retained: usize, history: usize, last_used: u64) -> PrefixSnapshot {
         let window_blocks = (history > 0)
             .then(|| {
                 std::sync::Arc::new(WindowBlock {
-                    window_kv: vec![],
+                    window_kv: HostWords::Ram(vec![]),
                     mtp_window_kv: None,
                     approx_bytes: history,
                 })
@@ -208,7 +317,7 @@ mod tests {
             prefix_tokens: vec![key; 1024],
             engram_hist: [0; 3],
             logits: None,
-            window_kv: vec![],
+            window_kv: HostWords::Ram(vec![]),
             mtp_window_kv: None,
             window_blocks,
             compress_kv: vec![],
@@ -227,7 +336,7 @@ mod tests {
             .map(|k| snapshot(k, GIB, 4 * GIB, k.into()))
             .collect();
         let mut next = snapshot(4, GIB, 4 * GIB, 4);
-        make_snapshot_space(&mut cache, &mut next);
+        make_snapshot_space(&mut cache, &mut next, &mut |_| false);
         cache.push(next);
         assert_eq!(cache.len(), 4);
         assert!(cache[0].window_blocks.is_empty());
@@ -239,12 +348,32 @@ mod tests {
     }
 
     #[test]
+    fn spilling_old_snapshots_keeps_every_window_block_and_conversation() {
+        let mut cache: Vec<_> = (1..4)
+            .map(|k| snapshot(k, GIB, 4 * GIB, k.into()))
+            .collect();
+        let mut next = snapshot(4, GIB, 4 * GIB, 4);
+        let mut spilled = Vec::new();
+        make_snapshot_space(&mut cache, &mut next, &mut |snap| {
+            spilled.push(snap.prefix_tokens[0]);
+            snap.window_blocks.clear();
+            snap.approx_bytes = 0;
+            true
+        });
+        // 20 GiB asks for 4 GiB back: the oldest snapshot moves, nothing is dropped.
+        assert_eq!(spilled, [1]);
+        assert_eq!(cache.len(), 3);
+        assert!(cache[1..].iter().all(|s| s.window_blocks.len() == 1));
+        assert_eq!(next.window_blocks.len(), 1);
+    }
+
+    #[test]
     fn a_revised_long_prompt_keeps_the_other_three_conversations() {
         let mut cache: Vec<_> = (1..=4).map(|k| snapshot(k, 4 * GIB, 0, k.into())).collect();
         let mut next = snapshot(4, 4 * GIB, 0, 5);
         next.prefix_tokens.truncate(990);
         next.prefix_tokens.extend([99; 80]);
-        make_snapshot_space(&mut cache, &mut next);
+        make_snapshot_space(&mut cache, &mut next, &mut |_| false);
         assert_eq!(
             cache.iter().map(|s| s.prefix_tokens[0]).collect::<Vec<_>>(),
             [1, 2, 3]
@@ -271,7 +400,7 @@ mod tests {
                 let mut entry = snapshot(owner, 6, 0, owner.into());
                 entry
                     .compress_kv
-                    .push(PrefixWords::Chunks(vec![Arc::clone(&shared)]));
+                    .push(PrefixWords::Chunks(vec![Chunk::Ram(Arc::clone(&shared))]));
                 cache.push(entry);
             } else {
                 cache.retain(|s| s.prefix_tokens[0] != owner);
@@ -313,23 +442,23 @@ mod tests {
         let mut first = snapshot(1, 6, 0, 1);
         first
             .compress_kv
-            .push(PrefixWords::Chunks(vec![Arc::clone(&words)]));
+            .push(PrefixWords::Chunks(vec![Chunk::Ram(Arc::clone(&words))]));
         let mut second = snapshot(2, 4, 0, 2);
-        second.index_k.push(PrefixWords::Chunks(vec![words]));
+        second.index_k.push(PrefixWords::Chunks(vec![Chunk::Ram(words)]));
         let mut cache = vec![first, second];
         let mut incoming = snapshot(3, MAX_PREFIX_SNAPSHOT_BYTES - 1, 0, 3);
         // Removing the first owner frees only its two private bytes. The four shared bytes
         // are still allocated, so the second owner must also be evicted.
         assert_eq!(excess_bytes(&cache, &incoming), 5);
-        make_snapshot_space(&mut cache, &mut incoming);
+        make_snapshot_space(&mut cache, &mut incoming, &mut |_| false);
         assert!(cache.is_empty());
         incoming
             .index_k
-            .push(PrefixWords::Chunks(vec![Arc::from([1, 2])]));
+            .push(PrefixWords::Chunks(vec![Chunk::Ram(Arc::from([1, 2]))]));
         let mut other = snapshot(4, 4, 0, 4);
         other
             .index_k
-            .push(PrefixWords::Chunks(vec![Arc::from([1, 2])]));
+            .push(PrefixWords::Chunks(vec![Chunk::Ram(Arc::from([1, 2]))]));
         assert_eq!(excess_bytes(&[other], &incoming), 3);
     }
 
@@ -337,12 +466,12 @@ mod tests {
     fn shared_window_blocks_count_once_and_recompute_excess_on_trim() {
         use std::sync::Arc;
         let shared_blk = Arc::new(WindowBlock {
-            window_kv: vec![],
+            window_kv: HostWords::Ram(vec![]),
             mtp_window_kv: None,
             approx_bytes: 5 * GIB,
         });
         let unique_blk = Arc::new(WindowBlock {
-            window_kv: vec![],
+            window_kv: HostWords::Ram(vec![]),
             mtp_window_kv: None,
             approx_bytes: 4 * GIB,
         });
@@ -357,7 +486,7 @@ mod tests {
         let mut cache: Vec<_> = (1..=3).map(|k| make_shared(k, k.into())).collect();
         let mut incoming = make_shared(4, 4);
         assert_eq!(excess_bytes(&cache, &incoming), 0);
-        make_snapshot_space(&mut cache, &mut incoming);
+        make_snapshot_space(&mut cache, &mut incoming, &mut |_| false);
         assert_eq!(cache.len(), 3);
         assert!(cache.iter().all(|s| s.window_blocks.len() == 1));
         assert_eq!(incoming.window_blocks.len(), 1);
@@ -377,7 +506,7 @@ mod tests {
         // Physical total: 3*5 GiB retained + 5 GiB shared + 4 GiB unique = 24 GiB -> excess 8 GiB.
         let mut cache = vec![s1, s2];
         assert_eq!(excess_bytes(&cache, &s3), 8 * GIB);
-        make_snapshot_space(&mut cache, &mut s3);
+        make_snapshot_space(&mut cache, &mut s3, &mut |_| false);
         assert_eq!(excess_bytes(&cache, &s3), 0);
         assert_eq!(cache.len(), 2);
         assert!(cache[0].window_blocks.is_empty());

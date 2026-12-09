@@ -731,6 +731,7 @@ impl RigModelRunner {
             vision: None,
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
+            prefix_disk: None,
             slot_win_blocks: vec![Vec::new(); max_batch],
             win_bounce: None,
             prefix_bounce_u16: None,
@@ -1519,6 +1520,7 @@ impl RigModelRunner {
             * ds41::HEAD_DIM
             + 6 * COMP_STATE_RING * ds41::HEAD_DIM * 2;
         let prefix_bounce_u16 = Some(PinnedHostBuf::<u16>::alloc(prefix_bounce_elems)?);
+        let prefix_disk = Some(super::PrefixDisk::open(store.model_dir())?);
         stream.sync()?;
 
         info!(
@@ -1627,6 +1629,7 @@ impl RigModelRunner {
             },
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
+            prefix_disk,
             slot_win_blocks: vec![Vec::new(); max_batch],
             win_bounce,
             prefix_bounce_u16,

@@ -789,11 +789,13 @@ impl RigModelRunner {
 
         // Claim the next reusable pinned bounce bank and drain ONLY its older DMA (already finished
         // from 2 chunks ago -> plain host Vec<u16> copy, ZERO per-block cudaHostAlloc / stream.sync!).
+        let to_disk = !block_ids.is_empty() && self.window_blocks_to_disk();
         let wb_bank_idx = if block_ids.is_empty() {
             None
         } else if let Some(ref mut pool) = self.win_bounce {
             let b_idx = pool.next_bank;
-            pool.drain_bank(b_idx, &mut self.slot_win_blocks)?;
+            let disk = if to_disk { self.prefix_disk.as_mut() } else { None };
+            pool.drain_bank(b_idx, &mut self.slot_win_blocks, disk)?;
             pool.next_bank = b_idx ^ 1;
             Some(b_idx)
         } else {
