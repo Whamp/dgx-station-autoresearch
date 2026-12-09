@@ -103,7 +103,7 @@ headroom at both 512K and 1M.
 
 The four active KV slots reserve 12.50 GiB of native BF16 compressed payload. A second host cache stores prefix snapshots for reuse after a request releases its slot. The engine budgets that cache separately at 16 GiB.
 
-Before saving optional 128-token window blocks, the engine reserves 6 GiB of Linux available memory, the pending window copies, and the estimated bytes of the complete snapshot. When the snapshot cache reaches its byte limit, it releases historical window blocks from older entries first. Exact tail-window and compressed state can still serve a repeat or a nearby suffix. An earlier branch can reuse only the contiguous window coverage that remains. When there is too little host memory for even the complete snapshot, the active request finishes and a later request can recompute the prompt.
+Before saving optional 128-token window blocks, the engine reserves 6 GiB of Linux available memory, the pending window copies, and the estimated bytes of the complete snapshot. When the snapshot cache reaches its byte limit, it releases historical window blocks from older entries first. Exact tail-window and compressed state can still serve a repeat or a nearby suffix. An earlier branch can reuse only the contiguous window coverage that remains. When there is too little host memory for even the complete snapshot, the snapshot goes to the NVMe tier described below. Without that tier, the active request finishes and a later request recomputes the prompt.
 
 On the 166 GiB Maya-S checkpoint, the original cache crossed the private test's 5 GiB host cutoff during a 131K request. With the host budget, the same four-slot server returned the ledger value 47 at 16,411 and 131,099 input tokens. Minimum available memory measured 5.84 GiB. [Hardware receipt](../../results/cycle38-host-prefix.json)
 
@@ -122,3 +122,27 @@ Four cached Mix branches with distinct audit codes also decoded together at
 The earlier first-use test of a deep edit timed out. Charging shared memory
 once retained a 917,444-token restart point, and the first edit then answered
 in 111.61 seconds. [Deep edits and concurrent replay](../../results/cycle55-shared-cache-budget.json)
+
+### NVMe tier for prefix snapshots
+
+The 2026-12-09 context sweep showed the 6 GiB reserve switching the cache off. With DSpark loaded at 512K or 1M, Linux reported only 4.3–5.4 GiB available, so the engine saved no snapshot and captured no window block. Every 22K-token agent turn then prefilled from token 0 in about 28 seconds, and four concurrent turns waited up to 126 seconds for a first token. [Sweep receipt](../../evals/agent_coding/runs/2026-12-09-maya-s-context-sweep.json)
+
+The engine now follows Project Maya's pattern and writes this state to the repository's NVMe drive instead of dropping it. The tier lives in `crates/ds-engine/src/model/prefix_disk.rs`:
+
+- When RAM above the reserve cannot take a snapshot, the engine writes its tail rings and compressed KV rows to `./cache/prefix-snapshots/` straight from pinned memory. It also moves the snapshot's window blocks to disk.
+- When RAM is short, window blocks drain from the pinned bounce banks straight into files.
+- Under memory pressure, the oldest RAM snapshots move to disk instead of being dropped. The engine stops once the moved bytes cover the shortfall.
+- A restore reads back only the rows it needs, so the restored bytes are the same as from RAM. A read failure turns the restore into a cold prefill.
+- A file is removed when its last owner drops. The engine empties the folder at startup.
+- The files may hold 128 GiB, and every write leaves 64 GiB free on the drive.
+
+Status: CPU unit tests cover byte-exact round trips, chunk sharing, block sharing and file lifetime. The four-GPU bit-exact parity test with the disk tier forced on (`rig_post_decode_snapshot_from_nvme_matches_fresh_prefill_logits_bit_exact`) and a rerun of the 512K and 1M DSpark sweep are **not measured** yet. Both need an idle GPU window.
+
+### Open work at 512K, 1M and high concurrency
+
+The sweep points to missing optimizations, not a hard memory limit. In order of measured impact:
+
+1. **NVMe prefix tier** (above): implemented, awaiting GPU validation.
+2. **Reserve KV as it is used.** Each slot reserves pinned host KV for its full context at load: about 12.5 GiB for 8 × 512K and about 25 GiB for 8 × 1M, even when the agents use 22K each. Growing pinned pages on demand, with admission control that still guarantees one full-context request, would free most of that RAM. It is also what would make 8 × 1M fit.
+3. **Cold experts read in place.** About 70 GiB of cold experts are pinned in RAM. Maya reads them from the GGUF through the page cache and the SSD, with an optional store of whole hot experts that shrinks when RAM runs low (`--ssd-cache`). Decode speed under that layout needs measurement before adoption.
+4. **Drafting at C ≥ 4.** At four or more streams the engine does not draft, and loading DSpark costs 4–8% throughput and several GiB of RAM there. Batched drafting beyond two streams, or not loading the drafter when only high concurrency is served, are the candidates.
