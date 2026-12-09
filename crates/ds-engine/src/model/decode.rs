@@ -1,8 +1,10 @@
 //! Run target decode steps and maintain the legacy expert swap queue.
 
+use super::load::expert_slot_ptrs;
+use crate::nums::{count_i32, id_usize, idx_usize, slot_i16};
+
 use super::{
-    CudaGraphExec, EXP_STRIDE, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF,
-    EXP_W3_SC_OFF, EngramFlagGuard, EngramHasher, EngramTableView, EngramTables, FlightGuard,
+    CudaGraphExec, EXP_STRIDE, EngramFlagGuard, EngramHasher, EngramTableView, EngramTables, FlightGuard,
     FlightPhase, FlightSubop, GGUF_DECODE_ROWS, GgufForwardPass, GgufSampling, PinnedHostBuf,
     RIG_ACTUAL_MAX_CONTEXT_TOKENS, Result, RigModelRunner, bf16, check_cuda, ds41, ensure, ffi,
     init_rng_state, pack_expert_into_slot, save_hot_expert_cache, uva_store_release,
@@ -26,31 +28,24 @@ impl RigModelRunner {
             if committed >= 32 || !self.swap_events[ev_idx].is_complete()? {
                 break;
             }
-            let (lid, e_cold, hbm_slot, _) = self.pending_swaps.pop_front().unwrap();
+            let Some((lid, e_cold, hbm_slot, _)) = self.pending_swaps.pop_front() else {
+                break;
+            };
             let layer = &mut self.layers[lid];
             let Some(hbm_slab) = layer.hbm_expert_slab.as_ref() else {
                 continue;
             };
-            let hbm_base_ro = unsafe { hbm_slab.as_ptr().add(hbm_slot * EXP_STRIDE) };
-            let ptr_hbm = ffi::DsMxfp4ExpertPtrs {
-                w1: unsafe { hbm_base_ro.add(EXP_W1_OFF) },
-                w1_scale: unsafe { hbm_base_ro.add(EXP_W1_SC_OFF) },
-                w2: unsafe { hbm_base_ro.add(EXP_W2_OFF) },
-                w2_scale: unsafe { hbm_base_ro.add(EXP_W2_SC_OFF) },
-                w3: unsafe { hbm_base_ro.add(EXP_W3_OFF) },
-                w3_scale: unsafe { hbm_base_ro.add(EXP_W3_SC_OFF) },
-                is_hbm: 1,
+            let hbm_base_ro = hbm_slab.as_ptr().wrapping_add(hbm_slot * EXP_STRIDE);
+            let ptr_hbm = expert_slot_ptrs(hbm_base_ro, 1);
+            // The table entry is only addressed here; the patch kernel writes it on the GPU. The
+            // two staging banks alternate per commit, and callers sync `self.stream` between two
+            // commits that use the same bank, so no patch kernel still reads this bank.
+            self.commit_ptr_stage[bank].as_mut_slice()[committed] = ffi::DsExpertPtrPatch {
+                dst: layer.expert_ptr_table.as_mut_ptr().wrapping_add(e_cold),
+                val: ptr_hbm,
             };
-            unsafe {
-                self.commit_ptr_stage[bank].as_mut_ptr().add(committed).write(
-                    ffi::DsExpertPtrPatch {
-                        dst: layer.expert_ptr_table.as_mut_ptr().add(e_cold),
-                        val: ptr_hbm,
-                    },
-                );
-            }
             layer.hbm_ids[hbm_slot] = e_cold;
-            layer.hbm_slot_of[e_cold] = hbm_slot as i16;
+            layer.hbm_slot_of[e_cold] = slot_i16(hbm_slot);
             layer.hbm_mask_host[e_cold >> 6] |= 1u64 << (e_cold & 63);
             if lid < mask_dirty.len() {
                 mask_dirty[lid] = true;
@@ -60,26 +55,28 @@ impl RigModelRunner {
 
         if committed > 0 {
             let mut n_mask = 0usize;
-            let mask_stage_ptr = self.commit_mask_stage[bank].as_mut_ptr();
+            // Bank reuse is ordered by stream syncs, as for the pointer stage above.
+            let mask_stage = self.commit_mask_stage[bank].as_mut_slice();
             for lid in 0..n_layers.min(mask_dirty.len()) {
                 if mask_dirty[lid] {
                     let layer = &self.layers[lid];
-                    unsafe {
-                        mask_stage_ptr.add(n_mask).write(ffi::DsMaskPatch {
-                            dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
-                            bits: layer.hbm_mask_host,
-                        });
-                    }
+                    mask_stage[n_mask] = ffi::DsMaskPatch {
+                        dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
+                        bits: layer.hbm_mask_host,
+                    };
                     n_mask += 1;
                 }
             }
             check_cuda(
+                // SAFETY: The first `committed` pointer patches and `n_mask` mask patches of this
+                // bank were written above. Their `dst` pointers are this layer's device pointer
+                // table and HBM mask, which outlive the launch. The kernel runs on `self.stream`.
                 unsafe {
                     ffi::ds_patch_expert_tables(
                         self.commit_ptr_stage[bank].as_ptr(),
-                        committed as i32,
+                        count_i32(committed),
                         self.commit_mask_stage[bank].as_ptr(),
-                        n_mask as i32,
+                        count_i32(n_mask),
                         self.stream.raw(),
                     )
                 },
@@ -95,16 +92,21 @@ impl RigModelRunner {
     /// Phase 2 finalizes any remaining completed background H2D copies via per-swap `CudaEvent`.
     /// Phase 1 patches evicted victims on the Compute Engine FIRST (~1.5us), then queues `max_swaps`
     /// async H2D DMA copies on `swap_stream` so `draft_graph` starts IMMEDIATELY with 0us CE stall!
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the swap scan, victim choice, staging writes and DMA launch share one ordered \
+                  sequence; splitting it would scatter the ordering it documents"
+    )]
     pub(super) fn step_async_hot_swap(&mut self, max_swaps: usize, min_hits: u16) -> Result<()> {
+        // Per J-M-Recipes gracetier Card A5 & v26 Card AR6: ~500-step EWMA memory + 3.0x hysteresis
+        // eliminates swap-barrier ping-pong thrashing on mixed multi-stream traffic.
+        const STALE_AGE: u32 = 512;
+        const SWAP_HYSTERESIS_NUM: u16 = 3;
         if self.is_probe_mode || self.in_warmup {
             return Ok(());
         }
         self.swap_step_clock = self.swap_step_clock.wrapping_add(1);
         let now_step = self.swap_step_clock;
-        // Per J-M-Recipes gracetier Card A5 & v26 Card AR6: ~500-step EWMA memory + 3.0x hysteresis
-        // eliminates swap-barrier ping-pong thrashing on mixed multi-stream traffic.
-        const STALE_AGE: u32 = 512;
-        const SWAP_HYSTERESIS_NUM: u16 = 3;
         self.commit_completed_hot_swaps()?;
         let n_layers = self.layers.len();
         let mut mask_dirty = [false; ds41::NUM_HIDDEN_LAYERS];
@@ -119,7 +121,7 @@ impl RigModelRunner {
                     let mut bits = used_masks[lid * 6 + w];
                     used_masks[lid * 6 + w] = 0;
                     while bits != 0 {
-                        let b_idx = bits.trailing_zeros() as usize;
+                        let b_idx = id_usize(bits.trailing_zeros());
                         bits &= bits - 1;
                         let e = w * 64 + b_idx;
                         if e < layer.expert_activity.len() {
@@ -167,7 +169,7 @@ impl RigModelRunner {
                 if e_i32 < 0 {
                     continue;
                 }
-                let e_cold = e_i32 as usize;
+                let e_cold = idx_usize(e_i32);
                 let layer = &mut self.layers[lid];
                 if e_cold >= layer.uva_miss_hits.len() {
                     continue;
@@ -246,7 +248,7 @@ impl RigModelRunner {
                     if pack_expert_into_slot(store, &ep, dst_sl).is_err() {
                         continue;
                     }
-                    layer.uva_backing_slot[e_evict] = spare_slot as i16;
+                    layer.uva_backing_slot[e_evict] = slot_i16(spare_slot);
                     layer.uva_next_spare_slot += 1;
                 }
 
@@ -255,35 +257,26 @@ impl RigModelRunner {
                 else {
                     continue;
                 };
-                let evict_uva_slot = layer.uva_backing_slot[e_evict] as usize;
-                let cold_uva_slot = layer.uva_backing_slot[e_cold] as usize;
+                let evict_uva_slot = idx_usize(i32::from(layer.uva_backing_slot[e_evict]));
+                let cold_uva_slot = idx_usize(i32::from(layer.uva_backing_slot[e_cold]));
 
-                let evict_uva_base = unsafe { uva_slab.as_ptr().add(evict_uva_slot * EXP_STRIDE) };
-                let ptr_uva = ffi::DsMxfp4ExpertPtrs {
-                    w1: unsafe { evict_uva_base.add(EXP_W1_OFF) },
-                    w1_scale: unsafe { evict_uva_base.add(EXP_W1_SC_OFF) },
-                    w2: unsafe { evict_uva_base.add(EXP_W2_OFF) },
-                    w2_scale: unsafe { evict_uva_base.add(EXP_W2_SC_OFF) },
-                    w3: unsafe { evict_uva_base.add(EXP_W3_OFF) },
-                    w3_scale: unsafe { evict_uva_base.add(EXP_W3_SC_OFF) },
-                    is_hbm: 0,
+                let evict_uva_base = uva_slab.as_ptr().wrapping_add(evict_uva_slot * EXP_STRIDE);
+                let ptr_uva = expert_slot_ptrs(evict_uva_base, 0);
+                // The table entry is only addressed here; the patch kernel writes it on the GPU.
+                // Callers sync `self.stream` before a swap step, so the previous patch kernel
+                // that read this stage has finished.
+                self.evict_ptr_stage.as_mut_slice()[started] = ffi::DsExpertPtrPatch {
+                    dst: layer.expert_ptr_table.as_mut_ptr().wrapping_add(e_evict),
+                    val: ptr_uva,
                 };
-                unsafe {
-                    self.evict_ptr_stage.as_mut_ptr().add(started).write(
-                        ffi::DsExpertPtrPatch {
-                            dst: layer.expert_ptr_table.as_mut_ptr().add(e_evict),
-                            val: ptr_uva,
-                        },
-                    );
-                }
                 layer.hbm_slot_of[e_evict] = -1;
                 layer.hbm_mask_host[e_evict >> 6] &= !(1u64 << (e_evict & 63));
                 if lid < mask_dirty.len() {
                     mask_dirty[lid] = true;
                 }
 
-                let dst_hbm_ptr = unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * EXP_STRIDE) };
-                let src_uva_ptr = unsafe { uva_slab.as_ptr().add(cold_uva_slot * EXP_STRIDE) };
+                let dst_hbm_ptr = hbm_slab.as_mut_ptr().wrapping_add(hbm_slot * EXP_STRIDE);
+                let src_uva_ptr = uva_slab.as_ptr().wrapping_add(cold_uva_slot * EXP_STRIDE);
                 layer.uva_miss_hits[e_cold] = 0;
                 dma_jobs[started] = (dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot);
                 started += 1;
@@ -294,27 +287,30 @@ impl RigModelRunner {
                 self.swap_layer_cursor = (start_lid + 7) % n_layers;
             }
             let mut n_mask = 0usize;
-            let mask_stage_ptr = self.evict_mask_stage.as_mut_ptr();
+            // The previous reader of this stage finished at the `self.stream` sync that precedes
+            // a swap step.
+            let mask_stage = self.evict_mask_stage.as_mut_slice();
             for lid in 0..n_layers.min(mask_dirty.len()) {
                 if mask_dirty[lid] {
                     let layer = &self.layers[lid];
-                    unsafe {
-                        mask_stage_ptr.add(n_mask).write(ffi::DsMaskPatch {
-                            dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
-                            bits: layer.hbm_mask_host,
-                        });
-                    }
+                    mask_stage[n_mask] = ffi::DsMaskPatch {
+                        dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
+                        bits: layer.hbm_mask_host,
+                    };
                     n_mask += 1;
                 }
             }
             // 1. Patch evicted pointers & masks on Compute Engine FIRST (~1.5us, ZERO Copy-Engine traffic!)
             check_cuda(
+                // SAFETY: The first `started` pointer patches and `n_mask` mask patches were
+                // written above. Their `dst` pointers are layer pointer tables and HBM masks that
+                // outlive the launch. The kernel runs on `self.stream`.
                 unsafe {
                     ffi::ds_patch_expert_tables(
                         self.evict_ptr_stage.as_ptr(),
-                        started as i32,
+                        count_i32(started),
                         self.evict_mask_stage.as_ptr(),
-                        n_mask as i32,
+                        count_i32(n_mask),
                         self.stream.raw(),
                     )
                 },
@@ -323,6 +319,13 @@ impl RigModelRunner {
             // 2. Now launch all 18.8MB H2D copies on swap_stream completely decoupled from self.stream!
             for &(dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot) in &dma_jobs[..started] {
                 check_cuda(
+                    // SAFETY: `dst_hbm_ptr` is the start of an `EXP_STRIDE`-byte slot inside the
+                    // layer's HBM slab (`hbm_slot < hbm_ids.len()`) and `src_uva_ptr` the start of
+                    // a packed slot inside its pinned UVA slab (`uva_backing_slot` is below
+                    // `uva_total_slots`). Callers sync `self.stream` before a swap step, so no
+                    // queued kernel still reads the evicted expert, and later launches on
+                    // `self.stream` follow the patch kernel above that points it at UVA. The swap
+                    // event recorded next gates the commit that points the cold expert here.
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
                             dst_hbm_ptr.cast(),
@@ -343,6 +346,10 @@ impl RigModelRunner {
     }
 
     /// Execute one layer-probe or benchmark forward pass.
+    ///
+    /// # Errors
+    /// Returns an error when the inputs fail validation, the runner uses the GGUF pipeline, a
+    /// CUDA launch, graph capture or stream sync fails, or an output token is out of range.
     pub fn forward_step(&mut self, token_ids: &[u32], pos_ids: &[i32]) -> Result<Vec<u32>> {
         let max_pos_len = if self.is_probe_mode {
             RIG_ACTUAL_MAX_CONTEXT_TOKENS
@@ -415,7 +422,14 @@ impl RigModelRunner {
     /// - Exact dual `RoPE` (10k SW for L0..1, 160k `YaRN` for L2..39)
     /// - Per-sequence sliding-window KV (`128`), 4-source Compressor, 8-source Lightning Indexer & dual-KV MLA
     /// - Whole-step CUDA Graph capture & replay per batch size!
-    #[expect(clippy::too_many_arguments)]
+    ///
+    /// # Errors
+    /// Returns an error when the inputs fail validation, Engram tables cannot be read, a CUDA
+    /// launch, graph capture or stream sync fails, or an output token is out of range.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public step API called by the scheduler and tests; one slice per request field"
+    )]
     pub fn forward_real_step(
         &mut self,
         token_ids: &[u32],
@@ -443,7 +457,20 @@ impl RigModelRunner {
 
     /// Per-sequence-RNG variant of [`Self::forward_real_step`] so concurrent requests with
     /// explicit `seed` values draw independent, deterministic RNG streams regardless of batching.
-    #[expect(clippy::too_many_arguments)]
+    ///
+    /// # Errors
+    /// Returns an error when `rng_states` and `token_ids` differ in length, the inputs fail
+    /// validation, Engram tables cannot be read, a CUDA launch, graph capture or stream sync
+    /// fails, or an output token is out of range.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public step API called by the scheduler and tests; one slice per request field"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the Engram gather must interleave with the graph launch and its ready flags in \
+                  one visible sequence"
+    )]
     pub fn forward_real_step_per_seq_rng(
         &mut self,
         token_ids: &[u32],
@@ -476,8 +503,8 @@ impl RigModelRunner {
         )?;
         let b = token_ids.len();
         self.flush_async_prefill()?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, b);
-        _flight.set_subop(FlightSubop::GpuExec);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, b);
+        flight.set_subop(FlightSubop::GpuExec);
 
         if self.gguf_pipeline.is_some() {
             return self.forward_gguf_rows(
@@ -505,6 +532,8 @@ impl RigModelRunner {
         self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
         self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
         self.scratch.d_seq_slots.as_mut_slice()[..b].copy_from_slice(seq_slots);
+        // SAFETY: `d_engram_expected` is a live, aligned one-element mapped `u32` buffer owned by
+        // the scratch set; the GPU only reads it.
         unsafe {
             uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
         }
@@ -521,6 +550,8 @@ impl RigModelRunner {
          -> Result<()> {
             let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
                 [..b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
+            // SAFETY: `bf16` is a `repr(transparent)` wrapper over `u16`, so the slice has the
+            // same size, alignment and validity; the reborrow replaces `out_u16` for its lifetime.
             let out_bf16: &mut [bf16] = unsafe {
                 std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), out_u16.len())
             };
@@ -544,7 +575,7 @@ impl RigModelRunner {
             self.real_graphs[&b].launch(&self.stream)?;
             // Flush graph pushbuffer doorbell immediately so GPU starts Layer 0 before CPU gathers Engram!
             let _ = self.stream.is_idle();
-            _flight.set_subop(FlightSubop::EngramGather);
+            flight.set_subop(FlightSubop::EngramGather);
             if let (Some(tables), Some(hasher)) =
                 (engram_tables.as_ref(), self.engram_hasher.as_deref())
             {
@@ -556,17 +587,20 @@ impl RigModelRunner {
                     done1: false,
                 };
                 gather_engram(0, &tables.tables, hasher, &mut self.scratch.engram_emb_uva)?;
+                // SAFETY: `rp` points at `d_engram_ready`, a live aligned two-flag mapped buffer;
+                // the launched graph only reads it.
                 unsafe {
                     uva_store_release(rp, epoch);
                 }
                 guard.done0 = true;
                 gather_engram(1, &tables.tables, hasher, &mut self.scratch.engram_emb_uva)?;
+                // SAFETY: `rp + 1` is the second flag of the same two-flag mapped buffer.
                 unsafe {
-                    uva_store_release(rp.add(1), epoch);
+                    uva_store_release(rp.wrapping_add(1), epoch);
                 }
                 guard.done1 = true;
             }
-            _flight.set_subop(FlightSubop::StreamSync);
+            flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
         } else {
             if let (Some(tables), Some(hasher)) =
@@ -575,10 +609,14 @@ impl RigModelRunner {
                 gather_engram(0, &tables.tables, hasher, &mut self.scratch.engram_emb_uva)?;
                 gather_engram(1, &tables.tables, hasher, &mut self.scratch.engram_emb_uva)?;
             }
+            let rp = self.scratch.d_engram_ready.as_mut_ptr();
+            // SAFETY: `rp` points at `d_engram_ready`, a live aligned two-flag mapped buffer.
             unsafe {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 uva_store_release(rp, epoch);
-                uva_store_release(rp.add(1), epoch);
+            }
+            // SAFETY: `rp + 1` is the second flag of the same two-flag mapped buffer.
+            unsafe {
+                uva_store_release(rp.wrapping_add(1), epoch);
             }
             let n_layers = self.layers.len();
             for lid in 0..n_layers {
@@ -596,7 +634,7 @@ impl RigModelRunner {
             self.real_graphs.insert(b, graph);
         }
         if !self.pending_swaps.is_empty() || b <= 16 {
-            _flight.set_subop(FlightSubop::HotSwap);
+            flight.set_subop(FlightSubop::HotSwap);
             // 12 swaps * 18.8MB = 225MB / 275GB/s = 0.82ms -> finishes 100% inside 0.82ms draft_graph
             // with ZERO Copy-Engine spillover into verify_graph!
             let max_sw = if b == 6 {
