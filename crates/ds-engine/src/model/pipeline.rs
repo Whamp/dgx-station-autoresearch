@@ -6,7 +6,7 @@ use super::{
     Context, CudaStream, ENGRAM_ROW_ELEMS, FlightGuard, FlightPhase, GGUF_COLD_SLAB_MIN_ROWS,
     GGUF_DECODE_ROWS, GGUF_HEAD_GPU, GGUF_MICROBATCH_ROWS, GgufActivationMode, GgufDecodeGraph,
     GgufDecodeRow, GgufForwardPass, GgufMicrobatch, GgufMicrobatchPass, GgufPipeline,
-    GgufProfilePhase, GgufRouterAudit, GgufSampling, GgufStageBuffers, GgufStepProfile,
+    GgufProfilePhase, GgufProfileSegments, GgufRouterAudit, GgufSampling, GgufStageBuffers, GgufStepProfile,
     GgufVisionInput, GpuExecCtx, MAX_RUNNER_TOKENS, Ordering, PeerTransfer, PrefillChunk,
     PrefillKvViews, PrefillWindowCapture, RefMut, Result, RigCluster, RigModelRunner,
     ScratchBuffers, VecDeque,
@@ -1016,15 +1016,19 @@ impl RigModelRunner {
             let mut seen = batches.get();
             seen[rows - 1] = true;
             batches.set(seen);
-            Some(GgufStepProfile::new(rows)?)
+            Some(GgufStepProfile::new(rows, GgufProfileSegments::First)?)
         } else if !decode
             && profile_rows == pipeline.prefill.segment_rows(rows)
             && segments.as_ref().is_none_or(|segments| {
                 segments.len() <= pipeline.prefill.chunks || pipeline.prefill.wave_chunks == 1
             })
-            && pipeline.profile_prefill.replace(false)
+            // `all` skips warmup passes so a run profiles only real prompts.
+            && let Some(segments) = pipeline
+                .profile_prefill
+                .claim()
+                .filter(|&segments| segments == GgufProfileSegments::First || !self.in_warmup)
         {
-            Some(GgufStepProfile::new(profile_rows)?)
+            Some(GgufStepProfile::new(profile_rows, segments)?)
         } else {
             None
         };

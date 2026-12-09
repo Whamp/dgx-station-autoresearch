@@ -10,7 +10,7 @@ use super::{
     GGUF_EXPERT_RESERVE_BYTES, GGUF_GRAPH_HEADROOM_BYTES, GGUF_INDEXER_ROWS,
     GGUF_UPLOAD_CHUNK_BYTES, GgufActivationMode, GgufBf16ExpertPrefill, GgufColdExpertSlabs,
     GgufDecodeGraph, GgufEmbedding, GgufEngramWorker, GgufExperts, GgufPipeline,
-    GgufPrefillLayout, GgufWeightStore, GpuExecCtx, HashMap, IndexerWeights, Instant,
+    GgufPrefillLayout, GgufPrefillProfile, GgufWeightStore, GpuExecCtx, HashMap, IndexerWeights, Instant,
     LayerWeights, LiveExperts, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, PREFIX_WIN_BLOCK, PinnedArena,
     PinnedHostBuf, PrefillIndexKeyMirror, RIG_ACTUAL_MAX_CONTEXT_TOKENS, RefCell, Result,
     RigCluster, RigModelRunner, ScratchBuffers, ScratchPlacement, VecDeque, WINDOW_RING_CAP,
@@ -1562,10 +1562,7 @@ impl RigModelRunner {
                 profile_batches: (std::env::var_os("DS_PROFILE_STEP").as_deref()
                     == Some(std::ffi::OsStr::new("1")))
                 .then(|| Cell::new([false; GGUF_DECODE_ROWS])),
-                profile_prefill: Cell::new(
-                    std::env::var_os("DS_PROFILE_PREFILL").as_deref()
-                        == Some(std::ffi::OsStr::new("1")),
-                ),
+                profile_prefill: GgufPrefillProfile::from_env()?,
                 prefill,
                 activation_mode,
                 bf16_dense_min_rows,

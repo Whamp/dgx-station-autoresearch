@@ -4,7 +4,7 @@ use super::{
     COMP_STATE_RING, Context, CudaStream, DeviceBuf, ENGRAM_ROW_ELEMS, GGUF_COLD_SLAB_MIN_ROWS,
     GGUF_DECODE_ROWS, GGUF_INDEXER_ROWS, GgufColdExpertBank, GgufDecodeStage, GgufExpertPrefill,
     GgufMatmul,
-    GgufPrefillResidualBuffers, GgufProfilePhase, GgufStageBuffers, GgufStepProfile,
+    GgufPrefillResidualBuffers, GgufProfilePhase, GgufProfileSegments, PROFILE_STAGE_LAYER, GgufStageBuffers, GgufStepProfile,
     GgufVisionInput, GpuExecCtx, LayerExecution, LayerWeights, PinnedHostBuf, PrefillChunk,
     PrefillKvViews, PrefillWindowCapture, Result, RigModelRunner, ScratchBuffers,
     WINDOW_RING_CAP, check_cuda, ds41, ffi, peer_rows,
@@ -95,7 +95,10 @@ impl LayerExecution<'_> {
                 .any(|rows| rows.len() >= GGUF_COLD_SLAB_MIN_ROWS)
         });
         let scratch = GgufPrefillResidualBuffers::stage(&stage.scratch);
-        let profile = profile.filter(|_| chunks[0].start == 0);
+        let profile = profile.filter(|profile| {
+            profile.segments == GgufProfileSegments::All || chunks[0].start == 0
+        });
+        GgufStepProfile::set_scope(profile, chunks[0].start, PROFILE_STAGE_LAYER);
         let total_start = GgufStepProfile::start(profile, &stage.stream)?;
         let copy = |dst, src, bytes| {
             check_cuda(
@@ -125,6 +128,10 @@ impl LayerExecution<'_> {
                     images: input.images,
                     start_pos: input.start_pos + offset,
                 });
+                let layer_profile =
+                    profile.filter(|profile| profile.segments == GgufProfileSegments::All);
+                GgufStepProfile::set_scope(layer_profile, offset, lid);
+                let layer_start = GgufStepProfile::start(layer_profile, &stage.stream)?;
                 self.record_layer_pre_moe_with_images(
                     lid,
                     count,
@@ -151,6 +158,13 @@ impl LayerExecution<'_> {
                 if let Some((capture, target)) = capture {
                     capture.copy_layer(target, &stage.scratch, &stage.stream, lid, range)?;
                 }
+                GgufStepProfile::finish(
+                    layer_profile,
+                    layer_start,
+                    GgufProfilePhase::Layer,
+                    &stage.stream,
+                )?;
+                GgufStepProfile::set_scope(layer_profile, chunks[0].start, PROFILE_STAGE_LAYER);
                 if lid + 1 == end && last_gpu {
                     if let Some(capture) = self.dfly2_capture {
                         capture.record_hidden(
