@@ -10,7 +10,7 @@ use super::{
     GGUF_EXPERT_RESERVE_BYTES, GGUF_GRAPH_HEADROOM_BYTES, GGUF_INDEXER_ROWS,
     GGUF_UPLOAD_CHUNK_BYTES, GgufActivationMode, GgufBf16ExpertPrefill, GgufColdExpertSlabs,
     GgufDecodeGraph, GgufEmbedding, GgufEngramWorker, GgufExperts, GgufPipeline,
-    GgufPrefillLayout, GgufWeightStore, GpuExecCtx, HashMap, IndexerWeights, Instant,
+    GgufPrefillLayout, GgufWeightStore, GpuExecCtx, HashMap, HostPinning, IndexerWeights, Instant,
     LayerWeights, LiveExperts, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, PREFIX_WIN_BLOCK, PinnedArena,
     PinnedHostBuf, PrefillIndexKeyMirror, RIG_ACTUAL_MAX_CONTEXT_TOKENS, RefCell, Result,
     RigCluster, RigModelRunner, ScratchBuffers, ScratchPlacement, VecDeque, WINDOW_RING_CAP,
@@ -1236,6 +1236,12 @@ impl RigModelRunner {
         let swap_stream = device.create_stream_with_priority(false)?;
         let step_arena = PinnedArena::new(64 * 1024 * 1024)?;
         let device_index = gguf_bool_env("DS_GGUF_DEVICE_INDEX_KEYS")?.unwrap_or(true);
+        // Slots pin their compressed KV as requests need it; `DS_GGUF_EAGER_KV=1` pins all at load.
+        let kv_pinning = if gguf_bool_env("DS_GGUF_EAGER_KV")? == Some(true) {
+            HostPinning::Eager
+        } else {
+            HostPinning::OnDemand
+        };
         let mut scratch = ScratchBuffers::alloc_for_device(
             0,
             max_batch,
@@ -1245,6 +1251,7 @@ impl RigModelRunner {
             ScratchPlacement::PipelineShared {
                 window_rows: prefill.stage_rows,
                 device_index,
+                kv_pinning,
             },
         )?;
 
@@ -1484,13 +1491,13 @@ impl RigModelRunner {
             1.0,
         )?;
 
+        let host_index_bytes = scratch.index_k.iter().map(|b| b.len() * size_of::<u16>()).sum::<usize>();
         let host_cache_bytes = scratch
             .compress_kv
             .iter()
-            .chain(&scratch.index_k)
             .map(|cache| cache.len() * size_of::<u16>())
-            .sum::<usize>();
-        let host_index_bytes = scratch.index_k.iter().map(|b| b.len() * size_of::<u16>()).sum::<usize>();
+            .sum::<usize>()
+            + host_index_bytes;
         let device_index_bytes = scratch
             .device_index_keys
             .iter()
@@ -1509,8 +1516,11 @@ impl RigModelRunner {
             host_cache_bytes,
             host_index_bytes,
             device_index_bytes,
+            kv_pinning = ?kv_pinning,
+            kv_host_pinned_bytes = scratch.kv_pinned_bytes(),
             "Reserved native BF16 KV"
         );
+        scratch.check_full_request_fits()?;
         let win_bounce = Some(WinBlockBouncePool::alloc(layers.len())?);
         let prefix_window_rows = prefill
             .batch_rows()

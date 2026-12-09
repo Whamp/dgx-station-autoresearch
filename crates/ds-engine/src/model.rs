@@ -11,6 +11,7 @@
 mod decode;
 mod dfly2;
 mod head_shards;
+mod kv_host;
 mod layer;
 mod live_experts;
 mod load;
@@ -39,8 +40,8 @@ pub use crate::router_audit::GgufRouterAudit;
 use anyhow::{Context, Result, bail, ensure};
 use ds_config::{ds41, hw::DSPARK_STAGE_GPUS};
 use ds_cuda::{
-    CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, PinnedArena, PinnedHostBuf, RigCluster,
-    DsGgufType, check_cuda, ffi,
+    CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, HostPinning, PinnedArena, PinnedHostBuf,
+    RigCluster, DsGgufType, SlotPinnedHostBuf, check_cuda, ffi,
 };
 use ds_engram::{EngramHasher, EngramTableView, EngramTables};
 use ds_weights::{DType, GgufWeightStore, TensorMeta};
@@ -678,8 +679,9 @@ pub struct ScratchBuffers {
     pub cand_block_scores: DeviceBuf<f32>,
     /// Selected candidate blocks, `[B, 2048]`.
     pub cand_blocks: DeviceBuf<i32>,
-    /// Compressed KV for the four sources in mapped pinned memory, `[B, max_comp_len[src], 512]` each.
-    pub compress_kv: Vec<PinnedHostBuf<u16>>,
+    /// Compressed KV for the four sources in mapped host memory, `[B, max_comp_len[src], 512]` each.
+    /// The four-GPU pipeline pins each slot's rows as requests need them (see `kv_host`).
+    pub compress_kv: Vec<SlotPinnedHostBuf>,
     /// Compressed rows per slot for each of the four sources.
     pub compress_max_lens: [usize; 4],
     // When present these hold the live index. The pinned arrays below stage snapshots.
@@ -709,7 +711,7 @@ impl std::fmt::Debug for ScratchBuffers {
 #[derive(Clone, Copy)]
 enum ScratchPlacement {
     SingleDevice,
-    PipelineShared { window_rows: usize, device_index: bool },
+    PipelineShared { window_rows: usize, device_index: bool, kv_pinning: HostPinning },
     PipelineDevice { gpu: usize, prefill_rows: usize },
 }
 
@@ -2231,6 +2233,11 @@ impl ScratchBuffers {
         } else {
             max_batch
         };
+        // Only the four-GPU pipeline admits requests through `reserve_slot_kv`.
+        let kv_pinning = match placement {
+            ScratchPlacement::PipelineShared { kv_pinning, .. } => kv_pinning,
+            _ => HostPinning::Eager,
+        };
         let mut compress_kv = Vec::new();
         let mut index_k = Vec::new();
         let mut comp_kv_state = Vec::new();
@@ -2238,7 +2245,7 @@ impl ScratchBuffers {
         if full {
             for (src, &clen) in compress_max_lens.iter().enumerate() {
                 if shared {
-                    compress_kv.push(PinnedHostBuf::alloc(max_batch * clen * ds41::HEAD_DIM)?);
+                    compress_kv.push(SlotPinnedHostBuf::new(max_batch, clen * ds41::HEAD_DIM, kv_pinning)?);
                     index_k.push(PinnedHostBuf::alloc(
                         host_index_slots * clen * ds41::INDEX_HEAD_DIM,
                     )?);
@@ -4879,6 +4886,7 @@ impl RigModelRunner {
     /// Attach shared lock-free `EngineMetrics` for live flight-recorder & stall watchdog telemetry.
     pub fn set_metrics(&mut self, metrics: Arc<EngineMetrics>) {
         self.metrics = Some(metrics);
+        self.publish_kv_pinned();
     }
 
     /// Synchronize any in-flight asynchronous intermediate prefill chunk (`!is_final`) before

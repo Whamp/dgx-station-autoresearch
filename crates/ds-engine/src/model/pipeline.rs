@@ -1,6 +1,6 @@
 //! Coordinate GPU stages and row transfers for prefill, decode and verification.
 
-use crate::nums::{count_i32, id_usize};
+use crate::nums::{count_i32, id_usize, idx_usize};
 
 use super::{
     Context, CudaStream, ENGRAM_ROW_ELEMS, FlightGuard, FlightPhase, GGUF_COLD_SLAB_MIN_ROWS,
@@ -605,6 +605,7 @@ impl RigModelRunner {
             );
             last_position[row.slot] = Some(row.position);
         }
+        self.pin_kv_rows(rows.iter().map(|row| (row.slot, idx_usize(row.position))))?;
         let feature_width = ds41::NUM_MTP_LAYERS * ds41::HIDDEN_SIZE;
         let seed_base = if verify && !pair_verify {
             1
@@ -967,6 +968,12 @@ impl RigModelRunner {
                     .all(|&pos| (0..count_i32(self.scratch.max_seq_len)).contains(&pos)),
             "native GGUF input exceeds the reserved KV slots or context"
         );
+        self.pin_kv_rows(
+            seq_slots
+                .iter()
+                .zip(pos_ids)
+                .map(|(&slot, &position)| (idx_usize(slot), idx_usize(position))),
+        )?;
         let pipeline = self
             .gguf_pipeline
             .as_mut()

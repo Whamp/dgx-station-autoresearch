@@ -355,6 +355,7 @@ fn health(state: &AppState) -> HttpResponse {
                 "waiting": flight.waiting,
                 "rig_vram_free_mib": flight.rig_vram_free_bytes.map(|b| (nums::bytes_f64(b) / (1024.0 * 1024.0) * 10.0).round() / 10.0),
                 "host_ram_available_gib": flight.host_ram_available_bytes.map(|b| (nums::bytes_f64(b) / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
+                "kv_host_pinned_gib": (nums::bytes_f64(flight.kv_host_pinned_bytes) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0,
             },
             "load": {
                 "max_slots": load.max_slots,

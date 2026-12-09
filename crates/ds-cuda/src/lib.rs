@@ -9,7 +9,9 @@ use std::ptr::NonNull;
 use anyhow::{Result, bail};
 use ds_arena::BumpArena;
 
+mod kv_host;
 mod nums;
+pub use kv_host::{HOST_PIN_CHUNK_BYTES, HostPinning, SlotPinnedHostBuf};
 use nums::size_f32;
 
 pub mod ffi {
@@ -601,6 +603,16 @@ pub mod ffi {
         ) -> i32;
         #[link_name = "cudaStreamIsCapturing"]
         pub(super) fn cuda_stream_is_capturing(stream: DsStream, status: *mut i32) -> i32;
+        #[link_name = "cudaHostRegister"]
+        pub(super) fn cuda_host_register(ptr: *mut c_void, bytes: usize, flags: u32) -> i32;
+        #[link_name = "cudaHostUnregister"]
+        pub(super) fn cuda_host_unregister(ptr: *mut c_void) -> i32;
+        #[link_name = "cudaHostGetDevicePointer"]
+        pub(super) fn cuda_host_get_device_pointer(
+            device: *mut *mut c_void,
+            host: *mut c_void,
+            flags: u32,
+        ) -> i32;
         /// Read free and total bytes of the current device.
         pub fn ds_cuda_mem_info(out_free_bytes: *mut usize, out_total_bytes: *mut usize) -> i32;
         /// Allocate device memory on the current device.
