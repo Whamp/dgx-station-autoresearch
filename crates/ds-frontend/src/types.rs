@@ -71,6 +71,16 @@ fn default_true() -> bool {
 }
 
 impl ResponsesRequest {
+    /// Tools the model may call: none when `tool_choice` is `"none"`, which also hides them
+    /// from the prompt.
+    pub fn callable_tools(&self) -> &[ResponseTool] {
+        if self.tool_choice.as_ref().and_then(Value::as_str) == Some("none") {
+            &[]
+        } else {
+            &self.tools
+        }
+    }
+
     /// The first input message whose role the prompt formatter does not support, as
     /// `(input index, role)`. Supported roles are `system`, `developer`, `user` and
     /// `assistant`; tool results arrive as `function_call_output` items instead.

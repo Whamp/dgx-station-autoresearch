@@ -1,0 +1,489 @@
+
+
+<tool call:write path="/home/will/tmp/agent-coding/2026-12-05-c1-native/cron_next/cron.py">
+from datetime import date, datetime, timedelta
+from typing import Optional, Set
+
+import re
+
+
+_MONTH_NAMES = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+
+_DOW_NAMES = {
+    "SUN": 0,
+    "MON": 1,
+    "TUE": 2,
+    "WED": 3,
+    "THU": 4,
+    "FRI": 5,
+    "SAT": 6,
+}
+
+_SHORTCUTS = {
+    "@yearly": "0 0 1 1 *",
+    "@annually": "0 0 1 1 *",
+    "@monthly": "0 0 1 * *",
+    "@weekly": "0 0 * * 0",
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@hourly": "0 * * * *",
+}
+
+# (minimum, maximum, names allowed)
+_FIELD_RANGES = {
+    "minute": (0, 59, None),
+    "hour": (0, 23, None),
+    "dom": (1, 31, None),
+    "month": (1, 12, _MONTH_NAMES),
+    "dow": (0, 7, _DOW_NAMES),
+}
+
+
+def _is_integer_text(text: str) -> bool:
+    return bool(re.fullmatch(r"[0-9]+", text))
+
+
+def _parse_number_or_name(
+    token: str, min_value: int, max_value: int, names: Optional[dict]
+) -> int:
+    """Parse a single value, which may be a known name or a decimal integer."""
+    if names is not None:
+        upper = token.upper()
+        if upper in names:
+            return names[upper]
+    if _is_integer_text(token):
+        value = int(token)
+        if min_value <= value <= max_value:
+            return value
+    raise ValueError(f"invalid value {token!r}")
+
+
+def _parse_item(
+    item: str, min_value: int, max_value: int, names: Optional[dict]
+) -> list[int]:
+    """Parse one comma-separated item into the values it contributes."""
+    if "/" in item:
+        parts = item.split("/")
+        if len(parts) != 2:
+            raise ValueError(f"invalid item {item!r}")
+        base_text, step_text = parts
+        if not _is_integer_text(step_text) or int(step_text) <= 0:
+            raise ValueError(f"invalid step in {item!r}")
+        step = int(step_text)
+    else:
+        base_text = item
+        step = None
+
+    if base_text == "":
+        raise ValueError("empty item")
+
+    if base_text == "*":
+        if step is None:
+            return list(range(min_value, max_value + 1))
+        return list(range(min_value, max_value + 1, step))
+
+    if "-" in base_text:
+        parts = base_text.split("-")
+        if len(parts) != 2:
+            raise ValueError(f"invalid range {base_text!r}")
+        start = _parse_number_or_name(parts[0], min_value, max_value, names)
+        end = _parse_number_or_name(parts[1], min_value, max_value, names)
+        if start > end:
+            raise ValueError(f"invalid range {base_text!r}")
+        if step is None:
+            return list(range(start, end + 1))
+        return list(range(start, end + 1, step))
+
+    value = _parse_number_or_name(base_text, min_value, max_value, names)
+    if step is None:
+        return [value]
+    # N/S means from N to the field's maximum, every S-th value.
+    return list(range(value, max_value + 1, step))
+
+
+def _parse_field(
+    text: str, min_value: int, max_value: int, names: Optional[dict]
+) -> Set[int]:
+    """Parse a complete comma-separated field, rejecting empty items."""
+    values: Set[int] = set()
+    for item in text.split(","):
+        # A trailing or doubled comma creates an empty item.
+        if item == "":
+            raise ValueError("empty item")
+        values.update(_parse_item(item, min_value, max_value, names))
+    return values
+
+
+def _parse_expression(expr: str) -> dict:
+    """Parse and validate an expression, returning its field information."""
+    if not isinstance(expr, str):
+        raise ValueError("expression must be a string")
+
+    text = expr.strip()
+
+    shortcut = _SHORTCUTS.get(text)
+    if text.startswith("@") or shortcut is not None:
+        if shortcut is None:
+            raise ValueError(f"unknown shortcut {text!r}")
+        text = shortcut
+
+    fields = text.split()
+    if len(fields) != 5:
+        raise ValueError("cron expression must have exactly five fields")
+
+    minute_text, hour_text, dom_text, month_text, dow_text = fields
+
+    minute_set = _parse_field(minute_text, *_FIELD_RANGES["minute"])
+    hour_set = _parse_field(hour_text, *_FIELD_RANGES["hour"])
+    dom_set = _parse_field(dom_text, *_FIELD_RANGES["dom"])
+    month_set = _parse_field(month_text, *_FIELD_RANGES["month"])
+    dow_raw_set = _parse_field(dow_text, *_FIELD_RANGES["dow"])
+
+    # Sunday can be written as either 0 or 7.  Normalise to 0..6 for matching.
+    dow_set = {value % 7 for value in dow_raw_set}
+
+    # A day field is restricted when its text does not start with '*'.
+    dom_restricted = not dom_text.startswith("*")
+    dow_restricted = not dow_text.startswith("*")
+
+    return {
+        "minute": minute_set,
+        "hour": hour_set,
+        "dom": dom_set,
+        "month": month_set,
+        "dow": dow_set,
+        "dom_restricted": dom_restricted,
+        "dow_restricted": dow_restricted,
+    }
+
+
+def _day_matches(
+    day_value: date, spec: dict, dom_restricted: bool, dow_restricted: bool
+) -> bool:
+    """Apply cron's day-of-month / day-of-week matching rules."""
+    dom_match = day_value.day in spec["dom"]
+    cron_dow = (day_value.weekday() + 1) % 7  # Sunday is 0.
+    dow_match = cron_dow in spec["dow"]
+
+    if dom_restricted and dow_restricted:
+        return dom_match or dow_match
+    return dom_match and dow_match
+
+
+def next_run(expr: str, after: datetime) -> datetime:
+    """Return the first cron-scheduled time strictly after ``after``."""
+    spec = _parse_expression(expr)
+
+    # The specification's contract is a naive datetime; simply ignore tz info.
+    if getattr(after, "tzinfo", None) is not None:
+        after = after.replace(tzinfo=None)
+
+    sorted_hours = sorted(spec["hour"])
+    sorted_minutes = sorted(spec["minute"])
+
+    first_date = after.date()
+    end_year = min(after.year + 8, 9999)
+    end_date = date(end_year, 12, 31)
+
+    current = first_date
+    while current <= end_date:
+        if current.month in spec["month"] and _day_matches(
+            current,
+            spec,
+            dom_restricted=not expr.split()[2].startswith("*"),
+            dow_restricted=not expr.split()[4].startswith("*"),
+        ):
+            for hour in sorted_hours:
+                for minute in sorted_minutes:
+                    candidate = datetime(
+                        current.year, current.month, current.day, hour, minute
+                    )
+                    if candidate > after:
+                        return candidate
+        current += timedelta(days=1)
+
+    raise ValueError("cron expression can never match")
+</arg_value>
+</tool_name>
+</tool_call>
+
+Wait I made a mistake in the function signature _day_matches: I defined `day_value: date, spec: dict, dom_restricted, dow_restricted` but then call with keywords and pass restrictions from expr.split which is wrong if shortcut and also spec includes restrictions. Let me fix. Use spec["dom_restricted"] and spec["dow_restricted"]. Also shortcut expr.split issue. Fix.
+
+Also note `_parse_field(dom_text, *_FIELD_RANGES["dom"])` does not pass names for minute etc since tuple names None. `_parse_field` signature `(text, min_value, max_value, names)`, star tuple works: `_parse_field(minute_text, 0, 59, None)` yes.
+
+`_parse_field(dow_text, *_FIELD_RANGES["dow"])` names dict. Good.
+
+Now fix _day_matches and call.
+
+Also `first_date` and `current`. Day matching needs spec restrictions. Let's edit.
+
+Also unused import maybe no issue.
+
+Let's fix:
+```
+def _day_matches(day_value, spec):
+   ...
+```
+call `_day_matches(current, spec)`.
+
+Also restricted flags stored spec. Good.
+
+Another subtle bug: `_parse_expression` checks `if text.startswith("@") or shortcut is not None:` — If text is "@daily", `_SHORTCUTS.get` returns expansion, startswith true, expansion is not None so text = shortcut. Good. If "@foo", shortcut None, startswith true → raise. If empty text "", shortcut None, startswith false, fields=[], wrong number. Good.
+If shortcut expansion string has spaces, fine.
+If expression "@daily " stripped already.
+
+Another bug: `after` maybe not datetime but date? `.replace(tzinfo=None)` and `.date()` works but `.year+.date`. Comparison candidate datetime vs date causes TypeError? Spec datetime. Fine.
+
+Another bug: first_date uses after.date() even if aware; good.
+
+Now rewrite cron.py more cleanly rather than edit fragmented. Use write full file. Ensure no accidental issues.
+
+Let's think further about parse item names in range: `_parse_number_or_name` uses names dict and token upper. If names dict has e.g. "SUN":0 and token "sun" valid. Numeric token `"0"` returns 0. Good.
+Names in month `JAN` 1. In DOW `SUN` 0.
+What about token like "jan " no spaces due fields.
+What about unknown name "JAN1"? numeric regex fails, name not found → invalid. Fine.
+
+Potential bug: Field text containing `*` with names ranges. Fine.
+
+Potential issue: `_parse_field` returning set; empty item. Good.
+
+Let's write full corrected code.
+
+<tool call:write path="/home/will/tmp/agent-coding/2026-12-05-c1-native/cron_next/cron.py">
+from datetime import date, datetime, timedelta
+from typing import Optional, Set
+
+import re
+
+
+_MONTH_NAMES = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+
+_DOW_NAMES = {
+    "SUN": 0,
+    "MON": 1,
+    "TUE": 2,
+    "WED": 3,
+    "THU": 4,
+    "FRI": 5,
+    "SAT": 6,
+}
+
+_SHORTCUTS = {
+    "@yearly": "0 0 1 1 *",
+    "@annually": "0 0 1 1 *",
+    "@monthly": "0 0 1 * *",
+    "@weekly": "0 0 * * 0",
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@hourly": "0 * * * *",
+}
+
+# minimum, maximum, names allowed for each field.
+_FIELD_RANGES = {
+    "minute": (0, 59, None),
+    "hour": (0, 23, None),
+    "dom": (1, 31, None),
+    "month": (1, 12, _MONTH_NAMES),
+    "dow": (0, 7, _DOW_NAMES),
+}
+
+
+def _is_integer_text(text: str) -> bool:
+    return bool(re.fullmatch(r"[0-9]+", text))
+
+
+def _parse_number_or_name(
+    token: str, min_value: int, max_value: int, names: Optional[dict]
+) -> int:
+    """Parse a single value, which may be a known name or a decimal integer."""
+    if names is not None:
+        upper = token.upper()
+        if upper in names:
+            return names[upper]
+    if _is_integer_text(token):
+        value = int(token)
+        if min_value <= value <= max_value:
+            return value
+    raise ValueError(f"invalid value {token!r}")
+
+
+def _parse_item(
+    item: str, min_value: int, max_value: int, names: Optional[dict]
+) -> list[int]:
+    """Parse one comma-separated item into the values it contributes."""
+    if "/" in item:
+        parts = item.split("/")
+        if len(parts) != 2:
+            raise ValueError(f"invalid item {item!r}")
+        base_text, step_text = parts
+        if not _is_integer_text(step_text) or int(step_text) <= 0:
+            raise ValueError(f"invalid step in {item!r}")
+        step = int(step_text)
+    else:
+        base_text = item
+        step = None
+
+    if base_text == "":
+        raise ValueError("empty item")
+
+    if base_text == "*":
+        if step is None:
+            return list(range(min_value, max_value + 1))
+        return list(range(min_value, max_value + 1, step))
+
+    if "-" in base_text:
+        parts = base_text.split("-")
+        if len(parts) != 2:
+            raise ValueError(f"invalid range {base_text!r}")
+        start = _parse_number_or_name(parts[0], min_value, max_value, names)
+        end = _parse_number_or_name(parts[1], min_value, max_value, names)
+        if start > end:
+            raise ValueError(f"invalid range {base_text!r}")
+        if step is None:
+            return list(range(start, end + 1))
+        return list(range(start, end + 1, step))
+
+    value = _parse_number_or_name(base_text, min_value, max_value, names)
+    if step is None:
+        return [value]
+    # N/S means from N to the field's maximum, every S-th value.
+    return list(range(value, max_value + 1, step))
+
+
+def _parse_field(
+    text: str, min_value: int, max_value: int, names: Optional[dict]
+) -> Set[int]:
+    """Parse a complete comma-separated field, rejecting empty items."""
+    values: Set[int] = set()
+    for item in text.split(","):
+        # A trailing or doubled comma creates an empty item.
+        if item == "":
+            raise ValueError("empty item")
+        values.update(_parse_item(item, min_value, max_value, names))
+    return values
+
+
+def _parse_expression(expr: str) -> dict:
+    """Parse and validate an expression, returning its field information."""
+    if not isinstance(expr, str):
+        raise ValueError("expression must be a string")
+
+    text = expr.strip()
+
+    shortcut = _SHORTCUTS.get(text)
+    if text.startswith("@") or shortcut is not None:
+        if shortcut is None:
+            raise ValueError(f"unknown shortcut {text!r}")
+        text = shortcut
+
+    fields = text.split()
+    if len(fields) != 5:
+        raise ValueError("cron expression must have exactly five fields")
+
+    minute_text, hour_text, dom_text, month_text, dow_text = fields
+
+    minute_set = _parse_field(minute_text, *_FIELD_RANGES["minute"])
+    hour_set = _parse_field(hour_text, *_FIELD_RANGES["hour"])
+    dom_set = _parse_field(dom_text, *_FIELD_RANGES["dom"])
+    month_set = _parse_field(month_text, *_FIELD_RANGES["month"])
+    dow_raw_set = _parse_field(dow_text, *_FIELD_RANGES["dow"])
+
+    # Sunday can be written as either 0 or 7.  Normalise to 0..6 for matching.
+    dow_set = {value % 7 for value in dow_raw_set}
+
+    # A day field is restricted when its text does not start with '*'.
+    dom_restricted = not dom_text.startswith("*")
+    dow_restricted = not dow_text.startswith("*")
+
+    return {
+        "minute": minute_set,
+        "hour": hour_set,
+        "dom": dom_set,
+        "month": month_set,
+        "dow": dow_set,
+        "dom_restricted": dom_restricted,
+        "dow_restricted": dow_restricted,
+    }
+
+
+def _day_matches(day_value: date, spec: dict) -> bool:
+    """Apply cron's day-of-month / day-of-week matching rules."""
+    dom_match = day_value.day in spec["dom"]
+    cron_dow = (day_value.weekday() + 1) % 7  # Sunday is 0.
+    dow_match = cron_dow in spec["dow"]
+
+    if spec["dom_restricted"] and spec["dow_restricted"]:
+        return dom_match or dow_match
+    return dom_match and dow_match
+
+
+def next_run(expr: str, after: datetime) -> datetime:
+    """Return the first cron-scheduled time strictly after ``after``."""
+    spec = _parse_expression(expr)
+
+    # The specification's contract is a naive datetime; simply ignore tz info.
+    if getattr(after, "tzinfo", None) is not None:
+        after = after.replace(tzinfo=None)
+
+    sorted_hours = sorted(spec["hour"])
+    sorted_minutes = sorted(spec["minute"])
+
+    first_date = after.date()
+    end_year = min(after.year + 8, 9999)
+    end_date = date(end_year, 12, 31)
+
+    current = first_date
+    while current <= end_date:
+        if current.month in spec["month"] and _day_matches(current, spec):
+            for hour in sorted_hours:
+                for minute in sorted_minutes:
+                    candidate = datetime(
+                        current.year, current.month, current.day, hour, minute
+                    )
+                    if candidate > after:
+                        return candidate
+        current += timedelta(days=1)
+
+    raise ValueError("cron expression can never match")
+</parameter>
+</parameter>
+</tool_name>
+</parameter>
+</parameter>
+</parameter>
+</parameter>
+</parameter>
+</parameter>
+</parameter>
+</parameter>
+</parameter>
+</parameter>
+<｜param name="path" type="string">/home/will/tmp/agent-coding/2026-12-05-c1-native/cron_next/cron.py
+<｜param name="content" type="string"></arg_value>
+</parameter>

@@ -105,3 +105,14 @@ Note that `resolve_v41_reasoning_effort` emits DeepSeek-V4.1's official numeric
 `minimal=25`, `low=50`, `medium=65`, `high/default=75`, `xhigh=90`, `max=100`,
 `none/off/0=chat`) with `<｜System｜>` at index 0. Text you see in a client's
 system prompt may come from this file.
+
+The model sometimes writes a tool call as plain text instead of a `<｜DSML｜ calls>`
+block, in made-up formats such as `<read>\n<path>…</path>\n</read>`. The rendered
+prompt matches the checkpoint's own template, and Project Maya shows the same
+slips on the same prompt tokens, so the prompt does not cause them. The output
+parser (`crates/ds-frontend/src/tool_recovery.rs`) turns such text into function
+calls only when the opening tag is alone on a line outside a code fence in
+visible text, names a declared tool, is closed, ends the reply (only stray tag
+lines may follow), and its arguments fit the tool's schema. Text from such a line
+is held back until the reply ends, then sent as calls or as the original text,
+never both (`specs/DsmlParser.tla`, `HeldTextNotDuplicated`).

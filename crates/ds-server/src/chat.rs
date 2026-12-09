@@ -10,7 +10,7 @@ use ds_frontend::{
     ChatCompletionDelta, ChatCompletionRequest, ChatCompletionResponse,
     ChatCompletionTokensDetails, ChatCompletionUsage, ChatPromptTokensDetails, ChatToolCall,
     ChatToolCallDelta, ChatToolCallFunction, ChatToolCallFunctionDelta, DeepSeekTokenizer,
-    DeepSeekV41OutputParser, ParsedEvent,
+    DeepSeekV41OutputParser, ParsedEvent, ToolCatalog,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -106,6 +106,7 @@ pub struct ChatSseJob {
     pub model: String,
     pub fallback_prompt_tokens: usize,
     pub thinking_enabled: bool,
+    pub tools: ToolCatalog,
     pub include_usage: bool,
     pub stop_sequences: Vec<String>,
     pub tokenizer: DeepSeekTokenizer,
@@ -182,6 +183,7 @@ pub(crate) async fn create_chat_completion_route(
             Err(resp) => return DispatchResult::Response(resp),
         };
     let rx = maybe_tap_request_trace("/v1/chat/completions", request_trace, prompt_tokens_len, rx);
+    let tools = ToolCatalog::for_request(&resp_req);
 
     if stream_mode {
         DispatchResult::StreamChat(ChatSseJob {
@@ -190,6 +192,7 @@ pub(crate) async fn create_chat_completion_route(
             model,
             fallback_prompt_tokens: prompt_tokens_len,
             thinking_enabled,
+            tools,
             include_usage,
             stop_sequences,
             tokenizer: state.tokenizer.clone(),
@@ -203,6 +206,7 @@ pub(crate) async fn create_chat_completion_route(
                 model,
                 prompt_tokens_len,
                 thinking_enabled,
+                tools,
                 stop_sequences,
                 state.tokenizer.clone(),
                 rx,
@@ -225,12 +229,13 @@ async fn collect_non_streaming_chat_completion(
     model: String,
     fallback_prompt_tokens: usize,
     thinking_enabled: bool,
+    tools: ToolCatalog,
     stop_sequences: Vec<String>,
     tokenizer: DeepSeekTokenizer,
     rx: flume::Receiver<StreamEvent>,
 ) -> HttpResponse {
     let mut dec = tokenizer.incremental_decoder();
-    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled).with_tool_catalog(tools);
     let mut stopper = StopSequenceMatcher::new(stop_sequences);
     let mut parsed_events = Vec::new();
 
@@ -572,6 +577,7 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
         model,
         fallback_prompt_tokens,
         thinking_enabled,
+        tools,
         include_usage,
         stop_sequences,
         tokenizer,
@@ -601,7 +607,7 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
     }
 
     let mut dec = tokenizer.incremental_decoder();
-    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled).with_tool_catalog(tools);
     let mut stopper = StopSequenceMatcher::new(stop_sequences);
     let mut parsed_events = Vec::new();
 
@@ -777,4 +783,55 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
 
     let _ = writer.send_event(None, "[DONE]").await;
     writer.finish().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::collect_non_streaming_chat_completion;
+    use crate::tests::{
+        MAYA_PLAIN_TEXT_CALLS, MAYA_PLAIN_TEXT_PREFIX, MAYA_TASK_DIR, pi_read_bash_tools,
+        scripted_reply,
+    };
+
+    #[test]
+    fn chat_json_turns_a_plain_text_tool_call_into_tool_calls() {
+        let tokenizer = ds_frontend::DeepSeekTokenizer::from_json_str(
+            r#"{"version": "1.0", "model": {"type": "WordLevel", "vocab": {"<unk>": 0}, "unk_token": "<unk>"}}"#,
+        )
+        .unwrap();
+        let resp = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .build()
+            .unwrap()
+            .block_on(collect_non_streaming_chat_completion(
+                "chatcmpl-plain".into(),
+                0,
+                "current".into(),
+                10,
+                false,
+                pi_read_bash_tools(),
+                Vec::new(),
+                tokenizer,
+                scripted_reply(MAYA_PLAIN_TEXT_CALLS),
+            ));
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        let choice = &body["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["message"]["content"], MAYA_PLAIN_TEXT_PREFIX);
+        let names: Vec<&str> = choice["message"]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["read", "bash"]);
+        let read_args: Value = serde_json::from_str(
+            choice["message"]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_args["path"], format!("{MAYA_TASK_DIR}/TASK.md"));
+    }
 }

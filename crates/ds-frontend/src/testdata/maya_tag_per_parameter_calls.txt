@@ -1,0 +1,9 @@
+I'll start by reading the task and existing code in the specified directory.
+
+<read>
+<path>/home/will/tmp/agent-coding/2026-12-05-c1-maya/cron_next/TASK.md</path>
+</read>
+<bash>
+<command>find /home/will/tmp/agent-coding/2026-12-05-c1-maya/cron_next -maxdepth 2 -type f | sort</command>
+</bash>
+</read>

@@ -162,8 +162,8 @@ pub fn render_deepseek_v41_prompt<'a>(
     let has_instr = req.instructions.as_deref().is_some_and(|s| !s.is_empty());
     let start_idx = leading_system_count(&req.input);
     let has_leading_system = start_idx > 0;
-    let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
-    let has_tools = tools_allowed && !req.tools.is_empty();
+    let tools = req.callable_tools();
+    let has_tools = !tools.is_empty();
 
     if thinking_enabled || has_instr || has_leading_system || has_tools {
         out.push_str(SYSTEM_TOKEN);
@@ -178,7 +178,6 @@ pub fn render_deepseek_v41_prompt<'a>(
     }
 
     // Initial instructions + leading system/developer messages
-    let tools: &[ResponseTool] = if has_tools { &req.tools } else { &[] };
     write_system_preamble(&mut out, req, start_idx, tools);
 
     // 2. Conversation turns

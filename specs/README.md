@@ -7,7 +7,7 @@ covering the core concurrent GPU, scheduling, streaming-API, and CLI state machi
 ## Run the checks
 
 ```bash
-# Check 26 configurations, including 4 liveness checks, and 41 broken mutations.
+# Check 26 configurations, including 4 liveness checks, and 42 broken mutations.
 just verify-specs
 
 # Run Rust trace-conformance tests (`everystate conform` inside `cargo test`):
@@ -36,7 +36,7 @@ just test-conform
 | `HttpApiSurface.tla` | `crates/ds-server/src/{lib,chat,bootstrap}.rs` (all 9 routes, admission validation, HTTP metrics middleware, `SIGHUP` graceful drain) | `HttpMetricsExactAccounting`, `InFlightBoundedAndClean`, `InvalidRequestNeverEntersEngine`, `UsageBoundsExact`, `GracefulReloadNeverDropsActiveStream`, plus `DrainingAlwaysCompletesReload` liveness | `HttpApiSurfaceBrokenReload.cfg` (exit 12: forced `SIGHUP` exec while `inFlight > 0`), `HttpApiSurfaceBrokenValidation.cfg` (exit 12: admitting invalid request to engine) |
 | `KvCachePool.tla` | `crates/ds-engine/src/{kv_block,kv_cache}.rs` (`PagedKvAllocator`, `IntrusiveFreeList`) | `NeverEvictPinned`, `FreeListUnique`, `FreeListMatchesZeroRef`, `BlockConservation`, `SeqRefCountsExact`, `HashIndexExact`, deadlock-freedom | `KvCachePoolBrokenEvictPinned.cfg` (exit 12: evicting a `refCount > 0` pinned block), `KvCachePoolBrokenStaleHash.cfg` (exit 12: leaving stale prefix hash in `hashIndex` after LRU recycle) |
 | `ExpertHotSwap.tla` | `crates/ds-engine/src/model/decode.rs` (`step_async_hot_swap`, `commit_completed_hot_swaps`, `ds_patch_expert_tables`, lazy spare UVA packing) | `EveryExpertAlwaysValidPtr`, `EvictedExpertAlwaysBackedInUva`, `SpareUvaSlotsNeverOverflow`, `HbmMaskMatchesTable`, `WarmupNeverSwaps`, plus `PendingSwapAlwaysCommits` liveness | `ExpertHotSwapBrokenPatchOrder.cfg` (exit 12: starting H2D DMA before patching evicted expert to UVA), `ExpertHotSwapBrokenNoLazyBack.cfg` (exit 12: evicting unbacked hot expert without lazy UVA pack) |
-| `DsmlParser.tla` | `crates/ds-frontend/src/parser.rs` (`DeepSeekV41OutputParser`) | `ReasoningClosedBeforeTextOrTool`, `ChatModeNeverEmitsReasoning`, `NoDroppedInvokeAtEof`, `CleanTerminalBuffer`, deadlock-freedom | `DsmlParserBrokenEof.cfg` (exit 12: dropping final `<｜DSML｜ invoke>` at EOF without `</｜DSML｜ calls>`) |
+| `DsmlParser.tla` | `crates/ds-frontend/src/parser.rs` (`DeepSeekV41OutputParser`), `crates/ds-frontend/src/tool_recovery.rs` (plain-text tool calls) | `ReasoningClosedBeforeTextOrTool`, `ChatModeNeverEmitsReasoning`, `NoDroppedInvokeAtEof`, `CleanTerminalBuffer`, `HeldTextNotDuplicated`, `HeldTextNotLost`, deadlock-freedom | `DsmlParserBrokenEof.cfg` (exit 12: dropping final `<｜DSML｜ invoke>` at EOF without `</｜DSML｜ calls>`); `DsmlParserBrokenLeak.cfg` (exit 12: streaming held text that is later recovered as a tool call) |
 | `IdleWarmup.tla` | `crates/ds-engine/src/scheduler.rs` and `model/warmup.rs` (`idle_warmup_queue`, `warmup_next_idle_task`, `in_warmup`) | `RequestPreemptsWarmup`, `Slot0CleanBeforeServe`, `WarmupQueueBounded`, plus `AllRequestsAlwaysComplete` & `WarmupDrainsWhenIdle` liveness | `IdleWarmupBrokenNoPreempt.cfg` (exit 12: running warmup ahead of waiting requests), `IdleWarmupBrokenDirtySlot0.cfg` (exit 12: serving real request with dirty warmup slot 0) |
 | `VisionCache.tla` | `crates/ds-engine/src/vision.rs` (scratch arena and encoded-image cache) | Bounded cache, unique keys, exclusive/reset scratch arena, valid pinned image handles | `VisionCacheBrokenCap.cfg` and `VisionCacheBrokenArena.cfg` (exit 12) |
 

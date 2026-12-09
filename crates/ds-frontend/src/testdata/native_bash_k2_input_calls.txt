@@ -1,0 +1,11 @@
+I'll read the task file and inspect the directory.
+
+<bash_k2_INPUT>
+[
+   "{\"tool\":\"bash\",\"title\":\"List files\",\"description\":\"List the task directory contents\",\"arguments\":{\"command\":\"ls -la /home/will/tmp/agent-coding/2026-12-06-c2-native/cron_next\"}"
+   },
+   "{\"tool\":\"bash\",\"title\":\"List worktree\",\"description\":\"List task worktree contents\",\"arguments\":{\"command\":\"ls -la /home/will/tmp/agent-coding/2026-12-06-c2-native\"}"
+   },
+   "{\"tool\":\"bash\",\"title\":\"Read TASK.md\",\"description\":\"Read the task file\",\"arguments\":{\"command\":\"cat /home/will/tmp/agent-coding/2026-12-06-c2-native/cron_next/TASK.md\"}"
+   }
+]</bash_k2_INPUT>

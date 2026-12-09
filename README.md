@@ -317,7 +317,7 @@ the stopping reason when the request reaches its allowance.
 ## Verification and benchmarks
 
 The [formal suite](specs/README.md) checks 26 configurations across 21
-protocol modules, including 4 liveness checks, and 41 broken mutations. `just test-conform` checks
+protocol modules, including 4 liveness checks, and 42 broken mutations. `just test-conform` checks
 Rust traces against the specs. Run all test and benchmark cycles through
 `./scripts/run_test_cycle.sh`, capped at 300 seconds. Use `just bench [url]`
 or `just bench-pi [url]` to exercise an already running `ds serve`. Other

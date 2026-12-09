@@ -17,7 +17,7 @@ use ds_engine::{EngineHandle, GenerationRequest, StreamEvent};
 use ds_frontend::{
     DeepSeekTokenizer, DeepSeekV41OutputParser, IncompleteDetails, InputTokensDetails,
     OutputTextPart, OutputTokensDetails, ParsedEvent, ReasoningTextPart, ResponseOutputItem,
-    ResponseUsage, ResponsesRequest, ResponsesResponse, render_deepseek_v41_prompt,
+    ResponseUsage, ResponsesRequest, ResponsesResponse, ToolCatalog, render_deepseek_v41_prompt,
 };
 use serde_json::{Value, json};
 use sse_fsm::{SequencedSsePayload, SseEffect, SseInput, SseMachine, TerminalStatus};
@@ -71,6 +71,8 @@ pub struct ResponsesSseJob {
     pub fallback_prompt_tokens: usize,
     /// Whether thinking mode is on, so the output parser starts in reasoning mode.
     pub thinking_enabled: bool,
+    /// Declared tools, so the output parser can recover calls written as plain text.
+    pub tools: ToolCatalog,
     /// Stop sequences that end the output text.
     pub stop_sequences: Vec<String>,
     /// Tokenizer used to decode generated tokens.
@@ -301,7 +303,6 @@ pub(crate) fn prepare_generation(
             )
         })?;
 
-    let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let gen_req = GenerationRequest {
         request_id,
         prompt_tokens,
@@ -310,7 +311,7 @@ pub(crate) fn prepare_generation(
         top_p,
         seed: req.seed,
         ignore_eos: req.ignore_eos.unwrap_or(false),
-        has_tools: tools_allowed && !req.tools.is_empty(),
+        has_tools: !req.callable_tools().is_empty(),
         thinking_enabled,
         thinking_budget: thinking_budget.filter(|_| thinking_enabled),
         images: prepared_images,
@@ -574,6 +575,7 @@ async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchR
             Err(resp) => return DispatchResult::Response(resp),
         };
     let rx = maybe_tap_request_trace("/v1/responses", request_trace, prompt_tokens_len, rx);
+    let tools = ToolCatalog::for_request(&req);
 
     if stream_mode {
         DispatchResult::StreamResponses(ResponsesSseJob {
@@ -583,6 +585,7 @@ async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchR
             reasoning_cfg: req.reasoning,
             fallback_prompt_tokens: prompt_tokens_len,
             thinking_enabled,
+            tools,
             stop_sequences,
             tokenizer: state.tokenizer.clone(),
             rx,
@@ -596,6 +599,7 @@ async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchR
                 req.reasoning,
                 prompt_tokens_len,
                 thinking_enabled,
+                tools,
                 stop_sequences,
                 state.tokenizer.clone(),
                 rx,
@@ -619,12 +623,13 @@ async fn collect_non_streaming_response(
     reasoning_cfg: Option<ds_frontend::ResponsesReasoning>,
     fallback_prompt_tokens: usize,
     thinking_enabled: bool,
+    tools: ToolCatalog,
     stop_sequences: Vec<String>,
     tokenizer: DeepSeekTokenizer,
     rx: flume::Receiver<StreamEvent>,
 ) -> HttpResponse {
     let mut dec = tokenizer.incremental_decoder();
-    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled).with_tool_catalog(tools);
     let mut stopper = chat::StopSequenceMatcher::new(stop_sequences);
     let mut parsed_events = Vec::new();
 
@@ -910,6 +915,7 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
         reasoning_cfg,
         fallback_prompt_tokens,
         thinking_enabled,
+        tools,
         stop_sequences,
         tokenizer,
         rx,
@@ -924,7 +930,7 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
     }
 
     let mut dec = tokenizer.incremental_decoder();
-    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled).with_tool_catalog(tools);
     let mut stopper = chat::StopSequenceMatcher::new(stop_sequences);
     let mut parsed_events = Vec::new();
     let mut final_usage: Option<ResponseUsage> = None;
@@ -1131,6 +1137,191 @@ mod tests {
         (srv, agent)
     }
 
+    /// Pi's `read` and `bash` tools, as Pi declares them.
+    pub(crate) fn pi_read_bash_tools() -> ToolCatalog {
+        let tools: Vec<ds_frontend::ResponseTool> = serde_json::from_value(json!([
+            {"type": "function", "name": "read", "parameters": {"type": "object", "required": ["path"],
+                "properties": {"path": {"type": "string"}, "offset": {"type": "number"}, "limit": {"type": "number"}}}},
+            {"type": "function", "name": "bash", "parameters": {"type": "object", "required": ["command"],
+                "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}}}}
+        ]))
+        .unwrap();
+        ToolCatalog::new(&tools)
+    }
+
+    /// Maya's real turn-1 `cron_next` reply, which wrote its two tool calls as plain text.
+    pub(crate) const MAYA_PLAIN_TEXT_CALLS: &str =
+        include_str!("../../ds-frontend/src/testdata/maya_tag_per_parameter_calls.txt");
+    pub(crate) const MAYA_PLAIN_TEXT_PREFIX: &str =
+        "I'll start by reading the task and existing code in the specified directory.";
+    pub(crate) const MAYA_TASK_DIR: &str =
+        "/home/will/tmp/agent-coding/2026-12-05-c1-maya/cron_next";
+
+    /// An engine stream that generates `text` in 3-character tokens, then finishes.
+    pub(crate) fn scripted_reply(text: &str) -> flume::Receiver<StreamEvent> {
+        let (tx, rx) = flume::unbounded();
+        let chars: Vec<char> = text.chars().collect();
+        for piece in chars.chunks(3) {
+            tx.send(StreamEvent::Token {
+                token_id: 0,
+                text_override: Some(piece.iter().collect()),
+            })
+            .unwrap();
+        }
+        tx.send(StreamEvent::Finished {
+            finish_reason: "stop",
+            prompt_tokens: 10,
+            cached_tokens: 0,
+            output_tokens: chars.len().div_ceil(3),
+        })
+        .unwrap();
+        rx
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap()
+            .block_on(fut)
+    }
+
+    fn expected_maya_calls() -> Vec<(String, Value)> {
+        vec![
+            (
+                "read".to_string(),
+                json!({"path": format!("{MAYA_TASK_DIR}/TASK.md")}),
+            ),
+            (
+                "bash".to_string(),
+                json!({"command": format!("find {MAYA_TASK_DIR} -maxdepth 2 -type f | sort")}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn responses_sse_turns_a_plain_text_tool_call_into_function_call_items() {
+        let tokenizer = tiny_test_tokenizer();
+        let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel::<SocketAddr>(1);
+        let worker = std::thread::spawn(move || {
+            block_on(async move {
+                let listener = monoio::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let writer = SseWriter::start(stream, Vec::with_capacity(1024))
+                    .await
+                    .unwrap();
+                run_responses_sse_stream(
+                    writer,
+                    ResponsesSseJob {
+                        response_id: "resp_plain_text_call".into(),
+                        created_at: 0,
+                        model: "current".into(),
+                        reasoning_cfg: None,
+                        fallback_prompt_tokens: 10,
+                        thinking_enabled: false,
+                        tools: pi_read_bash_tools(),
+                        stop_sequences: Vec::new(),
+                        tokenizer,
+                        rx: scripted_reply(MAYA_PLAIN_TEXT_CALLS),
+                    },
+                )
+                .await;
+            });
+        });
+        let mut tcp = std::net::TcpStream::connect(addr_rx.recv().unwrap()).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut tcp, &mut raw).unwrap();
+        worker.join().unwrap();
+
+        // (event type, data) for every SSE event with a JSON payload.
+        let events: Vec<(String, Value)> = raw
+            .split("\n\n")
+            .filter_map(|block| {
+                let kind = block.lines().find_map(|l| l.strip_prefix("event: "))?;
+                let data = block.lines().find_map(|l| l.strip_prefix("data: "))?;
+                Some((kind.to_string(), serde_json::from_str(data).ok()?))
+            })
+            .collect();
+        let kinds: Vec<&str> = events.iter().map(|(k, _)| k.as_str()).collect();
+        let first_call = events
+            .iter()
+            .position(|(k, d)| {
+                k == "response.output_item.added" && d["item"]["type"] == "function_call"
+            })
+            .expect("a function_call item");
+        let text: String = events
+            .iter()
+            .filter(|(k, _)| k == "response.output_text.delta")
+            .map(|(_, d)| d["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            text, MAYA_PLAIN_TEXT_PREFIX,
+            "only the sentence before the calls is text"
+        );
+        assert!(
+            events[first_call..]
+                .iter()
+                .all(|(k, _)| k != "response.output_text.delta"),
+            "no text after the calls start: {kinds:?}"
+        );
+        let calls: Vec<(String, Value)> = events
+            .iter()
+            .filter(|(k, d)| {
+                k == "response.output_item.done" && d["item"]["type"] == "function_call"
+            })
+            .map(|(_, d)| {
+                let item = &d["item"];
+                (
+                    item["name"].as_str().unwrap().to_string(),
+                    serde_json::from_str(item["arguments"].as_str().unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(calls, expected_maya_calls());
+        let (last_kind, last) = events.last().unwrap();
+        assert_eq!(last_kind, "response.completed");
+        let output_types: Vec<&str> = last["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(output_types, ["message", "function_call", "function_call"]);
+    }
+
+    #[test]
+    fn responses_json_turns_a_plain_text_tool_call_into_function_calls() {
+        let resp = block_on(collect_non_streaming_response(
+            "resp_plain_text_call".into(),
+            0,
+            "current".into(),
+            None,
+            10,
+            false,
+            pi_read_bash_tools(),
+            Vec::new(),
+            tiny_test_tokenizer(),
+            scripted_reply(MAYA_PLAIN_TEXT_CALLS),
+        ));
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        let output = body["output"].as_array().unwrap();
+        assert_eq!(output[0]["type"], "message");
+        assert_eq!(output[0]["content"][0]["text"], MAYA_PLAIN_TEXT_PREFIX);
+        let calls: Vec<(String, Value)> = output[1..]
+            .iter()
+            .map(|item| {
+                assert_eq!(item["type"], "function_call");
+                (
+                    item["name"].as_str().unwrap().to_string(),
+                    serde_json::from_str(item["arguments"].as_str().unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(calls, expected_maya_calls());
+    }
+
     #[test]
     fn responses_rejects_unsupported_message_role() {
         let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
@@ -1263,6 +1454,7 @@ mod tests {
                         reasoning_cfg: None,
                         fallback_prompt_tokens: 0,
                         thinking_enabled: false,
+                        tools: ToolCatalog::default(),
                         stop_sequences: Vec::new(),
                         tokenizer,
                         rx: engine_rx,
