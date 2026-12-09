@@ -70,13 +70,9 @@ impl ScratchBuffers {
             .sum()
     }
 
-    /// Bytes that releasing `slot` down to positions `0..tokens` would free.
-    fn kv_release_gain(&self, slot: usize, tokens: usize) -> usize {
-        self.compress_kv
-            .iter()
-            .enumerate()
-            .map(|(source, buf)| buf.release_gain(slot, self.kv_words(source, tokens)))
-            .sum()
+    /// Bytes that releasing all of `slot` would free.
+    fn kv_release_gain(&self, slot: usize) -> usize {
+        self.compress_kv.iter().map(|buf| buf.release_gain(slot, 0)).sum()
     }
 
     fn pin_slot_kv(&mut self, slot: usize, tokens: usize) -> Result<()> {
@@ -87,11 +83,10 @@ impl ScratchBuffers {
         Ok(())
     }
 
-    /// The caller must first finish all GPU work on the released rows.
-    fn release_slot_kv(&mut self, slot: usize, tokens: usize) -> Result<()> {
-        for source in 0..self.compress_kv.len() {
-            let words = self.kv_words(source, tokens);
-            self.compress_kv[source].release_beyond(slot, words)?;
+    /// Release every pinned row of `slot`. The caller must first finish all GPU work on it.
+    fn release_slot_kv(&mut self, slot: usize) -> Result<()> {
+        for buf in &mut self.compress_kv {
+            buf.release_beyond(slot, 0)?;
         }
         Ok(())
     }
@@ -221,26 +216,35 @@ impl SlotKvHost for RigModelRunner {
             return Ok(true);
         }
         let tokens = tokens.min(self.scratch.max_seq_len);
-        let excess = self.scratch.kv_release_gain(slot, tokens);
+        // A slot keeps rows pinned beyond this request until it is idle and RAM runs short:
+        // releasing them would stall every running stream on a GPU sync, and the rows cost
+        // no more than eager pinning.
         let need = self.scratch.kv_pin_cost(slot, tokens);
         let short = need > 0 && !kv_fits(need);
         let idle: Vec<usize> = (0..self.scratch.max_batch)
             .filter(|&other| {
                 other != slot
                     && !busy_slots.contains(&other)
-                    && self.scratch.kv_release_gain(other, 0) > 0
+                    && self.scratch.kv_release_gain(other) > 0
             })
             .collect();
-        if excess > 0 || (short && !idle.is_empty()) {
+        if short && !idle.is_empty() {
+            let started = std::time::Instant::now();
+            let before = self.scratch.kv_pinned_bytes();
             self.quiesce_gpus()?;
-            let mut released = self.scratch.release_slot_kv(slot, tokens);
-            if short {
-                for &other in &idle {
-                    released = released.and_then(|()| self.scratch.release_slot_kv(other, 0));
-                }
+            let mut released = Ok(());
+            for &other in &idle {
+                released = released.and_then(|()| self.scratch.release_slot_kv(other));
             }
             self.publish_kv_pinned();
             released?;
+            tracing::info!(
+                slot,
+                idle_slots = idle.len(),
+                bytes = before.saturating_sub(self.scratch.kv_pinned_bytes()),
+                ms = started.elapsed().as_secs_f64() * 1000.0,
+                "Released idle slot KV"
+            );
         }
         if short
             && !kv_fits(need)

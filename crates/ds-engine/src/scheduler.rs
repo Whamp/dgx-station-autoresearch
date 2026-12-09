@@ -3979,16 +3979,15 @@ mod tests {
     impl SlotKvHost for SpecHostKv {
         fn reserve_slot_kv(&mut self, slot: usize, tokens: usize, busy_slots: &[usize]) -> Result<bool> {
             let units = tokens.div_ceil(SPEC_UNIT_TOKENS);
-            self.pinned[slot] = self.pinned[slot].min(units);
-            if units - self.pinned[slot] > self.free() {
+            if units.saturating_sub(self.pinned[slot]) > self.free() {
                 for other in (0..SPEC_SLOTS).filter(|&other| other != slot && !busy_slots.contains(&other)) {
                     self.pinned[other] = 0;
                 }
                 self.snap = 0;
             }
-            let fits = units - self.pinned[slot] <= self.free();
+            let fits = units.saturating_sub(self.pinned[slot]) <= self.free();
             if fits {
-                self.pinned[slot] = units;
+                self.pinned[slot] = self.pinned[slot].max(units);
                 self.phase[slot] = "running";
                 self.need[slot] = units;
             }

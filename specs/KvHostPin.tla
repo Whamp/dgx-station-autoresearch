@@ -61,14 +61,13 @@ Init ==
 Admit(s, n) ==
   /\ phase[s] = "idle"
   /\ BrokenEarlyAdmit \/ \A x \in Slots : phase[x] # "finished"
-  /\ LET own == [pinned EXCEPT ![s] = IF @ > n THEN n ELSE @]
-         short == n - own[s] > RamUnits - Used(own, snap)
-         kept == [x \in Slots |-> IF short /\ x # s /\ phase[x] # "running" THEN 0 ELSE own[x]]
+  /\ LET short == n - pinned[s] > RamUnits - Used(pinned, snap)
+         kept == [x \in Slots |-> IF short /\ x # s /\ phase[x] # "running" THEN 0 ELSE pinned[x]]
          snapAfter == IF short THEN 0 ELSE snap
          fits == n - kept[s] <= RamUnits - Used(kept, snapAfter)
      IN /\ snap' = snapAfter
         /\ IF fits
-             THEN /\ pinned' = [kept EXCEPT ![s] = IF BrokenNoPin THEN @ ELSE n]
+             THEN /\ pinned' = [kept EXCEPT ![s] = IF BrokenNoPin \/ @ >= n THEN @ ELSE n]
                   /\ phase' = [phase EXCEPT ![s] = "running"]
                   /\ need' = [need EXCEPT ![s] = n]
              ELSE /\ pinned' = kept
