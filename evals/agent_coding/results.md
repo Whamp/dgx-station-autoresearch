@@ -2,6 +2,33 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-09: Maya-S Engram cost breakdown and a faster Engram projection in prefill (`14cecd5`, `868fc32`)
+
+Receipt: [`runs/2026-12-09-maya-s-engram-profile.json`](runs/2026-12-09-maya-s-engram-profile.json). Scripts: [`runs/2026-12-09-maya-s-engram-profile/`](runs/2026-12-09-maya-s-engram-profile/). Settings: `gargantua`, Maya-S, `--max-context 256k --max-num-seqs 8`, DSpark on, temperature 0. The page cache was dropped before every server boot. Prompts were salted so `cached_tokens` was 0. Every phase ran through `./scripts/run_test_cycle.sh --command` under the exclusive GPU lock.
+
+**Engram is not a prefill or decode bottleneck.** The Engram worker gathers each 1,024-token segment of both tables on its own thread while the GPUs work. On the first cold 22K prompt after a page-cache drop, it read 3.2 GB from NVMe (807K reads, 788K major page faults) and took about 125 ms per segment per table. GPU 0 needs about 980 ms per segment, so the worker stays ahead. GPU 0 waited for Engram rows for 36 ms in total (0.13% of the 28.25 s TTFT). A second 22K prompt with the same rows already mapped ran 0.16 s faster. Hashing costs 0.28 ms per segment on one thread. In decode, one gather takes 0.4 ms at C=1 and 0.7 ms at C=8, and GPU 0 waits about 0.14 ms per 1-row step. With about 6 GiB of RAM free, 42% (C=1) to 72% (C=8) of decode rows still came from NVMe, but they stay mostly overlapped.
+
+**Where GPU 0's 982 ms per segment goes (22K, steady state).** Routed MoE is 89% of GPU 0's time. Layers 0–3 spend 96–117 ms each in routed MoE, against about 70–77 ms on GPU 1's layers. Layer 0 costs 105 ms (100 ms routed MoE). Its larger first-segment cost (188 ms) is a one-time 85 ms dense step on the first request after boot. Layer 1 costs 147 ms: 117 ms routed MoE, 25 ms Engram projection (`engram.wkv` plus the gate), and 0.01 ms Engram wait. At 131K the ledger prompt is repetitive, and GPU 2 is the slowest stage (454 ms) instead of GPU 0 (370 ms).
+
+**Kept: Engram `wkv` projection on the dense BF16 path (`868fc32`).** It was the only dense prefill projection still on the exact tiled kernel. It now uses the same approved BF16-weight cuBLASLt path as the others from 256 rows. `DS_GGUF_EXACT_REF=1` still selects the exact kernel.
+
+| | Base `14cecd5` | Candidate `868fc32` |
+|---|---|---|
+| Engram projection per segment, layers 1 and 14 | 25.0 ms | 4.6 ms |
+| GPU 0 / GPU 1 steady stage per segment | 982 / 815 ms | 957 / 794 ms |
+| Cold 22K TTFT, unprofiled (page-cache cold, then warm) | 28.24 s, 28.00 s | 27.68 s, 27.42 s |
+| Cold 22K TTFT, profiled | 28.25 s, 28.09 s | 27.84 s, 27.60 s |
+| Prefill-scope EAR@10 vs exact reference, fixed / free router | 0.998031 / 0.983838 | 0.997987 / 0.982478 |
+
+- Quality: both gates pass (fixed `>= 0.99`, free `>= 0.97`). Only the needle prompt changes, because the other calibration prompts stay below 256 rows. Needle free-router EAR@10 fell from `0.972015` to `0.965214`; the 640-position mean passes. The 131K ledger retrieval still answers 47. **The change is not bit-exact by default.**
+- Unexplained slowdown, both binaries: on each server the third 22K request (base 93.3 s, candidate 31.8 s) and the 131K request (base timed out at 285 s, candidate 274 s, against 92 s in the profiled baseline run) ran far slower. NVMe traffic was normal in those windows, so it is not Engram. The cause is not established.
+- **Not measured:** decode with the candidate (the change only affects prefill rows `>= 256`), Mix-128G, decode- and verify-scope EAR, a clean cold 131K A/B.
+
+**Ranked options for the remaining GPU 0 gap**, none built:
+1. Routed MoE on GPU 0. It is about 85 ms per segment over GPU 1, from more VRAM misses on layers 0–3. Cold-expert placement or VRAM budget across GPUs is the main lever.
+2. Layer split. Moving layer 9 to GPU 1 and layer 19 to GPU 2 would balance 22K (about 9% faster steady stage), but GPU 2 is already the slowest stage at 131K. The ten-layers-per-GPU split is part of the hardware contract.
+3. Engram host side (prefetching the next batch's rows, `MADV_WILLNEED` queue depth, deduplicating rows per chunk as in dsx's [engram-prefill-chunk-dedup-and-prefetch](https://github.com/lxe/inference-optimization) note, or `O_DIRECT`): at most 36 ms per cold 22K prompt here, so not worth the complexity now. It would matter only if GPU 0 became about 4× faster per segment.
+
 ## 2026-12-09: NVMe tier for prefix snapshots fixes 512K and 1M with DSpark (`1a2f927`)
 
 Receipt: [`runs/2026-12-09-maya-s-nvme-prefix-tier.json`](runs/2026-12-09-maya-s-nvme-prefix-tier.json). Baseline: the context sweep below.

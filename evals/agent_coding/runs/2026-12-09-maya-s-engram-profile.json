@@ -1,0 +1,209 @@
+{
+ "model": "Maya-S (DeepSeek-V4.1-Flash-1017-GGUF, 166 GiB)",
+ "host": "gargantua 4x RTX 3090",
+ "config": "--max-context 256k --max-num-seqs 8, DS_DRAFTER=dspark, temperature 0, 16 output tokens on prefill phases",
+ "revisions": {
+  "baseline": "14cecd5 (703a77e + opt-in profiling, off unless DS_PROFILE_* set)",
+  "candidate": "868fc32"
+ },
+ "workloads": {
+  "cold22k": "real-Pi cron_next cut (22,416-22,419 input tokens), unique 'instructions' salt per request so cached_tokens = 0",
+  "cold131k": "131K ledger retrieval prompt (131,104 tokens), salted; correct answer is 47",
+  "decode1": "C=1 fib prompt, 128 output tokens, twice",
+  "decode8": "C=8 counting prompts, 96 output tokens each"
+ },
+ "page_cache_protocol": "sync; echo 3 > /proc/sys/vm/drop_caches before every server boot. The first 22K request after boot is page-cache cold for Engram rows; later 22K requests reuse the same n-grams, so their Engram rows are already mapped (warm). The 131K ledger prompt is highly repetitive: only ~20K NVMe reads, so it is mostly warm even after the drop.",
+ "engram_prefill_breakdown_profiled_baseline_prof1": {
+  "cold_22k": {
+   "ttft_s": 28.25,
+   "worker_gather_ms_per_segment_per_table": {
+    "mean": 124.8,
+    "p50": 127.4,
+    "max": 197.1,
+    "segments_x_tables": 43
+   },
+   "worker_gather_ms_total": 5366,
+   "hashing_ms_per_segment_single_thread": 0.28,
+   "nvme_reads": 807204,
+   "nvme_read_mib": 3248,
+   "major_faults": 787690,
+   "minor_faults": 57406,
+   "gpu0_engram_wait_ms_total": 35.8,
+   "gpu0_engram_wait_note": "35.6 ms on the first segment of the second 16K batch, ~0 on every other segment; the worker needs ~250 ms per segment for both tables and GPU 0 needs ~980 ms, so it stays ahead",
+   "engram_projection_ms_per_segment": 25,
+   "h2d_note": "the 12.6 MB per segment H2D copy of gathered rows is inside the 25 ms projection span"
+  },
+  "warm_22k": {
+   "ttft_s": 28.09,
+   "worker_gather_ms_per_segment_per_table_mean": 2.46,
+   "nvme_reads": 63,
+   "major_faults": 328,
+   "gpu0_engram_wait_ms_total": 0.16
+  },
+  "cold_vs_warm_ttft_delta_s": 0.16,
+  "cold_131k": {
+   "ttft_s": 92.26,
+   "nvme_reads": 20622,
+   "major_faults": 9003,
+   "worker_gather_ms_per_segment_per_table_mean": 2,
+   "gpu0_engram_wait_ms_total_first_batch": 61.1,
+   "stage_ms_per_segment_steady": {
+    "gpu0": 370.2,
+    "gpu1": 411.5,
+    "gpu2": 454.4,
+    "gpu3": 415.6
+   },
+   "slowest_stage": "GPU 2, not GPU 0"
+  }
+ },
+ "gpu0_layers_22k_steady_ms": {
+  "L0": {
+   "layer": 105.09,
+   "routed_moe": 100.06,
+   "dense": 3.63
+  },
+  "L0_first_segment_first_request_after_boot": {
+   "layer": 188.2,
+   "dense": 89.1,
+   "note": "one-time 85 ms dense cost on the first request only; the second request's first segment is 101.8 ms"
+  },
+  "L1": {
+   "layer": 147.5,
+   "routed_moe": 117.1,
+   "engram_projection": 25,
+   "engram_wait": 0.01
+  },
+  "L2_to_L9_mean_layer": 91.3,
+  "gpu1_layer_mean_excluding_L14": 78.2,
+  "stage_steady": {
+   "gpu0": 982.3,
+   "gpu1": 814.8,
+   "gpu2": 714,
+   "gpu3": 803.5
+  },
+  "why_gpu0_is_slowest": "routed MoE is 89% of GPU 0 time; GPU 0 layers 0-3 spend 96-117 ms in routed MoE vs ~70-77 ms on GPU 1 layers, plus the 25 ms Engram projection on layer 1"
+ },
+ "decode_engram": {
+  "c1": {
+   "gather_ms_per_job_table": 0.39,
+   "major_faults_per_gathered_row": 0.42,
+   "host_finish_wait_ms_mean": 0.63,
+   "gpu0_engram_wait_ms_per_step": 0.14,
+   "decode_tps": [
+    49.77,
+    64
+   ],
+   "note": "finish wait overlaps the DSpark draft on the GPU"
+  },
+  "c8": {
+   "gather_ms_per_job_table": 0.72,
+   "major_faults_per_gathered_row": 0.72,
+   "host_finish_wait_ms_mean": 1.28,
+   "note": "MemAvailable ~6 GiB, so many decode rows miss the page cache; one of 8 streams ran at 2.0 tok/s with profiling on (not investigated)"
+  }
+ },
+ "change_wkv_dense_bf16": {
+  "hypothesis": "engram.wkv (Q8_0 25600x6144) is the only dense prefill projection still on the exact tiled kernel; the approved BF16-weight cuBLASLt path should cut it from ~25 ms to ~7 ms per 1,024-row segment",
+  "engram_projection_ms_per_segment": {
+   "base": 24.97,
+   "candidate": 4.61,
+   "layers": "1 (GPU 0) and 14 (GPU 1)"
+  },
+  "stage_steady_ms": {
+   "gpu0": [
+    982.3,
+    956.7
+   ],
+   "gpu1": [
+    814.8,
+    794.1
+   ],
+   "gpu2": [
+    714,
+    718.6
+   ],
+   "gpu3": [
+    803.5,
+    808
+   ]
+  },
+  "ttft_22k_s_unprofiled": {
+   "base": [
+    28.236,
+    28.001
+   ],
+   "candidate": [
+    27.683,
+    27.415
+   ]
+  },
+  "ttft_22k_s_profiled": {
+   "base": [
+    28.253,
+    28.09
+   ],
+   "candidate": [
+    27.836,
+    27.595
+   ]
+  },
+  "ttft_gain_pct": "about 2.0% unprofiled, 1.5-1.8% profiled",
+  "outliers_excluded": "third 22K request on each server (base 93.3 s, candidate 31.8 s) and the 131K requests (base timed out at 285 s, candidate 274.1 s, vs 92.3 s in prof1). NVMe traffic in those windows was normal; the slowdown hit both binaries and is not explained here",
+  "ear10_prefill_scope_vs_exact_ref": {
+   "fixed_router": {
+    "base": 0.998031,
+    "candidate": 0.997987,
+    "gate": 0.99
+   },
+   "free_router": {
+    "base": 0.983838,
+    "candidate": 0.982478,
+    "gate": 0.97
+   },
+   "per_domain_fixed": {
+    "base": {
+     "rust": 0.998926,
+     "python": 0.998602,
+     "math": 0.997735,
+     "technical": 0.996717,
+     "needle": 0.998176
+    },
+    "candidate": {
+     "rust": 0.998926,
+     "python": 0.998602,
+     "math": 0.997735,
+     "technical": 0.996717,
+     "needle": 0.997956
+    }
+   },
+   "per_domain_free": {
+    "base": {
+     "rust": 0.992408,
+     "python": 0.99207,
+     "math": 0.984258,
+     "technical": 0.978441,
+     "needle": 0.972015
+    },
+    "candidate": {
+     "rust": 0.992408,
+     "python": 0.99207,
+     "math": 0.984258,
+     "technical": 0.978441,
+     "needle": 0.965214
+    }
+   },
+   "note": "only needle changes: the other calibration prompts stay below the 256-row BF16 threshold"
+  },
+  "long_context_check": "131K ledger retrieval answered 47 with the candidate",
+  "bit_exact": false,
+  "exact_toggle": "DS_GGUF_EXACT_REF=1"
+ },
+ "not_measured": [
+  "decode C=1/C=8 with the candidate (the change only affects prefill rows >= 256)",
+  "Mix-128G",
+  "decode-scope and verify-scope EAR for the candidate",
+  "cold 131K TTFT A/B (both runs in session 2 hit the unexplained slowdown)",
+  "the C=8 decode stream that ran at 2.0 tok/s"
+ ],
+ "raw_dir": "/home/will/tmp/engram-prof (prof1, s2-base, s2-wkv, s2-wkv-prof, ear-prefill)"
+}
