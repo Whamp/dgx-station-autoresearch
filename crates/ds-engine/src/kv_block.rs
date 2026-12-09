@@ -21,6 +21,7 @@
 //! change, so the struct is the complete effect language.
 
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 use crate::kv_cache::PrefixHash;
 
@@ -41,6 +42,7 @@ pub struct IntrusiveFreeList {
 }
 
 impl IntrusiveFreeList {
+    /// Creates an empty list with room for block IDs `0..capacity`; it grows on demand.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             prev: vec![NONE; capacity],
@@ -52,11 +54,13 @@ impl IntrusiveFreeList {
         }
     }
 
+    /// Returns the number of blocks on the list.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Returns `true` when no block is on the list.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -72,37 +76,39 @@ impl IntrusiveFreeList {
         }
     }
 
+    /// Appends block `id` at the LRU tail; does nothing if it is already on the list.
     #[inline]
     pub fn push_back(&mut self, id: usize) {
         self.ensure_capacity(id);
         if self.present[id] {
             return;
         }
-        let id_u = id as u32;
+        let id_u = crate::nums::count_u32(id);
         self.prev[id] = self.tail;
         self.next[id] = NONE;
         if self.tail == NONE {
             self.head = id_u;
         } else {
-            self.next[self.tail as usize] = id_u;
+            self.next[crate::nums::id_usize(self.tail)] = id_u;
         }
         self.tail = id_u;
         self.present[id] = true;
         self.len += 1;
     }
 
+    /// Removes and returns the least recently pushed block, or `None` when the list is empty.
     #[inline]
     pub fn pop_front(&mut self) -> Option<usize> {
         if self.head == NONE {
             return None;
         }
-        let id = self.head as usize;
+        let id = crate::nums::id_usize(self.head);
         let next = self.next[id];
         self.head = next;
         if next == NONE {
             self.tail = NONE;
         } else {
-            self.prev[next as usize] = NONE;
+            self.prev[crate::nums::id_usize(next)] = NONE;
         }
         self.prev[id] = NONE;
         self.next[id] = NONE;
@@ -111,6 +117,7 @@ impl IntrusiveFreeList {
         Some(id)
     }
 
+    /// Removes block `id` from wherever it sits in O(1); does nothing if it is not on the list.
     #[inline]
     pub fn remove_id(&mut self, id: usize) {
         if id >= self.present.len() || !self.present[id] {
@@ -121,12 +128,12 @@ impl IntrusiveFreeList {
         if p == NONE {
             self.head = n;
         } else {
-            self.next[p as usize] = n;
+            self.next[crate::nums::id_usize(p)] = n;
         }
         if n == NONE {
             self.tail = p;
         } else {
-            self.prev[n as usize] = p;
+            self.prev[crate::nums::id_usize(n)] = p;
         }
         self.prev[id] = NONE;
         self.next[id] = NONE;
@@ -134,6 +141,7 @@ impl IntrusiveFreeList {
         self.len -= 1;
     }
 
+    /// Iterates the block IDs from the LRU head to the tail.
     #[cfg(test)]
     pub fn iter(&self) -> IntrusiveFreeListIter<'_> {
         IntrusiveFreeListIter {
@@ -144,6 +152,18 @@ impl IntrusiveFreeList {
 }
 
 #[cfg(test)]
+impl<'a> IntoIterator for &'a IntrusiveFreeList {
+    type Item = usize;
+    type IntoIter = IntrusiveFreeListIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator over the block IDs of an [`IntrusiveFreeList`], head to tail.
+#[cfg(test)]
+#[derive(Debug)]
 pub struct IntrusiveFreeListIter<'a> {
     list: &'a IntrusiveFreeList,
     cur: u32,
@@ -156,7 +176,7 @@ impl Iterator for IntrusiveFreeListIter<'_> {
         if self.cur == NONE {
             return None;
         }
-        let id = self.cur as usize;
+        let id = crate::nums::id_usize(self.cur);
         self.cur = self.list.next[id];
         Some(id)
     }
@@ -165,10 +185,15 @@ impl Iterator for IntrusiveFreeListIter<'_> {
 /// Everything one block must remember to decide what happens next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct State {
+    /// The block's current lifecycle phase.
     pub phase: Phase,
 }
 
 /// Mutually exclusive block phases.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of block lifecycle phases; callers match on every phase"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     /// Never used, or evicted: on the free list and not reachable through the prefix index.
@@ -176,10 +201,16 @@ pub enum Phase {
     /// Unreferenced but reachable through the prefix index; on the free list in LRU order.
     Cached(PrefixHash),
     /// Referenced by `refs >= 1` sequences; `hash` is `Some` when it carries a cached prefix.
-    InUse { hash: Option<PrefixHash>, refs: u32 },
+    InUse {
+        /// Cached prefix hash this block carries, if any.
+        hash: Option<PrefixHash>,
+        /// Number of sequences that reference the block.
+        refs: u32,
+    },
 }
 
 impl State {
+    /// Returns the state of a block that is free and not indexed.
     #[inline]
     pub fn free() -> Self {
         Self {
@@ -189,6 +220,10 @@ impl State {
 }
 
 /// Inputs to the block machine.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of block-machine inputs; `step` handles every event"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A prompt matched this block's prefix hash (the allocator found it in the index).
@@ -200,8 +235,13 @@ pub enum Event {
 }
 
 /// Free-list membership change requested by a transition.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of free-list changes; `perform` handles every change"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreeList {
+    /// Leave free-list membership as it is.
     Unchanged,
     /// Append to the LRU tail (block became unreferenced).
     Push,
@@ -216,10 +256,12 @@ pub struct Effect {
     pub unindex: Option<PrefixHash>,
     /// Prefix-index entry to insert for this block.
     pub index: Option<PrefixHash>,
+    /// Free-list membership change for this block.
     pub free_list: FreeList,
 }
 
 impl Effect {
+    /// Returns an effect that requests no bookkeeping.
     #[inline]
     pub fn none() -> Self {
         Self {
@@ -240,129 +282,150 @@ impl Effect {
 /// refcount arithmetic.
 pub fn step(state: State, event: Event) -> (State, Effect) {
     match state.phase {
-        Phase::Free => match event {
-            Event::Match => {
-                // Unreachable through the prefix index (which never holds `Free` blocks).
-                debug_assert!(false);
-                (
-                    State {
-                        phase: Phase::InUse {
-                            hash: None,
-                            refs: 1,
-                        },
-                    },
-                    Effect::none(),
-                )
-            }
-            Event::Allocate(hash) => (
-                State {
-                    phase: Phase::InUse { hash, refs: 1 },
-                },
-                Effect {
-                    unindex: None,
-                    index: hash,
-                    free_list: FreeList::Unchanged,
-                },
-            ),
-            Event::Release => {
-                debug_assert!(false);
-                (state, Effect::none())
-            }
-        },
-        Phase::Cached(old) => match event {
-            Event::Match => (
+        Phase::Free => step_free(state, event),
+        Phase::Cached(old) => step_cached(state, old, event),
+        Phase::InUse { hash, refs } => step_in_use(hash, refs, event),
+    }
+}
+
+/// Transition out of `Phase::Free`.
+#[inline]
+fn step_free(state: State, event: Event) -> (State, Effect) {
+    match event {
+        Event::Match => {
+            // Unreachable through the prefix index (which never holds `Free` blocks).
+            debug_assert!(false, "Match on a Free block: the prefix index never holds Free blocks");
+            (
                 State {
                     phase: Phase::InUse {
-                        hash: Some(old),
+                        hash: None,
+                        refs: 1,
+                    },
+                },
+                Effect::none(),
+            )
+        }
+        Event::Allocate(hash) => (
+            State {
+                phase: Phase::InUse { hash, refs: 1 },
+            },
+            Effect {
+                unindex: None,
+                index: hash,
+                free_list: FreeList::Unchanged,
+            },
+        ),
+        Event::Release => {
+            debug_assert!(false, "Release on a Free block: it holds no references");
+            (state, Effect::none())
+        }
+    }
+}
+
+/// Transition out of `Phase::Cached(old)`.
+#[inline]
+fn step_cached(state: State, old: PrefixHash, event: Event) -> (State, Effect) {
+    match event {
+        Event::Match => (
+            State {
+                phase: Phase::InUse {
+                    hash: Some(old),
+                    refs: 1,
+                },
+            },
+            Effect {
+                unindex: None,
+                index: None,
+                free_list: FreeList::Pull,
+            },
+        ),
+        Event::Allocate(hash) => (
+            State {
+                phase: Phase::InUse { hash, refs: 1 },
+            },
+            Effect {
+                unindex: Some(old),
+                index: hash,
+                free_list: FreeList::Unchanged,
+            },
+        ),
+        Event::Release => {
+            debug_assert!(false, "Release on a Cached block: it holds no references");
+            (state, Effect::none())
+        }
+    }
+}
+
+/// Transition out of `Phase::InUse { hash, refs }`.
+#[inline]
+fn step_in_use(hash: Option<PrefixHash>, refs: u32, event: Event) -> (State, Effect) {
+    match event {
+        Event::Match => (
+            State {
+                phase: Phase::InUse {
+                    hash,
+                    refs: refs.saturating_add(1),
+                },
+            },
+            Effect::none(),
+        ),
+        Event::Allocate(next_hash) => {
+            // Unreachable: the allocator only hands out free-list blocks, which are
+            // never referenced. Preserved as the previous unconditional `refs = 1`.
+            debug_assert!(
+                false,
+                "Allocate on an InUse block: only free-list blocks are allocated"
+            );
+            (
+                State {
+                    phase: Phase::InUse {
+                        hash: next_hash,
                         refs: 1,
                     },
                 },
                 Effect {
-                    unindex: None,
-                    index: None,
-                    free_list: FreeList::Pull,
-                },
-            ),
-            Event::Allocate(hash) => (
-                State {
-                    phase: Phase::InUse { hash, refs: 1 },
-                },
-                Effect {
-                    unindex: Some(old),
-                    index: hash,
+                    unindex: hash,
+                    index: next_hash,
                     free_list: FreeList::Unchanged,
                 },
-            ),
-            Event::Release => {
-                debug_assert!(false);
-                (state, Effect::none())
-            }
-        },
-        Phase::InUse { hash, refs } => match event {
-            Event::Match => (
-                State {
-                    phase: Phase::InUse {
-                        hash,
-                        refs: refs.saturating_add(1),
-                    },
-                },
-                Effect::none(),
-            ),
-            Event::Allocate(next_hash) => {
-                // Unreachable: the allocator only hands out free-list blocks, which are
-                // never referenced. Preserved as the previous unconditional `refs = 1`.
-                debug_assert!(false);
+            )
+        }
+        Event::Release => {
+            if refs > 1 {
                 (
                     State {
                         phase: Phase::InUse {
-                            hash: next_hash,
-                            refs: 1,
+                            hash,
+                            refs: refs - 1,
                         },
                     },
+                    Effect::none(),
+                )
+            } else {
+                // Last reference: keep the prefix hash cached on the LRU free list so a
+                // later agentic turn can reuse it, exactly as before.
+                let phase = match hash {
+                    Some(h) => Phase::Cached(h),
+                    None => Phase::Free,
+                };
+                (
+                    State { phase },
                     Effect {
-                        unindex: hash,
-                        index: next_hash,
-                        free_list: FreeList::Unchanged,
+                        unindex: None,
+                        index: None,
+                        free_list: FreeList::Push,
                     },
                 )
             }
-            Event::Release => {
-                if refs > 1 {
-                    (
-                        State {
-                            phase: Phase::InUse {
-                                hash,
-                                refs: refs - 1,
-                            },
-                        },
-                        Effect::none(),
-                    )
-                } else {
-                    // Last reference: keep the prefix hash cached on the LRU free list so a
-                    // later agentic turn can reuse it, exactly as before.
-                    let phase = match hash {
-                        Some(h) => Phase::Cached(h),
-                        None => Phase::Free,
-                    };
-                    (
-                        State { phase },
-                        Effect {
-                            unindex: None,
-                            index: None,
-                            free_list: FreeList::Push,
-                        },
-                    )
-                }
-            }
-        },
+        }
     }
 }
 
 /// Executes the bookkeeping a transition requested. No policy lives here.
-pub fn perform(
+pub fn perform<S: BuildHasher>(
     effect: Effect,
     block_id: usize,
-    prefix_index: &mut HashMap<PrefixHash, usize>,
+    prefix_index: &mut HashMap<PrefixHash, usize, S>,
     free_list: &mut IntrusiveFreeList,
 ) {
     if let Some(old) = effect.unindex

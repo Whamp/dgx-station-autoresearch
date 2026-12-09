@@ -73,7 +73,8 @@ fn real_dfly2_forward_trace() -> Result<()> {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;
                 seed ^= seed << 5;
-                bf16::from_f32(((seed % 2048) as f32 - 1024.0) / 1024.0 * scale).to_bits()
+                let raw = f32::from(u16::try_from(seed % 2048).unwrap());
+                bf16::from_f32((raw - 1024.0) / 1024.0 * scale).to_bits()
             })
             .collect()
     };
@@ -86,7 +87,7 @@ fn real_dfly2_forward_trace() -> Result<()> {
         write_bf16(&output.join(format!("context.{index}.bf16")), &values)?;
         keys.push(PinnedHostBuf::from_slice(&values)?);
     }
-    let indices = PinnedHostBuf::from_slice(&(0..CONTEXT_WIDTH as i32).collect::<Vec<_>>())?;
+    let indices = PinnedHostBuf::from_slice(&(0..crate::nums::count_i32(CONTEXT_WIDTH)).collect::<Vec<_>>())?;
     for (index, context) in keys.iter().enumerate() {
         // The two segments share a single allocation for this fixture, so
         // 0..127 select the near window and 128..639 select compressed KV.
@@ -102,11 +103,13 @@ fn real_dfly2_forward_trace() -> Result<()> {
     write_draft_trace(
         &mut draft,
         &rig,
-        &table,
-        &head,
-        hidden.as_ptr(),
-        rope.as_ptr(),
-        (anchor, position),
+        &TraceInputs {
+            table: &table,
+            head: &head,
+            hidden: hidden.as_ptr(),
+            rope: rope.as_ptr(),
+            anchor: (anchor, position),
+        },
         output,
     )
 }
@@ -150,7 +153,7 @@ fn rig_dfly2_target_capture_trace() -> Result<()> {
             input
         })
         .collect();
-    let positions: Vec<_> = (0..position as i32).collect();
+    let positions: Vec<_> = (0..crate::nums::count_i32(position)).collect();
     let next = runner.forward_gguf_rows(
         &tokens,
         &positions,
@@ -207,25 +210,39 @@ fn rig_dfly2_target_capture_trace() -> Result<()> {
     write_draft_trace(
         draft,
         &runner.device,
-        &pipeline.embed,
-        &pipeline.head,
-        hidden,
-        runner.rope_cos_sin.as_ptr(),
-        (anchor, position),
+        &TraceInputs {
+            table: &pipeline.embed,
+            head: &pipeline.head,
+            hidden,
+            rope: runner.rope_cos_sin.as_ptr(),
+            anchor: (anchor, position),
+        },
         output,
     )
+}
+
+/// Target-side inputs one traced draft reads.
+struct TraceInputs<'a> {
+    table: &'a GgufEmbedding,
+    head: &'a ProjectionWeight,
+    hidden: *const u16,
+    rope: *const f32,
+    anchor: (u32, usize),
 }
 
 fn write_draft_trace(
     draft: &mut Dfly2,
     rig: &RigCluster,
-    table: &GgufEmbedding,
-    head: &ProjectionWeight,
-    hidden: *const u16,
-    rope: *const f32,
-    anchor: (u32, usize),
+    inputs: &TraceInputs<'_>,
     output: &Path,
 ) -> Result<()> {
+    let TraceInputs {
+        table,
+        head,
+        hidden,
+        rope,
+        anchor,
+    } = *inputs;
     let (token, position) = anchor;
     fs::write(
         output.join("anchor.json"),
@@ -251,8 +268,8 @@ fn write_draft_trace(
     draft
         .logits
         .copy_to_host(&mut logits, &draft.stages[2].stream)?;
-    for _ in 0..2 {
-        let replay = draft.draft(
+    let greedy_replay = |draft: &mut Dfly2| {
+        draft.draft(
             rig,
             table,
             head,
@@ -263,28 +280,20 @@ fn write_draft_trace(
             1.0,
             [0.0; PROPOSALS],
             None,
-        )?;
-        assert_eq!(replay, tokens);
+        )
+    };
+    for _ in 0..2 {
+        let replay = greedy_replay(draft)?;
+        ensure!(replay == tokens, "DFly2 graph replay changed the proposal IDs");
     }
     let mut replay_logits = vec![0.0f32; draft.logits.len()];
     draft
         .logits
         .copy_to_host(&mut replay_logits, &draft.stages[2].stream)?;
-    assert_eq!(replay_logits, logits);
+    ensure!(replay_logits == logits, "DFly2 graph replay changed the logits");
     // Time actual graph replay after the eager warmup and graph capture.
     for _ in 0..12 {
-        let replay = draft.draft(
-            rig,
-            table,
-            head,
-            hidden,
-            rope,
-            anchor,
-            0.0,
-            1.0,
-            [0.0; PROPOSALS],
-            None,
-        )?;
+        let replay = greedy_replay(draft)?;
         ensure!(
             replay == tokens,
             "timed DFly2 graph changed the proposal IDs"
@@ -313,11 +322,15 @@ fn write_draft_trace(
     };
     let eager = stochastic(draft)?;
     let replay = stochastic(draft)?;
-    assert_eq!(replay, eager);
-    assert!(
+    ensure!(
+        replay == eager,
+        "stochastic DFly2 graph replay differs from the eager draft"
+    );
+    ensure!(
         replay
             .iter()
-            .all(|&token| (token as usize) < ds41::VOCAB_SIZE)
+            .all(|&token| crate::nums::id_usize(token) < ds41::VOCAB_SIZE),
+        "stochastic DFly2 proposal is outside the vocabulary"
     );
     println!("DFly2 stochastic graph replay: {replay:?}");
     Ok(())

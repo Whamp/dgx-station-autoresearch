@@ -19,6 +19,10 @@
 //! after a prefill chunk". See the tests at the bottom.
 
 /// The lane one scheduler iteration runs.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of scheduler lanes; the scheduler loop matches on every lane"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     /// Advance one pending prompt, alternating short and long work at chunk boundaries.
@@ -30,16 +34,24 @@ pub enum Lane {
 }
 
 /// Which lane gets the tie when both lanes have work.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-way tie rule between the prefill and decode lanes"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Turn {
+    /// The prefill lane wins the next tie.
     PrefillNext,
+    /// The decode lane wins the next tie.
     DecodeNext,
 }
 
 /// Everything the machine remembers between iterations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct State {
+    /// Which lane wins the next tie.
     pub turn: Turn,
+    /// The lane chosen for the current iteration.
     pub chosen: Lane,
 }
 
@@ -54,10 +66,18 @@ impl State {
     }
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What work exists this iteration. Passed in, never read inside `step`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Event {
+    /// At least one active sequence still has prompt tokens to prefill.
     pub has_prefill: bool,
+    /// At least one active sequence is ready to decode.
     pub has_decode: bool,
 }
 
@@ -90,6 +110,10 @@ pub fn step(state: State, event: Event) -> State {
 ///
 /// This replaces four scattered `prefill_idx < promt_tokens.len()` comparisons so
 /// "is this request still prefilling?" has one answer.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set: a sequence is either prefilling or decoding"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeqPhase {
     /// Prompt tokens are still being written into the KV window.
@@ -98,6 +122,8 @@ pub enum SeqPhase {
     Decoding,
 }
 
+/// Returns the phase of a sequence that has prefilled `prefill_idx` of its
+/// `promt_tokens` prompt tokens.
 #[inline]
 pub fn seq_phase(prefill_idx: usize, promt_tokens: usize) -> SeqPhase {
     if prefill_idx < promt_tokens {
@@ -126,9 +152,9 @@ pub(crate) fn next_prefill_slot(
     Some(index)
 }
 
-/// Per-slot sliding-window acceptance gate for paired C=2 DSpark speculation.
+/// Per-slot sliding-window acceptance gate for paired C=2 `DSpark` speculation.
 ///
-/// Tracks the last `WINDOW` (6) paired DSpark steps instead of frozen lifetime
+/// Tracks the last `WINDOW` (6) paired `DSpark` steps instead of frozen lifetime
 /// totals. When a pair's recent acceptance dips below the measured 40% break-even,
 /// it pauses for `128` (then `256`) AR tokens before running a 2-step mini-probe,
 /// and wakes immediately with a fresh 6-step trial whenever either stream emits
@@ -170,21 +196,23 @@ impl PairDraftWindow {
 
     #[inline]
     fn window_hits(&self) -> usize {
-        self.hits[..self.count as usize]
+        self.hits[..usize::from(self.count)]
             .iter()
             .map(|&h| usize::from(h))
             .sum()
     }
 
-    /// Record one paired DSpark step's accepted draft count for this slot.
+    /// Record one paired `DSpark` step's accepted draft count for this slot.
     pub(crate) fn record_step(&mut self, accepted: usize) {
         if self.cooldown > 0 {
             self.cooldown = 0;
             self.reset_window();
         }
-        self.hits[self.cursor as usize] = accepted.min(u8::MAX as usize) as u8;
-        self.cursor = (self.cursor + 1) % Self::WINDOW as u8;
-        self.count = (self.count + 1).min(Self::WINDOW as u8);
+        // `WINDOW` is 6, so this constant conversion is exact.
+        let window = u8::try_from(Self::WINDOW).unwrap_or(u8::MAX);
+        self.hits[usize::from(self.cursor)] = u8::try_from(accepted).unwrap_or(u8::MAX);
+        self.cursor = (self.cursor + 1) % window;
+        self.count = (self.count + 1).min(window);
         self.probe_left = self.probe_left.saturating_sub(1);
     }
 
@@ -194,17 +222,21 @@ impl PairDraftWindow {
         self.next_cooldown = cd.saturating_mul(2).min(Self::MAX_COOLDOWN);
     }
 
-    /// Advance AR cooldown on one pipelined decode token. Returns `true` when
-    /// paired speculation should wake immediately (on `</think>` or cooldown expiry).
-    pub(crate) fn on_ar_token(&mut self, is_think_end: bool) -> bool {
-        if is_think_end {
-            let was_paused = self.cooldown > 0;
-            self.reset_window();
-            self.cooldown = 0;
-            self.next_cooldown = Self::BASE_COOLDOWN;
-            self.probe_left = Self::INITIAL_TRIAL;
-            return was_paused;
-        }
+    /// Handles an emitted `</think>` token: starts a fresh trial and clears any
+    /// cooldown. Returns `true` when paired speculation was paused and should wake now.
+    pub(crate) fn on_think_end(&mut self) -> bool {
+        let was_paused = self.cooldown > 0;
+        self.reset_window();
+        self.cooldown = 0;
+        self.next_cooldown = Self::BASE_COOLDOWN;
+        self.probe_left = Self::INITIAL_TRIAL;
+        was_paused
+    }
+
+    /// Advance AR cooldown on one pipelined decode token other than `</think>` (use
+    /// [`Self::on_think_end`] for that token). Returns `true` when paired speculation
+    /// should wake immediately because the cooldown expired.
+    pub(crate) fn on_ar_token(&mut self) -> bool {
         if self.cooldown > 0 {
             self.cooldown -= 1;
             if self.cooldown == 0 {
@@ -223,14 +255,14 @@ impl Default for PairDraftWindow {
     }
 }
 
-/// Decide whether two active C=2 slots should run paired `M=2` DSpark speculation.
+/// Decide whether two active C=2 slots should run paired `M=2` `DSpark` speculation.
 pub(crate) fn pair_draft_pays(pair: [PairDraftWindow; 2]) -> bool {
     pair[0].probe_left > 0
         || pair[1].probe_left > 0
         || (pair[0].cooldown == 0 && pair[1].cooldown == 0)
 }
 
-/// Evaluate the two slots' sliding windows after a paired DSpark step and enter
+/// Evaluate the two slots' sliding windows after a paired `DSpark` step and enter
 /// cooldown when neither slot is still probing and combined acceptance is `< 40%`.
 pub(crate) fn finish_pair_draft_step(
     proposals: usize,
@@ -258,12 +290,22 @@ pub(crate) fn finish_pair_draft_step(
 mod tests {
     use super::*;
 
-    fn ev(has_prefill: bool, has_decode: bool) -> Event {
-        Event {
-            has_prefill,
-            has_decode,
-        }
-    }
+    const PREFILL_ONLY: Event = Event {
+        has_prefill: true,
+        has_decode: false,
+    };
+    const DECODE_ONLY: Event = Event {
+        has_prefill: false,
+        has_decode: true,
+    };
+    const BOTH: Event = Event {
+        has_prefill: true,
+        has_decode: true,
+    };
+    const IDLE: Event = Event {
+        has_prefill: false,
+        has_decode: false,
+    };
 
     #[test]
     fn new_state_prefills_first() {
@@ -276,7 +318,7 @@ mod tests {
     fn prefill_only_work_keeps_prefilling() {
         let mut state = State::new();
         for _ in 0..3 {
-            state = step(state, ev(true, false));
+            state = step(state, PREFILL_ONLY);
             assert_eq!(state.chosen, Lane::Prefill);
         }
         assert_eq!(state.turn, Turn::DecodeNext, "turn is set even with no decoder present");
@@ -286,7 +328,7 @@ mod tests {
     fn decode_only_work_keeps_decoding() {
         let mut state = State::new();
         for _ in 0..3 {
-            state = step(state, ev(false, true));
+            state = step(state, DECODE_ONLY);
             assert_eq!(state.chosen, Lane::Decode);
         }
         assert_eq!(state.turn, Turn::PrefillNext);
@@ -297,7 +339,7 @@ mod tests {
         let mut state = State::new();
         let mut lanes = Vec::new();
         for _ in 0..6 {
-            state = step(state, ev(true, true));
+            state = step(state, BOTH);
             lanes.push(state.chosen);
         }
         assert_eq!(
@@ -315,13 +357,13 @@ mod tests {
 
     #[test]
     fn no_work_falls_through_to_the_batched_step_and_keeps_turn() {
-        let after_prefill = step(State::new(), ev(true, false));
-        let idled = step(after_prefill, ev(false, false));
+        let after_prefill = step(State::new(), PREFILL_ONLY);
+        let idled = step(after_prefill, IDLE);
         assert_eq!(idled.chosen, Lane::Batched);
         assert_eq!(idled.turn, Turn::DecodeNext, "an idle iteration must not steal fairness");
 
         // A decoder arriving after the idle iteration is served immediately.
-        let next = step(idled, ev(true, true));
+        let next = step(idled, BOTH);
         assert_eq!(next.chosen, Lane::Decode);
     }
 
@@ -354,12 +396,12 @@ mod tests {
 
         // 127 AR tokens keep it paused; token 128 wakes for a 2-step mini-probe.
         for _ in 0..127 {
-            assert!(!a.on_ar_token(false));
-            assert!(!b.on_ar_token(false));
+            assert!(!a.on_ar_token());
+            assert!(!b.on_ar_token());
             assert!(!super::pair_draft_pays([a, b]));
         }
-        assert!(a.on_ar_token(false));
-        assert!(b.on_ar_token(false));
+        assert!(a.on_ar_token());
+        assert!(b.on_ar_token());
         assert!(super::pair_draft_pays([a, b]));
 
         // Failing the 2-step mini-probe (2/20 = 10%) backs off to 256 AR tokens.
@@ -373,7 +415,7 @@ mod tests {
         assert!(!super::pair_draft_pays([a, b]));
 
         // Emitting </think> wakes immediately with a fresh 6-step trial.
-        assert!(a.on_ar_token(true));
+        assert!(a.on_think_end());
         assert!(super::pair_draft_pays([a, b]));
         for _ in 0..6 {
             a.record_step(3);
@@ -387,6 +429,9 @@ mod tests {
     fn everystate_conform_prefill_priority() -> anyhow::Result<()> {
         use std::io::Write;
 
+        // (prompts as (done, total), expected slot, has short work, has long work)
+        type Case<'a> = (&'a [(usize, usize)], usize, bool, bool);
+
         let mut short_next = true;
         let path =
             std::env::temp_dir().join(format!("ds-prefill-priority-{}.jsonl", std::process::id()));
@@ -398,7 +443,7 @@ mod tests {
         // Completed slots never enter selection. Exactly 64 rows qualify as
         // short. Within one class the larger completed prefix still wins.
         let both = &[(9, 9), (2048, 8192), (1, 65), (7, 72)][..];
-        let cases: &[(&[(usize, usize)], usize, bool, bool)] = &[
+        let cases: &[Case<'_>] = &[
             (both, 2, true, true),
             (both, 1, true, true),
             (&[(3, 67), (19, 21)], 1, true, false),
@@ -407,7 +452,7 @@ mod tests {
         ];
         for &(prompts, expected, has_short, has_long) in cases {
             let slot = super::next_prefill_slot(&mut short_next, prompts.iter().copied());
-            assert_eq!(slot, Some(expected));
+            anyhow::ensure!(slot == Some(expected), "slot {slot:?} != Some({expected})");
             let (done, total) = prompts[expected];
             let chosen_short = total - done <= 64;
             writeln!(
@@ -416,11 +461,11 @@ mod tests {
             )?;
         }
         let saved = short_next;
-        assert_eq!(
-            super::next_prefill_slot(&mut short_next, [(8, 8)].into_iter()),
-            None
+        anyhow::ensure!(
+            super::next_prefill_slot(&mut short_next, [(8, 8)].into_iter()).is_none(),
+            "a completed prompt must not be selected"
         );
-        assert_eq!(short_next, saved);
+        anyhow::ensure!(short_next == saved, "an empty selection must keep the turn");
         drop(trace);
         let specs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs");
         let output = std::process::Command::new("everystate")
@@ -442,10 +487,47 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn everystate_conform_scheduler_lane_trace() {
+    /// Checks `lines` against `specs/SchedulerLane.tla` with `everystate conform` when the
+    /// spec and the `everystate` binary are available.
+    fn check_lane_trace_conforms(lines: &[String]) {
         use std::io::Write as _;
 
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/SchedulerLane.tla");
+        if spec_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok()
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "ds-scheduler-lane-conform-{}.jsonl",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                for l in lines {
+                    writeln!(f, "{l}").unwrap();
+                }
+            }
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-trace"])
+                .arg(&tmp)
+                .arg(&spec_path)
+                .output()
+                .expect("run everystate conform");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "everystate conform failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn everystate_conform_scheduler_lane_trace() {
         let turn_str = |t: Turn| match t {
             Turn::PrefillNext => "prefill",
             Turn::DecodeNext => "decode",
@@ -471,7 +553,7 @@ mod tests {
             lane_str(s.chosen),
         ));
         // PrefillFinish slot 1 (synced=true)
-        s = step(s, ev(true, false));
+        s = step(s, PREFILL_ONLY);
         assert_eq!(s.chosen, Lane::Prefill);
         lines.push(format!(
             r#"{{"action":"PrefillFinish","params":[1,true],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0}}}}"#,
@@ -479,7 +561,7 @@ mod tests {
             lane_str(s.chosen),
         ));
         // DecodeDsparkB1 slot 1 (only active slot, dsparkSynced=true)
-        s = step(s, ev(false, true));
+        s = step(s, DECODE_ONLY);
         assert_eq!(s.chosen, Lane::Decode);
         lines.push(format!(
             r#"{{"action":"DecodeDsparkB1","params":[1],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0,"dsparkViolation":false}}}}"#,
@@ -493,13 +575,13 @@ mod tests {
             lane_str(s.chosen),
         ));
         // Both slots have valid draft seeds after the second prompt finishes.
-        s = step(s, ev(true, true));
+        s = step(s, BOTH);
         assert_eq!(s.chosen, Lane::Prefill);
         lines.push(format!(
             r#"{{"action":"PrefillFinish","params":[2,true],"state":{{"laneTurn":"{}","lastLane":"{}"}}}}"#,
             turn_str(s.turn), lane_str(s.chosen),
         ));
-        s = step(s, ev(false, true));
+        s = step(s, DECODE_ONLY);
         assert_eq!(s.chosen, Lane::Decode);
         lines.push(format!(
             r#"{{"action":"DecodeDsparkB2","params":[1,2],"state":{{"laneTurn":"{}","lastLane":"{}","dsparkViolation":false}}}}"#,
@@ -507,17 +589,17 @@ mod tests {
         ));
         // Both target-only rows also write their DSpark seed. After slot 2
         // finishes, slot 1 can resume single-stream verification immediately.
-        s = step(s, ev(false, true));
+        s = step(s, DECODE_ONLY);
         assert_eq!(s.chosen, Lane::Decode);
         lines.push(r#"{"action":"DecodePipelined","state":{"lastLane":"decode","dsparkViolation":false}}"#.into());
         lines
             .push(r#"{"action":"CompleteDecode","params":[2],"state":{"prefillStreak":0}}"#.into());
-        s = step(s, ev(false, true));
+        s = step(s, DECODE_ONLY);
         assert_eq!(s.chosen, Lane::Decode);
         lines.push(r#"{"action":"DecodeDsparkB1","params":[1],"state":{"dsparkViolation":false}}"#.into());
         lines.push(r#"{"action":"Admit","params":[2],"state":{"prefillStreak":0}}"#.into());
         // Interleaved: PrefillChunk slot 2 -> yields turn to Decode
-        s = step(s, ev(true, true));
+        s = step(s, BOTH);
         assert_eq!(s.chosen, Lane::Prefill);
         lines.push(format!(
             r#"{{"action":"PrefillChunk","params":[2],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":1}}}}"#,
@@ -525,7 +607,7 @@ mod tests {
             lane_str(s.chosen),
         ));
         // Next tick MUST serve DecodeBatched -> resets prefillStreak to 0
-        s = step(s, ev(true, true));
+        s = step(s, BOTH);
         assert_eq!(s.chosen, Lane::Decode);
         lines.push(format!(
             r#"{{"action":"DecodeBatched","state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0}}}}"#,
@@ -536,37 +618,6 @@ mod tests {
         lines.push(r#"{"action":"AbortSlot","params":[2],"state":{"prefillStreak":0}}"#.into());
         lines.push(r#"{"action":"CompleteDecode","params":[1],"state":{"kvFree":6,"totalReserved":0}}"#.into());
 
-        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../specs/SchedulerLane.tla");
-        if spec_path.exists()
-            && std::process::Command::new("everystate")
-                .arg("--version")
-                .output()
-                .is_ok()
-        {
-            let tmp = std::env::temp_dir().join(format!(
-                "ds-scheduler-lane-conform-{}.jsonl",
-                std::process::id()
-            ));
-            {
-                let mut f = std::fs::File::create(&tmp).unwrap();
-                for l in &lines {
-                    writeln!(f, "{l}").unwrap();
-                }
-            }
-            let out = std::process::Command::new("everystate")
-                .args(["conform", "-trace"])
-                .arg(&tmp)
-                .arg(&spec_path)
-                .output()
-                .expect("run everystate conform");
-            let _ = std::fs::remove_file(&tmp);
-            assert!(
-                out.status.success(),
-                "everystate conform failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+        check_lane_trace_conforms(&lines);
     }
 }

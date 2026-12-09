@@ -24,12 +24,18 @@ struct StatsBus {
 impl StatsBus {
     fn subscribe(&self) -> flume::Receiver<RequestStats> {
         let (tx, rx) = flume::bounded(256);
-        self.subs.lock().unwrap().push(tx);
+        self.subs
+            .lock()
+            .expect("stats subscriber list lock poisoned")
+            .push(tx);
         rx
     }
 
-    fn send(&self, stats: RequestStats) {
-        let mut subs = self.subs.lock().unwrap();
+    fn send(&self, stats: &RequestStats) {
+        let mut subs = self
+            .subs
+            .lock()
+            .expect("stats subscriber list lock poisoned");
         subs.retain(|tx| match tx.try_send(stats.clone()) {
             Ok(()) | Err(flume::TrySendError::Full(_)) => true,
             Err(flume::TrySendError::Disconnected(_)) => false,
@@ -58,6 +64,11 @@ fn seed_sequence_rng(seed: Option<u64>) -> u64 {
     init_rng_state(seed, &mut fallback)
 }
 
+/// Which backend an engine runs.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of engine backends; callers match on every mode"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineMode {
     /// Full 40-layer DeepSeek-V4.1-Flash-1017 on server60.
@@ -68,17 +79,28 @@ pub enum EngineMode {
     Mock,
 }
 
+/// One generation request submitted to the engine.
 #[derive(Debug, Clone)]
 pub struct GenerationRequest {
+    /// Caller-chosen request ID, echoed in stats.
     pub request_id: String,
+    /// Prompt token IDs.
     pub prompt_tokens: Vec<u32>,
+    /// Maximum tokens to generate.
     pub max_output_tokens: usize,
+    /// Sampling temperature (`0` is greedy).
     pub temperature: f32,
+    /// Top-p sampling threshold.
     pub top_p: f32,
+    /// Sampling seed; `None` draws a fresh per-sequence seed.
     pub seed: Option<u64>,
+    /// Keep generating after the end-of-sequence token.
     pub ignore_eos: bool,
+    /// The request offers tools (selects the scripted tool-call reply in mock mode).
     pub has_tools: bool,
+    /// Thinking mode is on (selects the scripted reasoning in mock mode).
     pub thinking_enabled: bool,
+    /// Prepared images referenced by the prompt.
     pub images: Vec<ds_frontend::PreparedImage>,
 }
 
@@ -114,6 +136,11 @@ pub fn available_output_tokens(mode: EngineMode, prompt_tokens: usize) -> usize 
     }
 }
 
+/// Checks `prompt_tokens + max_output_tokens` against `max_ctx`; `None` accepts any size.
+///
+/// # Errors
+///
+/// Returns a client-facing message when the sum overflows or exceeds `max_ctx`.
 pub fn validate_admission_bounds_for_limit(
     max_ctx: Option<usize>,
     prompt_tokens: usize,
@@ -136,6 +163,10 @@ pub fn validate_admission_bounds_for_limit(
 /// Overflow-safe admission check for `prompt_tokens + max_output_tokens` against the
 /// server60 real-engine context capacity (`1_048_576` tokens, full native checkpoint context).
 /// Preserves `Mock` mode where no GPU KV buffers are allocated.
+///
+/// # Errors
+///
+/// Returns a client-facing message when the request does not fit the context limit.
 pub fn validate_admission_bounds(
     mode: EngineMode,
     prompt_tokens: usize,
@@ -161,8 +192,13 @@ pub(crate) fn effective_cached_tokens(mode: EngineMode, matched_cached_tokens: u
 ///   starts each sequence at `pos = 0` / `prefill_idx = 0`, so prefill is recomputed
 ///   from the first token even when `match_prefix` matched blocks. Reporting the
 ///   matched count would then claim GPU prefix reuse that this path does not do.
+///
 /// Keep the reported token count at zero until admission can verify that the
 /// full runner restored the corresponding KV state.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-way reporting policy"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachedTokenReporting {
     /// Report the matched cached token count in API `usage`.
@@ -171,6 +207,7 @@ pub enum CachedTokenReporting {
     Withold,
 }
 
+/// Returns the cached-token reporting policy for `mode`.
 #[inline]
 pub fn cached_token_reporting(mode: EngineMode) -> CachedTokenReporting {
     match mode {
@@ -179,41 +216,69 @@ pub fn cached_token_reporting(mode: EngineMode) -> CachedTokenReporting {
     }
 }
 
+/// Event streamed to the submitter of one request.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of stream events; the server matches on every event"
+)]
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     /// Emitted before the first token when prompt cache hit stats are known early, so stop-sequence
     /// truncation still reports exact `prompt_tokens` and `cached_tokens` in API `usage`.
     PromptStats {
+        /// Prompt tokens of the request.
         prompt_tokens: usize,
+        /// Prompt tokens served from the prefix cache.
         cached_tokens: usize,
     },
+    /// One generated token.
     Token {
+        /// Generated token ID.
         token_id: u32,
+        /// Text to emit instead of decoding `token_id` (used by the scripted mock engine).
         text_override: Option<String>,
     },
+    /// The request finished.
     Finished {
+        /// Finish reason, such as `"stop"` or `"length"`.
         finish_reason: &'static str,
+        /// Prompt tokens of the request.
         prompt_tokens: usize,
+        /// Prompt tokens served from the prefix cache.
         cached_tokens: usize,
+        /// Generated tokens.
         output_tokens: usize,
     },
+    /// The request failed with this message.
     Error(String),
 }
 
 /// Per-request completion and DSpark-5 speculative decoding telemetry emitted by the engine.
 #[derive(Debug, Clone)]
 pub struct RequestStats {
+    /// Request ID from the `GenerationRequest`.
     pub request_id: String,
+    /// Prompt tokens of the request.
     pub prompt_tokens: usize,
+    /// Prompt tokens served from the prefix cache.
     pub cached_tokens: usize,
+    /// Generated tokens.
     pub output_tokens: usize,
+    /// Finish reason, such as `"stop"` or `"length"`.
     pub finish_reason: &'static str,
+    /// Wall time of the request in milliseconds.
     pub elapsed_ms: f64,
+    /// `DSpark` speculation steps run.
     pub dspark_steps: usize,
+    /// Draft tokens accepted.
     pub dspark_accepted: usize,
+    /// Tokens emitted per `DSpark` step (1.0 without speculation).
     pub avg_tok_per_step: f64,
+    /// Average draft time per `DSpark` step in milliseconds.
     pub draft_ms: f64,
+    /// Average verify time per `DSpark` step in milliseconds.
     pub verify_ms: f64,
+    /// Average draft-seed time per `DSpark` step in milliseconds.
     pub seed_ms: f64,
 }
 
@@ -300,6 +365,7 @@ fn record_speculative_kv_tokens(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
     reason = "pure helper taking the retired sequence fields directly for unit testing"
 )]
 fn build_post_decode_snapshot(
@@ -344,7 +410,7 @@ fn pipeline_needs_window_capture(pos: usize, captured_win_blocks: usize) -> bool
 
 fn save_completed_decode_snapshot(
     r: &mut RigModelRunner,
-    snap: PostDecodeSnapshot,
+    snap: &PostDecodeSnapshot,
     active_len: usize,
     waiting_len: usize,
 ) {
@@ -368,8 +434,8 @@ fn save_completed_decode_snapshot(
         snap.ring_written_end,
     );
     if let Some(t0) = trace_t0 {
-        crate::trace_dump::record_engine_step(crate::trace_dump::StepTraceEvent {
-            dur_us: t0.elapsed().as_micros() as u64,
+        crate::trace_dump::record_engine_step(&crate::trace_dump::StepTraceEvent {
+            dur_us: crate::nums::total_u64(t0.elapsed().as_micros()),
             kind: "prefix_save_decode",
             active: active_len,
             waiting: waiting_len,
@@ -410,16 +476,32 @@ impl Drop for EngineCore {
     }
 }
 
+/// Cloneable handle to the engine's scheduler thread.
 #[derive(Clone)]
 pub struct EngineHandle {
     core: Arc<EngineCore>,
     mode: EngineMode,
+    /// Model ID reported by the API.
     pub model_name: String,
+    /// Maximum concurrent sequences.
     pub max_num_seqs: usize,
+    /// Per-request context window (prompt plus output) of the real engines.
     pub max_context_tokens: usize,
 }
 
+impl std::fmt::Debug for EngineHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineHandle")
+            .field("mode", &self.mode)
+            .field("model_name", &self.model_name)
+            .field("max_num_seqs", &self.max_num_seqs)
+            .field("max_context_tokens", &self.max_context_tokens)
+            .finish_non_exhaustive()
+    }
+}
+
 impl EngineHandle {
+    /// Returns the engine's admission mode.
     #[inline]
     pub fn mode(&self) -> EngineMode {
         self.mode
@@ -443,16 +525,22 @@ impl EngineHandle {
         }
     }
 
+    /// Subscribes to per-request completion stats (bounded; slow subscribers miss stats).
     pub fn subscribe_stats(&self) -> flume::Receiver<RequestStats> {
         self.core.stats_tx.subscribe()
     }
 
+    /// Returns the shared metrics store.
     pub fn metrics(&self) -> Arc<EngineMetrics> {
         Arc::clone(&self.core.metrics)
     }
 
     /// Spawns a zero-GPU mock worker whose immutable admission mode is `admission_mode`.
     /// Intended strictly for CPU-only HTTP/admission tests in downstream crates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the mock engine thread cannot start.
     #[doc(hidden)]
     pub fn spawn_mock_for_admission_test(
         admission_mode: EngineMode,
@@ -462,6 +550,12 @@ impl EngineHandle {
         handle.mode = admission_mode;
         Ok(handle)
     }
+
+    /// Starts the engine in `mode` with the full native context window.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::spawn_with_context_and_progress`].
     pub fn spawn(
         mode: EngineMode,
         model_dir: std::path::PathBuf,
@@ -471,6 +565,11 @@ impl EngineHandle {
         Self::spawn_with_progress(mode, model_dir, max_num_seqs, tokenizer, |_| {})
     }
 
+    /// Starts the engine like [`Self::spawn`], reporting load phases to `on_phase`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::spawn_with_context_and_progress`].
     pub fn spawn_with_progress<F: FnMut(&str)>(
         mode: EngineMode,
         model_dir: std::path::PathBuf,
@@ -488,6 +587,26 @@ impl EngineHandle {
         )
     }
 
+    /// Loads the model for `mode`, then starts the scheduler thread and the stall watchdog.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the context window is invalid, `max_num_seqs` exceeds the rig
+    /// limit, model loading or warmup fails, or the scheduler thread cannot start.
+    ///
+    /// # Panics
+    ///
+    /// This call does not panic. The scheduler thread it starts panics if an internal
+    /// scheduler invariant breaks (a selected prefill or decode slot is no longer active).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the continuous-batching scheduler loop; splitting it is a scheduler refactor \
+                  beyond this lint pass"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature shared with ds-server and ds-cli callers"
+    )]
     pub fn spawn_with_context_and_progress<F: FnMut(&str)>(
         mode: EngineMode,
         model_dir: std::path::PathBuf,
@@ -558,8 +677,8 @@ impl EngineHandle {
                     while let Some(m) = weak_metrics.upgrade() {
                         m.refresh_rig_vram();
                         let snap = m.flight_snapshot();
-                        let vram_mib = snap.rig_vram_free_bytes.map(|b| b as f64 / (1024.0 * 1024.0));
-                        let ram_gib = snap.host_ram_available_bytes.map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+                        let vram_mib = snap.rig_vram_free_bytes.map(|b| crate::nums::wide_f64(b) / (1024.0 * 1024.0));
+                        let ram_gib = snap.host_ram_available_bytes.map(|b| crate::nums::wide_f64(b) / (1024.0 * 1024.0 * 1024.0));
                         if snap.inflight_ms > 60_000 && snap.step_seq != last_alert_seq {
                             last_alert_seq = snap.step_seq;
                             m.watchdog_stalls_total
@@ -691,8 +810,8 @@ impl EngineHandle {
                         pad_cid,
                     );
                     if let Some((t0, prev_wait)) = trace_admit_t0 {
-                        crate::trace_dump::record_engine_step(crate::trace_dump::StepTraceEvent {
-                            dur_us: t0.elapsed().as_micros() as u64,
+                        crate::trace_dump::record_engine_step(&crate::trace_dump::StepTraceEvent {
+                            dur_us: crate::nums::total_u64(t0.elapsed().as_micros()),
                             kind: "admit",
                             active: active.len(),
                             waiting: waiting.len(),
@@ -766,8 +885,8 @@ impl EngineHandle {
                                         slot_dspark_synced[seq.seq_slot] = dspark_restored;
                                         if let Some(t0) = trace_pr_t0 {
                                             crate::trace_dump::record_engine_step(
-                                                crate::trace_dump::StepTraceEvent {
-                                                    dur_us: t0.elapsed().as_micros() as u64,
+                                                &crate::trace_dump::StepTraceEvent {
+                                                    dur_us: crate::nums::total_u64(t0.elapsed().as_micros()),
                                                     kind: "prefix_restore",
                                                     active: 0,
                                                     waiting: 0,
@@ -869,7 +988,7 @@ impl EngineHandle {
                                 };
                                 let temp = if is_final { seq.req.temperature } else { 0.0 };
                                 let top_p = if is_final { seq.req.top_p } else { 1.0 };
-                                let slot = seq.seq_slot as i32;
+                                let slot = crate::nums::count_i32(seq.seq_slot);
                                 let hist = seq.engram_hist;
                                 let trace_on = crate::trace_dump::is_trace_active();
                                 let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
@@ -886,7 +1005,7 @@ impl EngineHandle {
                                     && r.can_cache_prompt_logits(plen);
                                 let cached = if cache_prompt {
                                     r.sample_cached_prompt(
-                                        slot as usize,
+                                        crate::nums::idx_usize(slot),
                                         &seq.req.prompt_tokens,
                                         temp,
                                         top_p,
@@ -925,8 +1044,8 @@ impl EngineHandle {
                                         .count();
                                     let decode_cnt = active.len().saturating_sub(prefill_cnt);
                                     crate::trace_dump::record_engine_step(
-                                        crate::trace_dump::StepTraceEvent {
-                                            dur_us: t0.elapsed().as_micros() as u64,
+                                        &crate::trace_dump::StepTraceEvent {
+                                            dur_us: crate::nums::total_u64(t0.elapsed().as_micros()),
                                             kind: if k > 16 { "prefill_large" } else { "prefill_small" },
                                             active: active.len(),
                                             waiting: waiting.len(),
@@ -943,7 +1062,7 @@ impl EngineHandle {
                                             dspark_skip_reason: None,
                                             draft_us: 0,
                                             verify_us: 0,
-                                            rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(|mib| mib as f64),
+                                            rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(crate::nums::wide_f64),
                                         },
                                     );
                                 }
@@ -993,8 +1112,8 @@ impl EngineHandle {
                                             );
                                             if let Some(t0) = trace_ps_t0 {
                                                 crate::trace_dump::record_engine_step(
-                                                    crate::trace_dump::StepTraceEvent {
-                                                        dur_us: t0.elapsed().as_micros() as u64,
+                                                    &crate::trace_dump::StepTraceEvent {
+                                                        dur_us: crate::nums::total_u64(t0.elapsed().as_micros()),
                                                         kind: "prefix_save",
                                                         active: active.len(),
                                                         waiting: waiting.len(),
@@ -1147,7 +1266,7 @@ impl EngineHandle {
                                             })
                                             .flatten();
                                         let res = r.forward_dspark_with_prompt_proposal(
-                                            slot_u as i32,
+                                            crate::nums::count_i32(slot_u),
                                             seq.pos,
                                             seq.last_token,
                                             seq.engram_hist,
@@ -1163,8 +1282,8 @@ impl EngineHandle {
                                             Ok((emitted, new_hist, n_acc, step_us)) => {
                                                 if let Some(t0) = trace_t0 {
                                                     crate::trace_dump::record_engine_step(
-                                                        crate::trace_dump::StepTraceEvent {
-                                                            dur_us: t0.elapsed().as_micros() as u64,
+                                                        &crate::trace_dump::StepTraceEvent {
+                                                            dur_us: crate::nums::total_u64(t0.elapsed().as_micros()),
                                                             kind: if lookup.is_some() {
                                                                 "decode_lookup_b1"
                                                             } else if r.has_dfly2() {
@@ -1187,7 +1306,7 @@ impl EngineHandle {
                                                             dspark_skip_reason: None,
                                                             draft_us: step_us[0],
                                                             verify_us: step_us[1],
-                                                            rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(|mib| mib as f64),
+                                                            rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(crate::nums::wide_f64),
                                                         },
                                                     );
                                                 }
@@ -1229,7 +1348,7 @@ impl EngineHandle {
                                                 if let Some(snap) = post_snap {
                                                     save_completed_decode_snapshot(
                                                         r,
-                                                        snap,
+                                                        &snap,
                                                         active.len(),
                                                         waiting.len(),
                                                     );
@@ -1307,7 +1426,7 @@ impl EngineHandle {
                                         let seq = &active[idx];
                                         GgufDecodeRow {
                                             token: seq.last_token,
-                                            position: seq.pos as i32,
+                                            position: crate::nums::count_i32(seq.pos),
                                             slot: seq.seq_slot,
                                             history: seq.engram_hist,
                                             temperature: seq.req.temperature,
@@ -1322,15 +1441,15 @@ impl EngineHandle {
                                     let result = r.run_gguf_decode_microbatches(rows, |batch, output| {
                                         if trace_on {
                                             crate::trace_dump::record_engine_step(
-                                                crate::trace_dump::StepTraceEvent {
-                                                    dur_us: last_completion.elapsed().as_micros() as u64,
+                                                &crate::trace_dump::StepTraceEvent {
+                                                    dur_us: crate::nums::total_u64(last_completion.elapsed().as_micros()),
                                                     kind: "decode_pipelined",
                                                     active: active.len(),
                                                     waiting: waiting.len(),
                                                     decode_ready: active.len() - prefill_ready,
                                                     prefill_ready,
                                                     batch: batch.len(),
-                                                    pos_max: batch.iter().map(|row| row.position as usize).max().unwrap_or(0),
+                                                    pos_max: batch.iter().map(|row| crate::nums::idx_usize(row.position)).max().unwrap_or(0),
                                                     prompt_tokens: 0,
                                                     cached_tokens: 0,
                                                     temps: batch.iter().map(|row| row.temperature).collect(),
@@ -1340,7 +1459,7 @@ impl EngineHandle {
                                                     dspark_skip_reason: Some("pipelined"),
                                                     draft_us: 0,
                                                     verify_us: 0,
-                                                    rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(|mib| mib as f64),
+                                                    rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(crate::nums::wide_f64),
                                                 },
                                             );
                                             last_completion = Instant::now();
@@ -1352,8 +1471,12 @@ impl EngineHandle {
                                         for (row, &token) in batch.iter_mut().zip(output) {
                                             let idx = active.iter().position(|seq| seq.seq_slot == row.slot)
                                                 .expect("decode slot remains active until its microbatch finishes");
-                                            let woke = slot_pair_window[row.slot]
-                                                .on_ar_token(token == ds41::THINK_END_TOKEN_ID);
+                                            let window = &mut slot_pair_window[row.slot];
+                                            let woke = if token == ds41::THINK_END_TOKEN_ID {
+                                                window.on_think_end()
+                                            } else {
+                                                window.on_ar_token()
+                                            };
                                             if is_pair_decode && woke {
                                                 reprobe_pair = true;
                                             }
@@ -1366,7 +1489,7 @@ impl EngineHandle {
                                             row.token = token;
                                             let seq = &mut active[idx];
                                             seq.engram_hist = row.history;
-                                            seq.pos = row.position as usize;
+                                            seq.pos = crate::nums::idx_usize(row.position);
                                             seq.decoded_kv_tokens.push(consumed_tok);
                                             seq.kv_dirty_end = seq.kv_dirty_end.max(seq.pos);
                                             seq.rng_state = row.rng_state;
@@ -1432,7 +1555,7 @@ impl EngineHandle {
                                             for snap in finished_snaps {
                                                 save_completed_decode_snapshot(
                                                     r,
-                                                    snap,
+                                                    &snap,
                                                     active.len(),
                                                     waiting.len(),
                                                 );
@@ -1461,7 +1584,7 @@ impl EngineHandle {
                                         .map(|(bi, &idx)| {
                                             let s = &active[idx];
                                             DsparkBatchItem {
-                                                seq_slot: s.seq_slot as i32,
+                                                seq_slot: crate::nums::count_i32(s.seq_slot),
                                                 pos: s.pos,
                                                 tok_cur: s.last_token,
                                                 init_hist: s.engram_hist,
@@ -1503,8 +1626,8 @@ impl EngineHandle {
                                                     .first()
                                                     .map_or((0, 0), |r| (r.3[0], r.3[1]));
                                                 crate::trace_dump::record_engine_step(
-                                                    crate::trace_dump::StepTraceEvent {
-                                                        dur_us: t0.elapsed().as_micros() as u64,
+                                                    &crate::trace_dump::StepTraceEvent {
+                                                        dur_us: crate::nums::total_u64(t0.elapsed().as_micros()),
                                                         kind: if both_pair_lookup {
                                                             "decode_lookup_b2"
                                                         } else {
@@ -1525,7 +1648,7 @@ impl EngineHandle {
                                                         dspark_skip_reason: None,
                                                         draft_us: d_us,
                                                         verify_us: v_us,
-                                                        rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(|mib| mib as f64),
+                                                        rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(crate::nums::wide_f64),
                                                     },
                                                 );
                                             }
@@ -1566,7 +1689,7 @@ impl EngineHandle {
                                                     slot_pair_window[slot_u].record_step(n_acc);
                                                 }
                                                 if emitted.contains(&ds41::THINK_END_TOKEN_ID) {
-                                                    slot_pair_window[slot_u].on_ar_token(true);
+                                                    slot_pair_window[slot_u].on_think_end();
                                                 }
                                                 if let Some(snap) = emit_rig_tokens_and_retire(
                                                     &mut active,
@@ -1596,8 +1719,8 @@ impl EngineHandle {
                                                     .iter()
                                                     .all(|it| it.prompt_draft.is_none())
                                             {
-                                                let s0 = batch_items[0].seq_slot as usize;
-                                                let s1 = batch_items[1].seq_slot as usize;
+                                                let s0 = crate::nums::idx_usize(batch_items[0].seq_slot);
+                                                let s1 = crate::nums::idx_usize(batch_items[1].seq_slot);
                                                 if s0 != s1 {
                                                     let mut w0 = slot_pair_window[s0];
                                                     let mut w1 = slot_pair_window[s1];
@@ -1625,7 +1748,7 @@ impl EngineHandle {
                                             for snap in finished_snaps {
                                                 save_completed_decode_snapshot(
                                                     r,
-                                                    snap,
+                                                    &snap,
                                                     active.len(),
                                                     waiting.len(),
                                                 );
@@ -1680,8 +1803,8 @@ impl EngineHandle {
                                 for &idx in &decode_indices {
                                     let seq = &active[idx];
                                     batch_tids.push(seq.last_token);
-                                    batch_pos.push(seq.pos as i32);
-                                    batch_slots.push(seq.seq_slot as i32);
+                                    batch_pos.push(crate::nums::count_i32(seq.pos));
+                                    batch_slots.push(crate::nums::count_i32(seq.seq_slot));
                                     batch_hist.push(seq.engram_hist);
                                     batch_temps.push(seq.req.temperature);
                                     batch_top_ps.push(seq.req.top_p);
@@ -1702,15 +1825,15 @@ impl EngineHandle {
                                 );
                                 if let Some(t0) = trace_t0 {
                                     crate::trace_dump::record_engine_step(
-                                        crate::trace_dump::StepTraceEvent {
-                                            dur_us: t0.elapsed().as_micros() as u64,
+                                        &crate::trace_dump::StepTraceEvent {
+                                            dur_us: crate::nums::total_u64(t0.elapsed().as_micros()),
                                             kind: "decode_batched",
                                             active: active.len(),
                                             waiting: waiting.len(),
                                             decode_ready: nb,
                                             prefill_ready: active.len().saturating_sub(nb),
                                             batch: nb,
-                                            pos_max: batch_pos.iter().copied().max().unwrap_or(0) as usize,
+                                            pos_max: crate::nums::idx_usize(batch_pos.iter().copied().max().unwrap_or(0)),
                                             prompt_tokens: 0,
                                             cached_tokens: 0,
                                             temps: batch_temps.to_vec(),
@@ -1720,7 +1843,7 @@ impl EngineHandle {
                                             dspark_skip_reason: trace_skip_reason,
                                             draft_us: 0,
                                             verify_us: 0,
-                                            rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(|mib| mib as f64),
+                                            rig_vram_free_mib: metrics_thread.rig_vram_free_mib().map(crate::nums::wide_f64),
                                         },
                                     );
                                 }
@@ -1801,7 +1924,7 @@ impl EngineHandle {
                                         for snap in finished_snaps {
                                             save_completed_decode_snapshot(
                                                 r,
-                                                snap,
+                                                &snap,
                                                 active.len(),
                                                 waiting.len(),
                                             );
@@ -1849,8 +1972,8 @@ impl EngineHandle {
                             seq.last_token
                         };
                         batch_tids.push(tok);
-                        batch_pos.push(seq.pos as i32);
-                        batch_slots.push(seq.seq_slot as i32);
+                        batch_pos.push(crate::nums::count_i32(seq.pos));
+                        batch_slots.push(crate::nums::count_i32(seq.seq_slot));
                         batch_hist.push(seq.engram_hist);
                         batch_rngs.push(seq.rng_state);
                         if seq.prefill_idx + 1 >= seq.req.prompt_tokens.len() {
@@ -1962,6 +2085,11 @@ impl EngineHandle {
         })
     }
 
+    /// Checks a request against this engine's context window.
+    ///
+    /// # Errors
+    ///
+    /// Returns a client-facing message when the request does not fit.
     pub fn validate_admission_bounds(
         &self,
         prompt_tokens: usize,
@@ -1974,6 +2102,12 @@ impl EngineHandle {
         )
     }
 
+    /// Validates and queues a request, returning its event stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request exceeds the context window or the scheduler has shut
+    /// down.
     pub fn submit(
         &self,
         req: GenerationRequest,
@@ -1999,18 +2133,15 @@ impl EngineHandle {
     }
 }
 
-fn build_coding_agent_chunks(
-    has_tools: bool,
-    thinking_enabled: bool,
-    max_output_tokens: usize,
-) -> VecDeque<String> {
+fn build_coding_agent_chunks(req: &GenerationRequest) -> VecDeque<String> {
+    let max_output_tokens = req.max_output_tokens;
     let mut chunks = VecDeque::new();
-    if thinking_enabled {
+    if req.thinking_enabled {
         chunks.push_back("Analyzing the Rust workspace and server60 kernel layout. ".into());
         chunks.push_back("Verifying arena allocator lifetimes and zero-copy UVA staging.\n".into());
         chunks.push_back("</think>".into());
     }
-    if has_tools {
+    if req.has_tools {
         chunks.push_back("I'll inspect the requested file first.".into());
         chunks.push_back("\n\n<｜DSML｜ calls>\n".into());
         chunks.push_back("<｜DSML｜ invoke name=\"read_file\">\n".into());
@@ -2050,19 +2181,18 @@ fn build_coding_agent_chunks(
 fn effective_output_budget(mode: EngineMode, req: &GenerationRequest) -> usize {
     match mode {
         EngineMode::Mock => {
-            let scripted_len = build_coding_agent_chunks(
-                req.has_tools,
-                req.thinking_enabled,
-                req.max_output_tokens,
-            )
-            .len();
+            let scripted_len = build_coding_agent_chunks(req).len();
             scripted_len.min(req.max_output_tokens)
         }
         EngineMode::RigFull | EngineMode::RigProbe => req.max_output_tokens,
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test entry point mirroring admit_waiting_sequences_with_limit"
+)]
 fn admit_waiting_sequences(
     waiting: &mut VecDeque<PendingJob>,
     active: &mut Vec<ActiveSeq>,
@@ -2086,7 +2216,14 @@ fn admit_waiting_sequences(
     );
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scheduler state is passed as separate borrows of the engine loop's locals"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "two-pass admission (classify, then allocate) kept together with its invariants"
+)]
 fn admit_waiting_sequences_with_limit(
     waiting: &mut VecDeque<PendingJob>,
     active: &mut Vec<ActiveSeq>,
@@ -2223,11 +2360,7 @@ fn admit_waiting_sequences_with_limit(
         *reserved_decode_blocks += decode_blocks_needed;
         let last_tok = *job.req.prompt_tokens.first().unwrap_or(&ds41::BOS_TOKEN_ID);
         let scripted = if matches!(mode, EngineMode::Mock | EngineMode::RigProbe) {
-            Some(build_coding_agent_chunks(
-                job.req.has_tools,
-                job.req.thinking_enabled,
-                job.req.max_output_tokens,
-            ))
+            Some(build_coding_agent_chunks(&job.req))
         } else {
             None
         };
@@ -2296,6 +2429,14 @@ fn prune_cancelled_active(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scheduler state is passed as separate borrows of the engine loop's locals"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one per-sequence delivery and retirement pass of the scheduler loop"
+)]
 fn deliver_step_and_retire(
     active: &mut Vec<ActiveSeq>,
     gpu_tokens: Option<&[u32]>,
@@ -2453,23 +2594,23 @@ fn deliver_step_and_retire(
                 .saturating_duration_since(first_at)
                 .as_secs_f64();
             if let Some(m) = metrics {
-                m.record_request_finished(
-                    done.req.prompt_tokens.len(),
-                    done.cached_tokens,
-                    done.generated,
-                    reason,
+                m.record_request_finished(&crate::metrics::FinishedRequest {
+                    prompt_tokens: done.req.prompt_tokens.len(),
+                    cached_tokens: done.cached_tokens,
+                    output_tokens: done.generated,
+                    finish_reason: reason,
                     queue_secs,
                     prefill_secs,
                     ttft_secs,
                     decode_secs,
                     e2e_secs,
-                    0,
-                    0,
-                    0,
-                );
+                    dspark_steps: 0,
+                    dspark_draft_tokens: 0,
+                    dspark_accepted: 0,
+                });
             }
             if let Some(tx) = stats_tx {
-                tx.send(RequestStats {
+                tx.send(&RequestStats {
                     request_id: done.req.request_id.clone(),
                     prompt_tokens: done.req.prompt_tokens.len(),
                     cached_tokens: done.cached_tokens,
@@ -2498,6 +2639,7 @@ fn deliver_step_and_retire(
     }
 }
 
+/// Does nothing; kept public so existing references to it still compile.
 pub fn _keep_duration_import(_: Duration) {}
 
 fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
@@ -2560,7 +2702,14 @@ fn compute_shared_prefix_target(
     best_shared.or(Some(plen - 1))
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scheduler state is passed as separate borrows of the engine loop's locals"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one per-sequence emission and retirement pass of the scheduler loop"
+)]
 fn emit_rig_tokens_and_retire(
     active: &mut Vec<ActiveSeq>,
     idx: usize,
@@ -2587,7 +2736,7 @@ fn emit_rig_tokens_and_retire(
     if !emitted_tokens.is_empty() {
         if let Some(prev) = seq.last_token_at {
             let step_dt = now.saturating_duration_since(prev).as_secs_f64();
-            let per_tok_dt = step_dt / emitted_tokens.len() as f64;
+            let per_tok_dt = step_dt / crate::nums::size_f64(emitted_tokens.len());
             for _ in 0..emitted_tokens.len() {
                 metrics.itl_seconds.observe(per_tok_dt);
             }
@@ -2676,28 +2825,28 @@ fn emit_rig_tokens_and_retire(
         let ds_acc = slot_dspark_accepted[done.seq_slot];
         let ds_draft_tokens = ds_steps * 5;
         let prompt_len = done.req.prompt_tokens.len();
-        metrics.record_request_finished(
-            prompt_len,
-            done.cached_tokens,
-            done.generated,
-            reason,
+        metrics.record_request_finished(&crate::metrics::FinishedRequest {
+            prompt_tokens: prompt_len,
+            cached_tokens: done.cached_tokens,
+            output_tokens: done.generated,
+            finish_reason: reason,
             queue_secs,
             prefill_secs,
             ttft_secs,
             decode_secs,
             e2e_secs,
-            ds_steps,
-            ds_draft_tokens,
-            ds_acc,
-        );
+            dspark_steps: ds_steps,
+            dspark_draft_tokens: ds_draft_tokens,
+            dspark_accepted: ds_acc,
+        });
         let (avg_tok_per_step, draft_ms, verify_ms, seed_ms) = if ds_steps > 0 {
             let us = slot_dspark_us[done.seq_slot];
-            let denom = (ds_steps as f64) * 1000.0;
+            let denom = crate::nums::size_f64(ds_steps) * 1000.0;
             (
-                (ds_steps + ds_acc) as f64 / ds_steps as f64,
-                us[0] as f64 / denom,
-                us[1] as f64 / denom,
-                us[2] as f64 / denom,
+                crate::nums::size_f64(ds_steps + ds_acc) / crate::nums::size_f64(ds_steps),
+                crate::nums::wide_f64(us[0]) / denom,
+                crate::nums::wide_f64(us[1]) / denom,
+                crate::nums::wide_f64(us[2]) / denom,
             )
         } else {
             (1.0, 0.0, 0.0, 0.0)
@@ -2715,7 +2864,7 @@ fn emit_rig_tokens_and_retire(
                 "DSpark-5 speculative decode stats"
             );
         }
-        stats_tx.send(RequestStats {
+        stats_tx.send(&RequestStats {
             request_id: done.req.request_id.clone(),
             prompt_tokens: prompt_len,
             cached_tokens: done.cached_tokens,
@@ -2791,12 +2940,12 @@ mod tests {
         // Matches beyond 8,192 tokens (up to 32,768) still hit in the widened prompt tail
         // (appending zeros completes the trailing [30; 4] continuation into [30, 30, 30, 30, 0]),
         // while matches older than 32,768 tokens are outside the bounded scan window.
-        prompt.extend([0; 12_000]);
+        prompt.extend(std::iter::repeat_n(0, 12_000));
         assert_eq!(
             prompt_continuation(&prompt, &[], &anchor),
             Some([30, 30, 30, 30, 0])
         );
-        prompt.extend([0; PROMPT_LOOKUP_PROMPT_TAIL]);
+        prompt.extend(std::iter::repeat_n(0, PROMPT_LOOKUP_PROMPT_TAIL));
         assert_eq!(prompt_continuation(&prompt, &[], &anchor), None);
     }
 
@@ -2868,6 +3017,10 @@ mod tests {
 
     #[test]
     #[ignore = "requires an operator-approved four-GPU window and the Maya checkpoint"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end scenario test that reads best as one sequence of steps"
+    )]
     fn rig_post_decode_prefix_cache_exact_partial_and_drop_thinking_parity() -> Result<()> {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -2901,7 +3054,9 @@ mod tests {
                         cached = cached.max(cached_tokens);
                         return Ok((ids, cached));
                     }
-                    event => anyhow::bail!("unexpected stream event in {id}: {event:?}"),
+                    event @ StreamEvent::Error(_) => {
+                        anyhow::bail!("unexpected stream event in {id}: {event:?}")
+                    }
                 }
             }
         };
@@ -2913,13 +3068,13 @@ mod tests {
             "Keep functions small, explicit, and well-tested. ".repeat(18),
         );
         let turn1_prompt = tokenizer.encode(&base_text)?;
-        assert!(turn1_prompt.len() >= 180, "prompt len={}", turn1_prompt.len());
+        ensure!(turn1_prompt.len() >= 180, "prompt len={}", turn1_prompt.len());
 
         // Turn 1: decode 1350 tokens (> 1152-token backbone tail ring!) with DSpark-5 B=1.
-        let engine = EngineHandle::spawn(EngineMode::RigFull, dir.clone(), 4, Some(tokenizer.clone()))?;
+        let engine = EngineHandle::spawn(EngineMode::RigFull, dir, 4, Some(tokenizer.clone()))?;
         let (turn1_out, turn1_cached) = run_req(&engine, "t1", turn1_prompt.clone(), 1350)?;
-        assert_eq!(turn1_cached, 0);
-        assert_eq!(turn1_out.len(), 1350);
+        ensure!(turn1_cached == 0, "turn 1 cached {turn1_cached} tokens");
+        ensure!(turn1_out.len() == 1350, "turn 1 produced {} tokens", turn1_out.len());
 
         let followup = tokenizer.encode(
             "<｜end▁of▁sentence｜><｜User｜>Summarize the top 3 invariants in 1 sentence.<｜Assistant｜><think>",
@@ -2929,11 +3084,11 @@ mod tests {
         let mut turn2_exact_prompt = turn1_prompt.clone();
         turn2_exact_prompt.extend_from_slice(&turn1_out[..turn1_out.len() - 1]);
         turn2_exact_prompt.extend_from_slice(&followup);
-        let (out_2a_cached, cached_2a) = run_req(&engine, "t2-exact", turn2_exact_prompt.clone(), 48)?;
+        let (exact_out, exact_cached) = run_req(&engine, "t2-exact", turn2_exact_prompt.clone(), 48)?;
         let expected_exact_cached = turn1_prompt.len() + turn1_out.len() - 1;
-        assert_eq!(
-            cached_2a, expected_exact_cached,
-            "Turn 2A must hit the full post-decode snapshot"
+        ensure!(
+            exact_cached == expected_exact_cached,
+            "Turn 2A must hit the full post-decode snapshot: {exact_cached} != {expected_exact_cached}"
         );
 
         // Turn 2B: mid-turn divergence 1150 tokens before end of Turn 1 (outside 1152-token tail ring!),
@@ -2942,12 +3097,13 @@ mod tests {
         let mut turn2_partial_prompt = turn1_prompt.clone();
         turn2_partial_prompt.extend_from_slice(&turn1_out[..200]);
         turn2_partial_prompt.extend_from_slice(&followup);
-        let (out_2b_cached, cached_2b) =
+        let (partial_out, partial_cached) =
             run_req(&engine, "t2-partial", turn2_partial_prompt.clone(), 48)?;
         let expected_partial_cached = diverge_at & !1;
-        assert_eq!(
-            cached_2b, expected_partial_cached,
-            "Turn 2B must restore through decode-captured WindowBlocks past prefill"
+        ensure!(
+            partial_cached == expected_partial_cached,
+            "Turn 2B must restore through decode-captured WindowBlocks past prefill: \
+             {partial_cached} != {expected_partial_cached}"
         );
 
         // Turn 2C: drop-thinking turn replaces `<think>` at `plen - 1` with `</think>` — must
@@ -2955,11 +3111,11 @@ mod tests {
         let drop_suffix = tokenizer.encode("</think>Done.<｜end▁of▁sentence｜><｜User｜>Next?<｜Assistant｜><think>")?;
         let mut turn2_drop_prompt = turn1_prompt[..turn1_prompt.len() - 1].to_vec();
         turn2_drop_prompt.extend_from_slice(&drop_suffix);
-        let (_, cached_2c) = run_req(&engine, "t2-drop", turn2_drop_prompt, 16)?;
-        assert_eq!(
-            cached_2c,
-            turn1_prompt.len() - 1,
-            "drop-thinking turn must still hit the pre-<think> prompt snapshot"
+        let (_, drop_cached) = run_req(&engine, "t2-drop", turn2_drop_prompt, 16)?;
+        ensure!(
+            drop_cached == turn1_prompt.len() - 1,
+            "drop-thinking turn must still hit the pre-<think> prompt snapshot: {drop_cached} != {}",
+            turn1_prompt.len() - 1
         );
 
         // C=2 pipelined decode post-decode snapshot check.
@@ -3002,34 +3158,49 @@ mod tests {
                     StreamEvent::Token { token_id, .. } => ids.push(token_id),
                     StreamEvent::Finished { .. } => return Ok(ids),
                     StreamEvent::PromptStats { .. } => {}
-                    event => anyhow::bail!("unexpected C=2 event: {event:?}"),
+                    event @ StreamEvent::Error(_) => anyhow::bail!("unexpected C=2 event: {event:?}"),
                 }
             }
         };
         let out_a = collect(rx_a)?;
         let out_b = collect(rx_b)?;
-        let mut p_a_next = p_a.clone();
-        p_a_next.extend_from_slice(&out_a[..out_a.len() - 1]);
-        p_a_next.extend_from_slice(&followup);
-        let (_, cached_a_next) = run_req(&engine, "c2-a-next", p_a_next, 16)?;
-        assert_eq!(cached_a_next, p_a.len() + out_a.len() - 1);
-        let mut p_b_next = p_b.clone();
-        p_b_next.extend_from_slice(&out_b[..out_b.len() - 1]);
-        p_b_next.extend_from_slice(&followup);
-        let (_, cached_b_next) = run_req(&engine, "c2-b-next", p_b_next, 16)?;
-        assert_eq!(cached_b_next, p_b.len() + out_b.len() - 1);
+        let mut first_next_prompt = p_a.clone();
+        first_next_prompt.extend_from_slice(&out_a[..out_a.len() - 1]);
+        first_next_prompt.extend_from_slice(&followup);
+        let (_, first_next_cached) = run_req(&engine, "c2-a-next", first_next_prompt, 16)?;
+        let first_expected = p_a.len() + out_a.len() - 1;
+        ensure!(
+            first_next_cached == first_expected,
+            "stream A cached {first_next_cached} != {first_expected}"
+        );
+        let mut second_next_prompt = p_b.clone();
+        second_next_prompt.extend_from_slice(&out_b[..out_b.len() - 1]);
+        second_next_prompt.extend_from_slice(&followup);
+        let (_, second_next_cached) = run_req(&engine, "c2-b-next", second_next_prompt, 16)?;
+        let second_expected = p_b.len() + out_b.len() - 1;
+        ensure!(
+            second_next_cached == second_expected,
+            "stream B cached {second_next_cached} != {second_expected}"
+        );
 
         // Both restored continuations must decode full coherent output cleanly.
-        assert_eq!(out_2a_cached.len(), 48);
-        assert_eq!(out_2b_cached.len(), 48);
-        let text_2a = tokenizer.decode_all(&out_2a_cached, true)?;
-        let text_2b = tokenizer.decode_all(&out_2b_cached, true)?;
-        assert!(!text_2a.trim().is_empty() && !text_2b.trim().is_empty());
+        ensure!(exact_out.len() == 48, "Turn 2A produced {} tokens", exact_out.len());
+        ensure!(partial_out.len() == 48, "Turn 2B produced {} tokens", partial_out.len());
+        let exact_text = tokenizer.decode_all(&exact_out, true)?;
+        let partial_text = tokenizer.decode_all(&partial_out, true)?;
+        ensure!(
+            !exact_text.trim().is_empty() && !partial_text.trim().is_empty(),
+            "a restored continuation decoded to empty text"
+        );
         Ok(())
     }
 
     #[test]
     #[ignore = "requires an operator-approved four-GPU window and the Maya checkpoint"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end scenario test that reads best as one sequence of steps"
+    )]
     fn rig_microbatches_keep_greedy_streams_coherent_through_cancellation() -> Result<()> {
         ensure!(
             std::env::var_os("DS_DISABLE_DSPARK").as_deref() == Some(std::ffi::OsStr::new("1")),
@@ -3070,7 +3241,7 @@ mod tests {
                         output_tokens: 64,
                         ..
                     } => {
-                        assert_eq!(ids.len(), 64);
+                        ensure!(ids.len() == 64, "stream produced {} tokens", ids.len());
                         return Ok(ids);
                     }
                     StreamEvent::PromptStats { .. } => {}
@@ -3090,13 +3261,12 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(", ");
             let text = tokenizer.decode_all(ids, true)?;
-            assert!(text.contains(&sequence), "stream {stream}: {text:?}");
+            ensure!(text.contains(&sequence), "stream {stream}: {text:?}");
             Ok(())
         };
         for index in [1, 3, 6] {
-            assert_eq!(
-                collect(engine.submit(requests[index].clone())?)?,
-                baseline[index],
+            ensure!(
+                collect(engine.submit(requests[index].clone())?)? == baseline[index],
                 "repeated C=1 stream {index}"
             );
         }
@@ -3110,7 +3280,7 @@ mod tests {
                 let actual = collect(rx)?;
                 check_counting(&actual, stream)?;
                 if concurrency <= 4 {
-                    assert_eq!(actual, baseline[stream], "C={concurrency} stream {stream}");
+                    ensure!(actual == baseline[stream], "C={concurrency} stream {stream}");
                 }
             }
             println!("C={concurrency}: each 64-token stream counts from its assigned start");
@@ -3316,6 +3486,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end scenario test that reads best as one sequence of steps"
+    )]
     fn deliver_step_and_retire_preserves_token_index_when_first_row_finishes() {
         let mut kv = PagedKvAllocator::new(8);
         let mut free_slots: VecDeque<usize> = VecDeque::new();
@@ -3471,6 +3645,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end scenario test that reads best as one sequence of steps"
+    )]
     fn allocator_exhaustion_defers_rejects_impossible_and_reclaims_decode_blocks() {
         // Pool with 4 blocks (64 tokens total), batch capacity 2.
         let mut kv = PagedKvAllocator::new(4);

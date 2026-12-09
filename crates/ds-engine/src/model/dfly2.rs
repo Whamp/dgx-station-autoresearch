@@ -13,6 +13,8 @@ use ds_cuda::{CudaStream, DeviceBuf, DsGgufType, PinnedHostBuf, check_cuda, ffi}
 use ds_weights::GgufWeightStore;
 use std::cell::RefCell;
 
+use crate::nums::count_i32;
+
 pub(super) const LAYERS: [usize; 3] = [28, 32, 36];
 pub(super) const BLOCK: usize = 6;
 pub(super) const PROPOSALS: usize = BLOCK - 1;
@@ -72,8 +74,8 @@ impl TargetCapture {
                     positions,
                     slots,
                     self.indices[index].as_ptr().cast_mut(),
-                    rows as i32,
-                    CONTEXT_WIDTH as i32,
+                    count_i32(rows),
+                    count_i32(CONTEXT_WIDTH),
                     stream.raw(),
                 )
             },
@@ -97,8 +99,8 @@ impl TargetCapture {
                     positions,
                     slots,
                     self.hidden.as_ptr().cast_mut(),
-                    rows as i32,
-                    D as i32,
+                    count_i32(rows),
+                    count_i32(D),
                     stream.raw(),
                 )
             },
@@ -175,9 +177,9 @@ impl Mix {
                     residual.as_ptr(),
                     self.pre.as_ptr(),
                     output.as_ptr().cast_mut(),
-                    BLOCK as i32,
-                    D as i32,
-                    HC as i32,
+                    count_i32(BLOCK),
+                    count_i32(D),
+                    count_i32(HC),
                     stream.raw(),
                 )
             },
@@ -201,9 +203,9 @@ impl Mix {
                     self.post.as_ptr(),
                     self.comb.as_ptr(),
                     output.as_ptr().cast_mut(),
-                    BLOCK as i32,
-                    D as i32,
-                    HC as i32,
+                    count_i32(BLOCK),
+                    count_i32(D),
+                    count_i32(HC),
                     stream.raw(),
                 )
             },
@@ -233,10 +235,10 @@ impl Mixer {
                     mixes.pre.as_ptr().cast_mut(),
                     mixes.post.as_ptr().cast_mut(),
                     mixes.comb.as_ptr().cast_mut(),
-                    BLOCK as i32,
-                    D as i32,
-                    HC as i32,
-                    ds41::HC_SINKHORN_ITERS as i32,
+                    count_i32(BLOCK),
+                    count_i32(D),
+                    count_i32(HC),
+                    count_i32(ds41::HC_SINKHORN_ITERS),
                     ds41::RMS_NORM_EPS,
                     ds41::HC_EPS,
                     stream.raw(),
@@ -255,6 +257,8 @@ struct SwiGlu {
 struct SwiGluScratch {
     gate_up: DeviceBuf<u16>,
     act: DeviceBuf<u16>,
+    /// Intermediate width of the projections this scratch serves.
+    width: usize,
 }
 
 impl SwiGluScratch {
@@ -262,6 +266,7 @@ impl SwiGluScratch {
         Ok(Self {
             gate_up: DeviceBuf::alloc(rows * 2 * width)?,
             act: DeviceBuf::alloc(rows * width)?,
+            width,
         })
     }
 }
@@ -290,36 +295,45 @@ impl SwiGlu {
         output: &DeviceBuf<u16>,
         scratch: &SwiGluScratch,
         rows: usize,
-        width: usize,
         clamp: f32,
         stream: &CudaStream,
     ) -> Result<()> {
         let s = stream.raw();
-        let n = rows as i32;
-        // SAFETY: Input and scratch have the row counts and widths of the matching projections.
-        unsafe {
-            check_cuda(
+        let n = count_i32(rows);
+        // Input and scratch have the row counts and widths of the matching projections.
+        check_cuda(
+            // SAFETY: `input` holds `rows` hidden rows and `gate_up` holds `rows` rows of
+            // `2 * width`, as allocated by `SwiGluScratch::alloc`; ordered on `s`.
+            unsafe {
                 self.gate_up
-                    .project(input.as_ptr(), scratch.gate_up.as_ptr().cast_mut(), n, s),
-                "DFly2 gate/up",
-            )?;
-            check_cuda(
+                    .project(input.as_ptr(), scratch.gate_up.as_ptr().cast_mut(), n, s)
+            },
+            "DFly2 gate/up",
+        )?;
+        check_cuda(
+            // SAFETY: Reads the `gate_up` rows written above on `s` and writes `rows` rows of
+            // `width` into `act`, which the scratch allocates.
+            unsafe {
                 ffi::ds_dfly2_swiglu_bf16(
                     scratch.gate_up.as_ptr(),
                     scratch.act.as_ptr().cast_mut(),
                     n,
-                    width as i32,
+                    count_i32(scratch.width),
                     clamp,
                     s,
-                ),
-                "DFly2 SwiGLU",
-            )?;
-            check_cuda(
+                )
+            },
+            "DFly2 SwiGLU",
+        )?;
+        check_cuda(
+            // SAFETY: `act` holds the `rows` rows written above on `s`, and `output` holds
+            // `rows` hidden rows.
+            unsafe {
                 self.down
-                    .project(scratch.act.as_ptr(), output.as_ptr().cast_mut(), n, s),
-                "DFly2 FFN down",
-            )
-        }
+                    .project(scratch.act.as_ptr(), output.as_ptr().cast_mut(), n, s)
+            },
+            "DFly2 FFN down",
+        )
     }
 }
 
@@ -364,8 +378,9 @@ impl Stage {
         let prefix = format!("blk.{index}");
         let weights = |name: &str| load_f32_vram(store, &format!("{prefix}.{name}"), &stream);
         let experts = load_experts(store, &prefix, staging, &stream)?;
+        // SAFETY: A pure size query: it takes three integers and touches no memory.
         let plan_len = unsafe {
-            ffi::ds_gguf_moe_route_plan_elems(BLOCK as i32, TOP_K as i32, EXPERTS as i32)
+            ffi::ds_gguf_moe_route_plan_elems(count_i32(BLOCK), count_i32(TOP_K), count_i32(EXPERTS))
         };
         Ok(Self {
             attention: Attention::load(store, &prefix, &stream)?,
@@ -407,20 +422,28 @@ impl Stage {
         let stream = &self.stream;
         self.attn_mixer
             .forward(&self.residual, &self.attn_mix, stream)?;
-        rmsnorm(
-            self.collapsed.as_ptr(),
-            &self.attn_norm,
-            self.norm.as_ptr().cast_mut(),
-            D,
-            D,
-            BLOCK,
-            stream,
-        )?;
-        // SAFETY: The final six rows of the KV array are private to the draft block.
+        // SAFETY: `collapsed` and `norm` both hold `BLOCK` rows of `D`, the norm weight width;
+        // ordered on the stage stream.
+        unsafe {
+            rmsnorm(
+                self.collapsed.as_ptr(),
+                &self.attn_norm,
+                self.norm.as_ptr().cast_mut(),
+                D,
+                D,
+                BLOCK,
+                stream,
+            )?;
+        }
+        // The final six rows of the KV array are private to the draft block.
+        let block_keys = self.kv.as_ptr().wrapping_add(CONTEXT_WIDTH * KV).cast_mut();
+        // SAFETY: `kv` holds `KEYS = CONTEXT_WIDTH + BLOCK` key rows, so `block_keys` has room
+        // for the `BLOCK` rows written here; `norm` holds `BLOCK` hidden rows and the stage
+        // scratch is allocated for `BLOCK` rows. All work is ordered on the stage stream.
         unsafe {
             self.attention.project_qkv(
                 self.norm.as_ptr(),
-                self.kv.as_ptr().add(CONTEXT_WIDTH * KV).cast_mut(),
+                block_keys,
                 &self.scratch,
                 rows,
                 stream,
@@ -452,15 +475,19 @@ impl Stage {
         // Its FFN pre-mixes collapse the updated residual for the next layer.
         self.attn_mix
             .collapse(&self.mixed, &self.collapsed, stream)?;
-        rmsnorm(
-            self.collapsed.as_ptr(),
-            &self.ffn_norm,
-            self.norm.as_ptr().cast_mut(),
-            D,
-            D,
-            BLOCK,
-            stream,
-        )?;
+        // SAFETY: As for the attention norm: `BLOCK` rows of `D` in both buffers, ordered on
+        // the stage stream after the collapse above.
+        unsafe {
+            rmsnorm(
+                self.collapsed.as_ptr(),
+                &self.ffn_norm,
+                self.norm.as_ptr().cast_mut(),
+                D,
+                D,
+                BLOCK,
+                stream,
+            )?;
+        }
         if let Some(observe) = observe_layer_zero.as_mut() {
             observe("blk.0.attention", &self.update, stream)?;
             observe("blk.0.attn_mixed", &self.mixed, stream)?;
@@ -480,44 +507,55 @@ impl Stage {
     fn moe_forward(&self) -> Result<()> {
         let stream = &self.stream;
         let s = stream.raw();
-        let n = BLOCK as i32;
-        let top_k = TOP_K as i32;
+        let n = count_i32(BLOCK);
+        let top_k = count_i32(TOP_K);
         self.shared.forward(
             &self.norm,
             &self.update,
             &self.shared_scratch,
             BLOCK,
-            FF,
             ds41::SWIGLU_LIMIT,
             stream,
         )?;
-        // SAFETY: The checkpoint loader requires uniform native MXFP4 expert weights.
+        // The checkpoint loader requires uniform native MXFP4 expert weights.
         // Route, activation, and partial buffers have space for all six rows and three routes.
-        unsafe {
-            check_cuda(
+        check_cuda(
+            // SAFETY: `norm` holds `BLOCK` hidden rows and `router_logits` holds
+            // `BLOCK * EXPERTS` logits; ordered on the stage stream.
+            unsafe {
                 self.router.project_f32(
                     self.norm.as_ptr(),
                     self.router_logits.as_ptr().cast_mut(),
                     n,
                     s,
-                ),
-                "DFly2 router logits",
-            )?;
-            check_cuda(
+                )
+            },
+            "DFly2 router logits",
+        )?;
+        check_cuda(
+            // SAFETY: Reads the logits written above on `s` and the `EXPERTS` router biases;
+            // `expert_weights` and `expert_ids` hold `BLOCK * TOP_K` routes.
+            unsafe {
                 ffi::ds_moe_gate_topk(
                     self.router_logits.as_ptr(),
                     self.router_bias.as_ptr(),
                     self.expert_weights.as_ptr().cast_mut(),
                     self.expert_ids.as_ptr().cast_mut(),
                     n,
-                    EXPERTS as i32,
+                    count_i32(EXPERTS),
                     top_k,
                     1.5,
                     s,
-                ),
-                "DFly2 routing",
-            )?;
-            check_cuda(
+                )
+            },
+            "DFly2 routing",
+        )?;
+        check_cuda(
+            // SAFETY: Routes come from the gate above on `s`; the expert table holds all
+            // `EXPERTS` native MXFP4 experts on this GPU (`load_experts` checks it); `expert_act`,
+            // `expert_partials` and `expert_plan` are sized for `BLOCK` rows and `TOP_K` routes;
+            // `update` holds `BLOCK` hidden rows (the shared-expert output written above on `s`).
+            unsafe {
                 ffi::ds_gguf_dfly2_moe(
                     self.norm.as_ptr(),
                     self.expert_ids.as_ptr(),
@@ -528,13 +566,13 @@ impl Stage {
                     self.expert_plan.as_ptr().cast_mut(),
                     self.update.as_ptr().cast_mut(),
                     n,
-                    D as i32,
-                    FF as i32,
+                    count_i32(D),
+                    count_i32(FF),
                     s,
-                ),
-                "DFly2 routed experts and shared sum",
-            )
-        }
+                )
+            },
+            "DFly2 routed experts and shared sum",
+        )
     }
 }
 
@@ -605,51 +643,71 @@ impl Fusion {
         })
     }
 
+    /// Fuses the target hidden row at `hidden` with the block embeddings into the first
+    /// stage's collapsed and residual inputs.
+    ///
+    /// `hidden` must point at one live target hidden row of `D` values that stays valid until
+    /// the stage stream has run the queued work.
     fn forward(&self, hidden: *const u16, stage: &Stage) -> Result<()> {
         let stream = &stage.stream;
-        rmsnorm(
-            self.embeds.as_ptr(),
-            &self.embed_norm,
-            self.input.as_ptr().cast_mut(),
-            D,
-            D,
-            1,
-            stream,
-        )?;
-        // SAFETY: The two independent normalized rows make one concatenated projection input.
+        // SAFETY: `embeds` holds `BLOCK` rows and `input` holds `2 * D` values; this norms the
+        // first row into the first half. Ordered on the stage stream.
         unsafe {
             rmsnorm(
-                hidden,
-                &self.hidden_norm,
-                self.input.as_ptr().add(D).cast_mut(),
+                self.embeds.as_ptr(),
+                &self.embed_norm,
+                self.input.as_ptr().cast_mut(),
                 D,
                 D,
                 1,
                 stream,
             )?;
-            check_cuda(
+        }
+        // The two independent normalized rows make one concatenated projection input.
+        // SAFETY: `hidden` is one live target row (the caller of `Dfly2::draft` provides it and
+        // keeps it live until the stream syncs); the output is the second half of `input`.
+        unsafe {
+            rmsnorm(
+                hidden,
+                &self.hidden_norm,
+                self.input.as_ptr().wrapping_add(D).cast_mut(),
+                D,
+                D,
+                1,
+                stream,
+            )?;
+        }
+        check_cuda(
+            // SAFETY: `input` holds the `2 * D` normed values written above on this stream and
+            // `output` holds one row of `D`.
+            unsafe {
                 self.project.project(
                     self.input.as_ptr(),
                     self.output.as_ptr().cast_mut(),
                     1,
                     stream.raw(),
-                ),
-                "DFly2 fusion projection",
-            )?;
-            check_cuda(
+                )
+            },
+            "DFly2 fusion projection",
+        )?;
+        check_cuda(
+            // SAFETY: `embeds` holds `BLOCK` rows, `output` the projected row, and the first
+            // stage's `collapsed` and `residual` hold `BLOCK` rows of `D` and `HC * D`; all
+            // on GPU 0 and ordered on its stage stream.
+            unsafe {
                 ffi::ds_dfly2_fuse_expand(
                     self.embeds.as_ptr(),
                     self.output.as_ptr(),
                     self.gate.as_ptr(),
                     stage.collapsed.as_ptr().cast_mut(),
                     stage.residual.as_ptr().cast_mut(),
-                    D as i32,
-                    HC as i32,
+                    count_i32(D),
+                    count_i32(HC),
                     stream.raw(),
-                ),
-                "DFly2 fusion and mHC expansion",
-            )
-        }
+                )
+            },
+            "DFly2 fusion and mHC expansion",
+        )
     }
 }
 
@@ -705,9 +763,12 @@ impl Correction {
         stream: &CudaStream,
     ) -> Result<()> {
         let s = stream.raw();
-        // SAFETY: Slot order ensures all causal keys were written earlier on this stream.
+        // Slot order ensures all causal keys were written earlier on this stream.
+        let hidden = self.hidden.as_ptr().wrapping_add(slot * D);
+        // SAFETY: `self.hidden` holds `BLOCK` rows of `D` and `slot < BLOCK`, so `hidden` is one
+        // full row; `input` holds `2 * D` values and this writes the first half. Ordered on
+        // `stream`.
         unsafe {
-            let hidden = self.hidden.as_ptr().add(slot * D);
             rmsnorm(
                 hidden,
                 &self.hidden_norm,
@@ -717,45 +778,63 @@ impl Correction {
                 1,
                 stream,
             )?;
+        }
+        // SAFETY: `embedding` holds one row of `D` (written by `embed` on this stream) and
+        // the output is the second half of `input`.
+        unsafe {
             rmsnorm(
                 self.embedding.as_ptr(),
                 &self.embed_norm,
-                self.input.as_ptr().add(D).cast_mut(),
+                self.input.as_ptr().wrapping_add(D).cast_mut(),
                 D,
                 D,
                 1,
                 stream,
             )?;
-            let rows = DraftRows {
-                count: 1,
-                positions: rows.positions.add(slot),
-                rope: rows.rope,
-            };
+        }
+        let rows = DraftRows {
+            count: 1,
+            positions: rows.positions.wrapping_add(slot),
+            rope: rows.rope,
+        };
+        // SAFETY: `input` holds the normed row written above; `block_keys` holds `BLOCK` key
+        // rows and `slot < BLOCK`; the correction scratch is allocated for one row; and
+        // `rows.positions` points at this slot's entry of the `BLOCK` draft positions.
+        unsafe {
             self.attention.project_qkv(
                 self.input.as_ptr(),
-                self.block_keys.as_ptr().add(slot * KV).cast_mut(),
+                self.block_keys.as_ptr().wrapping_add(slot * KV).cast_mut(),
                 &self.scratch,
                 &rows,
                 stream,
             )?;
-            // The anchor contributes the first causal key but does not produce a proposal.
-            if slot == 0 {
-                return Ok(());
-            }
-            self.attention.read(
-                &stage.kv,
-                &stage.indices,
-                &self.scratch,
-                &rows,
-                CONTEXT_WIDTH,
-                stream,
-            )?;
-            check_cuda(
+        }
+        // The anchor contributes the first causal key but does not produce a proposal.
+        if slot == 0 {
+            return Ok(());
+        }
+        self.attention.read(
+            &stage.kv,
+            &stage.indices,
+            &self.scratch,
+            &rows,
+            CONTEXT_WIDTH,
+            stream,
+        )?;
+        check_cuda(
+            // SAFETY: `input` holds the normed row and `gate` holds `HEADS` values; ordered on
+            // `s`.
+            unsafe {
                 self.block_gate
-                    .project(self.input.as_ptr(), self.gate.as_ptr().cast_mut(), 1, s),
-                "DFly2 correction gates",
-            )?;
-            check_cuda(
+                    .project(self.input.as_ptr(), self.gate.as_ptr().cast_mut(), 1, s)
+            },
+            "DFly2 correction gates",
+        )?;
+        check_cuda(
+            // SAFETY: Reads the query and the gates written above and the first `slot + 1`
+            // block keys (written by earlier slots on this stream), and adds into the one
+            // attention row in `read`.
+            unsafe {
                 ffi::ds_dfly2_add_block_attention(
                     self.scratch.q.as_ptr(),
                     self.block_keys.as_ptr(),
@@ -764,40 +843,52 @@ impl Correction {
                     self.block_rel_bias.as_ptr(),
                     self.block_sink.as_ptr(),
                     self.scratch.read.as_ptr().cast_mut(),
-                    slot as i32,
+                    count_i32(slot),
                     s,
-                ),
-                "DFly2 correction causal attention",
-            )?;
-            self.attention
-                .output(&self.scratch, &self.output, &rows, stream)?;
-            self.ffn.forward(
-                &self.input,
-                &self.ffn_output,
-                &self.ffn_scratch,
-                1,
-                D,
-                0.0,
-                stream,
-            )?;
-            check_cuda(
+                )
+            },
+            "DFly2 correction causal attention",
+        )?;
+        self.attention
+            .output(&self.scratch, &self.output, &rows, stream)?;
+        self.ffn.forward(
+            &self.input,
+            &self.ffn_output,
+            &self.ffn_scratch,
+            1,
+            0.0,
+            stream,
+        )?;
+        check_cuda(
+            // SAFETY: `output` and `ffn_output` each hold one row of `D`, written above on `s`.
+            unsafe {
                 ffi::ds_bf16_add_inplace(
                     self.output.as_ptr().cast_mut(),
                     self.ffn_output.as_ptr(),
-                    D as i32,
+                    count_i32(D),
                     s,
-                ),
-                "DFly2 correction sum",
-            )?;
-            check_cuda(
-                ffi::ds_bf16_add_inplace(self.output.as_ptr().cast_mut(), hidden, D as i32, s),
-                "DFly2 correction residual",
-            )
-        }
+                )
+            },
+            "DFly2 correction sum",
+        )?;
+        check_cuda(
+            // SAFETY: `hidden` is the full row of `self.hidden` checked above.
+            unsafe {
+                ffi::ds_bf16_add_inplace(self.output.as_ptr().cast_mut(), hidden, count_i32(D), s)
+            },
+            "DFly2 correction residual",
+        )
     }
 }
 
-fn rmsnorm(
+/// Queues an RMS norm of `rows` rows of `weight.len()` values on `stream`.
+///
+/// # Safety
+///
+/// `input` must hold `rows` initialized rows at `input_stride` and `output` must have room
+/// for `rows` rows at `output_stride`, each at least `weight.len()` wide. Both must stay live
+/// until `stream` runs the work, and every other access must be ordered with it.
+unsafe fn rmsnorm(
     input: *const u16,
     weight: &DeviceBuf<f32>,
     output: *mut u16,
@@ -806,17 +897,18 @@ fn rmsnorm(
     rows: usize,
     stream: &CudaStream,
 ) -> Result<()> {
-    // Callers pass initialized input and writable output of the width of the norm weight.
     check_cuda(
+        // SAFETY: The caller guarantees the input and output ranges (see `# Safety`); the
+        // weight buffer holds `weight.len()` values.
         unsafe {
             ffi::ds_dfly2_rmsnorm_bf16(
                 input,
-                input_stride as i32,
+                count_i32(input_stride),
                 weight.as_ptr(),
                 output,
-                output_stride as i32,
-                rows as i32,
-                weight.len() as i32,
+                count_i32(output_stride),
+                count_i32(rows),
+                count_i32(weight.len()),
                 ds41::RMS_NORM_EPS,
                 1,
                 stream.raw(),
@@ -826,25 +918,36 @@ fn rmsnorm(
     )
 }
 
-fn embed(
+/// Queues the embedding lookup of `rows` tokens into `out` on `stream`.
+///
+/// # Safety
+///
+/// `tokens` must point at `rows` token IDs that stay live and unchanged until `stream` runs
+/// the lookup, and `out` must hold at least `rows` rows of `D`.
+unsafe fn embed(
     table: &GgufEmbedding,
     tokens: *const u32,
     out: &DeviceBuf<u16>,
     rows: usize,
     stream: &CudaStream,
 ) -> Result<()> {
+    #[expect(
+        clippy::as_conversions,
+        reason = "reads the #[repr(i32)] discriminant of DsGgufType for the kernel ABI; lossless"
+    )]
+    let format = table.format as i32;
     // SAFETY: The target's mapped lookup table and the validated token rows outlive the stream.
     check_cuda(
         unsafe {
             ffi::ds_gguf_embed_expand_hc_bf16_checked(
-                table.format as i32,
+                format,
                 tokens,
                 table.packed.as_ptr(),
                 out.as_ptr().cast_mut(),
-                rows as i32,
-                D as i32,
+                count_i32(rows),
+                count_i32(D),
                 1,
-                ds41::VOCAB_SIZE as u64,
+                crate::nums::count_u64(ds41::VOCAB_SIZE),
                 stream.raw(),
             )
         },
@@ -922,8 +1025,8 @@ impl Dfly2 {
                     compressed,
                     stage.kv.as_ptr().cast_mut(),
                     stage.indices.as_ptr().cast_mut(),
-                    window_capacity as i32,
-                    CONTEXT_WIDTH as i32,
+                    count_i32(window_capacity),
+                    count_i32(CONTEXT_WIDTH),
                     stage.stream.raw(),
                 )
             },
@@ -931,6 +1034,10 @@ impl Dfly2 {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "signature shared with the speculation caller in model/speculation.rs"
+    )]
     pub(super) fn draft(
         &mut self,
         rig: &RigCluster,
@@ -970,13 +1077,17 @@ impl Dfly2 {
             let stream = &stage.stream;
             rig.set_device(gpu)?;
             if index == 0 {
-                embed(
-                    table,
-                    self.tokens.as_ptr(),
-                    &self.fusion.embeds,
-                    BLOCK,
-                    stream,
-                )?;
+                // SAFETY: `self.tokens` holds the `BLOCK` token IDs filled above, unchanged until
+                // this stream syncs below; `embeds` holds `BLOCK` rows.
+                unsafe {
+                    embed(
+                        table,
+                        self.tokens.as_ptr(),
+                        &self.fusion.embeds,
+                        BLOCK,
+                        stream,
+                    )?;
+                }
                 self.fusion.forward(hidden, stage)?;
                 if let Some(observe) = observer.as_deref_mut() {
                     observe("fusion", &stage.collapsed, stream)?;
@@ -1028,14 +1139,14 @@ impl Dfly2 {
         // The correction kernels read them through peer access on the LM head GPU.
         rig.set_device(GGUF_HEAD_GPU)?;
         let stream = &self.correction_stream;
-        let stochastic = temperature > 0.0;
+        let sampling = ProposalSampling::for_temperature(temperature);
         if observer.is_some() {
-            self.correct_and_sample(table, head, &rows, stochastic, observer)?;
+            self.correct_and_sample(table, head, &rows, sampling, observer)?;
         } else {
-            self.correction_graphs[usize::from(stochastic)]
+            self.correction_graphs[sampling.graph_index()]
                 .borrow_mut()
                 .enqueue(stream, |_| {
-                    self.correct_and_sample(table, head, &rows, stochastic, None)
+                    self.correct_and_sample(table, head, &rows, sampling, None)
                 })?;
         }
         stream.sync()?;
@@ -1054,75 +1165,118 @@ impl Dfly2 {
         table: &GgufEmbedding,
         head: &ProjectionWeight,
         rows: &DraftRows,
-        stochastic: bool,
+        sampling: ProposalSampling,
         mut observer: Option<&mut DraftObserver<'_>>,
     ) -> Result<()> {
         let stage = &self.stages[2];
         let stream = &self.correction_stream;
-        rmsnorm(
-            stage.collapsed.as_ptr(),
-            &self.output_norm,
-            self.correction.hidden.as_ptr().cast_mut(),
-            D,
-            D,
-            BLOCK,
-            stream,
-        )?;
+        // SAFETY: The last stage's `collapsed` holds `BLOCK` rows of `D`, synchronized by its
+        // stream and read here through peer access; `correction.hidden` holds `BLOCK` rows.
+        unsafe {
+            rmsnorm(
+                stage.collapsed.as_ptr(),
+                &self.output_norm,
+                self.correction.hidden.as_ptr().cast_mut(),
+                D,
+                D,
+                BLOCK,
+                stream,
+            )?;
+        }
         if let Some(observe) = observer.as_deref_mut() {
             observe("output_norm", &self.correction.hidden, stream)?;
         }
+        let vocab = count_i32(ds41::VOCAB_SIZE);
         for slot in 0..BLOCK {
             // Slot zero and slot one both use the anchor embedding.
             let previous = slot.saturating_sub(1);
-            // SAFETY: Tokens and logits stay live on the stream. Each sample is written before the next lookup.
+            // Tokens and logits stay live on the stream. Each sample is written before the
+            // next lookup.
+            // SAFETY: `previous < BLOCK`, so this is one of the `BLOCK` pinned token IDs; the
+            // sample for it was written by an earlier iteration on this stream.
             unsafe {
                 embed(
                     table,
-                    self.tokens.as_ptr().add(previous),
+                    self.tokens.as_ptr().wrapping_add(previous),
                     &self.correction.embedding,
                     1,
                     stream,
                 )?;
-                self.correction.forward(stage, slot, rows, stream)?;
-                if slot == 0 {
-                    continue;
-                }
-                if let Some(observe) = observer.as_deref_mut() {
-                    observe(
-                        ["corr.1", "corr.2", "corr.3", "corr.4", "corr.5"][previous],
-                        &self.correction.output,
-                        stream,
-                    )?;
-                }
-                let logits = self
-                    .logits
-                    .as_ptr()
-                    .add(previous * ds41::VOCAB_SIZE)
-                    .cast_mut();
-                let vocab = ds41::VOCAB_SIZE as i32;
-                check_cuda(
-                    head.project_f32(self.correction.output.as_ptr(), logits, 1, stream.raw()),
-                    "DFly2 LM head",
+            }
+            self.correction.forward(stage, slot, rows, stream)?;
+            if slot == 0 {
+                continue;
+            }
+            if let Some(observe) = observer.as_deref_mut() {
+                observe(
+                    ["corr.1", "corr.2", "corr.3", "corr.4", "corr.5"][previous],
+                    &self.correction.output,
+                    stream,
                 )?;
-                let output = self.tokens.as_ptr().add(slot).cast_mut();
-                let status = if stochastic {
+            }
+            // `previous < PROPOSALS` here, so this is one full row of the
+            // `PROPOSALS * VOCAB_SIZE` logits.
+            let logits = self
+                .logits
+                .as_ptr()
+                .wrapping_add(previous * ds41::VOCAB_SIZE)
+                .cast_mut();
+            check_cuda(
+                // SAFETY: `correction.output` holds the corrected row written above and
+                // `logits` is one full vocabulary row; ordered on the correction stream.
+                unsafe { head.project_f32(self.correction.output.as_ptr(), logits, 1, stream.raw()) },
+                "DFly2 LM head",
+            )?;
+            // `slot < BLOCK`, so this is one of the pinned token IDs.
+            let output = self.tokens.as_ptr().wrapping_add(slot).cast_mut();
+            let status = match sampling {
+                // SAFETY: Reads the logits row written above, the pinned temperature, top-p and
+                // `random[previous]` (`previous < PROPOSALS`), and writes one token to `output`.
+                ProposalSampling::TopP => unsafe {
                     ffi::ds_sample_top_p_f32(
                         logits,
                         self.temperature.as_ptr(),
                         self.top_p.as_ptr(),
-                        self.random.as_ptr().add(previous),
+                        self.random.as_ptr().wrapping_add(previous),
                         output,
                         1,
                         vocab,
                         stream.raw(),
                     )
-                } else {
+                },
+                // SAFETY: Reads the logits row written above and writes one token to `output`.
+                ProposalSampling::Argmax => unsafe {
                     ffi::ds_argmax_f32(logits, output, 1, vocab, stream.raw())
-                };
-                check_cuda(status, "DFly2 sample proposal")?;
-            }
+                },
+            };
+            check_cuda(status, "DFly2 sample proposal")?;
         }
         Ok(())
+    }
+}
+
+/// How the correction head picks each proposal token.
+#[derive(Clone, Copy)]
+enum ProposalSampling {
+    /// Greedy: take the highest logit.
+    Argmax,
+    /// Temperature and top-p sampling with the pinned random draws.
+    TopP,
+}
+
+impl ProposalSampling {
+    /// Samples when `temperature > 0`, otherwise takes the argmax.
+    fn for_temperature(temperature: f32) -> Self {
+        if temperature > 0.0 {
+            Self::TopP
+        } else {
+            Self::Argmax
+        }
+    }
+
+    /// Index of the correction graph captured for this mode (`0` greedy, `1` sampled).
+    fn graph_index(self) -> usize {
+        usize::from(matches!(self, Self::TopP))
     }
 }
 
