@@ -39,12 +39,16 @@ pub struct AppState {
     pub arenas: ArenaPool,
     /// Model IDs listed by `GET /v1/models` and accepted in requests.
     pub served_models: Vec<String>,
+    /// Reasoning token budget per turn (`ds serve --thinking-budget`); `None` means no cap.
+    /// A request's `thinking_token_budget` overrides it.
+    pub thinking_budget: Option<usize>,
 }
 
 impl std::fmt::Debug for AppState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppState")
             .field("served_models", &self.served_models)
+            .field("thinking_budget", &self.thinking_budget)
             .finish_non_exhaustive()
     }
 }
@@ -286,6 +290,17 @@ pub(crate) fn prepare_generation(
         ));
     }
 
+    let thinking_budget = resolve_thinking_budget(state.thinking_budget, req.thinking_token_budget)
+        .map_err(|message| {
+            error_response(
+                400,
+                message,
+                "invalid_request_error",
+                Some("thinking_token_budget"),
+                "invalid_value",
+            )
+        })?;
+
     let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let gen_req = GenerationRequest {
         request_id,
@@ -297,6 +312,7 @@ pub(crate) fn prepare_generation(
         ignore_eos: req.ignore_eos.unwrap_or(false),
         has_tools: tools_allowed && !req.tools.is_empty(),
         thinking_enabled,
+        thinking_budget: thinking_budget.filter(|_| thinking_enabled),
         images: prepared_images,
     };
 
@@ -311,6 +327,27 @@ pub(crate) fn prepare_generation(
     })?;
 
     Ok((rx, prompt_len, thinking_enabled))
+}
+
+/// The reasoning token budget of one request: its `thinking_token_budget` when present
+/// (`-1` meaning no cap), otherwise the server's `--thinking-budget`.
+///
+/// # Errors
+///
+/// Returns a client-facing message for a request value below `-1`.
+fn resolve_thinking_budget(
+    server: Option<usize>,
+    request: Option<i64>,
+) -> Result<Option<usize>, String> {
+    match request {
+        None => Ok(server),
+        Some(-1) => Ok(None),
+        Some(tokens) => usize::try_from(tokens).map(Some).map_err(|_| {
+            format!(
+                "thinking_token_budget must be -1 (no cap) or a token count >= 0 (got {tokens})"
+            )
+        }),
+    }
 }
 
 fn health(state: &AppState) -> HttpResponse {
@@ -1064,6 +1101,14 @@ mod tests {
     }
 
     fn spawn_test_server(mode: EngineMode, admission_override: Option<EngineMode>) -> (MonoioServerHandle, ureq::Agent) {
+        spawn_test_server_with_thinking_budget(mode, admission_override, None)
+    }
+
+    fn spawn_test_server_with_thinking_budget(
+        mode: EngineMode,
+        admission_override: Option<EngineMode>,
+        thinking_budget: Option<usize>,
+    ) -> (MonoioServerHandle, ureq::Agent) {
         let engine = match admission_override {
             Some(adm) => EngineHandle::spawn_mock_for_admission_test(adm, 4).unwrap(),
             None => EngineHandle::spawn(mode, PathBuf::new(), 4, None).unwrap(),
@@ -1076,6 +1121,7 @@ mod tests {
                 "current".into(),
                 "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
             ],
+            thinking_budget,
         });
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let srv = spawn_monoio_server(addr, &state, 2).expect("spawn monoio server");
@@ -1786,6 +1832,224 @@ mod tests {
         assert!(prom.contains("ds_server_load_peak_concurrency{"));
         assert!(prom.contains("window=\"60m\""));
 
+        srv.shutdown_and_join();
+    }
+
+    /// The mock engine's scripted reasoning (`ds_engine::scheduler`'s coding-agent script):
+    /// two reasoning chunks, one token each, then `</think>` and the answer or tool call.
+    const MOCK_REASONING_1: &str = "Analyzing the Rust workspace and server60 kernel layout. ";
+    const MOCK_REASONING_2: &str =
+        "Verifying arena allocator lifetimes and zero-copy UVA staging.\n";
+
+    fn post_json(agent: &ureq::Agent, url: &str, body: &Value) -> Value {
+        agent.post(url).send_json(body.clone()).unwrap().into_json().unwrap()
+    }
+
+    /// The reasoning text and the visible text of a non-streaming Responses reply.
+    fn reasoning_and_answer(reply: &Value) -> (String, String) {
+        let mut reasoning = String::new();
+        for item in reply["output"].as_array().unwrap() {
+            if item["type"] == "reasoning" {
+                for part in item["content"].as_array().unwrap() {
+                    reasoning.push_str(part["text"].as_str().unwrap());
+                }
+            }
+        }
+        (reasoning, reply["output_text"].as_str().unwrap().to_string())
+    }
+
+    fn reasoning_tokens(reply: &Value) -> u64 {
+        reply["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn thinking_budget_is_off_by_default_and_minus_one_lifts_the_server_cap() {
+        let request = json!({"model": "current", "input": "Write fib.", "max_output_tokens": 64});
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let url = format!("http://{}/v1/responses", srv.local_addr());
+        let default_reply = post_json(&agent, &url, &request);
+        srv.shutdown_and_join();
+
+        // No flag and no field: the whole scripted reasoning, then the answer.
+        let (reasoning, answer) = reasoning_and_answer(&default_reply);
+        assert_eq!(reasoning, format!("{MOCK_REASONING_1}{MOCK_REASONING_2}"));
+        assert!(answer.contains("COHERENT_PY_OK"), "{answer}");
+        assert_eq!(reasoning_tokens(&default_reply), 2);
+
+        // A server cap lifted by the request's -1 gives the same reply as no cap at all.
+        let (srv, agent) = spawn_test_server_with_thinking_budget(EngineMode::Mock, None, Some(1));
+        let url = format!("http://{}/v1/responses", srv.local_addr());
+        let mut lifted = request;
+        lifted["thinking_token_budget"] = json!(-1);
+        let lifted_reply = post_json(&agent, &url, &lifted);
+        srv.shutdown_and_join();
+        assert_eq!(reasoning_and_answer(&lifted_reply), (reasoning, answer));
+        assert_eq!(lifted_reply["usage"], default_reply["usage"]);
+        assert_eq!(lifted_reply["status"], default_reply["status"]);
+        assert_eq!(
+            lifted_reply["incomplete_details"],
+            default_reply["incomplete_details"]
+        );
+    }
+
+    #[test]
+    fn thinking_budget_closes_reasoning_and_the_answer_follows() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let url = format!("http://{}/v1/responses", srv.local_addr());
+        // A tiny output limit closes at the hard limit; no limit closes at the first sentence
+        // end past the budget. The first scripted chunk ends a sentence, so both close there.
+        for request in [
+            json!({"model": "current", "input": "Write fib.", "max_output_tokens": 64,
+                   "thinking_token_budget": 1}),
+            json!({"model": "current", "input": "Write fib.", "thinking_token_budget": 1}),
+        ] {
+            let reply = post_json(&agent, &url, &request);
+            let (reasoning, answer) = reasoning_and_answer(&reply);
+            assert_eq!(reasoning, MOCK_REASONING_1, "{request}");
+            assert!(!reasoning.contains("</think>"), "{reasoning}");
+            assert!(answer.contains("COHERENT_PY_OK"), "{answer}");
+            assert_eq!(reasoning_tokens(&reply), 1, "{request}");
+            assert_eq!(reply["status"], "completed");
+        }
+        // A budget the reasoning never reaches changes nothing.
+        let reply = post_json(
+            &agent,
+            &url,
+            &json!({"model": "current", "input": "Write fib.", "thinking_token_budget": 100}),
+        );
+        assert_eq!(
+            reasoning_and_answer(&reply).0,
+            format!("{MOCK_REASONING_1}{MOCK_REASONING_2}")
+        );
+        srv.shutdown_and_join();
+    }
+
+    #[test]
+    fn server_thinking_budget_applies_unless_the_request_overrides_it() {
+        let (srv, agent) = spawn_test_server_with_thinking_budget(EngineMode::Mock, None, Some(1));
+        let url = format!("http://{}/v1/responses", srv.local_addr());
+        let capped = post_json(&agent, &url, &json!({"model": "current", "input": "Write fib."}));
+        assert_eq!(reasoning_and_answer(&capped).0, MOCK_REASONING_1);
+        let raised = post_json(
+            &agent,
+            &url,
+            &json!({"model": "current", "input": "Write fib.", "thinking_token_budget": 100}),
+        );
+        assert_eq!(
+            reasoning_and_answer(&raised).0,
+            format!("{MOCK_REASONING_1}{MOCK_REASONING_2}")
+        );
+        // With reasoning off there is nothing to cap.
+        let chat_mode = post_json(
+            &agent,
+            &url,
+            &json!({"model": "current", "input": "Write fib.", "reasoning": {"effort": "none"}}),
+        );
+        assert_eq!(reasoning_and_answer(&chat_mode).0, "");
+        assert!(reasoning_and_answer(&chat_mode).1.contains("COHERENT_PY_OK"));
+        srv.shutdown_and_join();
+    }
+
+    #[test]
+    fn thinking_budget_rejects_values_below_minus_one_on_both_routes() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let addr = srv.local_addr();
+        let requests = [
+            ("/v1/responses", json!({"model": "current", "input": "hi", "thinking_token_budget": -2})),
+            (
+                "/v1/chat/completions",
+                json!({"model": "current", "messages": [{"role": "user", "content": "hi"}],
+                       "thinking_token_budget": -2}),
+            ),
+        ];
+        for (path, request) in requests {
+            match agent.post(&format!("http://{addr}{path}")).send_json(request) {
+                Err(ureq::Error::Status(400, response)) => {
+                    let body: Value = response.into_json().unwrap();
+                    assert_eq!(body["error"]["param"], "thinking_token_budget", "{path}");
+                    assert_eq!(body["error"]["code"], "invalid_value", "{path}");
+                }
+                other => panic!("expected 400 on {path}, got {other:?}"),
+            }
+        }
+        srv.shutdown_and_join();
+    }
+
+    #[test]
+    fn capped_streaming_reply_closes_reasoning_before_the_tool_call() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let url = format!("http://{}/v1/responses", srv.local_addr());
+        let sse = agent
+            .post(&url)
+            .send_json(json!({
+                "model": "current",
+                "input": "Read lib.rs.",
+                "stream": true,
+                "thinking_token_budget": 1,
+                "tools": [{"type": "function", "name": "read_file",
+                           "parameters": {"type": "object",
+                                          "properties": {"path": {"type": "string"}}}}]
+            }))
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let events: Vec<Value> = sse
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        let position = |kind: &str| kinds.iter().position(|k| *k == kind).unwrap();
+        let reasoning: String = events
+            .iter()
+            .filter(|e| e["type"] == "response.reasoning_text.delta")
+            .map(|e| e["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(reasoning, MOCK_REASONING_1);
+        let call_added = events
+            .iter()
+            .position(|e| {
+                e["type"] == "response.output_item.added" && e["item"]["type"] == "function_call"
+            })
+            .unwrap();
+        assert!(position("response.reasoning_text.done") < call_added, "{kinds:?}");
+        assert_eq!(kinds.last(), Some(&"response.completed"), "{kinds:?}");
+        let done = events.last().unwrap();
+        let call = done["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(call["name"], "read_file");
+        let arguments: Value = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments["path"], "crates/ds-cuda/src/lib.rs");
+        assert_eq!(
+            done["response"]["usage"]["output_tokens_details"]["reasoning_tokens"],
+            1
+        );
+        srv.shutdown_and_join();
+    }
+
+    #[test]
+    fn chat_completions_honors_thinking_token_budget() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let url = format!("http://{}/v1/chat/completions", srv.local_addr());
+        let request = |budget: Value| {
+            json!({"model": "current", "messages": [{"role": "user", "content": "Write fib."}],
+                   "thinking_token_budget": budget})
+        };
+        let capped = post_json(&agent, &url, &request(json!(1)));
+        let message = &capped["choices"][0]["message"];
+        assert_eq!(message["reasoning_content"], MOCK_REASONING_1);
+        assert!(message["content"].as_str().unwrap().contains("COHERENT_PY_OK"));
+        assert_eq!(capped["usage"]["completion_tokens_details"]["reasoning_tokens"], 1);
+        let uncapped = post_json(&agent, &url, &request(json!(-1)));
+        assert_eq!(
+            uncapped["choices"][0]["message"]["reasoning_content"],
+            format!("{MOCK_REASONING_1}{MOCK_REASONING_2}")
+        );
         srv.shutdown_and_join();
     }
 }

@@ -9,6 +9,7 @@ pub mod model;
 mod nums;
 mod router_audit;
 pub mod scheduler;
+pub mod think_budget;
 pub mod trace_dump;
 pub mod vision;
 
@@ -23,6 +24,7 @@ pub use scheduler::{
     EngineHandle, EngineMode, GenerationRequest, RequestStats, StreamEvent,
     actual_max_context_tokens, available_output_tokens, validate_admission_bounds,
 };
+pub use think_budget::{THINK_GRACE, THINK_TINY_LIMIT, ThinkLimits};
 pub use trace_dump::{
     StepTraceEvent, TraceToggleResult, active_trace_dir, is_trace_active, record_engine_step,
     record_http_request, toggle_trace_capture, trace_elapsed_ms,

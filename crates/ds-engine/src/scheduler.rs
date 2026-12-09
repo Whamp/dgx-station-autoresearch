@@ -51,6 +51,7 @@ use crate::model::{
     PREFIX_WIN_BLOCK, RIG_ACTUAL_MAX_CONTEXT_TOKENS, RigModelRunner, WINDOW_RING_CAP,
     init_rng_state, prefill_block_has_dspark_seed,
 };
+use crate::think_budget::{THINK_END_TEXT, ThinkingCap};
 
 static NEXT_UNSEEDED_RNG: AtomicU64 = AtomicU64::new(0xD1B5_4A32_D192_ED03u64);
 
@@ -100,6 +101,9 @@ pub struct GenerationRequest {
     pub has_tools: bool,
     /// Thinking mode is on (selects the scripted reasoning in mock mode).
     pub thinking_enabled: bool,
+    /// Reasoning token budget for this turn, or `None` for no cap. It applies only when
+    /// `thinking_enabled` is set; see [`crate::think_budget`] for how the reasoning closes.
+    pub thinking_budget: Option<usize>,
     /// Prepared images referenced by the prompt.
     pub images: Vec<ds_frontend::PreparedImage>,
 }
@@ -312,6 +316,28 @@ struct ActiveSeq {
     prompt_stats_sent: bool,
     scripted_chunks: Option<VecDeque<String>>,
     encoded_images: Vec<crate::vision::EncodedImage>,
+    /// The thinking budget's state while the request has one; `None` leaves decoding unchanged.
+    think: Option<ThinkingCap>,
+}
+
+impl ActiveSeq {
+    /// The most tokens the next decode step may emit: the output still allowed, clipped by
+    /// the thinking budget so a forced `</think>` always lands on a one-token step.
+    fn emit_limit(&self) -> usize {
+        let left = self.req.max_output_tokens.saturating_sub(self.generated);
+        self.think.as_ref().map_or(left, |cap| left.min(cap.emit_limit()))
+    }
+
+    /// Logs the thinking budget closing this sequence's reasoning.
+    fn log_budget_close(&self) {
+        if let Some(cap) = &self.think {
+            info!(
+                request_id = %self.req.request_id,
+                reasoning_tokens = cap.reasoning_tokens(),
+                "thinking budget reached: closed the reasoning with </think>"
+            );
+        }
+    }
 }
 
 const PROMPT_LOOKUP_PROMPT_TAIL: usize = 32_768;
@@ -808,6 +834,7 @@ impl EngineHandle {
                         matches!(mode, EngineMode::RigFull | EngineMode::RigProbe)
                             .then_some(max_context_tokens),
                         pad_cid,
+                        tok_for_thread.as_ref(),
                     );
                     if let Some((t0, prev_wait)) = trace_admit_t0 {
                         crate::trace_dump::record_engine_step(&crate::trace_dump::StepTraceEvent {
@@ -1237,8 +1264,7 @@ impl EngineHandle {
                                 if decode_indices.len() == 1 && (r.has_dspark() || r.has_dfly2()) {
                                     let d_idx = decode_indices[0];
                                     let seq = &active[d_idx];
-                                    let max_emit =
-                                        seq.req.max_output_tokens.saturating_sub(seq.generated);
+                                    let max_emit = seq.emit_limit();
                                     if (slot_dspark_synced[seq.seq_slot] || r.has_dfly2())
                                         && max_emit >= 2
                                         && seq.pos > 0
@@ -1415,7 +1441,7 @@ impl EngineHandle {
                                             && decode_indices.iter().all(|&idx| {
                                                 let seq = &active[idx];
                                                 slot_dspark_synced[seq.seq_slot]
-                                                    && seq.req.max_output_tokens.saturating_sub(seq.generated) >= 2
+                                                    && seq.emit_limit() >= 2
                                                     && seq.pos > 0
                                                     && seq.pos + proposals + 1 < max_context_tokens
                                             })
@@ -1471,22 +1497,12 @@ impl EngineHandle {
                                         for (row, &token) in batch.iter_mut().zip(output) {
                                             let idx = active.iter().position(|seq| seq.seq_slot == row.slot)
                                                 .expect("decode slot remains active until its microbatch finishes");
-                                            let window = &mut slot_pair_window[row.slot];
-                                            let woke = if token == ds41::THINK_END_TOKEN_ID {
-                                                window.on_think_end()
-                                            } else {
-                                                window.on_ar_token()
-                                            };
-                                            if is_pair_decode && woke {
-                                                reprobe_pair = true;
-                                            }
                                             let consumed_tok = row.token;
                                             let cid = engram_hasher_for_thread.as_deref()
                                                 .map_or(pad_cid, |hasher| hasher.compress_id(consumed_tok));
                                             row.history.rotate_left(1);
                                             row.history[2] = cid;
                                             row.position += 1;
-                                            row.token = token;
                                             let seq = &mut active[idx];
                                             seq.engram_hist = row.history;
                                             seq.pos = crate::nums::idx_usize(row.position);
@@ -1500,7 +1516,7 @@ impl EngineHandle {
                                             {
                                                 slot_dspark_synced[row.slot] = true;
                                             }
-                                            if let Some(snap) = emit_rig_tokens_and_retire(
+                                            let snap = emit_rig_tokens_and_retire(
                                                 &mut active,
                                                 idx,
                                                 &[token],
@@ -1513,11 +1529,26 @@ impl EngineHandle {
                                                 &slot_dspark_us,
                                                 &stats_tx_thread,
                                                 &metrics_thread,
-                                            ) {
-                                                finished_snaps.push(snap);
-                                            } else if active
+                                            );
+                                            let alive = active
                                                 .get(idx)
-                                                .is_some_and(|s| s.seq_slot == row.slot)
+                                                .is_some_and(|s| s.seq_slot == row.slot);
+                                            // The emitted token, which the thinking budget may
+                                            // have replaced with </think>, is the row's next input.
+                                            let token = if alive { active[idx].last_token } else { token };
+                                            row.token = token;
+                                            let window = &mut slot_pair_window[row.slot];
+                                            let woke = if token == ds41::THINK_END_TOKEN_ID {
+                                                window.on_think_end()
+                                            } else {
+                                                window.on_ar_token()
+                                            };
+                                            if is_pair_decode && woke {
+                                                reprobe_pair = true;
+                                            }
+                                            if let Some(snap) = snap {
+                                                finished_snaps.push(snap);
+                                            } else if alive
                                                 && pipeline_needs_window_capture(
                                                     active[idx].pos,
                                                     active[idx].captured_win_blocks,
@@ -1588,10 +1619,7 @@ impl EngineHandle {
                                                 pos: s.pos,
                                                 tok_cur: s.last_token,
                                                 init_hist: s.engram_hist,
-                                                max_emit: s
-                                                    .req
-                                                    .max_output_tokens
-                                                    .saturating_sub(s.generated),
+                                                max_emit: s.emit_limit(),
                                                 ignore_eos: s.req.ignore_eos,
                                                 temperature: s.req.temperature,
                                                 top_p: s.req.top_p,
@@ -2213,6 +2241,7 @@ fn admit_waiting_sequences(
         mode,
         actual_max_context_tokens(mode),
         pad_cid,
+        None,
     );
 }
 
@@ -2234,6 +2263,7 @@ fn admit_waiting_sequences_with_limit(
     mode: EngineMode,
     max_ctx: Option<usize>,
     pad_cid: i64,
+    tokenizer: Option<&Arc<DeepSeekTokenizer>>,
 ) {
     // Pass 1: Classify waiting jobs independently of slot/block availability so impossible
     // requests reject immediately and zero-output requests complete without scheduling a
@@ -2371,6 +2401,13 @@ fn admit_waiting_sequences_with_limit(
             job.req.prompt_tokens.len()
         };
         let seq_rng = seed_sequence_rng(job.req.seed);
+        let think = job
+            .req
+            .thinking_budget
+            .filter(|_| job.req.thinking_enabled)
+            .map(|budget| {
+                ThinkingCap::new(budget, job.req.max_output_tokens, tokenizer.map(Arc::clone))
+            });
         active.push(ActiveSeq {
             pos: init_pos,
             decoded_kv_tokens: Vec::new(),
@@ -2395,6 +2432,7 @@ fn admit_waiting_sequences_with_limit(
             prompt_stats_sent: false,
             scripted_chunks: scripted,
             encoded_images: Vec::new(),
+            think,
         });
     }
 
@@ -2454,7 +2492,20 @@ fn deliver_step_and_retire(
         let mut generated_token = false;
 
         if let Some(ref mut chunks) = seq.scripted_chunks {
-            if let Some(chunk) = chunks.pop_front() {
+            if let Some(mut chunk) = chunks.pop_front() {
+                // A spent thinking budget makes the script close its reasoning here and skip
+                // the reasoning chunks it had left, as a model forced into </think> would.
+                let close_thinking = seq.think.as_mut().is_some_and(|cap| cap.close_now(1));
+                if close_thinking {
+                    while chunk != THINK_END_TEXT {
+                        let Some(next) = chunks.pop_front() else {
+                            chunk = THINK_END_TEXT.to_string();
+                            break;
+                        };
+                        chunk = next;
+                    }
+                    seq.log_budget_close();
+                }
                 if seq.cached_tokens > 0 && !seq.prompt_stats_sent {
                     seq.prompt_stats_sent = true;
                     let _ = seq.tx.send(StreamEvent::PromptStats {
@@ -2474,6 +2525,14 @@ fn deliver_step_and_retire(
                     .and_then(|t| t.encode(&chunk).ok())
                     .and_then(|v| v.first().copied())
                     .unwrap_or(100);
+                if let Some(cap) = seq.think.as_mut() {
+                    let think_tid = if chunk == THINK_END_TEXT {
+                        ds41::THINK_END_TOKEN_ID
+                    } else {
+                        tid
+                    };
+                    cap.observe(think_tid, Some(&chunk));
+                }
                 seq.last_token = tid;
                 seq.pos += 1;
                 seq.generated += 1;
@@ -2518,7 +2577,18 @@ fn deliver_step_and_retire(
                     seq.first_token_at = Some(now);
                 }
                 seq.last_token_at = Some(now);
-                let next_tok = toks[i];
+                let close_thinking = seq.think.as_mut().is_some_and(|cap| cap.close_now(1));
+                if close_thinking {
+                    seq.log_budget_close();
+                }
+                let next_tok = if close_thinking {
+                    ds41::THINK_END_TOKEN_ID
+                } else {
+                    toks[i]
+                };
+                if let Some(cap) = seq.think.as_mut() {
+                    cap.observe(next_tok, None);
+                }
                 seq.last_token = next_tok;
                 seq.generated += 1;
                 generated_token = true;
@@ -2747,7 +2817,23 @@ fn emit_rig_tokens_and_retire(
     }
     let mut finished_reason: Option<&'static str> = None;
     let mut generated_any = false;
-    for &next_tok in emitted_tokens {
+    // A spent thinking budget turns a one-token step's token into </think> (think_budget).
+    let close_thinking = seq
+        .think
+        .as_mut()
+        .is_some_and(|cap| cap.close_now(emitted_tokens.len()));
+    if close_thinking {
+        seq.log_budget_close();
+    }
+    for (i, &sampled) in emitted_tokens.iter().enumerate() {
+        let next_tok = if close_thinking && i == 0 {
+            ds41::THINK_END_TOKEN_ID
+        } else {
+            sampled
+        };
+        if let Some(cap) = seq.think.as_mut() {
+            cap.observe(next_tok, None);
+        }
         seq.last_token = next_tok;
         seq.recent_output.rotate_left(1);
         seq.recent_output[7] = next_tok;
@@ -3042,6 +3128,7 @@ mod tests {
                 ignore_eos: true,
                 has_tools: true,
                 thinking_enabled: true,
+                thinking_budget: None,
                 images: Vec::new(),
             })?;
             let mut ids = Vec::with_capacity(max_out);
@@ -3137,6 +3224,7 @@ mod tests {
             ignore_eos: true,
             has_tools: true,
             thinking_enabled: true,
+            thinking_budget: None,
             images: Vec::new(),
         })?;
         let rx_b = engine.submit(GenerationRequest {
@@ -3149,6 +3237,7 @@ mod tests {
             ignore_eos: true,
             has_tools: true,
             thinking_enabled: true,
+            thinking_budget: None,
             images: Vec::new(),
         })?;
         let collect = |rx: flume::Receiver<StreamEvent>| -> Result<Vec<u32>> {
@@ -3227,6 +3316,7 @@ mod tests {
                     ignore_eos: true,
                     has_tools: false,
                     thinking_enabled: false,
+                    thinking_budget: None,
                     images: Vec::new(),
                 })
             })
@@ -3347,6 +3437,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                thinking_budget: None,
                 images: Vec::new(),
             })
             .unwrap();
@@ -3369,6 +3460,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                thinking_budget: None,
                 images: Vec::new(),
             })
             .unwrap();
@@ -3404,6 +3496,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                thinking_budget: None,
                 images: Vec::new(),
             },
             tx: active_tx,
@@ -3428,6 +3521,7 @@ mod tests {
             prompt_stats_sent: false,
             scripted_chunks: None,
             encoded_images: Vec::new(),
+            think: None,
         }];
 
         // Queue two waiting requests while batch is saturated; drop the first waiting receiver.
@@ -3444,6 +3538,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                thinking_budget: None,
                 images: Vec::new(),
             },
             tx: wait_drop_tx,
@@ -3460,6 +3555,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                thinking_budget: None,
                 images: Vec::new(),
             },
             tx: wait_live_tx,
@@ -3511,6 +3607,7 @@ mod tests {
                     ignore_eos: false,
                     has_tools: false,
                     thinking_enabled: false,
+                    thinking_budget: None,
                 images: Vec::new(),
                 },
                 tx: tx_a,
@@ -3535,6 +3632,7 @@ mod tests {
                 prompt_stats_sent: false,
                 scripted_chunks: None,
             encoded_images: Vec::new(),
+            think: None,
             },
             ActiveSeq {
                 req: GenerationRequest {
@@ -3547,6 +3645,7 @@ mod tests {
                     ignore_eos: false,
                     has_tools: false,
                     thinking_enabled: false,
+                    thinking_budget: None,
                 images: Vec::new(),
                 },
                 tx: tx_b,
@@ -3571,6 +3670,7 @@ mod tests {
                 prompt_stats_sent: false,
                 scripted_chunks: None,
             encoded_images: Vec::new(),
+            think: None,
             },
         ];
 
@@ -3671,6 +3771,7 @@ mod tests {
                         ignore_eos: true,
                         has_tools: false,
                         thinking_enabled: false,
+                        thinking_budget: None,
                 images: Vec::new(),
                     },
                     tx,
@@ -3806,6 +3907,7 @@ mod tests {
                 ignore_eos: true,
                 has_tools: false,
                 thinking_enabled: false,
+                thinking_budget: None,
                 images: Vec::new(),
             },
             tx,
@@ -3830,6 +3932,7 @@ mod tests {
             prompt_stats_sent: false,
             scripted_chunks: None,
             encoded_images: Vec::new(),
+            think: None,
         }];
 
         deliver_step_and_retire(
@@ -3871,6 +3974,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                thinking_budget: None,
                 images: Vec::new(),
             },
             tx: tx_zero,
@@ -3887,6 +3991,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                thinking_budget: None,
                 images: Vec::new(),
             },
             tx: tx_peer,
@@ -3941,6 +4046,7 @@ mod tests {
                         ignore_eos: true,
                         has_tools: false,
                         thinking_enabled: false,
+                        thinking_budget: None,
                 images: Vec::new(),
                     },
                     tx,
@@ -3998,6 +4104,7 @@ mod tests {
                 ignore_eos: false,
                 has_tools: false,
                 thinking_enabled: false,
+                thinking_budget: None,
                 images: Vec::new(),
             })
             .expect("mock submit must accept usize::MAX");
@@ -4014,6 +4121,68 @@ mod tests {
             }
         }
         assert!(finished);
+    }
+
+
+    /// A 64-token mock request in thinking mode with the given budget.
+    fn mock_request(thinking_budget: Option<usize>) -> GenerationRequest {
+        GenerationRequest {
+            request_id: "mock-think".into(),
+            prompt_tokens: vec![1, 2, 3, 4],
+            max_output_tokens: 64,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: None,
+            ignore_eos: false,
+            has_tools: false,
+            thinking_enabled: true,
+            thinking_budget,
+            images: Vec::new(),
+        }
+    }
+
+    /// Streams one mock request and returns the scripted text of each emitted token.
+    fn mock_chunks(request: GenerationRequest) -> Vec<String> {
+        let engine = EngineHandle::spawn(EngineMode::Mock, PathBuf::new(), 1, None)
+            .expect("spawn mock engine");
+        let uncapped = request.thinking_budget.is_none() || !request.thinking_enabled;
+        let expected = build_coding_agent_chunks(&request);
+        let rx = engine.submit(request).expect("mock submit");
+        let mut chunks = Vec::new();
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                StreamEvent::Token { text_override, .. } => {
+                    chunks.push(text_override.expect("mock tokens carry their text"));
+                }
+                StreamEvent::Error(e) => panic!("mock request failed: {e}"),
+                StreamEvent::PromptStats { .. } | StreamEvent::Finished { .. } => {}
+            }
+        }
+        if uncapped {
+            assert_eq!(chunks, Vec::from(expected), "an uncapped request follows the script");
+        }
+        chunks
+    }
+
+    #[test]
+    fn mock_thinking_budget_closes_reasoning_and_keeps_the_answer() {
+        let full = mock_chunks(mock_request(None));
+        let think_end = full.iter().position(|c| c == "</think>").expect("scripted </think>");
+        assert_eq!(think_end, 2, "the script reasons for two tokens");
+
+        // Budget 1 under a 64-token limit: one reasoning token, then a forced </think>,
+        // then the same answer the uncapped request gives.
+        let capped = mock_chunks(mock_request(Some(1)));
+        assert_eq!(capped[..1], full[..1]);
+        assert_eq!(capped[1], "</think>");
+        assert_eq!(capped[2..], full[think_end + 1..]);
+
+        // A budget the reasoning never reaches, or reasoning turned off, changes nothing.
+        assert_eq!(mock_chunks(mock_request(Some(40))), full);
+        mock_chunks(GenerationRequest {
+            thinking_enabled: false,
+            ..mock_request(Some(1))
+        });
     }
 
     #[test]
