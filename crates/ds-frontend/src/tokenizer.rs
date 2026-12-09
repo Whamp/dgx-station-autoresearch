@@ -14,6 +14,8 @@ use tokenizers::pre_tokenizers::sequence::Sequence;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 use tokenizers::{AddedToken, PreTokenizerWrapper, SplitDelimiterBehavior, Tokenizer};
 
+/// `DeepSeek`-V4.1 tokenizer: the full tokenizer, a copy without added tokens for request
+/// data, and the added-token strings to match in rendered prompts. Cheap to clone.
 #[derive(Clone)]
 pub struct DeepSeekTokenizer {
     inner: Arc<Tokenizer>,
@@ -51,6 +53,10 @@ impl DeepSeekTokenizer {
         Ok(Self::from_parts(tok, plain))
     }
 
+    /// Build the tokenizer from `tokenizer.json` text.
+    ///
+    /// # Errors
+    /// Returns an error if the JSON is not a valid `HuggingFace` tokenizer.
     pub fn from_json_str(json: &str) -> Result<Self> {
         let tok = Tokenizer::from_bytes(json.as_bytes())
             .map_err(|e| anyhow!("failed to parse tokenizer json: {e}"))?;
@@ -68,10 +74,15 @@ impl DeepSeekTokenizer {
         }
     }
 
+    /// The underlying `HuggingFace` tokenizer, added tokens included.
     pub fn inner(&self) -> &Tokenizer {
         &self.inner
     }
 
+    /// Encode `text` without adding special tokens; added-token strings become control tokens.
+    ///
+    /// # Errors
+    /// Returns an error if tokenization fails.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let enc = self
             .inner
@@ -136,18 +147,35 @@ impl DeepSeekTokenizer {
         Ok(())
     }
 
+    /// Decode `ids` to text, dropping special tokens when `skip_special` is set.
+    ///
+    /// # Errors
+    /// Returns an error if decoding fails.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors Tokenizer::decode; called with a bool from ds-engine"
+    )]
     pub fn decode_all(&self, ids: &[u32], skip_special: bool) -> Result<String> {
         self.inner
             .decode(ids, skip_special)
             .map_err(|e| anyhow!("decode failed: {e}"))
     }
 
+    /// Start a streaming decoder that shares this tokenizer.
     pub fn incremental_decoder(&self) -> IncrementalDecoder {
         IncrementalDecoder {
             tokenizer: self.clone(),
             tokens: Vec::with_capacity(256),
             emitted_bytes: 0,
         }
+    }
+}
+
+impl std::fmt::Debug for DeepSeekTokenizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeepSeekTokenizer")
+            .field("vocab_size", &self.inner.get_vocab_size(true))
+            .finish_non_exhaustive()
     }
 }
 
@@ -290,6 +318,7 @@ fn load_maya_tokenizer(dir: &Path) -> Result<(Tokenizer, Tokenizer)> {
 
 /// UTF-8 safe incremental token-by-token decoder preserving `DeepSeek` special markers
 /// (`<think>`, `</think>`, `｜DSML｜`) so the streaming parser sees exact boundaries.
+#[derive(Debug)]
 pub struct IncrementalDecoder {
     tokenizer: DeepSeekTokenizer,
     tokens: Vec<u32>,
@@ -297,6 +326,8 @@ pub struct IncrementalDecoder {
 }
 
 impl IncrementalDecoder {
+    /// Add one token and return the newly completed text, or an empty string while a
+    /// multi-byte UTF-8 character is still incomplete.
     pub fn push_token(&mut self, token_id: u32) -> String {
         self.tokens.push(token_id);
         let decoded = self
@@ -316,6 +347,7 @@ impl IncrementalDecoder {
         out
     }
 
+    /// Return any text not yet emitted, including an incomplete trailing character.
     pub fn flush(&mut self) -> String {
         let decoded = self
             .tokenizer
