@@ -163,20 +163,6 @@ pub(crate) fn exact_f32_u24(v: u64) -> f32 {
     v as f32
 }
 
-// ---- lint group engC ----
-
-/// Returns the `i32` discriminant of a GGUF block format, as the kernel ABI expects.
-///
-/// `DsGgufType` is a fieldless `#[repr(i32)]` enum, so the cast reads its declared
-/// discriminant and cannot lose information.
-#[expect(
-    clippy::as_conversions,
-    reason = "reads the declared discriminant of a fieldless #[repr(i32)] enum"
-)]
-#[inline]
-pub(crate) fn gguf_type_code(t: ds_cuda::DsGgufType) -> i32 {
-    t as i32
-}
 
 // ---- lint group engD ----
 

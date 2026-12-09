@@ -12,7 +12,7 @@ use super::{
     load_stacked_projections, load_u16_vram, next_uniform_f32, tensor_meta, uva_store_release,
     validate_forward_real_step_inputs,
 };
-use crate::nums::{count_i32, count_u64, gguf_type_code, id_usize, idx_usize, size_f32, total_u64};
+use crate::nums::{count_i32, count_u64, gguf_abi_id, id_usize, idx_usize, size_f32, total_u64};
 
 /// Panic message for `self.dspark` accesses on paths that only run with `DSpark` loaded.
 const DSPARK_LOADED: &str = "DSpark weights are loaded before DSpark decoding";
@@ -1028,7 +1028,7 @@ impl RigModelRunner {
                 // kernel rejects IDs outside `VOCAB_SIZE`, and `h_a` holds `b` HC rows.
                 unsafe {
                     ffi::ds_gguf_embed_expand_hc_bf16_checked(
-                        gguf_type_code(pipeline.embed.format),
+                        gguf_abi_id(pipeline.embed.format),
                         dsp.d_draft_tids.as_ptr().wrapping_add(tok_base),
                         pipeline.embed.packed.as_ptr(),
                         h_a,

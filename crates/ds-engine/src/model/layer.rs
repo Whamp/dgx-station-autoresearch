@@ -9,7 +9,7 @@ use super::{
     PrefillKvViews, PrefillWindowCapture, Result, RigModelRunner, ScratchBuffers,
     WINDOW_RING_CAP, check_cuda, ds41, ffi, peer_rows,
 };
-use crate::nums::{count_i32, count_u64, gguf_type_code, idx_usize, size_f32};
+use crate::nums::{count_i32, count_u64, gguf_abi_id, idx_usize, size_f32};
 
 impl LayerExecution<'_> {
     /// Queue a copy of the causal prefix for a single slot. Later layers of
@@ -259,7 +259,7 @@ impl LayerExecution<'_> {
                     // within the scratch row capacity.
                     unsafe {
                         ffi::ds_gguf_embed_expand_hc_bf16_checked(
-                            gguf_type_code(embed.format),
+                            gguf_abi_id(embed.format),
                             token_ids,
                             embed.packed.as_ptr(),
                             h_a,

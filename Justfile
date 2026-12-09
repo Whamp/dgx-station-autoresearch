@@ -15,8 +15,12 @@ verify-specs:
 test-conform: verify-specs
     ./scripts/run_test_cycle.sh --command cargo test --release -p ds-frontend -p ds-engine -p ds-server -p ds-cli everystate_conform_ -- --skip rig_ --nocapture
 
-# Run the formal checks and workspace CPU tests alongside live Project Maya.
-test: verify-specs
+# Strict whole-workspace lints (BeautifulRust); any warning fails.
+clippy:
+    cargo clippy --release --workspace --all-targets -- -D warnings
+
+# Run the formal checks, strict lints and workspace CPU tests alongside live Project Maya.
+test: verify-specs clippy
     ./scripts/run_test_cycle.sh --command cargo test --release --workspace --exclude ds-cuda -- --skip rig_
 
 # Measure C=1, C=2 and C=4 throughput on a 3-turn shared-prefix coding task against live ds serve (<=300s).
