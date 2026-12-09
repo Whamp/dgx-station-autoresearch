@@ -2,6 +2,21 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-09: Maya-S Wave 3 — 2-row grouped IQ2/IQ3 decode kernel and per-layer cold-expert reuse ring (`4e0deb4` → ring)
+
+Maya-S only (all fast paths gated on `head.dtype == Q8_0` and IQ expert formats; `Mix-128G` paths untouched). Benchmark: `gargantua` (4× RTX 3090), `--max-context 256k --max-num-seqs 8`, 22K real-Pi `cron_next` cut, greedy, DSpark-5 on. GPU time was shared with another session through one `flock`; every run went through `./scripts/run_test_cycle.sh` (300 s cap).
+
+- **Where C=1 time goes.** Drafted verify sends each draft token through the 4-GPU pipeline as a 1-row microbatch. A layer with all experts in VRAM costs about `160 µs`; one cold expert fetched over PCIe raises it to about `610 µs`. VRAM hit rates are `81–89%` per GPU, so cold-expert misses dominate. Engram gathers (`~0.6 ms`/job) are not a bottleneck.
+- **W3.1 (`4e0deb4`), kept:** zero-spill 2-row grouped `IQ2`/`IQ3` decode kernel with hoisted BF16 LUTs. End to end against Wave 2: C=1 flat (`47.7 → 47.8` tok/s decode, temperature 1.0), C=4 `~89 → ~91–92` agg, C=8 `115.8 → 117.5–118.1` agg.
+- **W3.2, rejected:** two-phase cold staging. Kernel A/B (mean of 3, µs): `M1c1 614 → 579`, `M6c7 4433 → 4348`, but the drafted-verify case `M6c3` regressed `1593 → 1700`, so it was not committed.
+- **Decode reuse ring, kept:** each backbone layer gets 8 VRAM slots that hold the most recently staged cold experts. A 1-block plan kernel maps each cold expert to a hit (no copy), a least-recently-used slot not used by this step, the shared staging buffer, or a direct PCIe read. A 16-CTA kernel then copies only the misses. The rings take about `1 GiB` per GPU and are reserved before expert placement, so they never take memory from KV. Kernel test: repeated `M=1` cold expert `615.7 → 205.1 µs` (`3.0×`), bitwise identical to the no-ring path over 8 steps.
+- **End-to-end per drafted step (draft + verify, from the scheduler's DSpark stats, 6 samples):** W3.1 `62.1 ms`, 4 slots `59.9 ms`, **8 slots `59.4 ms` (−4.4%)**. Tokens per second also moved with acceptance (`3.14 → 3.38` tokens/step, `~50.4 → ~56.8` tok/s decode); only the per-step cost is attributed to the ring.
+- **Concurrency on the final build (greedy, 192 tokens, 100% prefix cache):** C=4 `91.76` agg (`24.55`/stream), C=8 `122.68` agg (`16.50`/stream). The W3.1 C=4/C=8 run in the same session was anomalous (C=4 `24.8` agg; C=8 skipped for time), so there is no matched same-session C=8 comparison; against the earlier W3.1 runs (`117.5–118.1`) C=8 is about `+4%`.
+- **Maya-S 640-position `EAR@10` gate (final build vs `DS_GGUF_EXACT_REF=1`, decode, 5 domains × 128):** Fixed-router **`0.997771`** (`>= 0.99` PASS; rust `0.998954`, python `0.998578`, math `0.997605`, technical `0.996595`, needle `0.997123`). Free-router **`0.982306`** (`>= 0.97` PASS; `0.990899` / `0.989323` / `0.983877` / `0.976699` / `0.970732`). Matches Wave 2 (`0.997767` / `0.983183`).
+- **Verification:** `25/25` `ds-cuda` tests (2 ignored) including the new ring bit-exact test, `125/125` `ds-engine`/`ds-server`/`ds-cli` tests, `25/25` TLA+ specs + `38/38` mutation checks.
+- **Not measured / gaps:** `Mix-128G` zero-regression run (both changes are gated off for Mix-128G); temperature-1.0 Pi-cut table for the final build; no TLA+ model of the ring (it is ordered by CUDA stream events within one GPU, not a cross-thread protocol).
+- Raw receipt: `runs/2026-12-09-maya-s-wave3-ring.json`.
+
 ## 2026-12-08: Maya-S Wave 2 — configurable `256k|512k|1m` context, shared-FFN overlap, and overlapped cold-expert PCIe staging (`b98b286` → `08b88c9`)
 
 Additive Maya-S Wave 2 fast paths (default `--max-context` remains `1m`, all `Mix-128G` paths untouched). Benchmark: `gargantua` (4× RTX 3090 `sm_86`, 96 GiB VRAM + 123 GiB RAM, 0 swap), 22K real-Pi session cuts (`semver`, `cron_next`, `json_patch`, `expr_eval`), `max_output_tokens=384`, `temperature=1.0`, `top_p=0.95`, streaming SSE `/v1/responses`:
