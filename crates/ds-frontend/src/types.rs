@@ -67,6 +67,23 @@ fn default_true() -> bool {
 }
 
 impl ResponsesRequest {
+    /// The first input message whose role the prompt formatter does not support, as
+    /// `(input index, role)`. Supported roles are `system`, `developer`, `user` and
+    /// `assistant`; tool results arrive as `function_call_output` items instead.
+    pub fn unsupported_input_role(&self) -> Option<(usize, &str)> {
+        let ResponsesInput::Items(items) = &self.input else {
+            return None;
+        };
+        items.iter().enumerate().find_map(|(index, item)| match item {
+            ResponseInputItem::Message { role, .. }
+                if !matches!(role.as_str(), "system" | "developer" | "user" | "assistant") =>
+            {
+                Some((index, role.as_str()))
+            }
+            _ => None,
+        })
+    }
+
     /// Collect all `input_image` / `image_url` strings in reading order across all message items.
     pub fn collect_image_urls(&self) -> Vec<String> {
         let mut urls = Vec::new();

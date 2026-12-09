@@ -179,6 +179,19 @@ pub(crate) fn prepare_generation(
         ));
     }
 
+    // The prompt formatter only knows these roles; another role would never end a turn.
+    if let Some((index, role)) = req.unsupported_input_role() {
+        return Err(error_response(
+            400,
+            format!(
+                "input[{index}] has unsupported message role '{role}' (expected system, developer, user or assistant; send tool results as function_call_output items)"
+            ),
+            "invalid_request_error",
+            Some("input"),
+            "invalid_value",
+        ));
+    }
+
     // Keep typical prompts in the reusable arena. Large prompts can grow on the host heap.
     let (mut prompt_tokens, thinking_enabled) = {
         let arena = state.arenas.checkout();
@@ -1070,6 +1083,33 @@ mod tests {
             .timeout(Duration::from_secs(10))
             .build();
         (srv, agent)
+    }
+
+    #[test]
+    fn responses_rejects_unsupported_message_role() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let addr = srv.local_addr();
+        let request = json!({
+            "model": "current",
+            "input": [
+                {"role": "user", "content": "hello"},
+                {"role": "tool", "content": "result"}
+            ]
+        });
+        match agent
+            .post(&format!("http://{addr}/v1/responses"))
+            .send_json(request)
+        {
+            Err(ureq::Error::Status(400, response)) => {
+                let body: Value = response.into_json().unwrap();
+                assert_eq!(body["error"]["param"], "input");
+                assert_eq!(body["error"]["code"], "invalid_value");
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(message.contains("input[1]") && message.contains("'tool'"), "{message}");
+            }
+            other => panic!("expected 400 for an unsupported role, got {other:?}"),
+        }
+        srv.shutdown_and_join();
     }
 
     #[test]
