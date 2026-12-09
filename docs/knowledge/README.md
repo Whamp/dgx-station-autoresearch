@@ -13,6 +13,7 @@ and [setup and baseline](../../README.md).
 | [Benchmarking and receipts](benchmarking-and-receipts.md) | Maya comparisons, bounded cycles, and what each mode measures |
 | [Early GGUF cycles](early-gguf-cycles.md) | Superseded Cycle 9B–12 drafter, kernel, and prefill measurements with eight slots |
 | [External log-probability reference](external-logprob-reference.md) | Hosted providers that return top-20 log probabilities for V4.1-Flash-1017, request settings, and the measured EAR@10 noise floor |
+| [Measuring quantization quality loss](quant-quality-measurement.md) | Design for a per-build broken-build guard and a powered quality-loss measurement against the original model |
 | [Retired GGUF experiments](retired-experiments.md) | Measured results, recovery revisions and the runtime controls used for current comparisons |
 | [DGX Station autoresearch history](archive/dgx-station/autoresearch-history.md) | Archived upstream GB300 experiments. Different hardware and checkpoint; numbers do not apply here |
 
