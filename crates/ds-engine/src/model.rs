@@ -10,6 +10,7 @@
 
 mod decode;
 mod dfly2;
+mod engram_profile;
 mod head_shards;
 mod layer;
 mod live_experts;
@@ -1406,6 +1407,8 @@ struct GgufEngramBuffers {
     ready: PinnedHostBuf<u32>,
     chunk_ready: bool,
     stage_input: bool,
+    /// Print `DS_PROFILE_ENGRAM` timing for every gathered segment.
+    profile: bool,
 }
 
 impl GgufEngramBuffers {
@@ -1419,6 +1422,7 @@ impl GgufEngramBuffers {
 
 struct GgufEngramJob {
     epoch: u32,
+    submitted: Instant,
     tokens: Vec<u32>,
     histories: Vec<[i64; 3]>,
     segments: Option<Vec<std::ops::Range<usize>>>,
@@ -1463,6 +1467,7 @@ impl GgufEngramWorker {
             ready: PinnedHostBuf::alloc(if chunk_ready { 2 * rows } else { 2 })?,
             chunk_ready,
             stage_input: gguf_bool_env("DS_GGUF_ENGRAM_DEVICE_INPUT")?.unwrap_or(true),
+            profile: gguf_bool_env("DS_PROFILE_ENGRAM")?.unwrap_or(false),
         });
         let (send, jobs) = mpsc::sync_channel::<GgufEngramJob>(1);
         let (complete, completed) = mpsc::sync_channel(1);
@@ -1518,13 +1523,15 @@ impl GgufEngramWorker {
                 // `rows`-row embedding buffer because segments cover at most the job's rows.
                 // Readers acquire the segment flag after this borrow ends.
                 let out = unsafe { std::slice::from_raw_parts_mut(start, elems) };
-                hasher.hash_and_gather_table_bf16(
-                    layer,
-                    &job.tokens[rows.clone()],
-                    &job.histories[rows.clone()],
-                    table,
-                    out,
-                )?;
+                let tokens = &job.tokens[rows.clone()];
+                let histories = &job.histories[rows.clone()];
+                let probe = buffers
+                    .profile
+                    .then(|| engram_profile::EngramProbe::start(hasher, layer, tokens, histories));
+                hasher.hash_and_gather_table_bf16(layer, tokens, histories, table, out)?;
+                if let Some(probe) = probe {
+                    probe.report(job.epoch, job.submitted, rows, layer);
+                }
                 // SAFETY: The aligned flag belongs to this segment and layer.
                 unsafe { uva_store_release(ready.wrapping_add(layer), job.epoch) };
             }
@@ -1545,6 +1552,7 @@ impl GgufEngramWorker {
             .context("GGUF Engram worker stopped")?
             .send(GgufEngramJob {
                 epoch,
+                submitted: Instant::now(),
                 tokens: tokens.to_vec(),
                 histories: histories.to_vec(),
                 segments: segments
@@ -1555,9 +1563,15 @@ impl GgufEngramWorker {
     }
 
     fn finish(&self) -> Result<()> {
-        self.completed
+        let waiting = Instant::now();
+        let result = self
+            .completed
             .recv()
-            .context("GGUF Engram worker stopped before completing its gather")?
+            .context("GGUF Engram worker stopped before completing its gather")?;
+        if self.buffers.profile {
+            engram_profile::report_finish_wait(waiting.elapsed());
+        }
+        result
     }
 }
 
@@ -1633,6 +1647,8 @@ enum GgufProfilePhase {
     Sample,
     Indexer,
     EngramProjection,
+    /// One whole layer of a prefill segment, recorded only by `DS_PROFILE_PREFILL=all`.
+    Layer,
 }
 
 impl GgufProfilePhase {
@@ -1649,6 +1665,7 @@ impl GgufProfilePhase {
             Self::Sample => 7,
             Self::Indexer => 8,
             Self::EngramProjection => 9,
+            Self::Layer => 10,
         }
     }
 
@@ -1669,20 +1686,73 @@ impl GgufProfilePhase {
 struct GgufProfileSpan {
     gpu: usize,
     phase: GgufProfilePhase,
+    /// First row of the prefill segment and the layer that queued this span.
+    scope: (usize, usize),
     start: GgufTimingEvent,
     end: GgufTimingEvent,
 }
 
+/// Marks spans recorded outside any one layer, such as a whole prefill stage.
+const PROFILE_STAGE_LAYER: usize = usize::MAX;
+
+thread_local! {
+    // Each GPU stage queues its prefill wave on its own host thread, so the
+    // current segment and layer are per thread.
+    static PROFILE_SCOPE: Cell<(usize, usize)> = const { Cell::new((0, PROFILE_STAGE_LAYER)) };
+}
+
+/// Which prefill passes `DS_PROFILE_PREFILL` instruments.
+enum GgufPrefillProfile {
+    Off,
+    /// `1`: the first segment of the first eligible prefill.
+    Once(Cell<bool>),
+    /// `all`: every segment and layer of every prefill outside warmup.
+    All,
+}
+
+impl GgufPrefillProfile {
+    fn from_env() -> Result<Self> {
+        Ok(match std::env::var("DS_PROFILE_PREFILL").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => Self::Off,
+            Ok("1") => Self::Once(Cell::new(true)),
+            Ok("all") => Self::All,
+            _ => bail!("DS_PROFILE_PREFILL must be 0, 1, or all"),
+        })
+    }
+
+    /// Whether to profile this pass, and if so which of its segments.
+    fn claim(&self) -> Option<GgufProfileSegments> {
+        match self {
+            Self::Off => None,
+            Self::Once(pending) => pending
+                .replace(false)
+                .then_some(GgufProfileSegments::First),
+            Self::All => Some(GgufProfileSegments::All),
+        }
+    }
+}
+
+/// Which prefill segments a profile records.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GgufProfileSegments {
+    /// Only the first segment, or the whole pass when it is not segmented.
+    First,
+    /// Every segment, with one span per layer.
+    All,
+}
+
 struct GgufStepProfile {
     rows: usize,
+    segments: GgufProfileSegments,
     spans: Mutex<Vec<GgufProfileSpan>>,
     routes: PinnedHostBuf<i32>,
 }
 
 impl GgufStepProfile {
-    fn new(rows: usize) -> Result<Self> {
+    fn new(rows: usize, segments: GgufProfileSegments) -> Result<Self> {
         Ok(Self {
             rows,
+            segments,
             spans: Mutex::new(Vec::new()),
             routes: PinnedHostBuf::alloc(
                 rows * ds41::NUM_EXPERTS_PER_TOK * ds41::NUM_HIDDEN_LAYERS,
@@ -1708,11 +1778,19 @@ impl GgufStepProfile {
                 .push(GgufProfileSpan {
                     gpu: idx_usize(stream.device_id()),
                     phase,
+                    scope: PROFILE_SCOPE.get(),
                     start,
                     end: GgufTimingEvent::record(stream)?,
                 });
         }
         Ok(())
+    }
+
+    /// Tag the spans this thread records next with a prefill segment and layer.
+    fn set_scope(profile: Option<&Self>, segment: usize, layer: usize) {
+        if profile.is_some() {
+            PROFILE_SCOPE.set((segment, layer));
+        }
     }
 
     fn copy_routes(
@@ -1787,7 +1865,10 @@ impl GgufStepProfile {
         for gpu in 0..ds_config::hw::NUM_GPUS {
             device.set_device(gpu)?;
             let mut times = [0.0f32; GgufProfilePhase::NAMES.len()];
-            for span in spans.iter().filter(|span| span.gpu == gpu) {
+            for span in spans
+                .iter()
+                .filter(|span| span.gpu == gpu && !matches!(span.phase, GgufProfilePhase::Layer))
+            {
                 times[span.phase.index()] += span.start.elapsed_ms(&span.end)?;
             }
             times[GgufProfilePhase::Total.index()] += times[GgufProfilePhase::Sample.index()];
@@ -1798,6 +1879,44 @@ impl GgufStepProfile {
                 .collect::<Vec<_>>()
                 .join(" ");
             eprintln!("DS_PROFILE_STEP gpu{gpu} {durations} ms");
+        }
+        if self.segments == GgufProfileSegments::All {
+            Self::report_parts(&spans, device)?;
+        }
+        Ok(())
+    }
+
+    /// Print one `DS_PROFILE_PART` line per GPU, prefill segment and layer. The `layer` phase
+    /// is the whole layer; `layer=stage` holds the spans recorded outside any one layer.
+    #[expect(
+        clippy::print_stderr,
+        reason = "opt-in DS_PROFILE_PREFILL=all report that scripts parse from stderr"
+    )]
+    fn report_parts(spans: &[GgufProfileSpan], device: &RigCluster) -> Result<()> {
+        let mut parts: std::collections::BTreeMap<(usize, usize, usize), [f32; 11]> =
+            std::collections::BTreeMap::new();
+        for gpu in 0..ds_config::hw::NUM_GPUS {
+            device.set_device(gpu)?;
+            for span in spans.iter().filter(|span| span.gpu == gpu) {
+                let (segment, layer) = span.scope;
+                parts.entry((gpu, segment, layer)).or_default()[span.phase.index()] +=
+                    span.start.elapsed_ms(&span.end)?;
+            }
+        }
+        for ((gpu, segment, layer), times) in parts {
+            let layer = if layer == PROFILE_STAGE_LAYER {
+                "stage".to_owned()
+            } else {
+                layer.to_string()
+            };
+            let durations = GgufProfilePhase::NAMES
+                .iter()
+                .chain(&["layer"])
+                .zip(times)
+                .map(|(name, time)| format!("{name}={time:.3}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            eprintln!("DS_PROFILE_PART gpu={gpu} seg={segment} layer={layer} {durations} ms");
         }
         Ok(())
     }
@@ -1983,7 +2102,7 @@ struct GgufPipeline {
     pipeline_verify: bool,
     pair_verify: Option<bool>,
     profile_batches: Option<Cell<[bool; GGUF_DECODE_ROWS]>>,
-    profile_prefill: Cell<bool>,
+    profile_prefill: GgufPrefillProfile,
     prefill: GgufPrefillLayout,
     activation_mode: GgufActivationMode,
     bf16_dense_min_rows: Option<usize>,

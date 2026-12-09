@@ -67,6 +67,12 @@ the Q6_K tables. It writes to mapped pinned DDR4 and publishes a
 system-scope epoch. The GPU stage waits for that epoch with
 `ds_wait_uva_flag_u32` before reading the embeddings over PCIe.
 
+Measured on Maya-S (2026-12-09): a page-cache-cold 22K prefill reads about
+3.2 GB from NVMe for Engram, but the worker stays ahead of GPU 0, which waits
+only 36 ms in total. The Engram cost on the critical path is the `wkv`
+projection on the GPU (4.6 ms per 1,024-row segment after `868fc32`). See
+[the Engram profile](../../evals/agent_coding/results.md).
+
 ## DSpark-5: lossless greedy speculation
 
 `num_nextn_predict_layers = 3` (`[37, 38, 39]`), `dspark_block_size = 5`,
