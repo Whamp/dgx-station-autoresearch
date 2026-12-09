@@ -136,13 +136,13 @@ The engine now follows Project Maya's pattern and writes this state to the repos
 - A file is removed when its last owner drops. The engine empties the folder at startup.
 - The files may hold 128 GiB, and every write leaves 64 GiB free on the drive.
 
-Status: CPU unit tests cover byte-exact round trips, chunk sharing, block sharing and file lifetime. The four-GPU bit-exact parity test with the disk tier forced on (`rig_post_decode_snapshot_from_nvme_matches_fresh_prefill_logits_bit_exact`) and a rerun of the 512K and 1M DSpark sweep are **not measured** yet. Both need an idle GPU window.
+Status: CPU unit tests cover byte-exact round trips, chunk sharing, block sharing and file lifetime. The four-GPU parity test with the disk tier forced on (`rig_post_decode_snapshot_from_nvme_matches_fresh_prefill_logits_bit_exact`) passes and gives the same logits as the RAM tier, bit for bit. A rerun of the 512K and 1M DSpark agent sweep shows every wave 93–100% cached: 512K C=4 rose from 13.5 to 86.7 tok/s with TTFT 0.74 s instead of 79 s, 512K C=6 and C=8 now finish, and 1M C=4 rose from 13.2 to 85.8 tok/s. [NVMe tier receipt](../../evals/agent_coding/runs/2026-12-09-maya-s-nvme-prefix-tier.json)
 
 ### Open work at 512K, 1M and high concurrency
 
 The sweep points to missing optimizations, not a hard memory limit. In order of measured impact:
 
-1. **NVMe prefix tier** (above): implemented, awaiting GPU validation.
+1. **NVMe prefix tier** (above): implemented and measured.
 2. **Reserve KV as it is used.** Each slot reserves pinned host KV for its full context at load: about 12.5 GiB for 8 × 512K and about 25 GiB for 8 × 1M, even when the agents use 22K each. Growing pinned pages on demand, with admission control that still guarantees one full-context request, would free most of that RAM. It is also what would make 8 × 1M fit.
 3. **Cold experts read in place.** About 70 GiB of cold experts are pinned in RAM. Maya reads them from the GGUF through the page cache and the SSD, with an optional store of whole hot experts that shrinks when RAM runs low (`--ssd-cache`). Decode speed under that layout needs measurement before adoption.
 4. **Drafting at C ≥ 4.** At four or more streams the engine does not draft, and loading DSpark costs 4–8% throughput and several GiB of RAM there. Batched drafting beyond two streams, or not loading the drafter when only high concurrency is served, are the candidates.

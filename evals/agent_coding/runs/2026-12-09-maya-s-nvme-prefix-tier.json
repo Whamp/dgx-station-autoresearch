@@ -1,0 +1,1976 @@
+{
+  "date": "2026-12-09",
+  "host": "gargantua (4x RTX 3090, 123 GiB RAM, no swap)",
+  "model": "DeepSeek-V4.1-Flash-1017-GGUF/Maya-S",
+  "revision": "1a2f927",
+  "branch": "feat/prefix-nvme-tier",
+  "change": "Prefix snapshots and rolling window blocks spill to NVMe (<repo>/cache/prefix-snapshots on the Samsung 990 PRO) when host RAM above the 6 GiB reserve is short, instead of being dropped.",
+  "workload": "Same driver and prompts as runs/2026-12-09-maya-s-context-sweep.json: phases prime, agent1, agentc1 (C=1 agent), agentc2 (C=2/4/6/8 agent). Temperature 1.0, top_p 0.95, 384 output tokens, DSpark on. 512K with 8 slots, 1M with 4 slots. Each phase inside ./scripts/run_test_cycle.sh.",
+  "baseline": "runs/2026-12-09-maya-s-context-sweep.json (records 512k-dspark, 1m-dspark, 512k-none, 1m-none)",
+  "parity": {
+    "tests_run_via": "./scripts/run_test_cycle.sh (300 s cap)",
+    "ram": {
+      "test": "rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact",
+      "result": "pass",
+      "seconds": 234.79
+    },
+    "nvme": {
+      "test": "rig_post_decode_snapshot_from_nvme_matches_fresh_prefill_logits_bit_exact",
+      "result": "pass",
+      "seconds": 231.78,
+      "forced_disk": true,
+      "snapshot_ram_bytes_below": "2 MiB",
+      "every_window_block_on_disk": true
+    },
+    "max_abs_logit_diff": {
+      "live_vs_cached": 0,
+      "cached_vs_fresh_exact_restore": 2.674656391,
+      "cached_vs_fresh_partial_restore": 4.564389706
+    },
+    "note": "NVMe and RAM tiers give identical numbers; predicted token 671 matches in every case. The cached-vs-fresh gap is the known chunked-vs-whole prefill difference and is the same in both tiers."
+  },
+  "spill": {
+    "512k-dspark-nvme": [
+      {
+        "after": "prime",
+        "files": 75,
+        "size": "1.5G",
+        "mem_available_gib": 5.3
+      },
+      {
+        "after": "agent1",
+        "files": 107,
+        "size": "1.7G",
+        "mem_available_gib": 5.3
+      },
+      {
+        "after": "agentc1",
+        "files": 347,
+        "size": "3.0G",
+        "mem_available_gib": 5.3
+      },
+      {
+        "after": "agentc2",
+        "files": 587,
+        "size": "4.4G",
+        "mem_available_gib": 5.3
+      }
+    ],
+    "1m-dspark-nvme": [
+      {
+        "after": "prime",
+        "files": 73,
+        "size": "1.5G",
+        "mem_available_gib": 3.7
+      },
+      {
+        "after": "agent1",
+        "files": 107,
+        "size": "1.7G",
+        "mem_available_gib": 4.3
+      },
+      {
+        "after": "agentc1",
+        "files": 179,
+        "size": "2.1G",
+        "mem_available_gib": 4.3
+      },
+      {
+        "after": "agentc2",
+        "files": 244,
+        "size": "2.5G",
+        "mem_available_gib": 4.3
+      }
+    ]
+  },
+  "cold_22k_ttft_s": {
+    "512k": {
+      "before": [
+        28.1,
+        28.1,
+        27.4,
+        26.8
+      ],
+      "after": [
+        29.4,
+        4.9,
+        4.7,
+        5.8
+      ]
+    },
+    "1m": {
+      "before": [
+        29.2,
+        29.3,
+        28.6,
+        28
+      ],
+      "after": [
+        29.5,
+        4.9,
+        4.7,
+        5.9
+      ]
+    }
+  },
+  "records": {
+    "512k-dspark-nvme": [
+      {
+        "label": "C1_cold22k_cron_next",
+        "c": 1,
+        "depth": "agent_cold",
+        "wall_s": 30.71,
+        "out": 64,
+        "agg_decode_tps": 48.26,
+        "agg_e2e_tps": 2.08,
+        "per_stream_decode_median": 48.26,
+        "per_stream_decode_min": 48.26,
+        "ttft_ms": [
+          29401.9
+        ],
+        "cached_pct": 0,
+        "input_tokens": [
+          22402
+        ],
+        "out_tokens": [
+          64
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 19,
+        "dspark_draft_tokens": 95,
+        "dspark_accepted": 45,
+        "dspark_accept_rate": 0.474,
+        "tokens_per_verify_step": 3.37,
+        "drafted_share_of_output": 1,
+        "vram_hit_pct": 80.47,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 0,
+            "out": 64,
+            "reasoning_out": 64,
+            "ttft_ms": 29401.9,
+            "decode_tps": 48.26,
+            "e2e_s": 30.708,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "prime",
+        "at": "2026-12-09T17:00:53"
+      },
+      {
+        "label": "C1_cold22k_json_patch",
+        "c": 1,
+        "depth": "agent_cold",
+        "wall_s": 6.01,
+        "out": 64,
+        "agg_decode_tps": 57.8,
+        "agg_e2e_tps": 10.64,
+        "per_stream_decode_median": 57.8,
+        "per_stream_decode_min": 57.8,
+        "ttft_ms": [
+          4923.5
+        ],
+        "cached_pct": 93.18,
+        "input_tokens": [
+          22512
+        ],
+        "out_tokens": [
+          64
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 14,
+        "dspark_draft_tokens": 70,
+        "dspark_accepted": 49,
+        "dspark_accept_rate": 0.7,
+        "tokens_per_verify_step": 4.5,
+        "drafted_share_of_output": 0.984,
+        "vram_hit_pct": 78.37,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 20976,
+            "out": 64,
+            "reasoning_out": 64,
+            "ttft_ms": 4923.5,
+            "decode_tps": 57.8,
+            "e2e_s": 6.014,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "prime",
+        "at": "2026-12-09T17:00:53"
+      },
+      {
+        "label": "C1_cold22k_expr_eval",
+        "c": 1,
+        "depth": "agent_cold",
+        "wall_s": 5.89,
+        "out": 64,
+        "agg_decode_tps": 51.98,
+        "agg_e2e_tps": 10.87,
+        "per_stream_decode_median": 51.98,
+        "per_stream_decode_min": 51.98,
+        "ttft_ms": [
+          4674.4
+        ],
+        "cached_pct": 94.17,
+        "input_tokens": [
+          22277
+        ],
+        "out_tokens": [
+          64
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 20,
+        "dspark_draft_tokens": 100,
+        "dspark_accepted": 42,
+        "dspark_accept_rate": 0.42,
+        "tokens_per_verify_step": 3.1,
+        "drafted_share_of_output": 0.969,
+        "vram_hit_pct": 81.81,
+        "host_ram_gib_after": 5.4,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 20978,
+            "out": 64,
+            "reasoning_out": 64,
+            "ttft_ms": 4674.4,
+            "decode_tps": 51.98,
+            "e2e_s": 5.887,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "prime",
+        "at": "2026-12-09T17:00:53"
+      },
+      {
+        "label": "C1_cold22k_semver",
+        "c": 1,
+        "depth": "agent_cold",
+        "wall_s": 6.95,
+        "out": 64,
+        "agg_decode_tps": 56.02,
+        "agg_e2e_tps": 9.21,
+        "per_stream_decode_median": 56.02,
+        "per_stream_decode_min": 56.02,
+        "ttft_ms": [
+          5826.4
+        ],
+        "cached_pct": 94.96,
+        "input_tokens": [
+          22091
+        ],
+        "out_tokens": [
+          64
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 16,
+        "dspark_draft_tokens": 80,
+        "dspark_accepted": 48,
+        "dspark_accept_rate": 0.6,
+        "tokens_per_verify_step": 4,
+        "drafted_share_of_output": 1,
+        "vram_hit_pct": 81.91,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 20978,
+            "out": 64,
+            "reasoning_out": 64,
+            "ttft_ms": 5826.4,
+            "decode_tps": 56.02,
+            "e2e_s": 6.951,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "prime",
+        "at": "2026-12-09T17:00:53"
+      },
+      {
+        "label": "C1_agent384_cron_next",
+        "c": 1,
+        "depth": "agent",
+        "wall_s": 7.8,
+        "out": 384,
+        "agg_decode_tps": 50.13,
+        "agg_e2e_tps": 49.2,
+        "per_stream_decode_median": 50.13,
+        "per_stream_decode_min": 50.13,
+        "ttft_ms": [
+          161.5
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402
+        ],
+        "out_tokens": [
+          384
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 123,
+        "dspark_draft_tokens": 615,
+        "dspark_accepted": 260,
+        "dspark_accept_rate": 0.423,
+        "tokens_per_verify_step": 3.11,
+        "drafted_share_of_output": 0.997,
+        "vram_hit_pct": 78.74,
+        "host_ram_gib_after": 5.4,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 161.5,
+            "decode_tps": 50.13,
+            "e2e_s": 7.802,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agent1",
+        "at": "2026-12-09T17:01:16"
+      },
+      {
+        "label": "C1_agent384_json_patch",
+        "c": 1,
+        "depth": "agent",
+        "wall_s": 8.35,
+        "out": 384,
+        "agg_decode_tps": 47.39,
+        "agg_e2e_tps": 45.97,
+        "per_stream_decode_median": 47.39,
+        "per_stream_decode_min": 47.39,
+        "ttft_ms": [
+          269.7
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22512
+        ],
+        "out_tokens": [
+          384
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 135,
+        "dspark_draft_tokens": 675,
+        "dspark_accepted": 248,
+        "dspark_accept_rate": 0.367,
+        "tokens_per_verify_step": 2.84,
+        "drafted_share_of_output": 0.997,
+        "vram_hit_pct": 78.22,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 269.7,
+            "decode_tps": 47.39,
+            "e2e_s": 8.352,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agent1",
+        "at": "2026-12-09T17:01:16"
+      },
+      {
+        "label": "C1_agent384_expr_eval",
+        "c": 1,
+        "depth": "agent",
+        "wall_s": 7.1,
+        "out": 384,
+        "agg_decode_tps": 56.13,
+        "agg_e2e_tps": 54.08,
+        "per_stream_decode_median": 56.13,
+        "per_stream_decode_min": 56.13,
+        "ttft_ms": [
+          275.9
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22277
+        ],
+        "out_tokens": [
+          384
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 106,
+        "dspark_draft_tokens": 530,
+        "dspark_accepted": 278,
+        "dspark_accept_rate": 0.525,
+        "tokens_per_verify_step": 3.62,
+        "drafted_share_of_output": 1,
+        "vram_hit_pct": 79.77,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 275.9,
+            "decode_tps": 56.13,
+            "e2e_s": 7.1,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agent1",
+        "at": "2026-12-09T17:01:16"
+      },
+      {
+        "label": "C2_agent384_r1",
+        "c": 2,
+        "depth": "agent",
+        "wall_s": 13.58,
+        "out": 768,
+        "agg_decode_tps": 57.2,
+        "agg_e2e_tps": 56.56,
+        "per_stream_decode_median": 29.18,
+        "per_stream_decode_min": 28.6,
+        "ttft_ms": [
+          182.6,
+          412.6
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512
+        ],
+        "out_tokens": [
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 221,
+        "dspark_draft_tokens": 1105,
+        "dspark_accepted": 546,
+        "dspark_accept_rate": 0.494,
+        "tokens_per_verify_step": 3.47,
+        "drafted_share_of_output": 0.999,
+        "vram_hit_pct": 77.99,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 182.6,
+            "decode_tps": 28.6,
+            "e2e_s": 13.575,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 412.6,
+            "decode_tps": 29.75,
+            "e2e_s": 13.286,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agentc1",
+        "at": "2026-12-09T17:02:46"
+      },
+      {
+        "label": "C4_agent384_r1",
+        "c": 4,
+        "depth": "agent",
+        "wall_s": 18.31,
+        "out": 1536,
+        "agg_decode_tps": 86.32,
+        "agg_e2e_tps": 83.91,
+        "per_stream_decode_median": 22.27,
+        "per_stream_decode_min": 22.05,
+        "ttft_ms": [
+          701.8,
+          554.8,
+          812,
+          930.8
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512,
+          22277,
+          22091
+        ],
+        "out_tokens": [
+          384,
+          384,
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 1,
+        "dspark_draft_tokens": 5,
+        "dspark_accepted": 3,
+        "dspark_accept_rate": 0.6,
+        "tokens_per_verify_step": 4,
+        "drafted_share_of_output": 0.003,
+        "vram_hit_pct": 80.26,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 701.8,
+            "decode_tps": 22.21,
+            "e2e_s": 17.948,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 554.8,
+            "decode_tps": 22.57,
+            "e2e_s": 17.525,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 812,
+            "decode_tps": 22.33,
+            "e2e_s": 17.964,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 22090,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 930.8,
+            "decode_tps": 22.05,
+            "e2e_s": 18.302,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agentc1",
+        "at": "2026-12-09T17:02:46"
+      },
+      {
+        "label": "C6_agent384_r1",
+        "c": 6,
+        "depth": "agent",
+        "wall_s": 26.46,
+        "out": 2304,
+        "agg_decode_tps": 89.18,
+        "agg_e2e_tps": 87.06,
+        "per_stream_decode_median": 15.36,
+        "per_stream_decode_min": 15.23,
+        "ttft_ms": [
+          1035.3,
+          820.8,
+          1171.7,
+          1327.1,
+          912.6,
+          691.1
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512,
+          22277,
+          22091,
+          22402,
+          22512
+        ],
+        "out_tokens": [
+          384,
+          384,
+          384,
+          384,
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 2,
+        "dspark_draft_tokens": 10,
+        "dspark_accepted": 1,
+        "dspark_accept_rate": 0.1,
+        "tokens_per_verify_step": 1.5,
+        "drafted_share_of_output": 0.001,
+        "vram_hit_pct": 79.38,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1035.3,
+            "decode_tps": 15.44,
+            "e2e_s": 25.84,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 820.8,
+            "decode_tps": 15.56,
+            "e2e_s": 25.436,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1171.7,
+            "decode_tps": 15.27,
+            "e2e_s": 26.248,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 22090,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1327.1,
+            "decode_tps": 15.24,
+            "e2e_s": 26.461,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 912.6,
+            "decode_tps": 15.23,
+            "e2e_s": 26.065,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 691.1,
+            "decode_tps": 15.51,
+            "e2e_s": 25.383,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agentc1",
+        "at": "2026-12-09T17:02:46"
+      },
+      {
+        "label": "C8_agent384_r1",
+        "c": 8,
+        "depth": "agent",
+        "wall_s": 31.18,
+        "out": 3072,
+        "agg_decode_tps": 101.26,
+        "agg_e2e_tps": 98.52,
+        "per_stream_decode_median": 13.17,
+        "per_stream_decode_min": 12.93,
+        "ttft_ms": [
+          1293.3,
+          920,
+          1418.6,
+          1873,
+          1173.4,
+          1067.7,
+          1553.9,
+          1712.4
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512,
+          22277,
+          22091,
+          22402,
+          22512,
+          22277,
+          22091
+        ],
+        "out_tokens": [
+          384,
+          384,
+          384,
+          384,
+          384,
+          384,
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 1,
+        "dspark_draft_tokens": 5,
+        "dspark_accepted": 3,
+        "dspark_accept_rate": 0.6,
+        "tokens_per_verify_step": 4,
+        "drafted_share_of_output": 0.001,
+        "vram_hit_pct": 79.2,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1293.3,
+            "decode_tps": 13.27,
+            "e2e_s": 30.153,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 920,
+            "decode_tps": 13.39,
+            "e2e_s": 29.53,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1418.6,
+            "decode_tps": 13.1,
+            "e2e_s": 30.657,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 22090,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1873,
+            "decode_tps": 13.2,
+            "e2e_s": 30.891,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1173.4,
+            "decode_tps": 13.09,
+            "e2e_s": 30.437,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1067.7,
+            "decode_tps": 13.3,
+            "e2e_s": 29.867,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1553.9,
+            "decode_tps": 12.93,
+            "e2e_s": 31.175,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 22090,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1712.4,
+            "decode_tps": 13.14,
+            "e2e_s": 30.863,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agentc1",
+        "at": "2026-12-09T17:02:46"
+      },
+      {
+        "label": "C2_agent384_r2",
+        "c": 2,
+        "depth": "agent",
+        "wall_s": 13.49,
+        "out": 768,
+        "agg_decode_tps": 57.6,
+        "agg_e2e_tps": 56.92,
+        "per_stream_decode_median": 29.24,
+        "per_stream_decode_min": 28.8,
+        "ttft_ms": [
+          414.8,
+          190.9
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512
+        ],
+        "out_tokens": [
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 225,
+        "dspark_draft_tokens": 1125,
+        "dspark_accepted": 540,
+        "dspark_accept_rate": 0.48,
+        "tokens_per_verify_step": 3.4,
+        "drafted_share_of_output": 0.996,
+        "vram_hit_pct": 79.55,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 414.8,
+            "decode_tps": 29.68,
+            "e2e_s": 13.319,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 190.9,
+            "decode_tps": 28.8,
+            "e2e_s": 13.49,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agentc2",
+        "at": "2026-12-09T17:04:17"
+      },
+      {
+        "label": "C4_agent384_r2",
+        "c": 4,
+        "depth": "agent",
+        "wall_s": 18.14,
+        "out": 1536,
+        "agg_decode_tps": 86.99,
+        "agg_e2e_tps": 84.66,
+        "per_stream_decode_median": 22.57,
+        "per_stream_decode_min": 21.93,
+        "ttft_ms": [
+          674.7,
+          528.7,
+          791.3,
+          913.4
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512,
+          22277,
+          22091
+        ],
+        "out_tokens": [
+          384,
+          384,
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 1,
+        "dspark_draft_tokens": 5,
+        "dspark_accepted": 3,
+        "dspark_accept_rate": 0.6,
+        "tokens_per_verify_step": 4,
+        "drafted_share_of_output": 0.003,
+        "vram_hit_pct": 80.4,
+        "host_ram_gib_after": 5.1,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 674.7,
+            "decode_tps": 21.93,
+            "e2e_s": 18.141,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 528.7,
+            "decode_tps": 22.63,
+            "e2e_s": 17.457,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 791.3,
+            "decode_tps": 22.51,
+            "e2e_s": 17.808,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 22090,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 913.4,
+            "decode_tps": 22.64,
+            "e2e_s": 17.832,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agentc2",
+        "at": "2026-12-09T17:04:17"
+      },
+      {
+        "label": "C6_agent384_r2",
+        "c": 6,
+        "depth": "agent",
+        "wall_s": 27.83,
+        "out": 2304,
+        "agg_decode_tps": 84.7,
+        "agg_e2e_tps": 82.78,
+        "per_stream_decode_median": 14.49,
+        "per_stream_decode_min": 14.4,
+        "ttft_ms": [
+          1084.2,
+          851.6,
+          1209.1,
+          1354.2,
+          956.9,
+          696.8
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512,
+          22277,
+          22091,
+          22402,
+          22512
+        ],
+        "out_tokens": [
+          384,
+          384,
+          384,
+          384,
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 1,
+        "dspark_draft_tokens": 5,
+        "dspark_accepted": 3,
+        "dspark_accept_rate": 0.6,
+        "tokens_per_verify_step": 4,
+        "drafted_share_of_output": 0.002,
+        "vram_hit_pct": 78.62,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1084.2,
+            "decode_tps": 14.51,
+            "e2e_s": 27.484,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 851.6,
+            "decode_tps": 14.53,
+            "e2e_s": 27.216,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1209.1,
+            "decode_tps": 14.4,
+            "e2e_s": 27.804,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 22090,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1354.2,
+            "decode_tps": 14.47,
+            "e2e_s": 27.829,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 956.9,
+            "decode_tps": 14.45,
+            "e2e_s": 27.48,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 696.8,
+            "decode_tps": 14.62,
+            "e2e_s": 26.89,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agentc2",
+        "at": "2026-12-09T17:04:17"
+      },
+      {
+        "label": "C8_agent384_r2",
+        "c": 8,
+        "depth": "agent",
+        "wall_s": 31.24,
+        "out": 3072,
+        "agg_decode_tps": 101.48,
+        "agg_e2e_tps": 98.34,
+        "per_stream_decode_median": 13.21,
+        "per_stream_decode_min": 13.09,
+        "ttft_ms": [
+          1394.5,
+          1041.9,
+          1665.8,
+          1812.2,
+          1276.9,
+          1167.5,
+          1528.2,
+          1967.2
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512,
+          22277,
+          22091,
+          22402,
+          22512,
+          22277,
+          22091
+        ],
+        "out_tokens": [
+          384,
+          384,
+          384,
+          384,
+          384,
+          384,
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 3,
+        "dspark_draft_tokens": 15,
+        "dspark_accepted": 4,
+        "dspark_accept_rate": 0.267,
+        "tokens_per_verify_step": 2.33,
+        "drafted_share_of_output": 0.002,
+        "vram_hit_pct": 79.52,
+        "host_ram_gib_after": 5.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1394.5,
+            "decode_tps": 13.22,
+            "e2e_s": 30.361,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1041.9,
+            "decode_tps": 13.33,
+            "e2e_s": 29.78,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1665.8,
+            "decode_tps": 13.2,
+            "e2e_s": 30.682,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 22090,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1812.2,
+            "decode_tps": 13.09,
+            "e2e_s": 31.072,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1276.9,
+            "decode_tps": 13.42,
+            "e2e_s": 29.813,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1167.5,
+            "decode_tps": 13.37,
+            "e2e_s": 29.825,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1528.2,
+            "decode_tps": 13.13,
+            "e2e_s": 30.696,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 22090,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1967.2,
+            "decode_tps": 13.09,
+            "e2e_s": 31.23,
+            "text_head": ""
+          }
+        ],
+        "config": "512k-dspark-nvme",
+        "phase": "agentc2",
+        "at": "2026-12-09T17:04:17"
+      }
+    ],
+    "1m-dspark-nvme": [
+      {
+        "label": "C1_cold22k_cron_next",
+        "c": 1,
+        "depth": "agent_cold",
+        "wall_s": 30.7,
+        "out": 64,
+        "agg_decode_tps": 53.26,
+        "agg_e2e_tps": 2.08,
+        "per_stream_decode_median": 53.26,
+        "per_stream_decode_min": 53.26,
+        "ttft_ms": [
+          29515.8
+        ],
+        "cached_pct": 0,
+        "input_tokens": [
+          22402
+        ],
+        "out_tokens": [
+          64
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 15,
+        "dspark_draft_tokens": 75,
+        "dspark_accepted": 47,
+        "dspark_accept_rate": 0.627,
+        "tokens_per_verify_step": 4.13,
+        "drafted_share_of_output": 0.969,
+        "vram_hit_pct": 80.34,
+        "host_ram_gib_after": 4.4,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 0,
+            "out": 64,
+            "reasoning_out": 64,
+            "ttft_ms": 29515.8,
+            "decode_tps": 53.26,
+            "e2e_s": 30.699,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "prime",
+        "at": "2026-12-09T17:08:41"
+      },
+      {
+        "label": "C1_cold22k_json_patch",
+        "c": 1,
+        "depth": "agent_cold",
+        "wall_s": 6.18,
+        "out": 64,
+        "agg_decode_tps": 50.86,
+        "agg_e2e_tps": 10.36,
+        "per_stream_decode_median": 50.86,
+        "per_stream_decode_min": 50.86,
+        "ttft_ms": [
+          4936.8
+        ],
+        "cached_pct": 93.18,
+        "input_tokens": [
+          22512
+        ],
+        "out_tokens": [
+          64
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 17,
+        "dspark_draft_tokens": 85,
+        "dspark_accepted": 47,
+        "dspark_accept_rate": 0.553,
+        "tokens_per_verify_step": 3.76,
+        "drafted_share_of_output": 1,
+        "vram_hit_pct": 77.31,
+        "host_ram_gib_after": 4.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 20976,
+            "out": 64,
+            "reasoning_out": 64,
+            "ttft_ms": 4936.8,
+            "decode_tps": 50.86,
+            "e2e_s": 6.176,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "prime",
+        "at": "2026-12-09T17:08:41"
+      },
+      {
+        "label": "C1_cold22k_expr_eval",
+        "c": 1,
+        "depth": "agent_cold",
+        "wall_s": 5.95,
+        "out": 64,
+        "agg_decode_tps": 49.63,
+        "agg_e2e_tps": 10.75,
+        "per_stream_decode_median": 49.63,
+        "per_stream_decode_min": 49.63,
+        "ttft_ms": [
+          4683.3
+        ],
+        "cached_pct": 94.17,
+        "input_tokens": [
+          22277
+        ],
+        "out_tokens": [
+          64
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 22,
+        "dspark_draft_tokens": 110,
+        "dspark_accepted": 41,
+        "dspark_accept_rate": 0.373,
+        "tokens_per_verify_step": 2.86,
+        "drafted_share_of_output": 0.984,
+        "vram_hit_pct": 81.58,
+        "host_ram_gib_after": 4.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 20978,
+            "out": 64,
+            "reasoning_out": 64,
+            "ttft_ms": 4683.3,
+            "decode_tps": 49.63,
+            "e2e_s": 5.953,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "prime",
+        "at": "2026-12-09T17:08:41"
+      },
+      {
+        "label": "C1_cold22k_semver",
+        "c": 1,
+        "depth": "agent_cold",
+        "wall_s": 6.95,
+        "out": 64,
+        "agg_decode_tps": 60.27,
+        "agg_e2e_tps": 9.21,
+        "per_stream_decode_median": 60.27,
+        "per_stream_decode_min": 60.27,
+        "ttft_ms": [
+          5899.6
+        ],
+        "cached_pct": 94.96,
+        "input_tokens": [
+          22091
+        ],
+        "out_tokens": [
+          64
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 14,
+        "dspark_draft_tokens": 70,
+        "dspark_accepted": 50,
+        "dspark_accept_rate": 0.714,
+        "tokens_per_verify_step": 4.57,
+        "drafted_share_of_output": 1,
+        "vram_hit_pct": 81.44,
+        "host_ram_gib_after": 4.2,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 20978,
+            "out": 64,
+            "reasoning_out": 64,
+            "ttft_ms": 5899.6,
+            "decode_tps": 60.27,
+            "e2e_s": 6.945,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "prime",
+        "at": "2026-12-09T17:08:41"
+      },
+      {
+        "label": "C1_agent384_cron_next",
+        "c": 1,
+        "depth": "agent",
+        "wall_s": 7.95,
+        "out": 384,
+        "agg_decode_tps": 49.27,
+        "agg_e2e_tps": 48.27,
+        "per_stream_decode_median": 49.27,
+        "per_stream_decode_min": 49.27,
+        "ttft_ms": [
+          179.4
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402
+        ],
+        "out_tokens": [
+          384
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 123,
+        "dspark_draft_tokens": 615,
+        "dspark_accepted": 261,
+        "dspark_accept_rate": 0.424,
+        "tokens_per_verify_step": 3.12,
+        "drafted_share_of_output": 1,
+        "vram_hit_pct": 78.22,
+        "host_ram_gib_after": 4.2,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 179.4,
+            "decode_tps": 49.27,
+            "e2e_s": 7.952,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "agent1",
+        "at": "2026-12-09T17:09:05"
+      },
+      {
+        "label": "C1_agent384_json_patch",
+        "c": 1,
+        "depth": "agent",
+        "wall_s": 8.28,
+        "out": 384,
+        "agg_decode_tps": 48.04,
+        "agg_e2e_tps": 46.38,
+        "per_stream_decode_median": 48.04,
+        "per_stream_decode_min": 48.04,
+        "ttft_ms": [
+          306.1
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22512
+        ],
+        "out_tokens": [
+          384
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 131,
+        "dspark_draft_tokens": 655,
+        "dspark_accepted": 251,
+        "dspark_accept_rate": 0.383,
+        "tokens_per_verify_step": 2.92,
+        "drafted_share_of_output": 0.995,
+        "vram_hit_pct": 77.83,
+        "host_ram_gib_after": 4.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 306.1,
+            "decode_tps": 48.04,
+            "e2e_s": 8.279,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "agent1",
+        "at": "2026-12-09T17:09:05"
+      },
+      {
+        "label": "C1_agent384_expr_eval",
+        "c": 1,
+        "depth": "agent",
+        "wall_s": 7.41,
+        "out": 384,
+        "agg_decode_tps": 53.86,
+        "agg_e2e_tps": 51.83,
+        "per_stream_decode_median": 53.86,
+        "per_stream_decode_min": 53.86,
+        "ttft_ms": [
+          296.4
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22277
+        ],
+        "out_tokens": [
+          384
+        ],
+        "status": [
+          "incomplete"
+        ],
+        "dspark_verify_steps": 113,
+        "dspark_draft_tokens": 565,
+        "dspark_accepted": 271,
+        "dspark_accept_rate": 0.48,
+        "tokens_per_verify_step": 3.4,
+        "drafted_share_of_output": 1,
+        "vram_hit_pct": 80.29,
+        "host_ram_gib_after": 4.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 296.4,
+            "decode_tps": 53.86,
+            "e2e_s": 7.408,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "agent1",
+        "at": "2026-12-09T17:09:05"
+      },
+      {
+        "label": "C2_agent384_r1",
+        "c": 2,
+        "depth": "agent",
+        "wall_s": 14.41,
+        "out": 768,
+        "agg_decode_tps": 53.87,
+        "agg_e2e_tps": 53.29,
+        "per_stream_decode_median": 27.61,
+        "per_stream_decode_min": 26.94,
+        "ttft_ms": [
+          191.7,
+          430
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512
+        ],
+        "out_tokens": [
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 231,
+        "dspark_draft_tokens": 1155,
+        "dspark_accepted": 536,
+        "dspark_accept_rate": 0.464,
+        "tokens_per_verify_step": 3.32,
+        "drafted_share_of_output": 0.999,
+        "vram_hit_pct": 77.67,
+        "host_ram_gib_after": 4.3,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 191.7,
+            "decode_tps": 26.94,
+            "e2e_s": 14.411,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 430,
+            "decode_tps": 28.28,
+            "e2e_s": 13.973,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "agentc1",
+        "at": "2026-12-09T17:09:39"
+      },
+      {
+        "label": "C4_agent384_r1",
+        "c": 4,
+        "depth": "agent",
+        "wall_s": 18.74,
+        "out": 1536,
+        "agg_decode_tps": 84.16,
+        "agg_e2e_tps": 81.97,
+        "per_stream_decode_median": 21.7,
+        "per_stream_decode_min": 21.49,
+        "ttft_ms": [
+          683,
+          532.5,
+          794.1,
+          922.2
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512,
+          22277,
+          22091
+        ],
+        "out_tokens": [
+          384,
+          384,
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 2,
+        "dspark_draft_tokens": 10,
+        "dspark_accepted": 6,
+        "dspark_accept_rate": 0.6,
+        "tokens_per_verify_step": 4,
+        "drafted_share_of_output": 0.005,
+        "vram_hit_pct": 79.13,
+        "host_ram_gib_after": 4.2,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 683,
+            "decode_tps": 21.49,
+            "e2e_s": 18.506,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 532.5,
+            "decode_tps": 21.96,
+            "e2e_s": 17.97,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 794.1,
+            "decode_tps": 21.89,
+            "e2e_s": 18.29,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 22090,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 922.2,
+            "decode_tps": 21.5,
+            "e2e_s": 18.734,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "agentc1",
+        "at": "2026-12-09T17:09:39"
+      },
+      {
+        "label": "C2_agent384_r2",
+        "c": 2,
+        "depth": "agent",
+        "wall_s": 14.01,
+        "out": 768,
+        "agg_decode_tps": 55.53,
+        "agg_e2e_tps": 54.8,
+        "per_stream_decode_median": 28.97,
+        "per_stream_decode_min": 27.76,
+        "ttft_ms": [
+          216.8,
+          453.7
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512
+        ],
+        "out_tokens": [
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 237,
+        "dspark_draft_tokens": 1185,
+        "dspark_accepted": 525,
+        "dspark_accept_rate": 0.443,
+        "tokens_per_verify_step": 3.22,
+        "drafted_share_of_output": 0.992,
+        "vram_hit_pct": 79.28,
+        "host_ram_gib_after": 4.2,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 216.8,
+            "decode_tps": 27.76,
+            "e2e_s": 14.012,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 453.7,
+            "decode_tps": 30.17,
+            "e2e_s": 13.151,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "agentc2",
+        "at": "2026-12-09T17:10:11"
+      },
+      {
+        "label": "C4_agent384_r2",
+        "c": 4,
+        "depth": "agent",
+        "wall_s": 18.15,
+        "out": 1536,
+        "agg_decode_tps": 87.46,
+        "agg_e2e_tps": 84.64,
+        "per_stream_decode_median": 22.32,
+        "per_stream_decode_min": 22.18,
+        "ttft_ms": [
+          761,
+          630.8,
+          878.9,
+          1007.2
+        ],
+        "cached_pct": 100,
+        "input_tokens": [
+          22402,
+          22512,
+          22277,
+          22091
+        ],
+        "out_tokens": [
+          384,
+          384,
+          384,
+          384
+        ],
+        "status": [
+          "incomplete",
+          "incomplete",
+          "incomplete",
+          "incomplete"
+        ],
+        "dspark_verify_steps": 1,
+        "dspark_draft_tokens": 5,
+        "dspark_accepted": 2,
+        "dspark_accept_rate": 0.4,
+        "tokens_per_verify_step": 3,
+        "drafted_share_of_output": 0.002,
+        "vram_hit_pct": 79.89,
+        "host_ram_gib_after": 4.2,
+        "streams": [
+          {
+            "status": "incomplete",
+            "input": 22402,
+            "cached": 22401,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 761,
+            "decode_tps": 22.28,
+            "e2e_s": 17.948,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22512,
+            "cached": 22511,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 630.8,
+            "decode_tps": 22.43,
+            "e2e_s": 17.708,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22277,
+            "cached": 22276,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 878.9,
+            "decode_tps": 22.18,
+            "e2e_s": 18.146,
+            "text_head": ""
+          },
+          {
+            "status": "incomplete",
+            "input": 22091,
+            "cached": 22090,
+            "out": 384,
+            "reasoning_out": 384,
+            "ttft_ms": 1007.2,
+            "decode_tps": 22.36,
+            "e2e_s": 18.138,
+            "text_head": ""
+          }
+        ],
+        "config": "1m-dspark-nvme",
+        "phase": "agentc2",
+        "at": "2026-12-09T17:10:11"
+      }
+    ]
+  },
+  "not_measured": [
+    "1M with 6 or 8 slots (pinned KV for 8x1M still does not fit host RAM; needs on-demand KV reservation)",
+    "short-prompt and 131K cold phases (unchanged code path; not rerun)",
+    "DSpark-off rerun (the plain server already cached normally)"
+  ],
+  "server_after": "C=8 256K serving restored in herdr wA:p1 at 17:13:21 on the previous main binary; /health ok"
+}

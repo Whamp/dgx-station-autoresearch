@@ -2,6 +2,35 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-09: NVMe tier for prefix snapshots fixes 512K and 1M with DSpark (`1a2f927`)
+
+Receipt: [`runs/2026-12-09-maya-s-nvme-prefix-tier.json`](runs/2026-12-09-maya-s-nvme-prefix-tier.json). Baseline: the context sweep below.
+
+With DSpark loaded at 512K or 1M, host RAM sat below the 6 GiB reserve, so the prefix cache stored nothing and every agent turn prefilled 22K tokens from scratch. The engine now writes those snapshots and window blocks to `./cache/prefix-snapshots/` on the NVMe drive, as Project Maya does. Same driver, prompts and sampling as the sweep (temperature 1.0, 384 output tokens), each phase inside `./scripts/run_test_cycle.sh`.
+
+**Parity.** Both four-GPU bit-exact tests pass. With the disk tier forced on, the snapshot holds under 2 MiB of RAM and every window block is on disk. The logits match the RAM run exactly: live vs cached 0.0; cached vs fresh 2.674656391 (exact restore) and 4.564389706 (partial restore) in both runs; predicted token 671 in every case.
+
+**Agent turns**, aggregate decode tok/s, per-stream median in brackets, then median TTFT.
+
+| Context | C | DSpark, before | DSpark + NVMe tier | Plain (no DSpark) |
+|---|---|---|---|---|
+| 512K | 1 | 44.5 (44.5) · 27.9 s | 50.1 (50.1) · 0.27 s | 31.8 (31.8) · 0.11 s |
+| 512K | 2 | 17.2 (18.4) · 47.4 s | 57.4 (29.2) · 0.30 s | 53.5 (26.9) · 0.25 s |
+| 512K | 4 | 13.5 (6.4) · 79.3 s | 86.7 (22.4) · 0.74 s | 93.9 (24.0) · 0.43 s |
+| 512K | 6 | did not finish | 86.9 (14.9) · 1.00 s | 95.5 (16.3) · 0.54 s |
+| 512K | 8 | did not finish | 101.4 (13.2) · 1.4 s | 118.6 (15.3) · 0.84 s |
+| 1M | 1 | 49.5 (49.5) · 29.1 s | 49.3 (49.3) · 0.30 s | 31.9 (31.9) · 0.11 s |
+| 1M | 2 | 17.1 (19.3) · 46.7 s | 54.7 (28.3) · 0.32 s | 53.3 (26.9) · 0.17 s |
+| 1M | 4 | 13.2 (6.3) · 81.9 s | 85.8 (22.0) · 0.78 s | 92.0 (23.4) · 0.32 s |
+
+All agent waves with the NVMe tier were 93–100% cached. The first cold 22K prompt still takes about 29.5 s; repeats now take 4.7–5.9 s instead of about 28 s. At the end of the runs the spill folder held 587 files (4.4 GB) at 512K and 244 files (2.5 GB) at 1M, while available RAM stayed at 3.7–5.3 GiB.
+
+Findings:
+
+- The collapse is gone. 512K C=4 went from 13.5 to 86.7 tok/s and TTFT from 79 s to 0.74 s. 512K C=6 and C=8 now finish. 1M C=4 went from 13.2 to 85.8 tok/s.
+- DSpark still wins only at C=1 (50 vs 32 tok/s). At C=2 it ties. At C≥4 the DSpark server is 7–15% slower than the plain one, because it does not draft there and its loaded state costs RAM.
+- 1M is still limited to 4 slots. Pinned KV for 8 × 1M needs about 25 GiB that the host does not have. Not measured: 1M with 6 or 8 slots.
+
 ## 2026-12-09: context sweep, C=1/2/4/6/8 at 256K/512K/1M, DSpark on and off (`5a3c978`)
 
 Receipt: [`runs/2026-12-09-maya-s-context-sweep.json`](runs/2026-12-09-maya-s-context-sweep.json); driver: [`runs/2026-12-09-maya-s-context-sweep.py`](runs/2026-12-09-maya-s-context-sweep.py).
