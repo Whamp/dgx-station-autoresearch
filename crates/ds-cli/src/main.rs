@@ -8,6 +8,7 @@
 //! - `ds chat ["first"]`      Interactive chat; reuse localhost:8002 or load once in-process (`--local`/`--self` to force)
 
 mod cache;
+mod nums;
 mod ui;
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -36,7 +37,8 @@ use ds_server::{
 use ratatui::style::Color;
 use serde_json::{Value, json};
 use ui::{
-    ServeStatsPanel, StartupSequence, StreamPrinter, print_chat_prompt, print_inline_banner,
+    ReasoningDisplay, ServeStatsPanel, StartupSequence, StreamPrinter, print_chat_prompt,
+    print_inline_banner,
 };
 
 #[cfg(unix)]
@@ -58,25 +60,50 @@ mod unix_signals {
         TRACE_TOGGLE.store(true, Ordering::SeqCst);
     }
 
+    /// Returns the address of a signal handler in the integer form `libc::signal` takes.
+    #[expect(
+        clippy::as_conversions,
+        reason = "libc::signal takes the handler as an integer address; \
+                  a function pointer has no lossless conversion API to it"
+    )]
+    fn handler_addr(handler: extern "C" fn(libc::c_int)) -> libc::sighandler_t {
+        handler as *const () as libc::sighandler_t
+    }
+
     pub(crate) fn install_serve_handlers() {
         SHUTDOWN.store(false, Ordering::SeqCst);
         RELOAD.store(false, Ordering::SeqCst);
         TRACE_TOGGLE.store(false, Ordering::SeqCst);
+        // SAFETY: `handle_shutdown` is an `extern "C"` handler that only does lock-free stores
+        // to static atomics, which is async-signal-safe.
         unsafe {
-            libc::signal(libc::SIGINT, handle_shutdown as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGTERM, handle_shutdown as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGHUP, handle_reload as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGUSR1, handle_trace as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, handler_addr(handle_shutdown));
+        }
+        // SAFETY: as above; `handle_shutdown` only stores to static atomics.
+        unsafe {
+            libc::signal(libc::SIGTERM, handler_addr(handle_shutdown));
+        }
+        // SAFETY: `handle_reload` is an `extern "C"` handler that only does lock-free stores to
+        // static atomics, which is async-signal-safe.
+        unsafe {
+            libc::signal(libc::SIGHUP, handler_addr(handle_reload));
+        }
+        // SAFETY: `handle_trace` is an `extern "C"` handler that only does a lock-free store to
+        // a static atomic, which is async-signal-safe.
+        unsafe {
+            libc::signal(libc::SIGUSR1, handler_addr(handle_trace));
         }
     }
 
     pub(crate) fn ignore_sigint_for_child() {
+        // SAFETY: `SIG_IGN` is a valid disposition and installs no handler code.
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_IGN);
         }
     }
 
     pub(crate) fn restore_default_sigint() {
+        // SAFETY: `SIG_DFL` is a valid disposition and installs no handler code.
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
         }
@@ -300,6 +327,80 @@ struct TurnResult {
     cache: Option<CacheUsage>,
 }
 
+/// Whether a command may reuse a healthy server or must load the model in this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// Reuse a healthy server when one answers, otherwise load the model in this process.
+    ReuseHealthy,
+    /// Always load the model in this process (`--local`).
+    ForceLocal,
+}
+
+/// What `ds serve` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServeAction {
+    /// Start a server; refuse if one is already running on the port.
+    Start,
+    /// Restart a server already running on the port (`--reload`).
+    Reload,
+    /// Toggle trace capture on a running server (`--trace`).
+    ToggleTrace,
+}
+
+/// Whether `resolve_or_boot` prints a banner when it reuses a remote server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteBanner {
+    /// Print the banner.
+    Show,
+    /// Print nothing.
+    Hide,
+}
+
+/// How `run_child` starts the child program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildLaunch {
+    /// Replace this process with the child (`exec`) when no private bridge must outlive it.
+    ExecWhenRemote,
+    /// Spawn the child and wait for it.
+    Spawn,
+}
+
+/// Thinking mode for a chat or query turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Thinking {
+    /// Thinking disabled (reasoning effort `none`).
+    Off,
+    /// Thinking enabled, reasoning text not printed.
+    Hidden,
+    /// Thinking enabled, reasoning text printed.
+    Shown,
+}
+
+impl Thinking {
+    /// Returns whether the model is asked to think.
+    fn enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Returns whether reasoning text is printed.
+    fn display(self) -> ReasoningDisplay {
+        if self == Self::Shown {
+            ReasoningDisplay::Shown
+        } else {
+            ReasoningDisplay::Hidden
+        }
+    }
+}
+
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "interactive chat output; the text is part of the CLI's user interface"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one match arm per subcommand, each unpacking its clap arguments"
+)]
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -319,7 +420,14 @@ fn main() -> Result<()> {
                     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
                     .init();
             }
-            cmd_serve(host, port, engine, max_num_seqs, max_context, reload, trace)
+            let action = if trace {
+                ServeAction::ToggleTrace
+            } else if reload {
+                ServeAction::Reload
+            } else {
+                ServeAction::Start
+            };
+            cmd_serve(&host, port, engine, max_num_seqs, max_context, action)
         }
         Command::Exec {
             host,
@@ -337,14 +445,18 @@ fn main() -> Result<()> {
                     .init();
             }
             cmd_exec(
-                host,
+                &host,
                 port,
-                local,
+                if local {
+                    Placement::ForceLocal
+                } else {
+                    Placement::ReuseHealthy
+                },
                 engine.into(),
                 max_num_seqs,
                 max_context,
-                model,
-                command,
+                &model,
+                &command,
             )
         }
         Command::Pi {
@@ -364,14 +476,18 @@ fn main() -> Result<()> {
                     .init();
             }
             cmd_pi(
-                host,
+                &host,
                 port,
-                local,
+                if local {
+                    Placement::ForceLocal
+                } else {
+                    Placement::ReuseHealthy
+                },
                 engine.into(),
                 max_num_seqs,
                 max_context,
-                model,
-                pi_bin,
+                &model,
+                &pi_bin,
                 pi_args,
             )
         }
@@ -388,7 +504,12 @@ fn main() -> Result<()> {
             system,
         } => {
             let prompt = text.join(" ");
-            let mut backend = connect_or_boot(url, port, local, engine.into())?;
+            let placement = if local {
+                Placement::ForceLocal
+            } else {
+                Placement::ReuseHealthy
+            };
+            let mut backend = connect_or_boot(url.as_deref(), port, placement, engine.into())?;
             let turns = vec![ChatTurn {
                 role: "user",
                 text: prompt,
@@ -399,8 +520,13 @@ fn main() -> Result<()> {
                 system.as_deref(),
                 max_tokens,
                 temperature,
-                !no_think,
-                !hide_think && !no_think,
+                if no_think {
+                    Thinking::Off
+                } else if hide_think {
+                    Thinking::Hidden
+                } else {
+                    Thinking::Shown
+                },
             )?;
             Ok(())
         }
@@ -416,17 +542,27 @@ fn main() -> Result<()> {
             hide_think,
             system,
         } => {
-            let mut backend = connect_or_boot(url, port, local, engine.into())?;
+            let placement = if local {
+                Placement::ForceLocal
+            } else {
+                Placement::ReuseHealthy
+            };
+            let mut backend = connect_or_boot(url.as_deref(), port, placement, engine.into())?;
             let target = match &backend {
                 Backend::Remote { base_url, .. } => format!("remote · {base_url}"),
                 Backend::Local { engine, .. } => format!("in-process · {:?}", engine.mode()),
             };
-            let mut thinking = !no_think;
-            let mut show_think = !hide_think && !no_think;
+            let mut thinking = if no_think {
+                Thinking::Off
+            } else if hide_think {
+                Thinking::Hidden
+            } else {
+                Thinking::Shown
+            };
 
             print_inline_banner(
                 "DeepSeek-V4.1-Flash Chat",
-                vec![
+                &[
                     ("Backend".into(), target),
                     (
                         "Controls".into(),
@@ -451,7 +587,6 @@ fn main() -> Result<()> {
                     max_tokens,
                     temperature,
                     thinking,
-                    show_think,
                 )?;
                 cache_tracker.record(reply.cache);
                 if !reply.answer.is_empty() {
@@ -487,9 +622,17 @@ fn main() -> Result<()> {
                         continue;
                     }
                     "/think" => {
-                        thinking = !thinking;
-                        show_think = thinking && !hide_think;
-                        eprintln!("  ◆ thinking mode: {}", if thinking { "on" } else { "off" });
+                        thinking = if thinking.enabled() {
+                            Thinking::Off
+                        } else if hide_think {
+                            Thinking::Hidden
+                        } else {
+                            Thinking::Shown
+                        };
+                        eprintln!(
+                            "  ◆ thinking mode: {}",
+                            if thinking.enabled() { "on" } else { "off" }
+                        );
                         continue;
                     }
                     _ => {}
@@ -506,7 +649,6 @@ fn main() -> Result<()> {
                     max_tokens,
                     temperature,
                     thinking,
-                    show_think,
                 ) {
                     Ok(reply) => {
                         cache_tracker.record(reply.cache);
@@ -543,11 +685,21 @@ fn prepare_local_model(mode: EngineMode) -> Result<PathBuf> {
             std::env::set_var(
                 "CUDA_VISIBLE_DEVICES",
                 ds_config::CUDA_VISIBLE_DEVICES_4X3090,
-            )
-        };
+            );
+        }
     }
     Ok(model_dir)
 }
+
+/// What `boot_local_server` returns: the server, its bound address, the boot time in seconds,
+/// the per-request stats receiver and the engine metrics.
+type BootedServer = (
+    MonoioServerHandle,
+    SocketAddr,
+    f64,
+    flume::Receiver<RequestStats>,
+    Arc<EngineMetrics>,
+);
 
 fn boot_local_server(
     title: &str,
@@ -557,13 +709,7 @@ fn boot_local_server(
     max_num_seqs: usize,
     max_context_tokens: usize,
     monoio_workers: usize,
-) -> Result<(
-    MonoioServerHandle,
-    SocketAddr,
-    f64,
-    flume::Receiver<RequestStats>,
-    Arc<EngineMetrics>,
-)> {
+) -> Result<BootedServer> {
     let model_dir = prepare_local_model(mode)?;
     // Pre-bind the listening port BEFORE loading checkpoint weights so port conflicts
     // (e.g., Address already in use) fail in <1ms instead of after boot.
@@ -663,17 +809,15 @@ fn prune_stale_pid_files() {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !(name.starts_with("ds-serve-") && name.ends_with(".pid")) {
+        if !(name.starts_with("ds-serve-") && path.extension().is_some_and(|ext| ext == "pid")) {
             continue;
         }
         let is_live = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .and_then(|v| v.get("pid").and_then(Value::as_u64))
-            .is_some_and(|pid| {
-                let pid = pid as u32;
-                pid == std::process::id() || is_live_ds_serve_pid(pid, None)
-            });
+            .and_then(|pid| u32::try_from(pid).ok())
+            .is_some_and(|pid| pid == std::process::id() || is_live_ds_serve_pid(pid, None));
         if !is_live {
             let _ = std::fs::remove_file(&path);
         }
@@ -724,7 +868,7 @@ impl Drop for PidFileGuard {
 fn read_pid_file_info(port: u16) -> Option<RunningServeInfo> {
     let raw = std::fs::read_to_string(serve_pid_file(port)).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
-    let pid = v.get("pid")?.as_u64()? as u32;
+    let pid = u32::try_from(v.get("pid")?.as_u64()?).ok()?;
     if pid == std::process::id() || !is_live_ds_serve_pid(pid, None) {
         return None;
     }
@@ -873,23 +1017,26 @@ fn engine_arg_str(a: EngineArg) -> &'static str {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear serve flow: trace toggle, reload handshake, boot, then the stats loop"
+)]
 fn cmd_serve(
-    host: String,
+    host: &str,
     port: u16,
     engine_arg: EngineArg,
     max_num_seqs: usize,
     max_context: ContextArg,
-    reload: bool,
-    trace: bool,
+    action: ServeAction,
 ) -> Result<()> {
     let mode: EngineMode = engine_arg.into();
     let connect_host = if host == "0.0.0.0" || host == "::" {
         "127.0.0.1"
     } else {
-        host.as_str()
+        host
     };
 
-    if trace {
+    if action == ServeAction::ToggleTrace {
         let Some(running) = find_running_ds_serve(connect_host, port) else {
             bail!("no running ds serve found on http://{connect_host}:{port} to toggle trace capture");
         };
@@ -934,13 +1081,13 @@ fn cmd_serve(
         return Ok(());
     }
 
-    if !reload {
+    if action != ServeAction::Reload {
         let _ = ds_config::require_model_dir()?;
     }
 
     if port != 0 {
         if let Some(running) = find_running_ds_serve(connect_host, port) {
-            if !reload {
+            if action != ServeAction::Reload {
                 let _ = writeln!(
                     io::stderr(),
                     "ds serve is already running on http://{connect_host}:{port} (pid {}).\nRun `ds serve --reload`{} to reload it.",
@@ -988,30 +1135,29 @@ fn cmd_serve(
                         );
                     }
                 }
-            } else {
-                let _ = writeln!(
-                    io::stderr(),
-                    "Stopping legacy ds serve on http://{connect_host}:{port} (pid {}) before starting fresh server...",
-                    running.pid
-                );
-                send_signal(running.pid, "TERM")?;
-                let deadline = Instant::now() + Duration::from_secs(30);
-                while is_live_ds_serve_pid(running.pid, None) {
-                    if Instant::now() >= deadline {
-                        bail!(
-                            "timed out waiting for previous ds serve (pid {}) to exit",
-                            running.pid
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                let _ = writeln!(
-                    io::stderr(),
-                    "Stopped previous ds serve (pid {}); starting fresh server...",
-                    running.pid
-                );
             }
-        } else if reload {
+            let _ = writeln!(
+                io::stderr(),
+                "Stopping legacy ds serve on http://{connect_host}:{port} (pid {}) before starting fresh server...",
+                running.pid
+            );
+            send_signal(running.pid, "TERM")?;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while is_live_ds_serve_pid(running.pid, None) {
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out waiting for previous ds serve (pid {}) to exit",
+                        running.pid
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = writeln!(
+                io::stderr(),
+                "Stopped previous ds serve (pid {}); starting fresh server...",
+                running.pid
+            );
+        } else if action == ServeAction::Reload {
             let _ = writeln!(
                 io::stderr(),
                 "No running ds serve on port {port}; starting fresh server..."
@@ -1021,7 +1167,7 @@ fn cmd_serve(
 
     let (server, addr, _boot_s, stats_rx, metrics) = boot_local_server(
         "ds serve · DeepSeek-V4.1-Flash-1017",
-        &host,
+        host,
         port,
         mode,
         max_num_seqs,
@@ -1029,7 +1175,7 @@ fn cmd_serve(
         DEFAULT_MONOIO_WORKERS,
     )?;
 
-    let pid_guard = PidFileGuard::write(&host, addr.port());
+    let pid_guard = PidFileGuard::write(host, addr.port());
     let reload_hint = if addr.port() == DEFAULT_PORT {
         format!("ds serve --reload (pid {})", std::process::id())
     } else {
@@ -1042,7 +1188,7 @@ fn cmd_serve(
 
     print_inline_banner(
         "DeepSeek-V4.1-Flash Server Ready",
-        vec![
+        &[
             ("Endpoint".into(), format!("http://{addr}/v1/responses")),
             (
                 "Chat API".into(),
@@ -1102,7 +1248,7 @@ fn cmd_serve(
         }
 
         match stats_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(stats) => stats_panel.record(stats),
+            Ok(stats) => stats_panel.record(&stats),
             Err(flume::RecvTimeoutError::Timeout) => {}
             Err(flume::RecvTimeoutError::Disconnected) => break,
         }
@@ -1133,7 +1279,7 @@ fn cmd_serve(
         cmd.args([
             "serve",
             "--host",
-            &host,
+            host,
             "--port",
             &addr.port().to_string(),
             "--engine",
@@ -1175,7 +1321,7 @@ fn build_pi_provider_extension(
                 "reasoning": true,
                 "input": ["text"],
                 "contextWindow": context_window,
-                "maxTokens": 131072,
+                "maxTokens": 131_072,
                 "thinkingLevelMap": {
                     "off": "none",
                     "minimal": Value::Null,
@@ -1219,17 +1365,20 @@ struct SessionEndpoint {
 }
 
 impl SessionEndpoint {
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes the shared exec/pi clap arguments one by one"
+    )]
     fn resolve_or_boot(
         caller_label: &str,
         host: &str,
         port: u16,
-        force_local: bool,
+        placement: Placement,
         mode: EngineMode,
         max_num_seqs: usize,
         max_context: ContextArg,
         model: &str,
-        show_remote_banner: bool,
+        remote_banner: RemoteBanner,
     ) -> Result<Self> {
         let connect_host = if host == "0.0.0.0" || host == "::" {
             "127.0.0.1".to_string()
@@ -1240,7 +1389,7 @@ impl SessionEndpoint {
         let probe_agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_millis(350))
             .build();
-        let remote = if !force_local && port != 0 {
+        let remote = if placement == Placement::ReuseHealthy && port != 0 {
             probe_agent
                 .get(&format!("{remote_base}/health"))
                 .call()
@@ -1257,10 +1406,10 @@ impl SessionEndpoint {
         let mut context_window = max_context.tokens();
         let (resolved_host, resolved_port, base_url, base_v1, local_bridge) = if remote {
             let base_v1 = format!("{remote_base}/v1");
-            if show_remote_banner {
+            if remote_banner == RemoteBanner::Show {
                 print_inline_banner(
                     &format!("{caller_label} · remote inference (no local model loaded)"),
-                    vec![("Endpoint".into(), base_v1.clone())],
+                    &[("Endpoint".into(), base_v1.clone())],
                     Color::Cyan,
                 );
             }
@@ -1283,7 +1432,7 @@ impl SessionEndpoint {
                     .or_else(|| models.first())
                     .and_then(|entry| entry.get("max_model_len").and_then(Value::as_u64))
                 {
-                    context_window = len as usize;
+                    context_window = nums::len_usize(len);
                 }
             }
             (connect_host, port, remote_base, base_v1, None)
@@ -1294,7 +1443,7 @@ impl SessionEndpoint {
                     model_ids.join(" or ")
                 );
             }
-            let title = if force_local {
+            let title = if placement == Placement::ForceLocal {
                 format!("ds {caller_label} · in-process inference (--local)")
             } else {
                 format!("ds {caller_label} · no healthy remote server; loading in-process")
@@ -1354,12 +1503,12 @@ impl SessionEndpoint {
         program: &str,
         args: &[String],
         model: &str,
-        use_unix_exec_when_remote: bool,
+        launch: ChildLaunch,
     ) -> Result<std::process::ExitStatus> {
         let envs = self.env_pairs(model);
 
         #[cfg(unix)]
-        if use_unix_exec_when_remote && self.local_bridge.is_none() {
+        if launch == ChildLaunch::ExecWhenRemote && self.local_bridge.is_none() {
             use std::os::unix::process::CommandExt;
             let mut cmd = std::process::Command::new(program);
             cmd.args(args);
@@ -1398,16 +1547,19 @@ impl SessionEndpoint {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes the ds exec clap arguments one by one"
+)]
 fn cmd_exec(
-    host: String,
+    host: &str,
     port: u16,
-    force_local: bool,
+    placement: Placement,
     mode: EngineMode,
     max_num_seqs: usize,
     max_context: ContextArg,
-    model: String,
-    command: Vec<String>,
+    model: &str,
+    command: &[String],
 ) -> Result<()> {
     let (program, args) = command
         .split_first()
@@ -1415,45 +1567,48 @@ fn cmd_exec(
 
     let ep = SessionEndpoint::resolve_or_boot(
         "exec",
-        &host,
+        host,
         port,
-        force_local,
+        placement,
         mode,
         max_num_seqs,
         max_context,
-        &model,
-        false,
+        model,
+        RemoteBanner::Hide,
     )?;
 
-    let status = ep.run_child(program, args, &model, true)?;
+    let status = ep.run_child(program, args, model, ChildLaunch::ExecWhenRemote)?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes the ds pi clap arguments one by one"
+)]
 fn cmd_pi(
-    host: String,
+    host: &str,
     port: u16,
-    force_local: bool,
+    placement: Placement,
     mode: EngineMode,
     max_num_seqs: usize,
     max_context: ContextArg,
-    model: String,
-    pi_bin: String,
+    model: &str,
+    pi_bin: &str,
     pi_args: Vec<String>,
 ) -> Result<()> {
     let ep = SessionEndpoint::resolve_or_boot(
         "pi",
-        &host,
+        host,
         port,
-        force_local,
+        placement,
         mode,
         max_num_seqs,
         max_context,
-        &model,
-        true,
+        model,
+        RemoteBanner::Show,
     )?;
 
     let ext_path = std::env::temp_dir().join(format!(
@@ -1468,11 +1623,11 @@ fn cmd_pi(
             ext_path.display()
         )
     })?;
-    let _ext_guard = TempFileGuard(ext_path.clone());
+    let ext_guard = TempFileGuard(ext_path.clone());
 
     print_inline_banner(
         "Launching Pi on Local DeepSeek-V4.1-Flash",
-        vec![
+        &[
             (
                 "Engine".into(),
                 if ep.remote {
@@ -1506,18 +1661,18 @@ fn cmd_pi(
         "--provider".to_string(),
         "ds".to_string(),
         "--model".to_string(),
-        model.clone(),
+        model.to_string(),
         "--api-key".to_string(),
         "ds-local".to_string(),
     ];
     full_args.extend(pi_args);
 
     let status = ep
-        .run_child(&pi_bin, &full_args, &model, false)
+        .run_child(pi_bin, &full_args, model, ChildLaunch::Spawn)
         .with_context(|| {
             format!("failed to launch `{pi_bin}` (override with --pi-bin or DS_PI_BIN)")
         })?;
-    drop(_ext_guard);
+    drop(ext_guard);
 
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
@@ -1526,15 +1681,14 @@ fn cmd_pi(
 }
 
 fn connect_or_boot(
-    url: Option<String>,
+    url: Option<&str>,
     port: u16,
-    force_local: bool,
+    placement: Placement,
     mode: EngineMode,
 ) -> Result<Backend> {
-    if !force_local {
+    if placement == Placement::ReuseHealthy {
         let base_url = url
-            .clone()
-            .unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
+            .map_or_else(|| format!("http://127.0.0.1:{port}"), str::to_owned)
             .trim_end_matches('/')
             .to_string();
         let probe = ureq::AgentBuilder::new()
@@ -1553,7 +1707,7 @@ fn connect_or_boot(
                 .build();
             print_inline_banner(
                 "Remote inference · no model loaded in this process",
-                vec![("Endpoint".into(), base_url.clone())],
+                &[("Endpoint".into(), base_url.clone())],
                 Color::Cyan,
             );
             return Ok(Backend::Remote { base_url, agent });
@@ -1563,7 +1717,7 @@ fn connect_or_boot(
     let model_dir = prepare_local_model(mode)?;
     let startup = StartupSequence::start(
         "ds · DeepSeek-V4.1-Flash-1017",
-        if force_local {
+        if placement == Placement::ForceLocal {
             format!("In-process inference (--local) · {mode:?}")
         } else {
             format!("No healthy server on :{port} — in-process inference · {mode:?}")
@@ -1607,8 +1761,7 @@ fn run_turn(
     system: Option<&str>,
     max_tokens: Option<usize>,
     temperature: f32,
-    thinking: bool,
-    show_thinking: bool,
+    thinking: Thinking,
 ) -> Result<TurnResult> {
     match backend {
         Backend::Remote { base_url, agent } => run_turn_remote(
@@ -1619,7 +1772,6 @@ fn run_turn(
             max_tokens,
             temperature,
             thinking,
-            show_thinking,
         ),
         Backend::Local {
             engine,
@@ -1634,12 +1786,14 @@ fn run_turn(
             max_tokens,
             temperature,
             thinking,
-            show_thinking,
         ),
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one request plus its SSE read loop; splitting would scatter the stream state"
+)]
 fn run_turn_remote(
     agent: &ureq::Agent,
     base_url: &str,
@@ -1647,8 +1801,7 @@ fn run_turn_remote(
     system: Option<&str>,
     max_tokens: Option<usize>,
     temperature: f32,
-    thinking: bool,
-    show_thinking: bool,
+    thinking: Thinking,
 ) -> Result<TurnResult> {
     let input_items: Vec<Value> = history
         .iter()
@@ -1666,7 +1819,7 @@ fn run_turn_remote(
         "input": input_items,
         "stream": true,
         "temperature": temperature,
-        "reasoning": { "effort": if thinking { "medium" } else { "none" } }
+        "reasoning": { "effort": if thinking.enabled() { "medium" } else { "none" } }
     });
     if let Some(n) = max_tokens {
         body["max_output_tokens"] = json!(n);
@@ -1689,8 +1842,8 @@ fn run_turn_remote(
         }
     };
 
-    let mut printer = StreamPrinter::new(show_thinking);
-    printer.print_header(base_url);
+    let mut printer = StreamPrinter::new(thinking.display());
+    StreamPrinter::print_header(base_url);
 
     let mut answer_acc = String::new();
     let mut prompt_tokens = 0usize;
@@ -1743,9 +1896,9 @@ fn run_turn_remote(
                 "response.completed" | "response.incomplete" => {
                     if let Some(u) = v.pointer("/response/usage") {
                         prompt_tokens =
-                            u.get("input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+                            u.get("input_tokens").and_then(serde_json::Value::as_u64).map_or(0, nums::len_usize);
                         output_tokens =
-                            u.get("output_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+                            u.get("output_tokens").and_then(serde_json::Value::as_u64).map_or(0, nums::len_usize);
                         cache_usage = CacheUsage::from_response_usage(u);
                     }
                 }
@@ -1768,7 +1921,14 @@ fn run_turn_remote(
     })
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows the local backend's separate parts plus the turn settings"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one request plus its event loop; splitting would scatter the stream state"
+)]
 fn run_turn_local(
     engine: &EngineHandle,
     tokenizer: &DeepSeekTokenizer,
@@ -1777,8 +1937,7 @@ fn run_turn_local(
     system: Option<&str>,
     max_tokens: Option<usize>,
     temperature: f32,
-    thinking: bool,
-    show_thinking: bool,
+    thinking: Thinking,
 ) -> Result<TurnResult> {
     arena.reset();
     let items: Vec<ResponseInputItem> = history
@@ -1797,7 +1956,7 @@ fn run_turn_local(
         tool_choice: None,
         parallel_tool_calls: true,
         reasoning: Some(ResponsesReasoning {
-            effort: Some(if thinking { "medium" } else { "none" }.to_string()),
+            effort: Some(if thinking.enabled() { "medium" } else { "none" }.to_string()),
             summary: None,
         }),
         stream: Some(true),
@@ -1835,8 +1994,8 @@ fn run_turn_local(
     let rx = engine.submit(gen_req)?;
     let mut decoder = tokenizer.incremental_decoder();
     let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
-    let mut printer = StreamPrinter::new(show_thinking);
-    printer.print_header(&format!("in-process ({:?})", engine.mode()));
+    let mut printer = StreamPrinter::new(thinking.display());
+    StreamPrinter::print_header(&format!("in-process ({:?})", engine.mode()));
 
     let mut answer_acc = String::new();
     let mut out_toks = 0usize;
@@ -1869,7 +2028,7 @@ fn run_turn_local(
                             printer.push_text(&d);
                             answer_acc.push_str(&d);
                         }
-                        _ => {}
+                        ParsedEvent::ToolCall { .. } => {}
                     }
                 }
             }
@@ -1895,7 +2054,7 @@ fn run_turn_local(
                             printer.push_text(&d);
                             answer_acc.push_str(&d);
                         }
-                        _ => {}
+                        ParsedEvent::ToolCall { .. } => {}
                     }
                 }
                 break;
