@@ -385,11 +385,24 @@ Set `DS_GGUF_EXACT_REF=1` to select the original kernels. Mix-128G has no IQ3 do
 
 Run `specs/tensorlean/verify.sh --routed-down` with the pinned TensorLean checkout. Lean checks the warp-to-route mapping, FP32 operation order for an identical per-route dot, and the workspace bounds. The [hardware workload](../../results/cycle40-workload.zip) compares the routed dot outputs and the actual GGUF byte copies. It includes invalid IDs, a repeated ID and a workspace too small to copy all six selected experts. On the four-3090 rig, the repeated coding request improved from 17.45 to 21.57 tokens/s. Cold 131K retrieval improved from 13.18 to 17.13 tokens/s. [Serving receipt](../../results/cycle40-mayas-experts.json)
 
+### Decode expert-reuse ring
+
+Each backbone layer keeps up to eight VRAM slots of recently copied cold experts. The plan kernel (`stage_iq3_decode_plan`) serves a hit from its slot, gives each miss the least recently used slot that this step does not use, then a shared-buffer slot, and otherwise leaves the expert on its host pointer. The copy kernel (`stage_iq3_decode_copy`) copies only the misses.
+
+Run `specs/tensorlean/verify.sh --decode-ring` with the pinned TensorLean checkout. The [ring proof](../../specs/tensorlean/DecodeRing.lean) models both kernels' loops and proves these properties for any number of slots, any buffer capacity and any cold-expert list:
+
+- After the copy, every staged expert's pointer reads that expert's bytes, and the ring metadata still matches each slot's bytes. Owners stay distinct, so a later hit is never stale.
+- A hit stays in its slot and costs no copy. The victim is least recently used among the free slots.
+- No two experts share a destination, and copies target distinct destinations. The copy kernel's grid-stride loop writes each word from exactly one thread and pass, so the result does not depend on how the 16 CTAs interleave.
+- The plan writes the same w1, w2 and w3 offsets that the copy kernel fills. Every IQ2/IQ3 format pair fits one ring slot, ring slots stay inside the layer allocation and buffer slots stay inside the staging scratch.
+
+A mutation that drops the used-this-step mask is shown to let a miss overwrite the slot a hit is reading. The proof does not cover stream ordering between steps; [`GgufDecodeRing.tla`](../../specs/GgufDecodeRing.tla) checks that.
+
 ## Recheck the serving optimizations
 
 Run `TENSORLEAN_ROOT=/path/to/TensorLean specs/tensorlean/verify.sh --serving`
 with the pinned Lean toolchain on PATH. This checks the address, ordering and
-arithmetic lemmas for the serving changes in seven bounded CPU cycles.
+arithmetic lemmas for the serving changes in eight bounded CPU cycles.
 
 The [index staging proof](../../specs/tensorlean/IndexStaging.lean) checks the
 addresses and stored values when several KV slots reuse one host transfer

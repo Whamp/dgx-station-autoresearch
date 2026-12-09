@@ -19,7 +19,8 @@ case "$*" in
   --head-shards) serving_proofs=(HeadShards) ;;
   --peer-rows) serving_proofs=(PeerRows) ;;
   --topk) serving_proofs=(StableCompaction) ;;
-  --serving) serving_proofs=(SelectedValues RoutedDown HeadShards PeerRows StableCompaction IndexStaging PromptLookup) ;;
+  --decode-ring) serving_proofs=(DecodeRing) ;;
+  --serving) serving_proofs=(SelectedValues RoutedDown HeadShards PeerRows StableCompaction IndexStaging PromptLookup DecodeRing) ;;
 esac
 if (( ${#serving_proofs[@]} )); then
   for proof in "${serving_proofs[@]}"; do
@@ -33,7 +34,7 @@ cycles=()
 case "$*" in
   "") ;;
   --whole|--bounds|"--bounds --gpu"|"--bounds --routed"|--numerics|"--numerics --gpu") cycles=("$root/scripts/run_test_cycle.sh" --command) ;;
-  *) echo "usage: $0 [--whole | --serving | --topk | --peer-rows | --head-shards | --routed-down | --selected-values | --bounds [--gpu | --routed] | --numerics [--gpu]]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--whole | --serving | --topk | --decode-ring | --peer-rows | --head-shards | --routed-down | --selected-values | --bounds [--gpu | --routed] | --numerics [--gpu]]" >&2; exit 2 ;;
 esac
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
