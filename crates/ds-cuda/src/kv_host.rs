@@ -14,9 +14,9 @@ use anyhow::{Result, bail, ensure};
 use crate::{check_cuda, ffi};
 
 /// Bytes pinned or released at a time. 32 MiB divides every compressed-KV slot region at the
-/// 256K, 512K and 1M contexts, and a 32 MiB registration costs a few milliseconds.
+/// 256K, 512K and 1M contexts. Registering 32 MiB of 4 KiB pages took 13–15 ms on Gargantua,
+/// and at most 19 ms with the page cache filling RAM.
 pub const HOST_PIN_CHUNK_BYTES: usize = 32 << 20;
-const HUGE_PAGE_BYTES: usize = 2 << 20;
 const PAGE_BYTES: usize = 4096;
 const CUDA_HOST_REGISTER_PORTABLE: u32 = 1;
 const CUDA_HOST_REGISTER_MAPPED: u32 = 2;
@@ -115,9 +115,9 @@ impl SlotPinnedHostBuf {
         let chunks = SlotChunks::new(slot_bytes, HOST_PIN_CHUNK_BYTES)?;
         let total = slots
             .checked_mul(slot_bytes)
-            .filter(|&bytes| bytes > 0 && isize::try_from(bytes + HUGE_PAGE_BYTES).is_ok())
+            .filter(|&bytes| bytes > 0 && isize::try_from(bytes).is_ok())
             .ok_or_else(|| anyhow::anyhow!("host KV size is zero or overflows"))?;
-        let mapping_bytes = total + HUGE_PAGE_BYTES;
+        let mapping_bytes = total;
         // SAFETY: An anonymous private mapping with a null hint aliases no existing memory.
         // NORESERVE commits no RAM: only pages that are touched or pinned take memory.
         let mapping = unsafe {
@@ -136,22 +136,22 @@ impl SlotPinnedHostBuf {
                 std::io::Error::last_os_error()
             );
         }
-        let offset = mapping.cast::<u8>().align_offset(HUGE_PAGE_BYTES);
-        let buf = Self {
+        // SAFETY: The range is this new mapping. The advice changes only how pages are backed.
+        let advised = unsafe { libc::madvise(mapping, mapping_bytes, libc::MADV_NOHUGEPAGE) };
+        // Pin 4 KiB pages even when THP is set to "always". With the page cache filling RAM,
+        // registering 32 MiB of huge pages took a median 33-36 ms and up to 300 ms while the
+        // kernel compacted memory, against 13-19 ms for 4 KiB pages. Huge pages gave the GPUs
+        // no faster reads here (26.25 vs 26.24 GB/s, no IOMMU). The advice is only a hint.
+        let _ = advised;
+        let mut buf = Self {
             mapping,
             mapping_bytes,
-            ptr: mapping.cast::<u16>().wrapping_add(offset / size_of::<u16>()),
+            ptr: mapping.cast::<u16>(),
             slot_len,
             chunks,
             pinned_chunks: vec![0; slots],
             pinning,
         };
-        // SAFETY: `ptr..ptr + total` lies inside the mapping, which reserves one huge page of
-        // slack for the alignment offset. The advice changes only how pages are backed.
-        let advised = unsafe { libc::madvise(buf.ptr.cast(), total, libc::MADV_HUGEPAGE) };
-        // Huge pages are a hint: without them, pinning and GPU reads still work on 4 KiB pages.
-        let _ = advised;
-        let mut buf = buf;
         if pinning == HostPinning::Eager {
             for slot in 0..slots {
                 buf.pin_prefix(slot, slot_len)?;
