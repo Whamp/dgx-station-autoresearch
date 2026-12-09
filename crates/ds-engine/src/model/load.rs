@@ -20,15 +20,52 @@ use super::{
     load_projection, load_stacked_projections, load_u16_vram, pack_expert_into_slot, peer_rows,
     precompute_yarn_cos_sin, tensor_meta,
 };
+use crate::nums::{count_i32, idx_usize, len_usize, size_f32, size_f64, slot_i16};
 use rayon::prelude::*;
 
+/// Builds the six weight and scale pointers of one packed MXFP4 expert slot.
+///
+/// `slot_base` is the first byte of an `EXP_STRIDE`-byte slot in an HBM or pinned host slab.
+/// The pointers are only computed here and never dereferenced on the host, so wrapping
+/// arithmetic is enough; the CUDA kernels read them.
+pub(super) fn expert_slot_ptrs(slot_base: *const u8, is_hbm: i32) -> ffi::DsMxfp4ExpertPtrs {
+    ffi::DsMxfp4ExpertPtrs {
+        w1: slot_base.wrapping_add(EXP_W1_OFF),
+        w1_scale: slot_base.wrapping_add(EXP_W1_SC_OFF),
+        w2: slot_base.wrapping_add(EXP_W2_OFF),
+        w2_scale: slot_base.wrapping_add(EXP_W2_SC_OFF),
+        w3: slot_base.wrapping_add(EXP_W3_OFF),
+        w3_scale: slot_base.wrapping_add(EXP_W3_SC_OFF),
+        is_hbm,
+    }
+}
+
+/// When `load_layer_slabs` uploads a layer's GGUF routed experts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GgufExpertUpload {
+    /// Upload them together with the layer's dense weights.
+    WithLayer,
+    /// Leave them for the later per-GPU expert placement pass.
+    Deferred,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private loader shared by the probe and full paths; each argument is a distinct \
+              load input"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequential load of a layer's expert slabs and dense weights; splitting it \
+              would only thread the same locals through helpers"
+)]
 fn load_layer_slabs(
     store: &GgufWeightStore,
     layer_id: usize,
     max_experts: usize,
     hot_hbm_experts: usize,
     seed_hits: Option<&[u64]>,
-    defer_gguf_experts: bool,
+    gguf_expert_upload: GgufExpertUpload,
     staging: &mut PinnedHostBuf<u8>,
     stream: &CudaStream,
     on_phase: &mut dyn FnMut(&str),
@@ -36,7 +73,7 @@ fn load_layer_slabs(
     let p = format!("layers.{layer_id}");
     let first = tensor_meta(store, &format!("{p}.ffn.experts.0.w1.weight"))?;
     let legacy = first.dtype == DType::MXFP4;
-    let (gguf_experts, native_hot) = if legacy || defer_gguf_experts {
+    let (gguf_experts, native_hot) = if legacy || gguf_expert_upload == GgufExpertUpload::Deferred {
         (None, 0)
     } else {
         let bytes = (1..=3).try_fold(0usize, |bytes, projection| {
@@ -68,9 +105,8 @@ fn load_layer_slabs(
             bf16_values(store, &format!("{p}.ffn.gate.weight")),
         )
     {
-        let biases: &[f32] = unsafe {
-            std::slice::from_raw_parts(bias_bytes.as_ptr().cast::<f32>(), bias_bytes.len() / 4)
-        };
+        // Little-endian F32 values, read without assuming the mapped bytes are 4-byte aligned.
+        let biases: &[[u8; 4]] = bias_bytes.as_chunks::<4>().0;
         let d = ds41::HIDDEN_SIZE;
         let scores: Vec<f32> = (0..legacy_experts)
             .into_par_iter()
@@ -83,7 +119,7 @@ fn load_layer_slabs(
                 }
                 let z = 2.15f32 * s2.sqrt();
                 let sp = if z > 20.0 { z } else { z.exp().ln_1p() };
-                sp.sqrt() + biases[e]
+                sp.sqrt() + f32::from_le_bytes(biases[e])
             })
             .collect();
         if let Some(hits) = seed_hits {
@@ -119,15 +155,18 @@ fn load_layer_slabs(
             })
             .collect();
         hbm_work.sort_unstable_by_key(|&(_, _, ord)| ord);
-        let stage_base = staging.as_mut_ptr() as usize;
+        // The address crosses into the rayon workers as an integer; each worker rebuilds the
+        // pointer from the exposed provenance.
+        let stage_base = staging.as_mut_ptr().expose_provenance();
         hbm_work.into_par_iter().try_for_each(|(slot_idx, orig_e, _)| {
             let ep = format!("{p}.ffn.experts.{orig_e}");
-            let slot = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (stage_base as *mut u8).add(slot_idx * EXP_STRIDE),
-                    EXP_STRIDE,
-                )
-            };
+            let slot_ptr = std::ptr::with_exposed_provenance_mut::<u8>(stage_base)
+                .wrapping_add(slot_idx * EXP_STRIDE);
+            // SAFETY: Callers size `staging` for at least `hot_hbm_experts` slots (the probe
+            // passes 12 slots for 12 hot experts; the full loader passes 0 hot experts), so slot
+            // `slot_idx < hbm_exp` lies inside it. Every worker gets a distinct `slot_idx`, so the
+            // mutable slices are disjoint, and `staging` stays borrowed until the workers join.
+            let slot = unsafe { std::slice::from_raw_parts_mut(slot_ptr, EXP_STRIDE) };
             pack_expert_into_slot(store, &ep, slot)
         })?;
         // This measures allocation/enqueue on the host, not isolated GPU copy latency:
@@ -135,6 +174,10 @@ fn load_layer_slabs(
         on_phase("Allocating HBM / enqueueing hot-weight transfers");
         let mut dev_slab = DeviceBuf::<u8>::alloc(hbm_bytes)?;
         check_cuda(
+            // SAFETY: `dev_slab` was just allocated with `hbm_bytes` bytes and the packed
+            // `staging` prefix holds the same `hbm_bytes` (see the packing above). The copy is
+            // ordered on `stream`, which is synced before this function returns and before
+            // `staging` is reused.
             unsafe {
                 ffi::ds_cuda_memcpy_h2d(
                     dev_slab.as_mut_ptr().cast(),
@@ -167,7 +210,7 @@ fn load_layer_slabs(
     let mut uva_backing_slot = vec![-1i16; legacy_experts];
     let mut hbm_slot_of = vec![-1i16; legacy_experts];
     for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
-        hbm_slot_of[orig_e] = slot_idx as i16;
+        hbm_slot_of[orig_e] = slot_i16(slot_idx);
     }
     let uva_total_slots = if uva_exp > 0 { uva_exp + spare_uva_cnt } else { 0 };
     let uva_next_spare_slot = uva_exp;
@@ -184,19 +227,22 @@ fn load_layer_slabs(
             })
             .collect();
         uva_work.sort_unstable_by_key(|&(_, _, ord)| ord);
-        let uva_base = uva_slab.as_mut_ptr() as usize;
+        // The address crosses into the rayon workers as an integer; each worker rebuilds the
+        // pointer from the exposed provenance.
+        let uva_base = uva_slab.as_mut_ptr().expose_provenance();
         uva_work.into_par_iter().try_for_each(|(slot_idx, orig_e, _)| {
             let ep = format!("{p}.ffn.experts.{orig_e}");
-            let slot = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (uva_base as *mut u8).add(slot_idx * EXP_STRIDE),
-                    EXP_STRIDE,
-                )
-            };
+            let slot_ptr = std::ptr::with_exposed_provenance_mut::<u8>(uva_base)
+                .wrapping_add(slot_idx * EXP_STRIDE);
+            // SAFETY: `uva_slab` holds `uva_total_slots >= uva_exp` slots and
+            // `slot_idx < uva_ids.len() == uva_exp`, so the slot lies inside it. Every worker
+            // gets a distinct `slot_idx`, so the mutable slices are disjoint, and `uva_slab`
+            // outlives the workers.
+            let slot = unsafe { std::slice::from_raw_parts_mut(slot_ptr, EXP_STRIDE) };
             pack_expert_into_slot(store, &ep, slot)
         })?;
         for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
-            uva_backing_slot[orig_e] = slot_idx as i16;
+            uva_backing_slot[orig_e] = slot_i16(slot_idx);
         }
         Some(uva_slab)
     } else {
@@ -220,31 +266,13 @@ fn load_layer_slabs(
     if let Some(ref hbm_slab) = hbm_expert_slab {
         let base = hbm_slab.as_ptr();
         for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
-            let base_ptr = unsafe { base.add(slot_idx * EXP_STRIDE) };
-            ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
-                w1: unsafe { base_ptr.add(EXP_W1_OFF) },
-                w1_scale: unsafe { base_ptr.add(EXP_W1_SC_OFF) },
-                w2: unsafe { base_ptr.add(EXP_W2_OFF) },
-                w2_scale: unsafe { base_ptr.add(EXP_W2_SC_OFF) },
-                w3: unsafe { base_ptr.add(EXP_W3_OFF) },
-                w3_scale: unsafe { base_ptr.add(EXP_W3_SC_OFF) },
-                is_hbm: 1,
-            };
+            ptrs[orig_e] = expert_slot_ptrs(base.wrapping_add(slot_idx * EXP_STRIDE), 1);
         }
     }
     if let Some(ref uva_slab) = uva_expert_slab {
         let base = uva_slab.as_ptr();
         for (slot_idx, &orig_e) in uva_ids.iter().enumerate() {
-            let base_ptr = unsafe { base.add(slot_idx * EXP_STRIDE) };
-            ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
-                w1: unsafe { base_ptr.add(EXP_W1_OFF) },
-                w1_scale: unsafe { base_ptr.add(EXP_W1_SC_OFF) },
-                w2: unsafe { base_ptr.add(EXP_W2_OFF) },
-                w2_scale: unsafe { base_ptr.add(EXP_W2_SC_OFF) },
-                w3: unsafe { base_ptr.add(EXP_W3_OFF) },
-                w3_scale: unsafe { base_ptr.add(EXP_W3_SC_OFF) },
-                is_hbm: 0,
-            };
+            ptrs[orig_e] = expert_slot_ptrs(base.wrapping_add(slot_idx * EXP_STRIDE), 0);
         }
     }
     let expert_ptr_table = DeviceBuf::from_slice(&ptrs, stream)?;
@@ -293,7 +321,7 @@ fn load_layer_slabs(
 
     let compressor = if max_experts == ds41::N_ROUTED_EXPERTS && matches!(layer_id, 2 | 8 | 14 | 20)
     {
-        let src_i = kv_src_idx.unwrap();
+        let src_i = kv_src_idx.expect("compressor layers 2, 8, 14 and 20 follow KV source layer 2");
         Some(CompressorWeights {
             ratio: compress_ratio,
             kv_src_idx: src_i,
@@ -342,7 +370,7 @@ fn load_layer_slabs(
             } else {
                 None
             },
-            kv_src_idx: kv_src_idx.unwrap(),
+            kv_src_idx: kv_src_idx.expect("indexer layers 2..=36 follow KV source layer 2"),
             ratio: compress_ratio,
         })
     } else {
@@ -421,7 +449,7 @@ fn load_layer_slabs(
         ("ffn.shared_experts.w2", &lw.shared_w2, d, inter),
     ] {
         ensure!(
-            (w.n as usize, w.k as usize) == (n, k),
+            (idx_usize(w.n), idx_usize(w.k)) == (n, k),
             "{p}.{name}: expected [{n}, {k}], found [{}, {}]", w.n, w.k
         );
     }
@@ -565,7 +593,7 @@ fn init_rig(mode: RigLoad) -> Result<RigCluster> {
     let device = RigCluster::init()?;
     for (gpu, &free_bytes) in device.free_bytes_per_gpu[..gpu_count].iter().enumerate() {
         ensure!(
-            free_bytes / (1024 * 1024) >= required_mib as usize,
+            free_bytes / (1024 * 1024) >= len_usize(required_mib),
             "RTX 3090 {gpu} no longer has {required_mib} MiB free. Check project-maya and other GPU processes."
         );
     }
@@ -578,6 +606,11 @@ impl RigModelRunner {
     /// # Errors
     /// Returns an error without an idle rig, 1.5 GiB of free VRAM on GPU 0,
     /// or the required layer tensors and kernels.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mostly the runner struct literal; splitting it would not make the probe setup \
+                  clearer"
+    )]
     pub fn load_single_layer_probe(store: &GgufWeightStore, max_batch: usize) -> Result<Self> {
         let t0 = Instant::now();
         check_rig_headroom(max_batch, RigLoad::Probe)?;
@@ -588,6 +621,8 @@ impl RigModelRunner {
             "{}: no sm_86 routed kernel for {:?}", first.name, first.dtype
         );
         let device = init_rig(RigLoad::Probe)?;
+        // SAFETY: `init_rig` has selected and initialized GPU 0 on this thread; the call takes
+        // no arguments and only creates the process-wide cuBLASLt handle.
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
         let stream = device.create_stream_with_priority(true)?;
         let aux_stream = device.create_stream_with_priority(false)?;
@@ -601,7 +636,7 @@ impl RigModelRunner {
             16,
             12,
             None,
-            false,
+            GgufExpertUpload::WithLayer,
             &mut staging,
             &stream,
             &mut |_| {},
@@ -629,7 +664,7 @@ impl RigModelRunner {
         let mut scratch = ScratchBuffers::alloc(1, max_batch, 1024)?;
         // Pre-seed h_hc & identity pre_mix & window indices once on GPU (CUDA Graph friendly!)
         let seed_h: Vec<u16> = (0..max_batch * ds41::HC_MULT * ds41::HIDDEN_SIZE)
-            .map(|i| bf16::from_f32(((i % 31) as f32 - 15.0) * 0.05).to_bits())
+            .map(|i| bf16::from_f32((size_f32(i % 31) - 15.0) * 0.05).to_bits())
             .collect();
         scratch.h_hc.copy_from_host(&seed_h, &stream)?;
         let mut init_pre = Vec::with_capacity(max_batch * ds41::HC_MULT);
@@ -763,13 +798,26 @@ impl RigModelRunner {
         Self::load_full_inner(store, engram_hasher, max_batch, max_context_tokens, &mut on_phase)
     }
 
+    /// Loads one GPU's pipeline layers and places their routed experts in VRAM or host memory.
+    ///
+    /// `backbone_rows` is the number of rows a backbone layer routes per decode step (six with
+    /// `DSpark` verify, one without); it weighs each expert's chance of being touched.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-GPU loader run on its own scoped thread; each argument is a distinct input"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequential placement pass over two strategies; splitting it would only \
+                  thread the same locals through helpers"
+    )]
     fn load_gguf_gpu_layers(
         store: &GgufWeightStore,
         device: RigCluster,
         gpu: usize,
         stage: &mut GpuExecCtx,
         cold_banks: usize,
-        use_dspark: bool,
+        backbone_rows: i32,
         large_layer_slots: usize,
         mut dspark_layer: Option<(usize, &mut DsparkLayerWeights)>,
     ) -> Result<(Vec<LayerWeights>, usize, usize)> {
@@ -786,7 +834,7 @@ impl RigModelRunner {
                 ds41::N_ROUTED_EXPERTS,
                 0,
                 None,
-                true,
+                GgufExpertUpload::Deferred,
                 &mut staging,
                 &stage.stream,
                 &mut |_| {},
@@ -854,7 +902,7 @@ impl RigModelRunner {
             // the highest probability of being touched per step, which directly
             // maximizes PCIe time saved per byte of VRAM across backbone + DSpark.
             let available = free_before.saturating_sub(reserve);
-            let bb_rows: i32 = if use_dspark { 6 } else { 1 };
+            let bb_rows = backbone_rows;
             // Each mapped MXFP4 draft expert is 18.8 MiB (~3x a backbone expert), so
             // evicting active draft experts costs more in draft latency than it saves
             // in verify. Default weight=1000 keeps all active DSpark experts in VRAM
@@ -869,26 +917,27 @@ impl RigModelRunner {
                 let sum: f64 = counts.iter().map(|&c| f64::from(c)).sum::<f64>().max(1.0);
                 for (expert, mats) in entries.iter().enumerate() {
                     let p = f64::from(counts[expert]) / sum;
-                    let q = (ds41::NUM_EXPERTS_PER_TOK as f64 * p).min(1.0);
-                    let score = 1.0 - (1.0 - q).powi(bb_rows);
+                    let q = (size_f64(ds41::NUM_EXPERTS_PER_TOK) * p).min(1.0);
+                    let hit_score = 1.0 - (1.0 - q).powi(bb_rows);
                     let bytes = mats
                         .iter()
                         .map(|m| m.bytes.len().next_multiple_of(16))
                         .sum::<usize>();
-                    items.push((score, bytes, false, local_idx, expert));
+                    items.push((hit_score, bytes, false, local_idx, expert));
                 }
             }
             if let (Some((m_lid, entries)), Some(counts)) = (&mtp_matrices, &mtp_profile) {
                 let sum: f64 = counts.iter().map(|&c| f64::from(c)).sum::<f64>().max(1.0);
                 for (expert, mats) in entries.iter().enumerate() {
                     let p = f64::from(counts[expert]) / sum;
-                    let q = (ds41::DSPARK_NUM_EXPERTS_PER_TOK as f64 * p).min(1.0);
-                    let score = dspark_weight * (1.0 - (1.0 - q).powi(ds41::DSPARK_BLOCK_SIZE as i32));
+                    let q = (size_f64(ds41::DSPARK_NUM_EXPERTS_PER_TOK) * p).min(1.0);
+                    let hit_score =
+                        dspark_weight * (1.0 - (1.0 - q).powi(count_i32(ds41::DSPARK_BLOCK_SIZE)));
                     let bytes = mats
                         .iter()
                         .map(|m| m.bytes.len().next_multiple_of(16))
                         .sum::<usize>();
-                    items.push((score, bytes, true, *m_lid, expert));
+                    items.push((hit_score, bytes, true, *m_lid, expert));
                 }
             }
             items.sort_by(|a, b| {
@@ -1014,13 +1063,13 @@ impl RigModelRunner {
                         .zip(&orders)
                         .zip(&profiles)
                         .map(|((entries, order), profile)| {
-                            let (mut hot, _, host) =
+                            let (mut hot, _, host_bytes) =
                                 GgufExperts::select_resident_experts(entries, order, budget);
                             let Some(limit) = live_slots else {
-                                return host;
+                                return host_bytes;
                             };
                             let slots = LiveExperts::reserve(entries, &mut hot, profile, limit);
-                            host + slots.len()
+                            host_bytes + slots.len()
                                 * entries[0]
                                     .iter()
                                     .map(|m| m.bytes.len().next_multiple_of(16))
@@ -1106,6 +1155,16 @@ impl RigModelRunner {
         Ok((layers, hbm_experts, uva_experts))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered startup sequence (rig checks, KV, weights, drafters, runner); the \
+                  order is the documented VRAM placement order"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "takes over the public loader's `Arc`; borrowing it would move the warning to \
+                  that public signature"
+    )]
     fn load_full_inner(
         owned_store: Arc<GgufWeightStore>,
         engram_hasher: Arc<EngramHasher>,
@@ -1113,6 +1172,11 @@ impl RigModelRunner {
         max_context_tokens: usize,
         on_phase: &mut dyn FnMut(&str),
     ) -> Result<Self> {
+        // Maya-S decode reuses recently staged cold experts per layer. The rings are
+        // reserved before expert placement, so the knapsack spends only what remains.
+        // Eight slots per layer (about 1 GiB per GPU) measured 59.4 ms per drafted
+        // step against 59.9 ms with four and 62.1 ms without a ring.
+        const DECODE_RING_SLOTS: i32 = 8;
         let store = owned_store.as_ref();
         let t0 = Instant::now();
         let drafter = std::env::var_os("DS_DRAFTER");
@@ -1341,11 +1405,6 @@ impl RigModelRunner {
             }
             device.set_device(0)?;
         }
-        // Maya-S decode reuses recently staged cold experts per layer. The rings are
-        // reserved before expert placement, so the knapsack spends only what remains.
-        // Eight slots per layer (about 1 GiB per GPU) measured 59.4 ms per drafted
-        // step against 59.9 ms with four and 62.1 ms without a ring.
-        const DECODE_RING_SLOTS: i32 = 8;
         if head.dtype == DType::Q8_0 && !exact_reference && cold_banks == 0 {
             for (gpu, stage) in gpus.iter_mut().enumerate() {
                 device.set_device(gpu)?;
@@ -1379,7 +1438,7 @@ impl RigModelRunner {
                             gpu,
                             stage,
                             cold_banks,
-                            use_dspark,
+                            if use_dspark { 6 } else { 1 },
                             large_layer_slots,
                             dspark_layer,
                         )

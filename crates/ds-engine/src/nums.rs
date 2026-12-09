@@ -113,3 +113,14 @@ pub(crate) fn wide_f64(v: u64) -> f64 {
 pub(crate) fn sat_usize(v: f64) -> usize {
     v as usize
 }
+
+// ---- lint group engA ----
+
+/// Narrows an expert slot index into the `i16` slot tables (`hbm_slot_of`,
+/// `uva_backing_slot`), clamping at `i16::MAX`.
+///
+/// Slot indices are bounded by the 384 routed experts plus 16 spare slots per layer.
+#[inline]
+pub(crate) fn slot_i16(v: usize) -> i16 {
+    i16::try_from(v).unwrap_or(i16::MAX)
+}
