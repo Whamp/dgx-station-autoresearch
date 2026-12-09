@@ -368,7 +368,7 @@ fn save_completed_decode_snapshot(
         snap.ring_written_end,
     );
     if let Some(t0) = trace_t0 {
-        crate::trace_dump::record_engine_step(crate::trace_dump::StepTraceEvent {
+        crate::trace_dump::record_engine_step(&crate::trace_dump::StepTraceEvent {
             dur_us: t0.elapsed().as_micros() as u64,
             kind: "prefix_save_decode",
             active: active_len,
@@ -691,7 +691,7 @@ impl EngineHandle {
                         pad_cid,
                     );
                     if let Some((t0, prev_wait)) = trace_admit_t0 {
-                        crate::trace_dump::record_engine_step(crate::trace_dump::StepTraceEvent {
+                        crate::trace_dump::record_engine_step(&crate::trace_dump::StepTraceEvent {
                             dur_us: t0.elapsed().as_micros() as u64,
                             kind: "admit",
                             active: active.len(),
@@ -766,7 +766,7 @@ impl EngineHandle {
                                         slot_dspark_synced[seq.seq_slot] = dspark_restored;
                                         if let Some(t0) = trace_pr_t0 {
                                             crate::trace_dump::record_engine_step(
-                                                crate::trace_dump::StepTraceEvent {
+                                                &crate::trace_dump::StepTraceEvent {
                                                     dur_us: t0.elapsed().as_micros() as u64,
                                                     kind: "prefix_restore",
                                                     active: 0,
@@ -925,7 +925,7 @@ impl EngineHandle {
                                         .count();
                                     let decode_cnt = active.len().saturating_sub(prefill_cnt);
                                     crate::trace_dump::record_engine_step(
-                                        crate::trace_dump::StepTraceEvent {
+                                        &crate::trace_dump::StepTraceEvent {
                                             dur_us: t0.elapsed().as_micros() as u64,
                                             kind: if k > 16 { "prefill_large" } else { "prefill_small" },
                                             active: active.len(),
@@ -993,7 +993,7 @@ impl EngineHandle {
                                             );
                                             if let Some(t0) = trace_ps_t0 {
                                                 crate::trace_dump::record_engine_step(
-                                                    crate::trace_dump::StepTraceEvent {
+                                                    &crate::trace_dump::StepTraceEvent {
                                                         dur_us: t0.elapsed().as_micros() as u64,
                                                         kind: "prefix_save",
                                                         active: active.len(),
@@ -1163,7 +1163,7 @@ impl EngineHandle {
                                             Ok((emitted, new_hist, n_acc, step_us)) => {
                                                 if let Some(t0) = trace_t0 {
                                                     crate::trace_dump::record_engine_step(
-                                                        crate::trace_dump::StepTraceEvent {
+                                                        &crate::trace_dump::StepTraceEvent {
                                                             dur_us: t0.elapsed().as_micros() as u64,
                                                             kind: if lookup.is_some() {
                                                                 "decode_lookup_b1"
@@ -1322,7 +1322,7 @@ impl EngineHandle {
                                     let result = r.run_gguf_decode_microbatches(rows, |batch, output| {
                                         if trace_on {
                                             crate::trace_dump::record_engine_step(
-                                                crate::trace_dump::StepTraceEvent {
+                                                &crate::trace_dump::StepTraceEvent {
                                                     dur_us: last_completion.elapsed().as_micros() as u64,
                                                     kind: "decode_pipelined",
                                                     active: active.len(),
@@ -1507,7 +1507,7 @@ impl EngineHandle {
                                                     .first()
                                                     .map_or((0, 0), |r| (r.3[0], r.3[1]));
                                                 crate::trace_dump::record_engine_step(
-                                                    crate::trace_dump::StepTraceEvent {
+                                                    &crate::trace_dump::StepTraceEvent {
                                                         dur_us: t0.elapsed().as_micros() as u64,
                                                         kind: if both_pair_lookup {
                                                             "decode_lookup_b2"
@@ -1706,7 +1706,7 @@ impl EngineHandle {
                                 );
                                 if let Some(t0) = trace_t0 {
                                     crate::trace_dump::record_engine_step(
-                                        crate::trace_dump::StepTraceEvent {
+                                        &crate::trace_dump::StepTraceEvent {
                                             dur_us: t0.elapsed().as_micros() as u64,
                                             kind: "decode_batched",
                                             active: active.len(),
