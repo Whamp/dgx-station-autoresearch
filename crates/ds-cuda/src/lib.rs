@@ -9,11 +9,23 @@ use std::ptr::NonNull;
 use anyhow::{Result, bail};
 use ds_arena::BumpArena;
 
+mod nums;
+use nums::size_f32;
+
 pub mod ffi {
+    //! Raw C ABI of the CUDA kernel archive built from `csrc/`.
+    //!
+    //! Unless its return type says otherwise, each function returns a CUDA runtime status code,
+    //! `0` on success. Functions that take a stream queue their work on it and return without
+    //! waiting for it.
+
     use std::ffi::c_void;
 
+    /// Opaque `cudaStream_t` handle.
     pub type DsStream = *mut c_void;
+    /// Opaque `cudaEvent_t` handle.
     pub type DsEvent = *mut c_void;
+    /// Opaque `cudaGraphExec_t` handle.
     pub type DsGraphExec = *mut c_void;
 
     /// Eight group weight pointers passed by value in CUDA launch parameters.
@@ -44,39 +56,65 @@ pub mod ffi {
         pub is_vram: i32,
     }
 
+    /// Native MXFP4 expert descriptor in the device-side expert pointer table.
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct DsMxfp4ExpertPtrs {
+        /// Gate weight blocks.
         pub w1: *const u8,
+        /// Gate weight E8M0 scales.
         pub w1_scale: *const u8,
+        /// Down weight blocks.
         pub w2: *const u8,
+        /// Down weight E8M0 scales.
         pub w2_scale: *const u8,
+        /// Up weight blocks.
         pub w3: *const u8,
+        /// Up weight E8M0 scales.
         pub w3_scale: *const u8,
+        /// Nonzero when the weights are in device memory, zero for mapped host memory.
         pub is_hbm: i32,
     }
 
+    // SAFETY: `DsMxfp4ExpertPtrs` only carries addresses for CUDA kernels. Rust code copies the value but
+    // never dereferences its pointers, so sending or sharing it across threads cannot race in
+    // Rust; the device reads the pointed-to memory in CUDA stream order.
     unsafe impl Send for DsMxfp4ExpertPtrs {}
+    // SAFETY: as for `Send` above; shared references only allow copying the addresses.
     unsafe impl Sync for DsMxfp4ExpertPtrs {}
 
+    /// One expert pointer table entry for [`ds_patch_expert_tables`] to overwrite.
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct DsExpertPtrPatch {
+        /// Device address of the table entry to overwrite.
         pub dst: *mut DsMxfp4ExpertPtrs,
+        /// New descriptor for that entry.
         pub val: DsMxfp4ExpertPtrs,
     }
 
+    // SAFETY: `DsExpertPtrPatch` only carries addresses for CUDA kernels. Rust code copies the value but
+    // never dereferences its pointers, so sending or sharing it across threads cannot race in
+    // Rust; the device reads the pointed-to memory in CUDA stream order.
     unsafe impl Send for DsExpertPtrPatch {}
+    // SAFETY: as for `Send` above; shared references only allow copying the addresses.
     unsafe impl Sync for DsExpertPtrPatch {}
 
+    /// One 384-bit expert residency mask for [`ds_patch_expert_tables`] to overwrite.
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct DsMaskPatch {
+        /// Device address of the six-word mask to overwrite.
         pub dst: *mut u64,
+        /// New mask words, one bit per expert.
         pub bits: [u64; 6],
     }
 
+    // SAFETY: `DsMaskPatch` only carries addresses for CUDA kernels. Rust code copies the value but
+    // never dereferences its pointers, so sending or sharing it across threads cannot race in
+    // Rust; the device reads the pointed-to memory in CUDA stream order.
     unsafe impl Send for DsMaskPatch {}
+    // SAFETY: as for `Send` above; shared references only allow copying the addresses.
     unsafe impl Sync for DsMaskPatch {}
 
     /// Events and auxiliary stream for ping-pong copies of packed expert weights.
@@ -92,6 +130,8 @@ pub mod ffi {
     }
 
     unsafe extern "C" {
+        /// Queue a single-block kernel that writes `n_ptr` expert pointer patches and `n_mask` 384-bit
+        /// residency mask patches into their device tables.
         pub fn ds_patch_expert_tables(
             ptr_patches: *const DsExpertPtrPatch,
             n_ptr: i32,
@@ -187,7 +227,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
-        /// Queue the raw GGUF IQ1_M GEMV.
+        /// Queue the raw GGUF `IQ1_M` GEMV.
         pub fn ds_gguf_iq1_m_gemv_bf16(
             input: *const u16,
             weights: *const u8,
@@ -197,7 +237,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
-        /// Queue the raw GGUF IQ2_S GEMV.
+        /// Queue the raw GGUF `IQ2_S` GEMV.
         pub fn ds_gguf_iq2_s_gemv_bf16(
             input: *const u16,
             weights: *const u8,
@@ -207,7 +247,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
-        /// Queue the raw GGUF IQ3_XXS GEMV.
+        /// Queue the raw GGUF `IQ3_XXS` GEMV.
         pub fn ds_gguf_iq3_xxs_gemv_bf16(
             input: *const u16,
             weights: *const u8,
@@ -217,7 +257,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
-        /// Queue the raw GGUF IQ3_S GEMV.
+        /// Queue the raw GGUF `IQ3_S` GEMV.
         pub fn ds_gguf_iq3_s_gemv_bf16(
             input: *const u16,
             weights: *const u8,
@@ -237,7 +277,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
-        /// Quantize BF16 activations to q8_1 and project native GGUF weights.
+        /// Quantize BF16 activations to `q8_1` and project native GGUF weights.
         pub fn ds_gguf_q8_matmul(
             format: i32,
             input: *const u16,
@@ -252,7 +292,7 @@ pub mod ffi {
             tensor: i32,
             stream: DsStream,
         ) -> i32;
-        /// Run a q8_1 projection with FP32 output.
+        /// Run a `q8_1` projection with FP32 output.
         pub fn ds_gguf_q8_matmul_f32(
             format: i32,
             input: *const u16,
@@ -267,7 +307,7 @@ pub mod ffi {
             tensor: i32,
             stream: DsStream,
         ) -> i32;
-        /// Run routed gate, up and down projections with q8_1 activations.
+        /// Run routed gate, up and down projections with `q8_1` activations.
         pub fn ds_gguf_q8_moe(
             input: *const u16,
             ids: *const i32,
@@ -312,7 +352,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
-        /// Look up and replicate Q4_K embeddings.
+        /// Look up and replicate `Q4_K` embeddings.
         pub fn ds_gguf_q4_k_embed_expand_hc_bf16(
             token_ids: *const u32,
             embed: *const u8,
@@ -322,7 +362,7 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
-        /// Look up and replicate Q4_K or Q8_0 embeddings.
+        /// Look up and replicate `Q4_K` or `Q8_0` embeddings.
         pub fn ds_gguf_embed_expand_hc_bf16(
             format: i32,
             token_ids: *const u32,
@@ -414,7 +454,7 @@ pub mod ffi {
             groups: i32,
             stream: DsStream,
         ) -> i32;
-        /// Queue both routed MoE stages. Nonnegative IDs must index the expert table.
+        /// Queue both routed expert stages. Nonnegative IDs must index the expert table.
         pub fn ds_gguf_moe_routed_forward(
             input: *const u16,
             topk_ids: *const i32,
@@ -431,7 +471,7 @@ pub mod ffi {
             zero_out: i32,
             stream: DsStream,
         ) -> i32;
-        /// Queue both routed MoE stages, with bounds-checked expert IDs.
+        /// Queue both routed expert stages, with bounds-checked expert IDs.
         pub fn ds_gguf_moe_routed_forward_checked(
             input: *const u16,
             topk_ids: *const i32,
@@ -498,8 +538,8 @@ pub mod ffi {
             partials: *mut f32,
             stream: DsStream,
         ) -> i32;
-        /// Overlap cold Maya-S expert PCIe staging on `stage_stream` with VRAM-resident
-        /// routed MoE compute on `stream` for decode batches `m in 1..=8`.
+        /// Overlap cold Maya-S expert PCI Express staging on `stage_stream` with VRAM-resident
+        /// routed expert compute on `stream` for decode batches `m in 1..=8`.
         pub fn ds_gguf_moe_routed_decode_overlapped(
             input: *const u16,
             topk_ids: *const i32,
@@ -532,7 +572,7 @@ pub mod ffi {
         pub fn ds_gguf_decode_ring_layer_bytes(slots: i32) -> usize;
         /// Initialize `layers` consecutive decode rings at `base` as empty.
         pub fn ds_gguf_decode_ring_init(base: *mut c_void, layers: i32, slots: i32, stream: DsStream) -> i32;
-        /// Queue eager grouped MoE prefill with a pinned route-descriptor buffer per stream.
+        /// Queue eager grouped expert prefill with a pinned route-descriptor buffer per stream.
         pub fn ds_gguf_moe_routed_prefill(
             input: *const u16,
             topk_ids: *const i32,
@@ -561,41 +601,53 @@ pub mod ffi {
         ) -> i32;
         #[link_name = "cudaStreamIsCapturing"]
         pub(super) fn cuda_stream_is_capturing(stream: DsStream, status: *mut i32) -> i32;
+        /// Read free and total bytes of the current device.
         pub fn ds_cuda_mem_info(out_free_bytes: *mut usize, out_total_bytes: *mut usize) -> i32;
+        /// Allocate device memory on the current device.
         pub fn ds_cuda_malloc(ptr: *mut *mut c_void, bytes: usize) -> i32;
+        /// Free device memory from [`ds_cuda_malloc`].
         pub fn ds_cuda_free(ptr: *mut c_void) -> i32;
+        /// Allocate pinned, mapped host memory that devices can read through UVA.
         pub fn ds_cuda_malloc_uva_pinned(ptr: *mut *mut c_void, bytes: usize) -> i32;
+        /// Free host memory from [`ds_cuda_malloc_uva_pinned`].
         pub fn ds_cuda_free_uva_pinned(ptr: *mut c_void) -> i32;
+        /// Queue a host-to-device copy.
         pub fn ds_cuda_memcpy_h2d(
             dst: *mut c_void,
             src: *const c_void,
             bytes: usize,
             stream: DsStream,
         ) -> i32;
+        /// Queue a device-to-host copy.
         pub fn ds_cuda_memcpy_d2h(
             dst: *mut c_void,
             src: *const c_void,
             bytes: usize,
             stream: DsStream,
         ) -> i32;
+        /// Queue a device-to-device copy.
         pub fn ds_cuda_memcpy_d2d(
             dst: *mut c_void,
             src: *const c_void,
             bytes: usize,
             stream: DsStream,
         ) -> i32;
+        /// Queue a copy whose direction CUDA infers from the pointers.
         pub fn ds_cuda_memcpy_default(
             dst: *mut c_void,
             src: *const c_void,
             bytes: usize,
             stream: DsStream,
         ) -> i32;
+        /// Queue a byte fill of `bytes` bytes at `dst`.
         pub fn ds_cuda_memset_async(
             dst: *mut c_void,
             val: i32,
             bytes: usize,
             stream: DsStream,
         ) -> i32;
+        /// Zero the first `touch_elems` `u16` elements of each of `n_slots` slots spaced
+        /// `slot_stride` elements apart.
         pub fn ds_zero_u16_strided(
             base: *mut u16,
             slot_stride: usize,
@@ -603,29 +655,49 @@ pub mod ffi {
             n_slots: i32,
             stream: DsStream,
         ) -> i32;
+        /// Create a non-blocking stream on the current device.
         pub fn ds_cuda_stream_create(out_stream: *mut DsStream) -> i32;
+        /// Create a non-blocking stream with the device's greatest priority when `high_priority != 0`,
+        /// or its least priority otherwise.
         pub fn ds_cuda_stream_create_priority(out_stream: *mut DsStream, high_priority: i32)
         -> i32;
+        /// Destroy a stream.
         pub fn ds_cuda_stream_destroy(stream: DsStream) -> i32;
+        /// Block until all work on `stream` has finished.
         pub fn ds_cuda_stream_sync(stream: DsStream) -> i32;
+        /// Query whether all work on `stream` has finished, without blocking.
         pub fn ds_cuda_stream_query(stream: DsStream) -> i32;
+        /// Block until all work on the current device has finished.
         pub fn ds_cuda_device_sync() -> i32;
+        /// Queue a kernel that spins until the mapped host flag equals the expected value.
         pub fn ds_wait_uva_flag_u32(
             flag_ptr: *const u32,
             expected_ptr: *const u32,
             stream: DsStream,
         ) -> i32;
+        /// Return and clear the last CUDA error as a static C string.
         pub fn ds_cuda_last_error_str() -> *const libc::c_char;
+        /// Create an event with timing disabled.
         pub fn ds_cuda_event_create(out_ev: *mut DsEvent) -> i32;
+        /// Destroy an event.
         pub fn ds_cuda_event_destroy(ev: DsEvent) -> i32;
+        /// Record `ev` on `stream`.
         pub fn ds_cuda_event_record(ev: DsEvent, stream: DsStream) -> i32;
+        /// Query whether `ev` has completed, without blocking.
         pub fn ds_cuda_event_query(ev: DsEvent) -> i32;
+        /// Block until `ev` has completed.
         pub fn ds_cuda_event_sync(ev: DsEvent) -> i32;
+        /// Make later work on `stream` wait for `ev`.
         pub fn ds_cuda_stream_wait_event(stream: DsStream, ev: DsEvent) -> i32;
+        /// Begin capturing `stream` into a CUDA graph.
         pub fn ds_cuda_graph_begin_capture(stream: DsStream) -> i32;
+        /// End capture on `stream` and instantiate the captured graph into `out_exec`.
         pub fn ds_cuda_graph_end_capture(stream: DsStream, out_exec: *mut DsGraphExec) -> i32;
+        /// Launch an instantiated graph on `stream`.
         pub fn ds_cuda_graph_launch(exec: DsGraphExec, stream: DsStream) -> i32;
+        /// Destroy an instantiated graph.
         pub fn ds_cuda_graph_destroy(exec: DsGraphExec) -> i32;
+        /// Fused Hyper-Connection pre-mix and RMS norm that also writes an F16 copy for the expert input.
         pub fn ds_hc_pre_rmsnorm_bf16_and_moe_f16(
             x_hc: *const u16,
             pre_mix: *const f32,
@@ -637,6 +709,8 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Fused Hyper-Connection pre-mix and RMS norm that writes MXFP8 activations to the cuBLASLt
+        /// scratch.
         pub fn ds_hc_pre_rmsnorm_mxfp8_bf16(
             x_hc: *const u16,
             pre_mix: *const f32,
@@ -648,6 +722,7 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Fused Hyper-Connection pre-mix and RMS norm with BF16 output.
         pub fn ds_hc_pre_rmsnorm_bf16(
             x_hc: *const u16,
             pre_mix: *const f32,
@@ -660,6 +735,7 @@ pub mod ffi {
             stream: DsStream,
         ) -> i32;
 
+        /// Look up BF16 embeddings and replicate each into `hc_mult` Hyper-Connection copies.
         pub fn ds_embed_expand_hc_bf16(
             token_ids: *const u32,
             embed_weight: *const u16,
@@ -669,6 +745,7 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
+        /// RMS norm over BF16 rows.
         pub fn ds_rmsnorm_bf16(
             x: *const u16,
             weight: *const u16,
@@ -678,6 +755,7 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// RMS norm over strided BF16 rows.
         pub fn ds_rmsnorm_strided_bf16(
             x: *const u16,
             in_stride: i32,
@@ -688,6 +766,8 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Compute the Hyper-Connection pre, post and combine mixes with `sinkhorn_iters` Sinkhorn
+        /// iterations.
         pub fn ds_hc_mixes_sinkhorn_bf16(
             x_hc: *const u16,
             hc_fn: *const f32,
@@ -704,6 +784,7 @@ pub mod ffi {
             hc_eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Apply the Hyper-Connection pre-mix to collapse `hc_mult` copies into one row.
         pub fn ds_hc_pre_bf16(
             x_hc: *const u16,
             pre_mix: *const f32,
@@ -713,6 +794,8 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
+        /// Apply the Hyper-Connection post and combine mixes to the BF16 sublayer output (which may be
+        /// null) plus the FP32 sublayer output in `sub_out_f32`.
         pub fn ds_hc_post_add_f32_bf16(
             sub_out: *const u16,
             sub_out_f32: *mut f32,
@@ -725,6 +808,7 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
+        /// Apply the Hyper-Connection post and combine mixes to the sublayer output and residual.
         pub fn ds_hc_post_bf16(
             sub_out: *const u16,
             residual: *const u16,
@@ -736,6 +820,7 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
+        /// Apply the Hyper-Connection post and combine mixes after adding `topk` expert partial sums.
         pub fn ds_hc_post_add_moe_partials_bf16(
             sub_out: *const u16,
             moe_w2_partial_f32: *const f32,
@@ -748,12 +833,14 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
+        /// Convert BF16 values to FP32.
         pub fn ds_bf16_to_f32(
             src_bf16: *const u16,
             dst_f32: *mut f32,
             n_elems: i32,
             stream: DsStream,
         ) -> i32;
+        /// Batched form of [`ds_hc_post_add_moe_partials_bf16`] for `n_tokens` rows.
         pub fn ds_hc_post_add_moe_partials_batch_bf16(
             sub_out: *const u16,
             moe_w2_partial_f32: *const f32,
@@ -767,6 +854,8 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
+        /// Fused Hyper-Connection post mix for one layer and pre-mix plus RMS norm for the next, for
+        /// `dim = 5120`.
         pub fn ds_hc_post_pre_rmsnorm_5120_bf16(
             sub_out: *const u16,
             sub_out_f32: *mut f32,
@@ -784,6 +873,7 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Apply the Engram gate to the Hyper-Connection hidden state in place.
         pub fn ds_engram_gate_bf16(
             x_hc: *mut u16,
             kv_proj: *const u16,
@@ -806,6 +896,7 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Apply `RoPE` (or its inverse when `inverse != 0`) to BF16 heads in place.
         pub fn ds_rope_bf16(
             x: *mut u16,
             cos_sin: *const f32,
@@ -817,6 +908,8 @@ pub mod ffi {
             inverse: i32,
             stream: DsStream,
         ) -> i32;
+        /// RMS-normalize and rotate new KV rows, then write them to the current KV buffer and the
+        /// window ring.
         pub fn ds_kv_norm_rope_write_strided_bf16(
             src_kv: *const u16,
             in_stride: i32,
@@ -831,6 +924,8 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// RMS-normalize and rotate new KV rows, then scatter them into each sequence slot's window
+        /// ring.
         pub fn ds_kv_norm_rope_scatter_strided_bf16(
             src_kv: *const u16,
             in_stride: i32,
@@ -846,6 +941,7 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Pool KV rows through the compressor state and write the normalized compressed latent.
         pub fn ds_compressor_pool_norm_bf16(
             comp_kv_f32: *const f32,
             comp_sc_f32: *const f32,
@@ -861,6 +957,8 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Append indexer keys and rotated compressed latents to the caches, also writing the keys
+        /// to `index_k_mirror`.
         pub fn ds_indexer_append_k_and_rope_latent_mirrored_bf16(
             idx_k_raw_f32: *const f32,
             idx_k_norm_w: *const u16,
@@ -880,6 +978,7 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Append indexer keys and rotated compressed latents to the caches.
         pub fn ds_indexer_append_k_and_rope_latent_bf16(
             idx_k_raw_f32: *const f32,
             idx_k_norm_w: *const u16,
@@ -898,6 +997,7 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Write the sliding-window attention indices for each token.
         pub fn ds_build_window_topk_idxs(
             pos_ids: *const i32,
             topk_idxs: *mut i32,
@@ -905,6 +1005,7 @@ pub mod ffi {
             window_size: i32,
             stream: DsStream,
         ) -> i32;
+        /// Write the sliding-window attention indices for each token as ring-buffer slots.
         pub fn ds_build_window_topk_idxs_ring(
             pos_ids: *const i32,
             topk_idxs: *mut i32,
@@ -913,6 +1014,7 @@ pub mod ffi {
             ring_cap: i32,
             stream: DsStream,
         ) -> i32;
+        /// Lightning Indexer scoring and top-k selection with window indices as ring-buffer slots.
         pub fn ds_indexer_score_topk_ring_bf16(
             q_idx_bf16: *const u16,
             w_idx_f32: *const f32,
@@ -931,6 +1033,7 @@ pub mod ffi {
             index_head_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// Two-level Lightning Indexer with candidate block pre-filtering and strided score scratch.
         pub fn ds_indexer_score_topk_candidates_ring_strided_bf16(
             q_idx_bf16: *const u16,
             w_idx_f32: *const f32,
@@ -957,6 +1060,7 @@ pub mod ffi {
             index_head_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// Two-level Lightning Indexer with candidate block pre-filtering.
         pub fn ds_indexer_score_topk_candidates_ring_bf16(
             q_idx_bf16: *const u16,
             w_idx_f32: *const f32,
@@ -981,6 +1085,7 @@ pub mod ffi {
             index_head_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// Average the Hyper-Connection copies of each token into `out_main_hidden`.
         pub fn ds_extract_hc_mean_bf16(
             x_hc: *const u16,
             out_main_hidden: *mut u16,
@@ -991,6 +1096,7 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
+        /// Write `DSpark` draft attention indices: the window ring slots plus the causal draft block.
         pub fn ds_build_dspark_topk_idxs(
             start_pos_ptr: *const i32,
             topk_idxs: *mut i32,
@@ -999,6 +1105,8 @@ pub mod ffi {
             block_size: i32,
             stream: DsStream,
         ) -> i32;
+        /// Add the `DSpark` Markov bigram logits for the previous token to `logits_row`, then write its
+        /// argmax token to `out_tok_ptr`.
         pub fn ds_dspark_markov_add_argmax_f32(
             logits_row: *mut f32,
             m_embed: *const u16,
@@ -1009,6 +1117,8 @@ pub mod ffi {
             rank: i32,
             stream: DsStream,
         ) -> i32;
+        /// Write the argmax token of `logits_row` plus the `DSpark` Markov bigram logits, using the
+        /// head row norms in `m_head_norm` to skip candidates that cannot win.
         pub fn ds_dspark_markov_pruned_argmax_f32(
             logits_row: *const f32,
             m_embed: *const u16,
@@ -1021,6 +1131,8 @@ pub mod ffi {
             rank: i32,
             stream: DsStream,
         ) -> i32;
+        /// Score compressed positions with the Lightning Indexer and write the window plus top-k
+        /// compressed attention indices for each token.
         pub fn ds_indexer_score_topk_bf16(
             q_idx_bf16: *const u16,
             w_idx_f32: *const f32,
@@ -1038,6 +1150,8 @@ pub mod ffi {
             index_head_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// RMS-normalize strided BF16 rows, then multiply them by FP8 block-32 weights into BF16
+        /// output.
         pub fn ds_rmsnorm_fp8_block32_gemm_bf16_strided(
             a_bf16: *const u16,
             in_stride: i32,
@@ -1051,6 +1165,7 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Multiply BF16 activations by FP8 block-32 weights with UE8M0 scales into BF16 output.
         pub fn ds_fp8_block32_gemm_bf16(
             a_bf16: *const u16,
             b_fp8: *const u8,
@@ -1061,6 +1176,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// Multiply BF16 activations by MXFP4 weights with UE8M0 scales into BF16 output.
         pub fn ds_mxfp4_gemm_bf16(
             a_bf16: *const u16,
             b_fp4: *const u8,
@@ -1071,6 +1187,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// Multiply BF16 activations by BF16 weights into FP32 output with one block per output column.
         pub fn ds_bf16_gate_coop_f32(
             a_bf16: *const u16,
             b_bf16: *const u16,
@@ -1080,6 +1197,8 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// FP8 block-32 GEMM specialized for `k = 5120` and `m <= 8`; other shapes fall back to
+        /// [`ds_fp8_block32_gemm_bf16`].
         pub fn ds_fp8_wqa_160t_bf16(
             a_bf16: *const u16,
             b_fp8: *const u8,
@@ -1090,6 +1209,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// Multiply BF16 activations by BF16 weights into FP32 output.
         pub fn ds_bf16_gemm_f32(
             a_bf16: *const u16,
             b_bf16: *const u16,
@@ -1099,6 +1219,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// Apply the grouped FP8 `wo_a` output projection, one weight group per attention output group.
         pub fn ds_grouped_wo_a_fp8_bf16(
             o_bf16: *const u16,
             wo_a_fp8: *const u8,
@@ -1110,6 +1231,8 @@ pub mod ffi {
             group_in_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// Sparse MLA attention with inverse `RoPE` over the selected KV rows; the output goes to the
+        /// MXFP8 activation scratch.
         pub fn ds_sparse_mla_attn_rope_mxfp8(
             q_bf16: *const u16,
             kv_bf16: *const u16,
@@ -1126,6 +1249,7 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Gather up to eight window plus compressed decode or verification rows into a packed buffer.
         pub fn ds_gather_decode_compressed_rows(
             source: *const u16,
             slot: *const i32,
@@ -1137,6 +1261,8 @@ pub mod ffi {
             rows: i32,
             stream: DsStream,
         ) -> i32;
+        /// Sparse MLA attention with inverse `RoPE` that reads the window ring and the compressed KV
+        /// cache per sequence slot, with BF16 output.
         pub fn ds_sparse_mla_attn_rope_dual_bf16(
             q_bf16: *const u16,
             win_kv_base: *const u16,
@@ -1157,6 +1283,8 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Sparse MLA attention with inverse `RoPE` that reads the window ring and the compressed KV
+        /// cache per sequence slot; the output goes to the MXFP8 activation scratch.
         pub fn ds_sparse_mla_attn_rope_dual_mxfp8(
             q_bf16: *const u16,
             win_kv_base: *const u16,
@@ -1177,6 +1305,7 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Sparse MLA attention with inverse `RoPE` over the selected KV rows, with BF16 output.
         pub fn ds_sparse_mla_attn_rope_bf16(
             q_bf16: *const u16,
             kv_bf16: *const u16,
@@ -1193,6 +1322,7 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Sparse MLA attention over the selected KV rows, with BF16 output and no `RoPE`.
         pub fn ds_sparse_mla_attn_bf16(
             q_bf16: *const u16,
             kv_bf16: *const u16,
@@ -1206,6 +1336,7 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Native 384-expert, top-six router that also writes the chosen expert IDs to `mapped_ids`.
         pub fn ds_moe_gate_topk_live(
             logits: *const f32,
             bias: *const f32,
@@ -1216,6 +1347,7 @@ pub mod ffi {
             scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Select the top-k experts per row from router logits plus bias, with scaled routing weights.
         pub fn ds_moe_gate_topk(
             logits_f32: *const f32,
             bias_f32: *const f32,
@@ -1227,6 +1359,8 @@ pub mod ffi {
             route_scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Select the top-k experts per row, count routes to experts outside HBM, and build the grouped
+        /// expert work list.
         pub fn ds_moe_gate_topk_and_group(
             logits_f32: *const f32,
             bias_f32: *const f32,
@@ -1243,6 +1377,8 @@ pub mod ffi {
             route_scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Fused FFN router and Hyper-Connection mix kernel: router GEMV, top-k selection, residency
+        /// accounting, and the next Sinkhorn mixes.
         pub fn ds_ffn_router_hc_megakernel(
             h_norm_bf16: *const u16,
             gate_w_bf16: *const u16,
@@ -1269,6 +1405,7 @@ pub mod ffi {
             hc_eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Fused `DSpark` router kernel: router GEMV, top-k selection and grouped expert work list.
         pub fn ds_dspark_router_megakernel(
             h_norm_bf16: *const u16,
             gate_w_bf16: *const u16,
@@ -1283,6 +1420,8 @@ pub mod ffi {
             route_scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Compute the Hyper-Connection pre, post and combine mixes with Sinkhorn normalization in one
+        /// fused kernel.
         pub fn ds_hc_mixes_sinkhorn_fused_bf16(
             x_hc: *const u16,
             hc_fn: *const f32,
@@ -1297,6 +1436,7 @@ pub mod ffi {
             hc_eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Clamped `SwiGLU` of separate gate and up rows, scaled by an optional per-row weight.
         pub fn ds_swiglu_clamped_bf16(
             gate_bf16: *const u16,
             up_bf16: *const u16,
@@ -1307,6 +1447,7 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        /// Fused FP8 block-32 gate and up projections followed by clamped `SwiGLU`.
         pub fn ds_fp8_w13_swiglu_bf16(
             a_bf16: *const u16,
             w1_fp8: *const u8,
@@ -1320,6 +1461,7 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        /// Routed MXFP4 gate and up projections with clamped `SwiGLU` for each selected expert.
         pub fn ds_moe_routed_w13_swiglu_mxfp4(
             a_bf16: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
@@ -1334,6 +1476,8 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        /// Routed MXFP4 down projections, reduced over the selected experts and added into
+        /// `dst_add_bf16`.
         pub fn ds_moe_routed_w2_reduce_mxfp4(
             act_bf16: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
@@ -1346,6 +1490,7 @@ pub mod ffi {
             inter_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// Grouped MXFP4 routed expert forward pass that adds the result into `dst_add_bf16`.
         pub fn ds_moe_grouped_mxfp4_forward(
             a_bf16: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
@@ -1364,6 +1509,7 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        /// Grouped MXFP4 expert prefill with BF16 activations and FP32 accumulation.
         pub fn ds_moe_prefill_mxfp4_forward(
             a_bf16: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
@@ -1383,6 +1529,8 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        /// Split expert prefill, stage 1: partition device and cold tiles, write cold routing metadata to
+        /// mapped host memory, record `routes_ready_ev`, and accumulate the device-resident experts.
         pub fn ds_moe_prefill_mxfp4_prepare_and_hbm(
             a_bf16: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
@@ -1404,6 +1552,8 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        /// Split expert prefill, stage 2: accumulate the cold tile range `tile_start..tile_end`, reading
+        /// weights from the staging bank or, when it is null, the original expert pointers.
         pub fn ds_moe_prefill_mxfp4_cold_range(
             a_bf16_ws: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
@@ -1423,6 +1573,7 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        /// Copy the previous window KV rows from the persistent ring into the larger prefill ring.
         pub fn ds_prefill_window_kv_prepare_bf16(
             src_ring_slot: *const u16,
             dst_prefill_ring: *mut u16,
@@ -1433,6 +1584,7 @@ pub mod ffi {
             head_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// Copy the newest prefill KV rows back into the persistent window ring.
         pub fn ds_prefill_window_kv_commit_bf16(
             src_prefill_ring: *const u16,
             dst_ring_slot: *mut u16,
@@ -1443,18 +1595,21 @@ pub mod ffi {
             head_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// Add FP32 values into a BF16 buffer in place.
         pub fn ds_add_f32_to_bf16_inplace(
             dst_bf16: *mut u16,
             src_f32: *const f32,
             n_elems: i32,
             stream: DsStream,
         ) -> i32;
+        /// Add a BF16 buffer into another BF16 buffer in place.
         pub fn ds_bf16_add_inplace(
             dst: *mut u16,
             src: *const u16,
             n_elems: i32,
             stream: DsStream,
         ) -> i32;
+        /// Clamped `SwiGLU` over rows that hold the gate and up halves side by side.
         pub fn ds_swiglu_stacked_bf16(
             w13_out: *const u16,
             out_bf16: *mut u16,
@@ -1463,6 +1618,7 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        /// Create the cuBLASLt handle for the current device if it does not exist yet.
         pub fn ds_cublaslt_init() -> i32;
         /// Queue FP16 Tensor Core GEMM with FP32 accumulation and output.
         pub fn ds_cublaslt_f16_gemm_f32(
@@ -1474,6 +1630,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// cuBLASLt BF16 GEMM with FP32 output.
         pub fn ds_cublaslt_bf16_gemm_f32(
             a_bf16: *const u16,
             b_bf16: *const u16,
@@ -1483,6 +1640,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// Write the argmax token ID of each FP32 logits row.
         pub fn ds_argmax_f32(
             logits: *const f32,
             out_ids: *mut u32,
@@ -1490,6 +1648,7 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// Sample one token per logits row with per-row temperature, top-p and uniform random input.
         pub fn ds_sample_top_p_f32(
             logits: *const f32,
             temps: *const f32,
@@ -1500,6 +1659,8 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// Add the `DSpark` Markov bigram logits, sample one draft token, and save the draft
+        /// distribution metadata in `save_meta_slot` for a later rejection step.
         pub fn ds_dspark_markov_add_sample_save_meta_f32(
             logits_row: *mut f32,
             m_embed: *const u16,
@@ -1514,6 +1675,7 @@ pub mod ffi {
             save_meta_slot: i32,
             stream: DsStream,
         ) -> i32;
+        /// Add the `DSpark` Markov bigram logits to `logits_row` and sample one draft token.
         pub fn ds_dspark_markov_add_sample_f32(
             logits_row: *mut f32,
             m_embed: *const u16,
@@ -1527,6 +1689,8 @@ pub mod ffi {
             rank: i32,
             stream: DsStream,
         ) -> i32;
+        /// Speculative rejection sampling over `k_drafts` draft tokens; writes the accepted tokens and
+        /// their count.
         pub fn ds_dspark_reject_sample_k_f32(
             target_logits: *const f32,
             draft_logits: *const f32,
@@ -1538,6 +1702,7 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// Rejection-sample one draft position, reusing the saved draft metadata in `draft_meta_slot`.
         pub fn ds_dspark_reject_one_f32(
             target_row: *const f32,
             draft_row: *const f32,
@@ -1549,7 +1714,10 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// Copy `k_drafts` saved draft metadata entries to `dst_base` in the sampling workspace.
         pub fn ds_dspark_stash_draft_meta(dst_base: i32, k_drafts: i32, stream: DsStream) -> i32;
+        /// Rejection sampling over `k_drafts` drafts that reuses the draft metadata saved at
+        /// `draft_meta_base`.
         pub fn ds_dspark_reject_sample_k_reuse_f32(
             target_logits: *const f32,
             draft_logits: *const f32,
@@ -1562,6 +1730,8 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// Rejection sampling over five draft tokens: [`ds_dspark_reject_sample_k_f32`] with
+        /// `k_drafts = 5`.
         pub fn ds_dspark_reject_sample_f32(
             target_logits: *const f32,
             draft_logits: *const f32,
@@ -1572,6 +1742,8 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// Single-sequence rejection sampling that reuses the five saved draft metadata entries and
+        /// computes only the six target rows.
         pub fn ds_dspark_reject_sample_b6_reuse_f32(
             target_logits: *const f32,
             draft_logits: *const f32,
@@ -1582,6 +1754,7 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// cuBLASLt BF16 GEMM with BF16 output.
         pub fn ds_cublaslt_bf16_gemm_bf16(
             a_bf16: *const u16,
             b_bf16: *const u16,
@@ -1591,6 +1764,7 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// RMS norm with FP32 weights over strided BF16 rows for the `dfly2` draft model.
         pub fn ds_dfly2_rmsnorm_bf16(
             input: *const u16,
             input_stride: i32,
@@ -1603,6 +1777,7 @@ pub mod ffi {
             round_before_weight: i32,
             stream: DsStream,
         ) -> i32;
+        /// Clamped `SwiGLU` over stacked gate and up rows for the `dfly2` draft model.
         pub fn ds_dfly2_swiglu_bf16(
             input: *const u16,
             output: *mut u16,
@@ -1611,6 +1786,7 @@ pub mod ffi {
             limit: f32,
             stream: DsStream,
         ) -> i32;
+        /// Sparse MLA attention for the `dfly2` draft model.
         pub fn ds_dfly2_sparse_mla_bf16(
             q: *const u16,
             kv: *const u16,
@@ -1621,6 +1797,7 @@ pub mod ffi {
             topk: i32,
             stream: DsStream,
         ) -> i32;
+        /// Routed and shared GGUF experts for the `dfly2` draft model.
         pub fn ds_gguf_dfly2_moe(
             input: *const u16,
             ids: *const i32,
@@ -1635,6 +1812,8 @@ pub mod ffi {
             inter: i32,
             stream: DsStream,
         ) -> i32;
+        /// Fuse the draft embedding with the target hidden state and expand it into Hyper-Connection
+        /// copies for the `dfly2` draft model.
         pub fn ds_dfly2_fuse_expand(
             embed: *const u16,
             fusion: *const u16,
@@ -1645,6 +1824,7 @@ pub mod ffi {
             copies: i32,
             stream: DsStream,
         ) -> i32;
+        /// Gather window and compressed KV rows into the `dfly2` draft attention context.
         pub fn ds_dfly2_prepare_context(
             source_indices: *const i32,
             local: *const u16,
@@ -1655,6 +1835,7 @@ pub mod ffi {
             context_width: i32,
             stream: DsStream,
         ) -> i32;
+        /// Copy attention indices for selected positions and slots into the `dfly2` capture buffer.
         pub fn ds_dfly2_capture_indices(
             input: *const i32,
             positions: *const i32,
@@ -1664,6 +1845,7 @@ pub mod ffi {
             width: i32,
             stream: DsStream,
         ) -> i32;
+        /// Copy hidden rows for selected positions and slots into the `dfly2` capture buffer.
         pub fn ds_dfly2_capture_hidden(
             input: *const u16,
             positions: *const i32,
@@ -1673,6 +1855,7 @@ pub mod ffi {
             width: i32,
             stream: DsStream,
         ) -> i32;
+        /// Add gated block attention for one draft slot of the `dfly2` draft model.
         pub fn ds_dfly2_add_block_attention(
             query: *const u16,
             block_kv: *const u16,
@@ -1684,6 +1867,7 @@ pub mod ffi {
             slot: i32,
             stream: DsStream,
         ) -> i32;
+        /// Add a BF16 bias row to each of `n` rows of width `d`.
         pub fn ds_vision_add_bias_bf16(
             x: *mut u16,
             bias: *const u16,
@@ -1691,12 +1875,14 @@ pub mod ffi {
             d: i32,
             stream: DsStream,
         ) -> i32;
+        /// Add `src` into `dst` element-wise for the vision encoder.
         pub fn ds_vision_add_residual_bf16(
             dst: *mut u16,
             src: *const u16,
             total: i32,
             stream: DsStream,
         ) -> i32;
+        /// RMS norm over BF16 rows for the vision encoder.
         pub fn ds_vision_rmsnorm_bf16(
             x: *const u16,
             w: *const u16,
@@ -1706,6 +1892,7 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Split fused QKV rows and apply 2D `RoPE` for the vision encoder.
         pub fn ds_vision_rope_2d_split_qkv_bf16(
             qkv: *const u16,
             q_out: *mut u16,
@@ -1718,6 +1905,7 @@ pub mod ffi {
             theta: f32,
             stream: DsStream,
         ) -> i32;
+        /// Bidirectional scaled dot-product attention for the vision encoder.
         pub fn ds_vision_sdpa_bidirectional_bf16(
             q: *const u16,
             k: *const u16,
@@ -1728,6 +1916,7 @@ pub mod ffi {
             scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// `SwiGLU` over stacked gate and up rows for the vision encoder.
         pub fn ds_vision_swiglu_bf16(
             inp: *const u16,
             out: *mut u16,
@@ -1735,7 +1924,10 @@ pub mod ffi {
             inter: i32,
             stream: DsStream,
         ) -> i32;
+        /// `GELU` in place for the vision encoder.
         pub fn ds_vision_gelu_bf16(x: *mut u16, total: i32, stream: DsStream) -> i32;
+        /// Unfold the `n_h` by `n_w` patch grid into padded `r` by `r` blocks, giving `d * r * r`
+        /// channels per output token.
         pub fn ds_vision_unfold_3x3_bf16(
             x: *const u16,
             out: *mut u16,
@@ -1745,6 +1937,8 @@ pub mod ffi {
             r: i32,
             stream: DsStream,
         ) -> i32;
+        /// Write projected image tokens and image marker embeddings into the Hyper-Connection hidden
+        /// state.
         pub fn ds_vision_inject_hc_bf16(
             h_hc: *mut u16,
             aligner: *const u16,
@@ -1983,6 +2177,10 @@ impl RigCluster {
     ///
     /// # Errors
     /// Returns an error if CUDA cannot create the stream.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "public API called with a bool priority flag from ds-engine"
+    )]
     pub fn create_stream_with_priority(&self, high_priority: bool) -> Result<CudaStream> {
         CudaStream::new_with_priority(high_priority)
     }
@@ -1995,10 +2193,17 @@ pub struct CudaStream {
     device_id: i32,
 }
 
+// SAFETY: `raw` is an opaque CUDA stream handle owned by this value. The CUDA runtime API is
+// thread-safe, so the stream may be used and destroyed from any thread.
 unsafe impl Send for CudaStream {}
+// SAFETY: `&self` methods only pass the handle to thread-safe CUDA runtime calls.
 unsafe impl Sync for CudaStream {}
 
 impl CudaStream {
+    /// Create a non-blocking stream on the currently selected GPU.
+    ///
+    /// # Errors
+    /// Returns an error if the device query or stream creation fails.
     pub fn new() -> Result<Self> {
         let device_id = current_cuda_device()?;
         let mut raw: ffi::DsStream = std::ptr::null_mut();
@@ -2008,6 +2213,15 @@ impl CudaStream {
         Ok(Self { raw, device_id })
     }
 
+    /// Create a non-blocking stream on the currently selected GPU, at the device's greatest
+    /// priority when `high_priority` is set and its least priority otherwise.
+    ///
+    /// # Errors
+    /// Returns an error if the device query or stream creation fails.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "public API called with a bool priority flag from ds-engine"
+    )]
     pub fn new_with_priority(high_priority: bool) -> Result<Self> {
         let device_id = current_cuda_device()?;
         let mut raw: ffi::DsStream = std::ptr::null_mut();
@@ -2018,6 +2232,7 @@ impl CudaStream {
         Ok(Self { raw, device_id })
     }
 
+    /// Raw stream handle for FFI calls; valid while `self` lives.
     #[inline]
     pub fn raw(&self) -> ffi::DsStream {
         self.raw
@@ -2028,11 +2243,21 @@ impl CudaStream {
         self.device_id
     }
 
+    /// Block until all work queued on this stream has finished.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA reports a failure.
     pub fn sync(&self) -> Result<()> {
+        // SAFETY: `self.raw` is a live stream created in `new` and destroyed only in `Drop`.
         check_cuda(unsafe { ffi::ds_cuda_stream_sync(self.raw) }, "stream_sync")
     }
 
+    /// Return whether all work queued on this stream has finished, without blocking.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA reports a failure.
     pub fn is_idle(&self) -> Result<bool> {
+        // SAFETY: `self.raw` is a live stream created in `new` and destroyed only in `Drop`.
         let rc = unsafe { ffi::ds_cuda_stream_query(self.raw) };
         if rc == 1 {
             Ok(true)
@@ -2048,6 +2273,7 @@ impl CudaStream {
 impl Drop for CudaStream {
     fn drop(&mut self) {
         if !self.raw.is_null() {
+            // SAFETY: `self.raw` is the live stream owned by `self`; this is its only destroy.
             unsafe {
                 let _ = ffi::ds_cuda_stream_destroy(self.raw);
             }
@@ -2055,33 +2281,53 @@ impl Drop for CudaStream {
     }
 }
 
+/// RAII CUDA event with timing disabled.
+#[derive(Debug)]
 pub struct CudaEvent {
     raw: ffi::DsEvent,
 }
 
+// SAFETY: `raw` is an opaque CUDA event handle owned by this value. The CUDA runtime API is
+// thread-safe, so the event may be used and destroyed from any thread.
 unsafe impl Send for CudaEvent {}
+// SAFETY: `&self` methods only pass the handle to thread-safe CUDA runtime calls.
 unsafe impl Sync for CudaEvent {}
 
 impl CudaEvent {
+    /// Create an event on the currently selected GPU.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA cannot create the event.
     pub fn new() -> Result<Self> {
         let mut raw: ffi::DsEvent = std::ptr::null_mut();
         check_cuda(
+            // SAFETY: CUDA writes the event handle to the live local `raw`.
             unsafe { ffi::ds_cuda_event_create(&raw mut raw) },
             "event_create",
         )?;
         Ok(Self { raw })
     }
 
+    /// Record this event at the current end of `stream`.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA reports a failure.
     #[inline]
     pub fn record(&self, stream: &CudaStream) -> Result<()> {
         check_cuda(
+            // SAFETY: `self.raw` and `stream` are live handles owned by their RAII wrappers.
             unsafe { ffi::ds_cuda_event_record(self.raw, stream.raw()) },
             "event_record",
         )
     }
 
+    /// Return whether the work before the last record has finished, without blocking.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA reports a failure.
     #[inline]
     pub fn is_complete(&self) -> Result<bool> {
+        // SAFETY: `self.raw` is a live event created in `new` and destroyed only in `Drop`.
         let rc = unsafe { ffi::ds_cuda_event_query(self.raw) };
         if rc == 1 {
             Ok(true)
@@ -2093,19 +2339,30 @@ impl CudaEvent {
         }
     }
 
+    /// Raw event handle for FFI calls; valid while `self` lives.
     #[inline]
     pub fn raw(&self) -> ffi::DsEvent {
         self.raw
     }
 
+    /// Block until the work before the last record has finished.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA reports a failure.
     #[inline]
     pub fn sync(&self) -> Result<()> {
+        // SAFETY: `self.raw` is a live event created in `new` and destroyed only in `Drop`.
         check_cuda(unsafe { ffi::ds_cuda_event_sync(self.raw) }, "event_sync")
     }
 
+    /// Make later work on `stream` wait for this event's last record.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA reports a failure.
     #[inline]
     pub fn wait_on(&self, stream: &CudaStream) -> Result<()> {
         check_cuda(
+            // SAFETY: `self.raw` and `stream` are live handles owned by their RAII wrappers.
             unsafe { ffi::ds_cuda_stream_wait_event(stream.raw(), self.raw) },
             "stream_wait_event",
         )
@@ -2115,6 +2372,7 @@ impl CudaEvent {
 impl Drop for CudaEvent {
     fn drop(&mut self) {
         if !self.raw.is_null() {
+            // SAFETY: `self.raw` is the live event owned by `self`; this is its only destroy.
             unsafe {
                 let _ = ffi::ds_cuda_event_destroy(self.raw);
             }
@@ -2123,33 +2381,56 @@ impl Drop for CudaEvent {
 }
 
 /// RAII captured CUDA Graph executable (eliminates host launch overhead per layer!).
+#[derive(Debug)]
 pub struct CudaGraphExec {
     raw: ffi::DsGraphExec,
 }
 
+// SAFETY: `raw` is an opaque CUDA graph executable owned by this value. The CUDA runtime API is
+// thread-safe, so the graph may be launched and destroyed from any thread.
 unsafe impl Send for CudaGraphExec {}
+// SAFETY: `&self` methods only pass the handle to thread-safe CUDA runtime calls.
 unsafe impl Sync for CudaGraphExec {}
 
 impl CudaGraphExec {
+    /// Capture the work that `record` queues on `stream` into an instantiated graph.
+    ///
+    /// Capture ends even when `record` fails.
+    ///
+    /// # Errors
+    /// Returns `record`'s error, or an error if CUDA cannot begin or end the capture.
     pub fn capture<F>(stream: &CudaStream, record: F) -> Result<Self>
     where
         F: FnOnce(&CudaStream) -> Result<()>,
     {
         check_cuda(
+            // SAFETY: `stream` is a live stream borrowed for the whole capture.
             unsafe { ffi::ds_cuda_graph_begin_capture(stream.raw()) },
             "cudaStreamBeginCapture",
         )?;
         let res = record(stream);
         let mut raw: ffi::DsGraphExec = std::ptr::null_mut();
+        // SAFETY: `stream` is live and capturing since the begin call above succeeded; CUDA
+        // writes the executable handle to the live local `raw`.
         let end_code = unsafe { ffi::ds_cuda_graph_end_capture(stream.raw(), &raw mut raw) };
         res?;
         check_cuda(end_code, "cudaStreamEndCapture")?;
         Ok(Self { raw })
     }
 
+    /// Launch the captured graph on `stream`.
+    ///
+    /// The graph replays the raw device pointers recorded during capture. The caller must keep
+    /// every buffer used during capture alive while the graph can run.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA reports a failure.
     #[inline]
     pub fn launch(&self, stream: &CudaStream) -> Result<()> {
         check_cuda(
+            // SAFETY: `self.raw` and `stream` are live handles. The captured kernels use raw
+            // device pointers whose lifetimes this type does not track; the caller keeps them
+            // alive (see the method docs).
             unsafe { ffi::ds_cuda_graph_launch(self.raw, stream.raw()) },
             "cudaGraphLaunch",
         )
@@ -2159,6 +2440,7 @@ impl CudaGraphExec {
 impl Drop for CudaGraphExec {
     fn drop(&mut self) {
         if !self.raw.is_null() {
+            // SAFETY: `self.raw` is the live executable owned by `self`; this is its only destroy.
             unsafe {
                 let _ = ffi::ds_cuda_graph_destroy(self.raw);
             }
@@ -2174,10 +2456,19 @@ pub struct DeviceBuf<T: Copy> {
     device_id: i32,
 }
 
+// SAFETY: `DeviceBuf` owns its device allocation and never dereferences `ptr` on the host.
+// Moving it moves that ownership, and `cudaFree` may run on any thread.
 unsafe impl<T: Copy + Send> Send for DeviceBuf<T> {}
+// SAFETY: `&self` methods only expose the pointer and length and queue device-to-host copies
+// through thread-safe CUDA calls; host writes need `&mut` access to the destination.
 unsafe impl<T: Copy + Sync> Sync for DeviceBuf<T> {}
 
 impl<T: Copy> DeviceBuf<T> {
+    /// Allocate uninitialized device memory for `len` elements on the currently selected GPU.
+    ///
+    /// # Errors
+    /// Returns an error if the byte size overflows, the device query fails, or `cudaMalloc`
+    /// fails.
     pub fn alloc(len: usize) -> Result<Self> {
         let bytes = len
             .checked_mul(std::mem::size_of::<T>())
@@ -2186,6 +2477,7 @@ impl<T: Copy> DeviceBuf<T> {
         let mut raw: *mut c_void = std::ptr::null_mut();
         if bytes > 0 {
             check_cuda(
+                // SAFETY: CUDA writes the new allocation's address to the live local `raw`.
                 unsafe { ffi::ds_cuda_malloc(&raw mut raw, bytes) },
                 "cudaMalloc",
             )?;
@@ -2197,17 +2489,36 @@ impl<T: Copy> DeviceBuf<T> {
         })
     }
 
+    /// Allocate a buffer the size of `src` and queue a copy of `src` into it on `stream`.
+    ///
+    /// # Errors
+    /// Returns an error if allocation or the copy fails.
     pub fn from_slice(src: &[T], stream: &CudaStream) -> Result<Self> {
         let mut buf = Self::alloc(src.len())?;
         buf.copy_from_host(src, stream)?;
         Ok(buf)
     }
 
+    /// Queue a host-to-device copy of `src` into this buffer on `stream`.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA cannot queue the copy.
+    ///
+    /// # Panics
+    /// Panics if `src.len()` differs from the buffer length.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "a length mismatch is a caller bug; keeps the existing panic behavior"
+    )]
     pub fn copy_from_host(&mut self, src: &[T], stream: &CudaStream) -> Result<()> {
         assert_eq!(src.len(), self.len, "H2D length mismatch");
         let bytes = std::mem::size_of_val(src);
         if bytes > 0 {
             check_cuda(
+                // SAFETY: `self.ptr` is this buffer's live allocation of `self.len` elements and
+                // `src` has the same length (asserted above), so both ranges hold `bytes` bytes.
+                // CUDA stages a pageable `src` before returning. A page-locked `src` may still be
+                // read after this returns, and nothing here keeps it alive or unchanged.
                 unsafe {
                     ffi::ds_cuda_memcpy_h2d(
                         self.ptr.cast(),
@@ -2222,11 +2533,33 @@ impl<T: Copy> DeviceBuf<T> {
         Ok(())
     }
 
+    /// Copy the whole buffer into `dst` on `stream` and wait for the copy.
+    ///
+    /// # Errors
+    /// Returns an error if the copy or the stream synchronization fails.
+    ///
+    /// # Panics
+    /// Panics if `dst.len()` differs from the buffer length.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "a length mismatch is a caller bug; keeps the existing panic behavior"
+    )]
     pub fn copy_to_host(&self, dst: &mut [T], stream: &CudaStream) -> Result<()> {
         assert_eq!(dst.len(), self.len, "D2H length mismatch");
         self.copy_prefix_to_host(dst, stream)
     }
 
+    /// Copy the first `dst.len()` elements into `dst` on `stream` and wait for the copy.
+    ///
+    /// # Errors
+    /// Returns an error if the copy or the stream synchronization fails.
+    ///
+    /// # Panics
+    /// Panics if `dst` is longer than the buffer.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "a length mismatch is a caller bug; keeps the existing panic behavior"
+    )]
     pub fn copy_prefix_to_host(&self, dst: &mut [T], stream: &CudaStream) -> Result<()> {
         assert!(
             dst.len() <= self.len,
@@ -2237,6 +2570,9 @@ impl<T: Copy> DeviceBuf<T> {
         let bytes = std::mem::size_of_val(dst);
         if bytes > 0 {
             check_cuda(
+                // SAFETY: `dst` holds at most `self.len` elements (asserted above), so `bytes`
+                // fits both `dst` and this live allocation. `stream.sync()` below waits for the
+                // copy while `dst` is still mutably borrowed.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
                         dst.as_mut_ptr().cast(),
@@ -2252,10 +2588,15 @@ impl<T: Copy> DeviceBuf<T> {
         Ok(())
     }
 
+    /// Queue a fill of the whole buffer with zero bytes on `stream`.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA cannot queue the fill.
     pub fn zero_async(&mut self, stream: &CudaStream) -> Result<()> {
         let bytes = self.len * std::mem::size_of::<T>();
         if bytes > 0 {
             check_cuda(
+                // SAFETY: `self.ptr` is this buffer's live allocation of exactly `bytes` bytes.
                 unsafe { ffi::ds_cuda_memset_async(self.ptr.cast(), 0, bytes, stream.raw()) },
                 "memset_async",
             )?;
@@ -2263,11 +2604,13 @@ impl<T: Copy> DeviceBuf<T> {
         Ok(())
     }
 
+    /// Device pointer to the first element; null for an empty buffer.
     #[inline]
     pub fn as_ptr(&self) -> *const T {
         self.ptr
     }
 
+    /// Mutable device pointer to the first element; null for an empty buffer.
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr
@@ -2278,11 +2621,13 @@ impl<T: Copy> DeviceBuf<T> {
         self.device_id
     }
 
+    /// Number of elements in the buffer.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Test whether the buffer holds zero elements.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -2292,6 +2637,8 @@ impl<T: Copy> DeviceBuf<T> {
 impl<T: Copy> Drop for DeviceBuf<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` is the live `cudaMalloc` allocation owned by `self`; this is
+            // its only free.
             unsafe {
                 let _ = ffi::ds_cuda_free(self.ptr.cast());
             }
@@ -2300,6 +2647,10 @@ impl<T: Copy> Drop for DeviceBuf<T> {
 }
 
 /// Native GGUF block formats supported by the Ampere kernels.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set mirroring the kernel ABI codes; matched exhaustively in other crates"
+)]
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[expect(
@@ -2332,6 +2683,15 @@ pub enum DsGgufType {
 }
 
 impl DsGgufType {
+    /// Kernel ABI code for this format: its `#[repr(i32)]` discriminant.
+    #[expect(
+        clippy::as_conversions,
+        reason = "reading the discriminant of a fieldless #[repr(i32)] enum is lossless"
+    )]
+    const fn abi_code(self) -> i32 {
+        self as i32
+    }
+
     /// Number of unpacked weights in one block.
     pub const fn block_values(self) -> usize {
         match self {
@@ -2417,6 +2777,10 @@ fn check_gguf_gemv<T: Copy>(
 ///
 /// # Errors
 /// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public kernel wrapper keeps the existing shape-argument signature"
+)]
 pub fn gguf_gemv_bf16(
     format: DsGgufType,
     input: &DeviceBuf<u16>,
@@ -2432,7 +2796,7 @@ pub fn gguf_gemv_bf16(
     check_cuda(
         unsafe {
             ffi::ds_gguf_gemv_bf16(
-                format as i32,
+                format.abi_code(),
                 input.as_ptr(),
                 weights.as_ptr(),
                 output.as_mut_ptr(),
@@ -2450,6 +2814,10 @@ pub fn gguf_gemv_bf16(
 ///
 /// # Errors
 /// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public kernel wrapper keeps the existing shape-argument signature"
+)]
 pub fn gguf_gemv_f32(
     format: DsGgufType,
     input: &DeviceBuf<u16>,
@@ -2465,7 +2833,7 @@ pub fn gguf_gemv_f32(
     check_cuda(
         unsafe {
             ffi::ds_gguf_gemv_f32(
-                format as i32,
+                format.abi_code(),
                 input.as_ptr(),
                 weights.as_ptr(),
                 output.as_mut_ptr(),
@@ -2534,7 +2902,7 @@ pub fn gguf_dequant_to_bf16(
     check_cuda(
         unsafe {
             ffi::ds_gguf_dequant_to_bf16(
-                format as i32,
+                format.abi_code(),
                 weights.as_ptr(),
                 output.as_mut_ptr(),
                 n.try_into()?,
@@ -2552,6 +2920,10 @@ pub fn gguf_dequant_to_bf16(
 ///
 /// # Errors
 /// Returns an error for invalid buffer lengths, devices, graph capture, or a CUDA failure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public kernel wrapper keeps the existing shape-argument signature"
+)]
 pub fn gguf_gemm_bf16_prefill(
     format: DsGgufType,
     input: &DeviceBuf<u16>,
@@ -2572,7 +2944,7 @@ pub fn gguf_gemm_bf16_prefill(
     check_cuda(
         unsafe {
             ffi::ds_gguf_gemm_bf16_prefill(
-                format as i32,
+                format.abi_code(),
                 input.as_ptr(),
                 weights.as_ptr(),
                 output.as_mut_ptr(),
@@ -2629,7 +3001,7 @@ pub fn gguf_embed_expand_hc_bf16(
     check_cuda(
         unsafe {
             ffi::ds_gguf_embed_expand_hc_bf16_checked(
-                format as i32,
+                format.abi_code(),
                 token_ids.as_ptr(),
                 embed.as_ptr(),
                 output.as_mut_ptr(),
@@ -2672,6 +3044,10 @@ pub fn gguf_q4_k_embed_expand_hc_bf16(
 ///
 /// # Errors
 /// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public kernel wrapper keeps the existing shape-argument signature"
+)]
 pub fn gguf_grouped_wo_a_bf16(
     format: DsGgufType,
     input: &DeviceBuf<u16>,
@@ -2710,7 +3086,7 @@ pub fn gguf_grouped_wo_a_bf16(
     check_cuda(
         unsafe {
             ffi::ds_gguf_grouped_wo_a_bf16_by_value(
-                format as i32,
+                format.abi_code(),
                 input.as_ptr(),
                 pointers,
                 output.as_mut_ptr(),
@@ -2726,6 +3102,10 @@ pub fn gguf_grouped_wo_a_bf16(
 }
 
 /// Packed expert weights with their format and storage.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set: weights live either on the GPU or in mapped host memory"
+)]
 #[derive(Clone, Copy, Debug)]
 pub enum GgufExpertWeight<'a> {
     /// Weights on the stream's CUDA device.
@@ -2750,7 +3130,7 @@ impl GgufExpertWeight<'_> {
             format.matrix_bytes(n, k) == Some(len),
             "GGUF expert block size mismatch for {format:?} N={n}, K={k}"
         );
-        Ok((format as i32, ptr, in_vram))
+        Ok((format.abi_code(), ptr, in_vram))
     }
 }
 
@@ -2894,6 +3274,10 @@ impl GgufMoeWorkspace {
 ///
 /// # Errors
 /// Returns an error if shapes or devices disagree, during graph capture, or if CUDA fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public kernel wrapper keeps the existing shape-argument signature"
+)]
 pub fn gguf_moe_routed_forward(
     input: &DeviceBuf<u16>,
     topk_ids: &DeviceBuf<i32>,
@@ -2924,6 +3308,10 @@ pub fn gguf_moe_routed_forward(
 ///
 /// # Errors
 /// Returns an error if shapes, scratch, or devices disagree, during graph capture, or if CUDA fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public kernel wrapper keeps the existing shape-argument signature"
+)]
 pub fn gguf_moe_routed_forward_grouped(
     input: &DeviceBuf<u16>,
     topk_ids: &DeviceBuf<i32>,
@@ -2948,6 +3336,10 @@ pub fn gguf_moe_routed_forward_grouped(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared body of the two public routed-forward wrappers, which take the same arguments"
+)]
 fn gguf_moe_forward(
     input: &DeviceBuf<u16>,
     topk_ids: &DeviceBuf<i32>,
@@ -3010,10 +3402,11 @@ fn gguf_moe_forward(
     } else {
         (std::ptr::null_mut(), std::ptr::null_mut())
     };
-    // SAFETY: All buffers have validated shapes and devices. The table owns validated format
-    // metadata. Synchronize even if a later launch fails while earlier work reads pinned weights.
-    let status = unsafe {
-        if let Some((w13, w2)) = experts.uniform_formats {
+    // Synchronize even if a later launch fails while earlier work reads pinned weights.
+    let status = if let Some((w13, w2)) = experts.uniform_formats {
+        // SAFETY: All buffers have validated shapes and devices. The table owns validated format
+        // metadata, and `w13`/`w2` are the formats every table entry shares.
+        unsafe {
             ffi::ds_gguf_moe_routed_forward_typed(
                 input.as_ptr(),
                 topk_ids.as_ptr(),
@@ -3035,7 +3428,11 @@ fn gguf_moe_forward(
                 partials,
                 stream.raw(),
             )
-        } else {
+        }
+    } else {
+        // SAFETY: All buffers have validated shapes and devices. The table owns validated format
+        // metadata, which the checked kernel reads per expert.
+        unsafe {
             ffi::ds_gguf_moe_routed_forward_checked(
                 input.as_ptr(),
                 topk_ids.as_ptr(),
@@ -3081,6 +3478,8 @@ impl<T: Copy> PinnedHostBuf<T> {
         let mut raw: *mut c_void = std::ptr::null_mut();
         if bytes > 0 {
             check_cuda(
+                // SAFETY: CUDA writes the new mapped host allocation's address to the live local
+                // `raw`.
                 unsafe { ffi::ds_cuda_malloc_uva_pinned(&raw mut raw, bytes) },
                 "cudaHostAllocMapped",
             )?;
@@ -3132,39 +3531,51 @@ impl<T: Copy> PinnedHostBuf<T> {
         Ok(buf)
     }
 
+    /// Host pointer to the first element, also valid as a device pointer through UVA.
     #[inline]
     pub fn as_ptr(&self) -> *const T {
         self.ptr
     }
 
+    /// Mutable host pointer to the first element, also valid as a device pointer through UVA.
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr
     }
 
+    /// Borrow the initialized elements.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
         if self.len == 0 {
             &[]
         } else {
+            // SAFETY: `self.ptr` is this value's live, aligned allocation of `self.len` elements,
+            // all initialized by `alloc` or `from_slice`. The shared borrow of `self` blocks Rust
+            // writes; GPU writes need an unsafe FFI call whose caller orders them against it.
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
 
+    /// Mutably borrow the initialized elements.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         if self.len == 0 {
             &mut []
         } else {
+            // SAFETY: `self.ptr` is this value's live, aligned allocation of `self.len` elements,
+            // all initialized by `alloc` or `from_slice`. The mutable borrow of `self` makes this
+            // the only Rust access; GPU access needs an unsafe FFI call whose caller orders it.
             unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
         }
     }
 
+    /// Number of elements in the buffer.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Test whether the buffer holds zero elements.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -3174,6 +3585,8 @@ impl<T: Copy> PinnedHostBuf<T> {
 impl<T: Copy> Drop for PinnedHostBuf<T> {
     fn drop(&mut self) {
         if self.len != 0 && std::mem::size_of::<T>() != 0 {
+            // SAFETY: A nonzero byte size means `self.ptr` came from `cudaHostAlloc` in
+            // `alloc_uninitialized` and is owned by `self`; this is its only free.
             unsafe {
                 let _ = ffi::ds_cuda_free_uva_pinned(self.ptr.cast());
             }
@@ -3240,9 +3653,27 @@ pub struct PinnedArena {
     _not_sync: PhantomData<*mut ()>,
 }
 
+impl std::fmt::Debug for PinnedArena {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedArena")
+            .field("capacity", &self.arena.capacity())
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: The data fields, `BumpArena` and `PinnedHostBuf<u8>`, are both `Send`, and the arena
+// points into the backing that moves with it. The `_not_sync` marker only opts out of `Sync`.
 unsafe impl Send for PinnedArena {}
 
 impl PinnedArena {
+    /// Allocate a pinned, GPU-mapped arena of at least `capacity_bytes`, rounded up to a
+    /// multiple of 64 KiB with a 64 KiB minimum.
+    ///
+    /// # Errors
+    /// Returns an error if the pinned allocation fails.
+    ///
+    /// # Panics
+    /// Panics if CUDA reports success but returns a null pointer.
     pub fn new(capacity_bytes: usize) -> Result<Self> {
         let cap = capacity_bytes.max(64 * 1024).next_multiple_of(64 * 1024);
         let backing = PinnedHostBuf::<u8>::alloc(cap)?;
@@ -3256,6 +3687,7 @@ impl PinnedArena {
         })
     }
 
+    /// Reclaim every arena allocation in O(1).
     #[inline]
     pub fn reset(&mut self) {
         self.arena.reset();
@@ -3278,6 +3710,10 @@ impl DerefMut for PinnedArena {
 }
 
 /// GPU-readable weights in device memory or pinned host memory mapped over `PCIe`.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set: weights live either on the GPU or in mapped host memory"
+)]
 #[derive(Debug)]
 pub enum TieredBuf<T: Copy> {
     /// Weights resident on one GPU.
@@ -3287,6 +3723,7 @@ pub enum TieredBuf<T: Copy> {
 }
 
 impl<T: Copy> TieredBuf<T> {
+    /// Pointer the GPU can read: a device pointer or a mapped host pointer.
     #[inline]
     pub fn gpu_ptr(&self) -> *const T {
         match self {
@@ -3295,6 +3732,7 @@ impl<T: Copy> TieredBuf<T> {
         }
     }
 
+    /// Number of elements in the buffer.
     #[inline]
     pub fn len(&self) -> usize {
         match self {
@@ -3303,6 +3741,7 @@ impl<T: Copy> TieredBuf<T> {
         }
     }
 
+    /// Test whether the buffer holds zero elements.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -3327,20 +3766,20 @@ pub fn precompute_yarn_cos_sin(
 ) -> Vec<f32> {
     let half = rope_dim / 2;
     let mut freqs = vec![0.0f32; half];
-    for i in 0..half {
-        freqs[i] = 1.0 / base.powf((2 * i) as f32 / rope_dim as f32);
+    for (i, freq) in freqs.iter_mut().enumerate() {
+        *freq = 1.0 / base.powf(size_f32(2 * i) / size_f32(rope_dim));
     }
     if original_seq_len > 0 {
         let corrected_dim = |rotations: f32| -> f32 {
-            (rope_dim as f32)
-                * ((original_seq_len as f32) / (rotations * 2.0 * std::f32::consts::PI)).ln()
+            size_f32(rope_dim)
+                * (size_f32(original_seq_len) / (rotations * 2.0 * std::f32::consts::PI)).ln()
                 / (2.0 * base.ln())
         };
         let low = corrected_dim(beta_fast).floor().max(0.0);
-        let high = corrected_dim(beta_slow).ceil().min((rope_dim - 1) as f32);
+        let high = corrected_dim(beta_slow).ceil().min(size_f32(rope_dim - 1));
         let span = (high - low).max(1e-3);
         for (i, f) in freqs.iter_mut().enumerate() {
-            let ramp = (((i as f32) - low) / span).clamp(0.0, 1.0);
+            let ramp = ((size_f32(i) - low) / span).clamp(0.0, 1.0);
             let smooth = 1.0 - ramp;
             *f = (*f / factor) * (1.0 - smooth) + (*f) * smooth;
         }
@@ -3350,7 +3789,7 @@ pub fn precompute_yarn_cos_sin(
     for pos in 0..max_pos {
         let row = &mut table[pos * rope_dim..(pos + 1) * rope_dim];
         for i in 0..half {
-            let theta = (pos as f32) * freqs[i];
+            let theta = size_f32(pos) * freqs[i];
             row[i * 2] = theta.cos();
             row[i * 2 + 1] = theta.sin();
         }
@@ -4089,7 +4528,7 @@ mod tests {
                 check_cuda(
                     unsafe {
                         ffi::ds_gguf_gemv_f32(
-                            format as i32,
+                            format.abi_code(),
                             full_input.as_ptr().add(row * k),
                             weights.as_ptr(),
                             independent.as_ptr().cast_mut().add(row * n),
@@ -4269,8 +4708,8 @@ mod tests {
                     INTER as i32,
                     7.0,
                     experts.len() as i32,
-                    format as i32,
-                    format as i32,
+                    format.abi_code(),
+                    format.abi_code(),
                     workspace.routes.as_mut_ptr(),
                     workspace.partials.as_mut_ptr(),
                     staging.as_mut_ptr(),
@@ -4313,8 +4752,8 @@ mod tests {
                             INTER as i32,
                             7.0,
                             experts.len() as i32,
-                            format as i32,
-                            format as i32,
+                            format.abi_code(),
+                            format.abi_code(),
                             workspace.routes.as_mut_ptr(),
                             workspace.partials.as_mut_ptr(),
                             staging.as_mut_ptr(),
@@ -4442,8 +4881,8 @@ mod tests {
                             1.75,
                             zero_out,
                             TOP_K as i32,
-                            format as i32,
-                            format as i32,
+                            format.abi_code(),
+                            format.abi_code(),
                             plan,
                             partials,
                             stream.raw(),
@@ -4569,7 +5008,7 @@ mod tests {
                     check_cuda(
                         unsafe {
                             ffi::ds_gguf_q8_matmul_f32(
-                                format as i32,
+                                format.abi_code(),
                                 input_dev.as_ptr(),
                                 ffi::DsGgufSlicePtrs { slices },
                                 output.as_ptr().cast_mut(),

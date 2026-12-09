@@ -1,9 +1,14 @@
 //! Build the CUDA 12.4 kernel archive for the fixed RTX 3090 rig.
 
 use std::env;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[expect(
+    clippy::print_stderr,
+    reason = "build script forwards nvcc diagnostics to cargo before failing"
+)]
 fn main() {
     let cuda_home = env::var_os("CUDA_HOME").map_or_else(|| PathBuf::from("/usr"), PathBuf::from);
     let nvcc = cuda_home.join("bin/nvcc");
@@ -49,7 +54,7 @@ fn main() {
     for f in &cu_files {
         let stem = PathBuf::from(f)
             .file_stem()
-            .unwrap()
+            .expect("CUDA source path has a file stem")
             .to_string_lossy()
             .to_string();
         let obj = out_dir.join(format!("{stem}.o"));
@@ -75,7 +80,8 @@ fn main() {
             eprintln!("{}", String::from_utf8_lossy(&output.stderr));
             panic!("nvcc failed compiling {f}");
         }
-        ptxas_report.push_str(&format!("=== {f} ===\n"));
+        // Writing to a `String` cannot fail.
+        let _ = writeln!(ptxas_report, "=== {f} ===");
         ptxas_report.push_str(&String::from_utf8_lossy(&output.stderr));
         objs.push(obj);
     }
