@@ -1,0 +1,208 @@
+{
+  "kind": "thinking-budget-real-weight-smoke",
+  "date": "2026-12-09",
+  "branch": "feat/thinking-budget-option",
+  "binary_revision": "594080d45130c87d5247f3d04f401e740c62c816",
+  "checkpoint": "Maya-S (/mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-GGUF/Maya-S)",
+  "engine": "ds serve --engine rig --port 18105, defaults (RigFull, max_seqs=4, ctx=1m), DS_DRAFTER=dspark",
+  "server_flag": "no --thinking-budget; the cap came only from the request field",
+  "device_state": "all four GPUs idle (<200 MiB) before boot under the exclusive rig lock; idle after stop",
+  "requests": {
+    "text": {
+      "input": "A shop sells pencils at 3 for $0.50 and pens at 2 for $1.30. Maria buys 12 pencils and 5 pens. How much does she pay? Give the final amount.",
+      "max_output_tokens": 1536,
+      "temperature": 0,
+      "reasoning_effort": "high",
+      "capped_thinking_token_budget": 64,
+      "derived_limits": "soft 64, hard 576 (64 + min(512, (1536-65)//2))"
+    },
+    "tool": {
+      "input": "Open the file src/main.rs with the read_file tool so you can explain what the program does.",
+      "tools": [
+        "read_file(path)"
+      ],
+      "stream": true,
+      "max_output_tokens": 1536,
+      "temperature": 0,
+      "reasoning_effort": "high",
+      "capped_thinking_token_budget": 32
+    }
+  },
+  "sessions": [
+    {
+      "label": "session 1",
+      "boot_seconds": 175,
+      "phase_order": "capped_text, capped_tool, uncapped_text",
+      "results": [
+        {
+          "phase": "capped_text",
+          "status": "completed",
+          "incomplete_details": null,
+          "output_tokens": 86,
+          "reasoning_tokens": 76,
+          "reasoning_tail": "We need answer. Need be careful pricing. Pencils 3 for $0.50. Buys 12 pencils = 4 groups of 3 => 4*0.50=$2.00. Pens 2 for $1.30. Buys 5 pens. Ambiguity: 5 pens = two groups of 2 plus one single.",
+          "answer": "Maria pays **$4.85**.",
+          "seconds": 23.07
+        },
+        {
+          "phase": "capped_tool",
+          "status": "completed",
+          "event_order": [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added:message",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done:message",
+            "response.output_item.added:function_call",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+            "response.output_item.done:function_call",
+            "response.completed",
+            "[DONE]"
+          ],
+          "function_call": {
+            "name": "read_file",
+            "arguments": "{\"path\":\"src/main.rs\"}"
+          },
+          "arguments_parsed": {
+            "path": "src/main.rs"
+          },
+          "output_tokens": 48,
+          "reasoning_tokens": 0,
+          "seconds": 4.23
+        },
+        {
+          "phase": "uncapped_text",
+          "status": "completed",
+          "incomplete_details": null,
+          "output_tokens": 337,
+          "reasoning_tokens": 327,
+          "reasoning_tail": "d final amount. Could mention. Final concise. \nNeed ensure no trap: pencils at 3 for $0.50, 12 pencils = 4*0.50=2. Pens at 2 for $1.30, 5 pens = 2.5*1.30=3.25. Total 5.25. \nFinal amount maybe $5.25. \n",
+          "answer": "Maria pays **$5.25**.",
+          "seconds": 6.6
+        }
+      ],
+      "note": "capped_text ran first after boot with a cold prompt cache (23.1 s); its wall time is not comparable"
+    },
+    {
+      "label": "session 2",
+      "boot_seconds": 208,
+      "rust_log": "ds_engine::scheduler=info,warn",
+      "phase_order": "uncapped_tool, uncapped_text, capped_text, capped_text, capped_tool",
+      "results": [
+        {
+          "phase": "uncapped_tool",
+          "status": "completed",
+          "event_order": [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added:message",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done:message",
+            "response.output_item.added:function_call",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+            "response.output_item.done:function_call",
+            "response.completed",
+            "[DONE]"
+          ],
+          "function_call": {
+            "name": "read_file",
+            "arguments": "{\"path\":\"src/main.rs\"}"
+          },
+          "arguments_parsed": {
+            "path": "src/main.rs"
+          },
+          "output_tokens": 48,
+          "reasoning_tokens": 0,
+          "seconds": 3.76
+        },
+        {
+          "phase": "uncapped_text",
+          "status": "completed",
+          "incomplete_details": null,
+          "output_tokens": 288,
+          "reasoning_tokens": 278,
+          "reasoning_tail": "3.25. Total $5.25. Need final amount. Let's craft concise with calculation. \nNeed consider if \"2 for $1.30\" means 2 pens cost $1.30, so one pen $0.65. Yes. Total 2 + 3.25 = 5.25. Final amount $5.25. \n",
+          "answer": "Maria pays **$5.25**.",
+          "seconds": 6.77
+        },
+        {
+          "phase": "capped_text",
+          "status": "completed",
+          "incomplete_details": null,
+          "output_tokens": 86,
+          "reasoning_tokens": 76,
+          "reasoning_tail": "We need answer. Need be careful pricing. Pencils 3 for $0.50. Buys 12 pencils = 4 groups of 3 => 4*0.50=$2.00. Pens 2 for $1.30. Buys 5 pens. Ambiguity: 5 pens = two groups of 2 plus one single.",
+          "answer": "Maria pays **$4.85**.",
+          "seconds": 7.69
+        },
+        {
+          "phase": "capped_text",
+          "status": "completed",
+          "incomplete_details": null,
+          "output_tokens": 86,
+          "reasoning_tokens": 76,
+          "reasoning_tail": "We need answer. Need be careful pricing. Pencils 3 for $0.50. Buys 12 pencils = 4 groups of 3 => 4*0.50=$2.00. Pens 2 for $1.30. Buys 5 pens. Ambiguity: 5 pens = two groups of 2 plus one single.",
+          "answer": "Maria pays **$4.85**.",
+          "seconds": 1.8
+        },
+        {
+          "phase": "capped_tool",
+          "status": "completed",
+          "event_order": [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added:message",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done:message",
+            "response.output_item.added:function_call",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+            "response.output_item.done:function_call",
+            "response.completed",
+            "[DONE]"
+          ],
+          "function_call": {
+            "name": "read_file",
+            "arguments": "{\"path\":\"src/main.rs\"}"
+          },
+          "arguments_parsed": {
+            "path": "src/main.rs"
+          },
+          "output_tokens": 48,
+          "reasoning_tokens": 0,
+          "seconds": 0.83
+        }
+      ],
+      "server_log": [
+        "thinking budget reached: closed the reasoning with </think> request_id=resp_9b41e823feb040bea1927ab829d718d3 reasoning_tokens=76",
+        "thinking budget reached: closed the reasoning with </think> request_id=resp_1951d94604cd46a88cc575765ddbee0c reasoning_tokens=76"
+      ],
+      "dspark_stats": {
+        "uncapped_text": "84 steps, 204 accepted (288 tokens, no one-token steps)",
+        "capped_text": "23 steps, 51 accepted, both runs; the remaining 12 tokens were one-token steps"
+      }
+    }
+  ],
+  "findings": [
+    "The cap closed reasoning at 76 tokens: 64-token budget, then the next sentence end. The answer followed and the response completed.",
+    "Both capped runs gave identical tokens. The capped answer ($4.85) is wrong; the uncapped answer ($5.25, 278-327 reasoning tokens) is right. A cap can change the result, not only its length.",
+    "With tools, the model wrote no reasoning with or without the cap (reasoning_tokens 0), so the capped tool request matched the uncapped one: valid read_file call, arguments {\"path\":\"src/main.rs\"}, normal event order.",
+    "The first capped request after the uncapped ones took 7.69 s and its identical repeat 1.80 s, with identical DSpark steps. It was the server's first request with one-token steps. This looks like a one-time warm-up of that path; not diagnosed."
+  ],
+  "not_measured": [
+    "A forced close followed by a tool call on real weights (the model did not reason before its tool call; covered only by the mock streaming test).",
+    "Byte equality of uncapped output against the base revision 703a77e on real weights (no base binary was built).",
+    "Decode speed impact of the cap, quality on any benchmark, long-context behavior, Mix-128G, C>1, DFly2, and prompt lookup on real weights."
+  ]
+}

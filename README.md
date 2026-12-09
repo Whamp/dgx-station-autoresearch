@@ -294,7 +294,7 @@ and no field, decoding is unchanged. The OpenAI Responses API has only
 `reasoning.effort`, and Pi's Responses provider sends only that and
 `max_output_tokens`, so a Pi session on `/v1/responses` uses the server
 flag. `usage.output_tokens_details.reasoning_tokens` reports the reasoning
-tokens. The server log records each turn that the budget closed.
+tokens. With `RUST_LOG=ds_engine::scheduler=info`, the server log records each turn that the budget closed.
 
 The cap works with DSpark, DFly2, and lookup verification. A speculative step
 stops at the token that decides the close, and `</think>` replaces the token
