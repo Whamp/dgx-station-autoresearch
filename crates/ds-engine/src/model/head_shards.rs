@@ -1,8 +1,16 @@
 //! Project disjoint vocabulary rows on idle peers at the end of the backbone.
-use super::*;
+use super::{
+    Context, CudaEvent, CudaStream, DType, DeviceBuf, DsGgufType, GGUF_DECODE_ROWS, GGUF_HEAD_GPU,
+    GgufPipeline, GgufWeightStore, ProjectionWeight, Result, RigCluster, check_cuda, ds41, ensure,
+    ffi, gguf_format, info, upload,
+};
+use crate::nums::{count_i32, gguf_abi_id};
 
 const WIDTH: usize = ds41::VOCAB_SIZE / ds_config::hw::NUM_GPUS;
-const _: () = assert!(WIDTH * ds_config::hw::NUM_GPUS == ds41::VOCAB_SIZE);
+const _: () = assert!(
+    WIDTH * ds_config::hw::NUM_GPUS == ds41::VOCAB_SIZE,
+    "the vocabulary must split evenly across the GPUs"
+);
 
 struct Peer {
     gpu: usize,
@@ -30,7 +38,7 @@ impl HeadShards {
             return Ok(None);
         }
         ensure!(
-            head.n as usize == ds41::VOCAB_SIZE && head.k as usize == ds41::HIDDEN_SIZE,
+            head.n == count_i32(ds41::VOCAB_SIZE) && head.k == count_i32(ds41::HIDDEN_SIZE),
             "unexpected vocabulary projection dimensions"
         );
         let matrix = store.tensor_bytes("head.weight")?;
@@ -82,12 +90,16 @@ impl HeadShards {
         stream: &CudaStream,
     ) -> Result<()> {
         for row in 0..rows {
-            // SAFETY: Both buffers contain rows complete for their respective strides.
+            let dst = logits.wrapping_add(row * ds41::VOCAB_SIZE + first);
+            let src = scores.wrapping_add(row * WIDTH);
             check_cuda(
+                // SAFETY: The caller passes `rows` complete score rows of `WIDTH` values and
+                // `rows` full vocabulary rows of logits, so both `WIDTH`-value ranges are in
+                // bounds. The copy is ordered on `stream` after the producing projection.
                 unsafe {
                     ffi::ds_cuda_memcpy_default(
-                        logits.add(row * ds41::VOCAB_SIZE + first).cast(),
-                        scores.add(row * WIDTH).cast(),
+                        dst.cast(),
+                        src.cast(),
                         WIDTH * size_of::<f32>(),
                         stream.raw(),
                     )
@@ -112,17 +124,19 @@ impl HeadShards {
         } else {
             self.local_scores.as_ptr().cast_mut()
         };
-        // SAFETY: Each shard contains WIDTH complete GGUF rows from this projection.
         let project = |x, weights, y, s| {
             check_cuda(
+                // SAFETY: Each shard holds `WIDTH` complete GGUF rows of this projection. The
+                // caller supplies `rows` complete input rows and space for `rows` output rows,
+                // and the projection is ordered on the stream `s` that owns the buffers.
                 unsafe {
                     ffi::ds_gguf_gemv_f32(
-                        self.format as i32,
+                        gguf_abi_id(self.format),
                         x,
                         weights,
                         y,
-                        rows as i32,
-                        WIDTH as i32,
+                        count_i32(rows),
+                        count_i32(WIDTH),
                         head.k,
                         s,
                     )
@@ -137,9 +151,9 @@ impl HeadShards {
         }
         let queued = (|| -> Result<()> {
             for peer in &self.peers {
-                // SAFETY: Peers use validated ordinals and the rig enables P2P at startup.
                 check_cuda(
-                    unsafe { ffi::ds_cuda_set_device(peer.gpu as i32) },
+                    // SAFETY: Peers use validated ordinals and the rig enables P2P at startup.
+                    unsafe { ffi::ds_cuda_set_device(count_i32(peer.gpu)) },
                     "select vocabulary peer",
                 )?;
                 peer.ready_input(&self.ready, input, rows)?;
@@ -152,15 +166,15 @@ impl HeadShards {
                 )?;
                 // SAFETY: Disjoint output offsets, joined before the caller reads or reuses logits.
                 unsafe {
-                    Self::gather(scores, logits, (peer.gpu + 1) * WIDTH, rows, &peer.stream)?
-                };
+                    Self::gather(scores, logits, (peer.gpu + 1) * WIDTH, rows, &peer.stream)?;
+                }
                 peer.done.record(&peer.stream)?;
             }
             Ok(())
         })();
-        // SAFETY: Restore the caller's device on both successful and failed peer enqueues.
         check_cuda(
-            unsafe { ffi::ds_cuda_set_device(GGUF_HEAD_GPU as i32) },
+            // SAFETY: Restore the caller's device on both successful and failed peer enqueues.
+            unsafe { ffi::ds_cuda_set_device(count_i32(GGUF_HEAD_GPU)) },
             "restore vocabulary owner",
         )?;
         queued?;
@@ -174,8 +188,10 @@ impl HeadShards {
 impl Peer {
     fn ready_input(&self, ready: &CudaEvent, input: *const u16, rows: usize) -> Result<()> {
         ready.wait_on(&self.stream)?;
-        // SAFETY: The producer supplies complete hidden rows and records ready after their last write.
         check_cuda(
+            // SAFETY: The producer supplies complete hidden rows and records `ready` after their
+            // last write. The peer input buffer holds `GGUF_DECODE_ROWS` hidden rows and callers
+            // pass at most that many.
             unsafe {
                 ffi::ds_cuda_memcpy_default(
                     self.input.as_ptr().cast_mut().cast(),
@@ -193,6 +209,10 @@ impl GgufPipeline {
     /// The head-owning stream supplies complete hidden rows and space for the full vocabulary.
     /// Pass `use_shards = false` when peer GPUs are concurrently executing pipeline stages so
     /// the head projection stays local to GPU 3 instead of contending with peer backbone work.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "callers in pipeline.rs and speculation.rs pass this flag; an enum would change them"
+    )]
     pub(super) unsafe fn project_logits(
         &self,
         input: *const u16,
@@ -208,11 +228,11 @@ impl GgufPipeline {
             // SAFETY: The shard scratch was reserved for this many rows before placement.
             unsafe { shards.project(&self.head, input, logits, rows, stream) }
         } else {
-            // SAFETY: Caller supplies the same contiguous input and output as the normal head.
             check_cuda(
+                // SAFETY: Caller supplies the same contiguous input and output as the normal head.
                 unsafe {
                     self.head
-                        .project_f32(input, logits, rows as i32, stream.raw())
+                        .project_f32(input, logits, count_i32(rows), stream.raw())
                 },
                 "native vocabulary projection",
             )

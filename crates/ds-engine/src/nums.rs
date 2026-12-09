@@ -113,3 +113,41 @@ pub(crate) fn wide_f64(v: u64) -> f64 {
 pub(crate) fn sat_usize(v: f64) -> usize {
     v as usize
 }
+
+// ---- lint group engB ----
+
+/// Returns the `i32` kernel ABI ID of a native GGUF block format.
+///
+/// `DsGgufType` is `#[repr(i32)]` and its discriminants are the IDs the CUDA kernels expect.
+#[expect(
+    clippy::as_conversions,
+    reason = "reads the #[repr(i32)] discriminant, which is the kernel ABI ID"
+)]
+#[inline]
+pub(crate) fn gguf_abi_id(format: ds_cuda::DsGgufType) -> i32 {
+    format as i32
+}
+
+/// Rounds an `f64` to the nearest `f32`, exactly as a bare `as f32` cast does.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::as_conversions,
+    reason = "documented f64-to-f32 rounding, identical to a bare cast"
+)]
+#[inline]
+pub(crate) fn round_to_f32(v: f64) -> f32 {
+    v as f32
+}
+
+/// Converts a `u64` below 2^24, such as the top 24 bits of a random word, to `f32`.
+///
+/// Every integer below 2^24 has an exact `f32` representation.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    reason = "callers pass values below 2^24, which f32 represents exactly"
+)]
+#[inline]
+pub(crate) fn exact_f32_u24(v: u64) -> f32 {
+    v as f32
+}

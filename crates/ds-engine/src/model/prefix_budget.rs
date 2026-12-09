@@ -12,11 +12,7 @@ const PREFIX_HOST_HEADROOM: usize = 6 * 1024 * 1024 * 1024;
 // gdp: law a depleted reserve admits no copy: available <= reserved implies result == 0
 // gdp: law a funded reserve remains available: available >= reserved implies result + reserved == available
 pub(super) fn prefix_copy_budget(available: usize, reserved: usize) -> usize {
-    if available <= reserved {
-        0
-    } else {
-        available - reserved
-    }
+    available.saturating_sub(reserved)
 }
 
 /// Earlier window pages accelerate arbitrary branch points. The snapshot's
@@ -112,6 +108,10 @@ pub(super) fn make_snapshot_space(cache: &mut Vec<PrefixSnapshot>, incoming: &mu
 }
 
 impl RigModelRunner {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the flag mirrors whether a draft model is loaded; callers pass has_dspark() directly"
+    )]
     pub(super) fn prefix_copy_bytes(&self, len: usize, save_draft: bool, logits: usize) -> usize {
         let compressed_words: usize = (0..4)
             .map(|source| {
@@ -147,7 +147,7 @@ impl RigModelRunner {
         let reserved = PREFIX_HOST_HEADROOM
             + self.prefix_copy_bytes(prompt_len, draft, 0)
             + pending * per_block;
-        let new_blocks = prefix_copy_budget(available as usize, reserved) / per_block.max(1);
+        let new_blocks = prefix_copy_budget(crate::nums::len_usize(available), reserved) / per_block.max(1);
         MAX_PREFIX_WIN_BLOCKS_PER_SNAP.min(existing.saturating_add(new_blocks))
     }
 
@@ -166,7 +166,7 @@ impl RigModelRunner {
 
     pub(super) fn has_room_for_prefix_copy(&mut self, bytes: usize) -> bool {
         while let Some(available) = crate::metrics::read_host_ram_available_bytes() {
-            if bytes <= prefix_copy_budget(available as usize, PREFIX_HOST_HEADROOM) {
+            if bytes <= prefix_copy_budget(crate::nums::len_usize(available), PREFIX_HOST_HEADROOM) {
                 return true;
             }
             if let Some(pool) = self.win_bounce.as_mut()
@@ -277,7 +277,7 @@ mod tests {
                 cache.retain(|s| s.prefix_tokens[0] != owner);
             }
             let bytes = excess_bytes(&cache, &incoming);
-            assert_eq!(bytes, expected);
+            anyhow::ensure!(bytes == expected, "excess bytes {bytes} != {expected}");
             let holds = |id| cache.iter().any(|s| s.prefix_tokens[0] == id);
             writeln!(
                 trace,
