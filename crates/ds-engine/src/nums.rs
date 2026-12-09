@@ -113,3 +113,18 @@ pub(crate) fn wide_f64(v: u64) -> f64 {
 pub(crate) fn sat_usize(v: f64) -> usize {
     v as usize
 }
+
+// ---- lint group engC ----
+
+/// Returns the `i32` discriminant of a GGUF block format, as the kernel ABI expects.
+///
+/// `DsGgufType` is a fieldless `#[repr(i32)]` enum, so the cast reads its declared
+/// discriminant and cannot lose information.
+#[expect(
+    clippy::as_conversions,
+    reason = "reads the declared discriminant of a fieldless #[repr(i32)] enum"
+)]
+#[inline]
+pub(crate) fn gguf_type_code(t: ds_cuda::DsGgufType) -> i32 {
+    t as i32
+}

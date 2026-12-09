@@ -12,6 +12,7 @@ use super::{
     load_stacked_projections, load_u16_vram, next_uniform_f32, tensor_meta, uva_store_release,
     validate_forward_real_step_inputs,
 };
+use crate::nums::{count_i32, count_u64, gguf_type_code, id_usize, idx_usize, size_f32, total_u64};
 
 impl DsparkState {
     pub(super) fn load(
@@ -251,7 +252,7 @@ impl RigModelRunner {
                     tokens.as_ptr().cast_mut(),
                     count.as_ptr().cast_mut(),
                     i32::try_from(k)?,
-                    ds41::VOCAB_SIZE as i32,
+                    count_i32(ds41::VOCAB_SIZE),
                     stage.stream.raw(),
                 )
             },
@@ -347,7 +348,7 @@ impl RigModelRunner {
                     let draft_meta_slot = if deterministic_draft {
                         -1
                     } else {
-                        (6 + index) as i32
+                        count_i32(6 + index)
                     };
                     // SAFETY: `stage.scratch.logits[0..vocab]` holds the freshly projected
                     // target logits for `index` on `GGUF_HEAD_GPU`; stream sync precedes reads.
@@ -361,7 +362,7 @@ impl RigModelRunner {
                                 tok_out.wrapping_add(index),
                                 acc_out,
                                 draft_meta_slot,
-                                vocab as i32,
+                                count_i32(vocab),
                                 stage.stream.raw(),
                             )
                         },
@@ -385,7 +386,7 @@ impl RigModelRunner {
                             params_ptr.wrapping_add(47),
                             tok_out.wrapping_add(ds41::DSPARK_BLOCK_SIZE),
                             1,
-                            vocab as i32,
+                            count_i32(vocab),
                             stage.stream.raw(),
                         )
                     },
@@ -609,7 +610,7 @@ impl RigModelRunner {
 
         let (cnt, toks) = {
             let dsp = self.dspark.as_ref().unwrap();
-            let cnt = (dsp.d_reject_count.as_slice()[0] as usize).clamp(1, 6);
+            let cnt = id_usize(dsp.d_reject_count.as_slice()[0]).clamp(1, 6);
             let mut toks = [0u32; 6];
             toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
             (cnt, toks)
@@ -647,7 +648,7 @@ impl RigModelRunner {
             return Ok(());
         };
         let s = stream.raw();
-        let d = ds41::HIDDEN_SIZE as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
         check_cuda(
             unsafe {
                 dsp.main_proj.project_with_staging(
@@ -655,7 +656,7 @@ impl RigModelRunner {
                         .as_ptr()
                         .add(first_row * 3 * ds41::HIDDEN_SIZE),
                     dsp.main_x_raw.as_ptr().cast_mut(),
-                    n_tokens as i32,
+                    count_i32(n_tokens),
                     staging,
                     s,
                 )
@@ -668,7 +669,7 @@ impl RigModelRunner {
                     dsp.main_x_raw.as_ptr(),
                     dsp.main_norm.as_ptr(),
                     dsp.main_x.as_ptr().cast_mut(),
-                    n_tokens as i32,
+                    count_i32(n_tokens),
                     d,
                     ds41::RMS_NORM_EPS,
                     s,
@@ -705,7 +706,7 @@ impl RigModelRunner {
                     layer.wkv.project_with_staging(
                         layer.seed_hidden.as_ptr(),
                         layer.seed_kv.as_ptr().cast_mut(),
-                        n_tokens as i32,
+                        count_i32(n_tokens),
                         Some(&stage.dequant_bf16_scratch),
                         stage_stream.raw(),
                     )
@@ -716,16 +717,16 @@ impl RigModelRunner {
                 unsafe {
                     ffi::ds_kv_norm_rope_scatter_strided_bf16(
                         layer.seed_kv.as_ptr(),
-                        ds41::HEAD_DIM as i32,
+                        count_i32(ds41::HEAD_DIM),
                         layer.kv_norm.as_ptr(),
                         self.rope_cos_sin_sw.as_ptr(),
                         positions.add(first_row),
                         slots.add(first_row),
                         layer.window_kv.as_ptr().cast_mut(),
-                        WINDOW_RING_CAP as i32,
-                        n_tokens as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(WINDOW_RING_CAP),
+                        count_i32(n_tokens),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
                         stage_stream.raw(),
                     )
@@ -751,7 +752,7 @@ impl RigModelRunner {
             let pos_sl = dsp.d_seed_pos.as_mut_slice();
             let slot_sl = dsp.d_seed_slots.as_mut_slice();
             for i in 0..n_tokens {
-                pos_sl[i] = start_pos + i as i32;
+                pos_sl[i] = start_pos + count_i32(i);
                 slot_sl[i] = seq_slot;
             }
         }
@@ -890,14 +891,14 @@ impl RigModelRunner {
         let scratch = &stage.scratch;
         let b = ds41::DSPARK_BLOCK_SIZE;
         let tok_base = bank * b;
-        let d = ds41::HIDDEN_SIZE as i32;
-        let hc = ds41::HC_MULT as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
         let s = stream.raw();
         let h_a = scratch.h_hc.as_ptr().cast_mut();
         let h_b = scratch.h_hc_alt.as_ptr().cast_mut();
         let pm_a = scratch.pre_mix.as_ptr().cast_mut();
         let pm_b = scratch.next_pre_mix.as_ptr().cast_mut();
-        let qr_kv_stride = (ds41::Q_LORA_RANK + ds41::HEAD_DIM) as i32;
+        let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = self.rope_cos_sin_sw.as_ptr();
 
         if m_lid == 0 {
@@ -915,14 +916,14 @@ impl RigModelRunner {
             check_cuda(
                 unsafe {
                     ffi::ds_gguf_embed_expand_hc_bf16_checked(
-                        pipeline.embed.format as i32,
+                        gguf_type_code(pipeline.embed.format),
                         dsp.d_draft_tids.as_ptr().add(tok_base),
                         pipeline.embed.packed.as_ptr(),
                         h_a,
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
-                        ds41::VOCAB_SIZE as u64,
+                        count_u64(ds41::VOCAB_SIZE),
                         s,
                     )
                 },
@@ -934,9 +935,9 @@ impl RigModelRunner {
                 ffi::ds_build_dspark_topk_idxs(
                     dsp.d_start_pos.as_ptr().add(bank),
                     layer.topk_indices.as_ptr().cast_mut(),
-                    ds41::SLIDING_WINDOW as i32,
-                    WINDOW_RING_CAP as i32,
-                    b as i32,
+                    count_i32(ds41::SLIDING_WINDOW),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(b),
                     s,
                 )
             },
@@ -951,7 +952,7 @@ impl RigModelRunner {
                         pm_a,
                         layer.attn_norm.as_ptr(),
                         scratch.h_norm.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
                         ds41::RMS_NORM_EPS,
@@ -961,14 +962,14 @@ impl RigModelRunner {
                 "dspark_l0_pre_attn_norm",
             )?;
         }
-        let mega_lid = (ds41::NUM_HIDDEN_LAYERS + m_lid) as i32;
+        let mega_lid = count_i32(ds41::NUM_HIDDEN_LAYERS + m_lid);
 
         check_cuda(
             unsafe {
                 layer.wq_a_kv.project(
                     scratch.h_norm.as_ptr(),
                     scratch.qr.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     s,
                 )
             },
@@ -986,9 +987,9 @@ impl RigModelRunner {
                     dsp.d_draft_pos.as_ptr().add(tok_base),
                     layer.self_kv.as_ptr().cast_mut(),
                     std::ptr::null_mut(),
-                    b as i32,
-                    ds41::HEAD_DIM as i32,
-                    ds41::QK_ROPE_HEAD_DIM as i32,
+                    count_i32(b),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
                     ds41::RMS_NORM_EPS,
                     stage.aux_stream.raw(),
                 )
@@ -1005,7 +1006,7 @@ impl RigModelRunner {
                     layer.q_norm.as_ptr(),
                     scratch.qr_norm.as_ptr().cast_mut(),
                     scratch.q.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     ds41::RMS_NORM_EPS,
                     None,
                     s,
@@ -1029,15 +1030,15 @@ impl RigModelRunner {
                     rope_ptr,
                     dsp.d_draft_pos.as_ptr().add(tok_base),
                     scratch.attention_output().cast_mut(),
-                    b as i32,
-                    ds41::NUM_ATTENTION_HEADS as i32,
-                    ds41::HEAD_DIM as i32,
-                    ds41::QK_ROPE_HEAD_DIM as i32,
-                    WINDOW_RING_CAP as i32,
+                    count_i32(b),
+                    count_i32(ds41::NUM_ATTENTION_HEADS),
+                    count_i32(ds41::HEAD_DIM),
+                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                    count_i32(WINDOW_RING_CAP),
                     0,
                     // comp_kv_seq = dsp.self_kv directly!
-                    (ds41::SLIDING_WINDOW + b) as i32,
-                    (ds41::HEAD_DIM as f32).sqrt().recip(),
+                    count_i32(ds41::SLIDING_WINDOW + b),
+                    size_f32(ds41::HEAD_DIM).sqrt().recip(),
                     s,
                 )
             },
@@ -1054,7 +1055,7 @@ impl RigModelRunner {
                     scratch.post_mix.as_ptr().cast_mut(),
                     scratch.comb_mix.as_ptr().cast_mut(),
                     mega_lid,
-                    b as i32,
+                    count_i32(b),
                     ds41::RMS_NORM_EPS,
                     ds41::HC_EPS,
                     stage.aux_stream.raw(),
@@ -1069,7 +1070,7 @@ impl RigModelRunner {
                 layer.wo_a.project_grouped(
                     scratch.attention_output(),
                     scratch.o_lora.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     s,
                 )
             },
@@ -1080,7 +1081,7 @@ impl RigModelRunner {
                 layer.wo_b.project(
                     scratch.o_lora.as_ptr(),
                     scratch.sub_out.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     s,
                 )
             },
@@ -1101,7 +1102,7 @@ impl RigModelRunner {
                     pm_b,
                     layer.ffn_norm.as_ptr(),
                     scratch.h_norm.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     0,
                     0,
                     1,
@@ -1120,7 +1121,7 @@ impl RigModelRunner {
                 layer.shared_w13.project(
                     scratch.h_norm.as_ptr(),
                     scratch.ffn_gate.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     stage.aux_stream.raw(),
                 )
             },
@@ -1131,8 +1132,8 @@ impl RigModelRunner {
                 ffi::ds_swiglu_stacked_bf16(
                     scratch.ffn_gate.as_ptr(),
                     scratch.ffn_act.as_ptr().cast_mut(),
-                    b as i32,
-                    ds41::MOE_INTERMEDIATE_SIZE as i32,
+                    count_i32(b),
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                     ds41::SWIGLU_LIMIT,
                     stage.aux_stream.raw(),
                 )
@@ -1144,7 +1145,7 @@ impl RigModelRunner {
                 layer.shared_w2.project(
                     scratch.ffn_act.as_ptr(),
                     scratch.sub_out.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     stage.aux_stream.raw(),
                 )
             },
@@ -1161,7 +1162,7 @@ impl RigModelRunner {
                     scratch.post_mix.as_ptr().cast_mut(),
                     scratch.comb_mix.as_ptr().cast_mut(),
                     mega_lid,
-                    b as i32,
+                    count_i32(b),
                     ds41::RMS_NORM_EPS,
                     ds41::HC_EPS,
                     stage.aux_stream.raw(),
@@ -1177,8 +1178,8 @@ impl RigModelRunner {
                     scratch.h_norm.as_ptr(),
                     layer.gate_weight.as_ptr(),
                     scratch.gate_logits.as_ptr().cast_mut(),
-                    b as i32,
-                    ds41::DSPARK_N_ROUTED_EXPERTS as i32,
+                    count_i32(b),
+                    count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
                     d,
                     s,
                 )
@@ -1192,9 +1193,9 @@ impl RigModelRunner {
                     layer.gate_bias.as_ptr(),
                     scratch.moe_weights.as_ptr().cast_mut(),
                     scratch.moe_indices.as_ptr().cast_mut(),
-                    b as i32,
-                    ds41::DSPARK_N_ROUTED_EXPERTS as i32,
-                    ds41::DSPARK_NUM_EXPERTS_PER_TOK as i32,
+                    count_i32(b),
+                    count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                    count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                     ds41::ROUTED_SCALING_FACTOR,
                     s,
                 )
@@ -1233,7 +1234,7 @@ impl RigModelRunner {
                     pm_a,
                     norm_w,
                     scratch.h_norm.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     1,
                     0,
                     0,
@@ -1288,9 +1289,9 @@ impl RigModelRunner {
                             dsp.d_prob_top_p.as_ptr().add(bank),
                             dsp.d_prob_rng_u.as_ptr().add(rng_base + i),
                             dsp.d_out_ids.as_ptr().cast_mut().add(out_base + i + 1),
-                            ds41::VOCAB_SIZE as i32,
-                            ds41::DSPARK_MARKOV_RANK as i32,
-                            (6 + i) as i32,
+                            count_i32(ds41::VOCAB_SIZE),
+                            count_i32(ds41::DSPARK_MARKOV_RANK),
+                            count_i32(6 + i),
                             s,
                         )
                     },
@@ -1305,8 +1306,8 @@ impl RigModelRunner {
                             dsp.markov_head.as_ptr(),
                             dsp.d_out_ids.as_ptr().add(out_base + i),
                             dsp.d_out_ids.as_ptr().cast_mut().add(out_base + i + 1),
-                            ds41::VOCAB_SIZE as i32,
-                            ds41::DSPARK_MARKOV_RANK as i32,
+                            count_i32(ds41::VOCAB_SIZE),
+                            count_i32(ds41::DSPARK_MARKOV_RANK),
                             s,
                         )
                     },
@@ -1344,8 +1345,8 @@ impl RigModelRunner {
                     self.scratch.d_sample_top_ps.as_ptr(),
                     self.scratch.d_sample_rng_u.as_ptr(),
                     self.scratch.out_ids.as_mut_ptr(),
-                    b as i32,
-                    ds41::VOCAB_SIZE as i32,
+                    count_i32(b),
+                    count_i32(ds41::VOCAB_SIZE),
                     self.stream.raw(),
                 )
             },
@@ -1360,7 +1361,7 @@ impl RigModelRunner {
     /// Zero overhead on healthy steps (only copies `self.scratch.logits` on error).
     pub(super) fn validate_output_tokens(&self, stage: &str, out_ids: &[u32]) -> Result<()> {
         let vocab = ds41::VOCAB_SIZE;
-        if out_ids.iter().all(|&t| (t as usize) < vocab) {
+        if out_ids.iter().all(|&t| id_usize(t) < vocab) {
             return Ok(());
         }
         let mut host_logits = vec![0.0f32; out_ids.len() * vocab];
@@ -1371,7 +1372,7 @@ impl RigModelRunner {
             .is_ok();
         let mut details = Vec::new();
         for (i, &tok) in out_ids.iter().enumerate() {
-            if (tok as usize) >= vocab {
+            if id_usize(tok) >= vocab {
                 if logits_ok {
                     let row = &host_logits[i * vocab..(i + 1) * vocab];
                     let nan = row.iter().filter(|v| v.is_nan()).count();
@@ -1399,7 +1400,7 @@ impl RigModelRunner {
         first_tok: u32,
     ) -> Result<[u32; 5]> {
         ensure!(
-            (first_tok as usize) < ds41::VOCAB_SIZE,
+            id_usize(first_tok) < ds41::VOCAB_SIZE,
             "dspark_draft_5 first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
@@ -1413,7 +1414,7 @@ impl RigModelRunner {
             let pos = dsp.d_draft_pos.as_mut_slice();
             let slots = dsp.d_draft_slots.as_mut_slice();
             for i in 0..5 {
-                pos[i] = start_pos + 1 + i as i32;
+                pos[i] = start_pos + 1 + count_i32(i);
                 slots[i] = seq_slot;
             }
             dsp.d_start_pos.as_mut_slice()[0] = start_pos;
@@ -1480,7 +1481,7 @@ impl RigModelRunner {
         stash_batch_idx: Option<usize>,
     ) -> Result<[u32; 5]> {
         ensure!(
-            (first_tok as usize) < ds41::VOCAB_SIZE,
+            id_usize(first_tok) < ds41::VOCAB_SIZE,
             "dspark_draft_5_prob first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
@@ -1494,7 +1495,7 @@ impl RigModelRunner {
             let pos = dsp.d_draft_pos.as_mut_slice();
             let slots = dsp.d_draft_slots.as_mut_slice();
             for i in 0..5 {
-                pos[i] = start_pos + 1 + i as i32;
+                pos[i] = start_pos + 1 + count_i32(i);
                 slots[i] = seq_slot;
             }
             dsp.d_start_pos.as_mut_slice()[0] = start_pos;
@@ -1552,8 +1553,8 @@ impl RigModelRunner {
                 check_cuda(
                     unsafe {
                         ffi::ds_dspark_stash_draft_meta(
-                            (12 + s_idx * k_steps) as i32,
-                            k_steps as i32,
+                            count_i32(12 + s_idx * k_steps),
+                            count_i32(k_steps),
                             stream.raw(),
                         )
                     },
@@ -1595,8 +1596,8 @@ impl RigModelRunner {
                 check_cuda(
                     unsafe {
                         ffi::ds_dspark_stash_draft_meta(
-                            (12 + s_idx * k_steps) as i32,
-                            k_steps as i32,
+                            count_i32(12 + s_idx * k_steps),
+                            count_i32(k_steps),
                             stream.raw(),
                         )
                     },
@@ -1683,8 +1684,8 @@ impl RigModelRunner {
             check_cuda(
                 unsafe {
                     ffi::ds_dspark_stash_draft_meta(
-                        (12 + s_idx * k_steps) as i32,
-                        k_steps as i32,
+                        count_i32(12 + s_idx * k_steps),
+                        count_i32(k_steps),
                         stream.raw(),
                     )
                 },
@@ -1722,7 +1723,7 @@ impl RigModelRunner {
                 let d_gpu = if it.temperature > 1e-4 {
                     self.dspark_draft_k_prob(
                         it.seq_slot,
-                        (it.pos - 1) as i32,
+                        count_i32(it.pos - 1),
                         it.tok_cur,
                         it.temperature,
                         it.top_p,
@@ -1731,7 +1732,7 @@ impl RigModelRunner {
                         Some(draft_idx),
                     )?
                 } else {
-                    self.dspark_draft_5(it.seq_slot, (it.pos - 1) as i32, it.tok_cur)?
+                    self.dspark_draft_5(it.seq_slot, count_i32(it.pos - 1), it.tok_cur)?
                 };
                 let mut drafts = [[0u32; 5]; 2];
                 drafts[hit_idx] = d_hit;
@@ -1749,7 +1750,7 @@ impl RigModelRunner {
             [None, None] => {
                 for (s_idx, it) in items.iter().enumerate() {
                     ensure!(
-                        (it.tok_cur as usize) < ds41::VOCAB_SIZE,
+                        id_usize(it.tok_cur) < ds41::VOCAB_SIZE,
                         "draft_dspark_pair[{s_idx}] tok_cur ({:#x}) out of vocab bounds [0, {})",
                         it.tok_cur,
                         ds41::VOCAB_SIZE
@@ -1762,7 +1763,7 @@ impl RigModelRunner {
                     for (bank, it) in items.iter_mut().enumerate() {
                         let tok_base = bank * b;
                         let out_base = bank * (b + 1);
-                        let start_pos = (it.pos - 1) as i32;
+                        let start_pos = count_i32(it.pos - 1);
                         let tids = dsp.d_draft_tids.as_mut_slice();
                         tids[tok_base] = it.tok_cur;
                         for i in 1..b {
@@ -1771,7 +1772,7 @@ impl RigModelRunner {
                         let pos = dsp.d_draft_pos.as_mut_slice();
                         let slots = dsp.d_draft_slots.as_mut_slice();
                         for i in 0..b {
-                            pos[tok_base + i] = start_pos + 1 + i as i32;
+                            pos[tok_base + i] = start_pos + 1 + count_i32(i);
                             slots[tok_base + i] = it.seq_slot;
                         }
                         dsp.d_start_pos.as_mut_slice()[bank] = start_pos;
@@ -1998,18 +1999,18 @@ impl RigModelRunner {
             }
             Ok(tokens)
         } else if dfly2 {
-            self.dfly2_propose(seq_slot as usize, pos, tok_cur, temperature, top_p, rng_state)
+            self.dfly2_propose(idx_usize(seq_slot), pos, tok_cur, temperature, top_p, rng_state)
         } else if stochastic {
             self.dspark_draft_5_prob(
                 seq_slot,
-                (pos - 1) as i32,
+                count_i32(pos - 1),
                 tok_cur,
                 temperature,
                 top_p,
                 rng_state,
             )
         } else {
-            self.dspark_draft_5(seq_slot, (pos - 1) as i32, tok_cur)
+            self.dspark_draft_5(seq_slot, count_i32(pos - 1), tok_cur)
         };
         if let Some(pipeline) = self
             .gguf_pipeline
@@ -2020,16 +2021,16 @@ impl RigModelRunner {
         }
         let draft = draft?;
         _flight.set_subop(FlightSubop::DsparkVerify);
-        let draft_us = t0.elapsed().as_micros() as u64;
+        let draft_us = total_u64(t0.elapsed().as_micros());
         let t1 = Instant::now();
         let verify_tids = [tok_cur, draft[0], draft[1], draft[2], draft[3], draft[4]];
         let verify_pos = [
-            pos as i32,
-            (pos + 1) as i32,
-            (pos + 2) as i32,
-            (pos + 3) as i32,
-            (pos + 4) as i32,
-            (pos + 5) as i32,
+            count_i32(pos),
+            count_i32(pos + 1),
+            count_i32(pos + 2),
+            count_i32(pos + 3),
+            count_i32(pos + 4),
+            count_i32(pos + 5),
         ];
         let verify_slots = [seq_slot; 6];
         let pad_cid = self
@@ -2105,7 +2106,7 @@ impl RigModelRunner {
                 }
             }
         }
-        let verify_us = t1.elapsed().as_micros() as u64;
+        let verify_us = total_u64(t1.elapsed().as_micros());
         let consumed = emitted.len();
         // The next anchor is the last emitted token. Its predecessor is the
         // verification row at consumed - 1, including when no proposal matched.
@@ -2186,7 +2187,7 @@ impl RigModelRunner {
                 let draft = if it.temperature > 1e-4 {
                     let d = self.dspark_draft_k_prob(
                         it.seq_slot,
-                        (it.pos - 1) as i32,
+                        count_i32(it.pos - 1),
                         it.tok_cur,
                         it.temperature,
                         it.top_p,
@@ -2199,13 +2200,13 @@ impl RigModelRunner {
                     b_ids[s_idx * k_drafts..(s_idx + 1) * k_drafts].copy_from_slice(&d[..k_drafts]);
                     d
                 } else {
-                    self.dspark_draft_5(it.seq_slot, (it.pos - 1) as i32, it.tok_cur)?
+                    self.dspark_draft_5(it.seq_slot, count_i32(it.pos - 1), it.tok_cur)?
                 };
                 drafts.push(draft);
             }
             drafts
         };
-        let draft_us = t0.elapsed().as_micros() as u64;
+        let draft_us = total_u64(t0.elapsed().as_micros());
 
         _flight.set_subop(FlightSubop::DsparkVerify);
         let t1 = Instant::now();
@@ -2228,7 +2229,7 @@ impl RigModelRunner {
                     all_drafts[s_idx][j - 1]
                 };
                 verify_tids.push(tid);
-                verify_pos.push((it.pos + j) as i32);
+                verify_pos.push(count_i32(it.pos + j));
                 verify_slots.push(it.seq_slot);
                 hists.push(cur_h);
                 let cid = self
@@ -2318,11 +2319,11 @@ impl RigModelRunner {
                     if pruned[row.slot] {
                         continue;
                     }
-                    let s_idx = usize::from(row.slot as i32 == stream_slots[1]);
+                    let s_idx = usize::from(count_i32(row.slot) == stream_slots[1]);
                     if !stream_stochastic[s_idx] {
                         continue;
                     }
-                    let step_j = (row.position as usize) - base_pos[s_idx];
+                    let step_j = idx_usize(row.position) - base_pos[s_idx];
                     let target_row = stage.scratch.logits.as_ptr().wrapping_add(local_i * vocab);
                     let tok_out = draft
                         .d_reject_tokens
@@ -2355,7 +2356,7 @@ impl RigModelRunner {
                         let draft_meta_slot = if deterministic {
                             -1
                         } else {
-                            (12 + s_idx * k_drafts + step_j) as i32
+                            count_i32(12 + s_idx * k_drafts + step_j)
                         };
                         // SAFETY: `stage.scratch.logits[local_i]` holds freshly projected
                         // target logits; `draft_logits_batch` and `ws->meta[12..22]` hold
@@ -2370,7 +2371,7 @@ impl RigModelRunner {
                                     tok_out,
                                     acc_out,
                                     draft_meta_slot,
-                                    vocab as i32,
+                                    count_i32(vocab),
                                     stage.stream.raw(),
                                 )
                             },
@@ -2391,7 +2392,7 @@ impl RigModelRunner {
                                     params_ptr.wrapping_add(7),
                                     tok_out,
                                     1,
-                                    vocab as i32,
+                                    count_i32(vocab),
                                     stage.stream.raw(),
                                 )
                             },
@@ -2410,8 +2411,8 @@ impl RigModelRunner {
                     if pruned[row.slot] {
                         continue;
                     }
-                    let s_idx = usize::from(row.slot as i32 == stream_slots[1]);
-                    let step_j = (row.position as usize) - base_pos[s_idx];
+                    let s_idx = usize::from(count_i32(row.slot) == stream_slots[1]);
+                    let step_j = idx_usize(row.position) - base_pos[s_idx];
                     if let Some((j, is_bonus)) = launched_stochastic[s_idx] {
                         let tok = draft.d_reject_tokens.as_slice()[s_idx * 6 + j];
                         runner.validate_output_tokens("paired row-by-row speculative", &[tok])?;
@@ -2442,7 +2443,7 @@ impl RigModelRunner {
                 Ok(())
             })?;
 
-            let verify_us = t1.elapsed().as_micros() as u64;
+            let verify_us = total_u64(t1.elapsed().as_micros());
             let mut results = Vec::with_capacity(2);
             for s_idx in 0..2 {
                 let emitted = std::mem::take(&mut emitted_pair[s_idx]);
@@ -2499,9 +2500,9 @@ impl RigModelRunner {
                                 dsp.d_reject_params.as_ptr().add(s_idx * 8),
                                 dsp.d_reject_tokens.as_mut_ptr().add(s_idx * 6),
                                 dsp.d_reject_count.as_mut_ptr().add(s_idx),
-                                k_drafts as i32,
-                                (12 + s_idx * k_drafts) as i32,
-                                vocab as i32,
+                                count_i32(k_drafts),
+                                count_i32(12 + s_idx * k_drafts),
+                                count_i32(vocab),
                                 self.stream.raw(),
                             )
                         },
@@ -2519,7 +2520,7 @@ impl RigModelRunner {
             if it.temperature > 1e-4 {
                 let (raw_count, raw_tokens) = {
                     let dsp = self.dspark.as_ref().context("dspark not loaded")?;
-                    let cnt = (dsp.d_reject_count.as_slice()[s_idx] as usize).clamp(1, stride);
+                    let cnt = id_usize(dsp.d_reject_count.as_slice()[s_idx]).clamp(1, stride);
                     let mut toks = [0u32; 6];
                     toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[s_idx * 6..(s_idx + 1) * 6]);
                     (cnt, toks)
@@ -2556,7 +2557,7 @@ impl RigModelRunner {
             let consumed = emitted.len();
             results.push((emitted, after_hists[s_idx][consumed - 1], n_accepted, [draft_us, 0, 0]));
         }
-        let verify_us = t1.elapsed().as_micros() as u64;
+        let verify_us = total_u64(t1.elapsed().as_micros());
         for r in &mut results {
             r.3[1] = verify_us;
         }

@@ -9,6 +9,7 @@ use super::{
     PrefillKvViews, PrefillWindowCapture, Result, RigModelRunner, ScratchBuffers,
     WINDOW_RING_CAP, check_cuda, ds41, ffi, peer_rows,
 };
+use crate::nums::{count_i32, count_u64, gguf_type_code, idx_usize, size_f32};
 
 impl LayerExecution<'_> {
     /// Queue a copy of the causal prefix for a single slot. Later layers of
@@ -39,11 +40,12 @@ impl LayerExecution<'_> {
         if slots.iter().any(|&row_slot| row_slot != slot) {
             return Ok(None);
         }
-        let last_position = stage.scratch.d_pos_ids.as_slice()[rows]
+        let max_position = stage.scratch.d_pos_ids.as_slice()[rows]
             .iter()
             .copied()
             .max()
-            .context("empty native GGUF prefill KV copy")? as usize;
+            .context("empty native GGUF prefill KV copy")?;
+        let last_position = idx_usize(max_position);
         let compressed_rows = (last_position + 1) / ratio;
         let elems = compressed_rows * row_elems;
         if compressed_rows < min_compressed_rows || elems > device.len() {
@@ -56,7 +58,7 @@ impl LayerExecution<'_> {
             unsafe {
                 ffi::ds_cuda_memcpy_default(
                     device.as_ptr().cast_mut().cast(),
-                    source_base.add(slot as usize * slot_elems).cast(),
+                    source_base.add(idx_usize(slot) * slot_elems).cast(),
                     elems * size_of::<u16>(),
                     stream.raw(),
                 )
@@ -175,8 +177,8 @@ impl LayerExecution<'_> {
         vision: Option<&crate::vision::VisionState>,
         cold_bank: Option<&GgufColdExpertBank>,
     ) -> Result<()> {
-        let d = ds41::HIDDEN_SIZE as i32;
-        let hc = ds41::HC_MULT as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
         let s = stream.raw();
         let layer = &self.layers[lid];
         let stage = self
@@ -237,14 +239,14 @@ impl LayerExecution<'_> {
                 check_cuda(
                     unsafe {
                         ffi::ds_gguf_embed_expand_hc_bf16_checked(
-                            embed.format as i32,
+                            gguf_type_code(embed.format),
                             token_ids,
                             embed.packed.as_ptr(),
                             h_a,
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
-                            ds41::VOCAB_SIZE as u64,
+                            count_u64(ds41::VOCAB_SIZE),
                             s,
                         )
                     },
@@ -257,7 +259,7 @@ impl LayerExecution<'_> {
                             token_ids,
                             embed.as_ptr(),
                             h_a,
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             s,
@@ -339,7 +341,7 @@ impl LayerExecution<'_> {
                     eng.wkv.project_with_staging(
                         input,
                         engram_projection.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         staging,
                         s,
                     )
@@ -347,7 +349,7 @@ impl LayerExecution<'_> {
                 "engram_wkv",
             )?;
             check_cuda(
-                unsafe { eng.apply_gate(h_a, engram_projection.as_ptr(), b as i32, s) },
+                unsafe { eng.apply_gate(h_a, engram_projection.as_ptr(), count_i32(b), s) },
                 "engram_gate",
             )?;
             GgufStepProfile::finish(
@@ -370,9 +372,9 @@ impl LayerExecution<'_> {
                     ffi::ds_extract_hc_mean_bf16(
                         h_a,
                         draft.main_hidden.as_ptr().cast_mut(),
-                        index as i32,
-                        ds41::NUM_MTP_LAYERS as i32,
-                        b as i32,
+                        count_i32(index),
+                        count_i32(ds41::NUM_MTP_LAYERS),
+                        count_i32(b),
                         d,
                         hc,
                         s,
@@ -394,7 +396,7 @@ impl LayerExecution<'_> {
                         pm_a,
                         layer.attn_norm.as_ptr(),
                         scratch.h_norm.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
                         ds41::RMS_NORM_EPS,
@@ -412,7 +414,7 @@ impl LayerExecution<'_> {
             * scratch.max_batch
             * window_ring_cap
             * ds41::HEAD_DIM;
-        let qr_kv_stride = (ds41::Q_LORA_RANK + ds41::HEAD_DIM) as i32;
+        let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = if real_kv && layer.compress_ratio == 0 {
             self.rope_cos_sin_sw.as_ptr()
         } else {
@@ -423,7 +425,7 @@ impl LayerExecution<'_> {
                 layer.wq_a_kv.project_with_mode(
                     scratch.h_norm.as_ptr(),
                     scratch.qr.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     staging,
                     self.dense_matmul,
                     s,
@@ -444,10 +446,10 @@ impl LayerExecution<'_> {
                         positions,
                         slots,
                         scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
-                        window_ring_cap as i32,
-                        b as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(window_ring_cap),
+                        count_i32(b),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
                         aux_stream.raw(),
                     )
@@ -463,7 +465,7 @@ impl LayerExecution<'_> {
                             comp.wkv.project_f32(
                                 scratch.h_norm.as_ptr(),
                                 scratch.comp_kv_f32.as_ptr().cast_mut(),
-                                b as i32,
+                                count_i32(b),
                                 aux_stream.raw(),
                             )
                         },
@@ -475,7 +477,7 @@ impl LayerExecution<'_> {
                                 wg.project_f32(
                                     scratch.h_norm.as_ptr(),
                                     scratch.comp_sc_f32.as_ptr().cast_mut(),
-                                    b as i32,
+                                    count_i32(b),
                                     aux_stream.raw(),
                                 )
                             },
@@ -507,9 +509,9 @@ impl LayerExecution<'_> {
                                         .as_ptr()
                                         .cast_mut()
                                         .add(first * ds41::HEAD_DIM),
-                                    count as i32,
-                                    ds41::HEAD_DIM as i32,
-                                    comp.ratio as i32,
+                                    count_i32(count),
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(comp.ratio),
                                     ds41::RMS_NORM_EPS,
                                     aux_stream.raw(),
                                 )
@@ -540,9 +542,9 @@ impl LayerExecution<'_> {
                                 scratch.comp_latent.as_ptr(),
                                 wk.as_ptr(),
                                 scratch.idx_k_raw_f32.as_ptr().cast_mut(),
-                                b as i32,
-                                ds41::INDEX_HEAD_DIM as i32,
-                                ds41::HEAD_DIM as i32,
+                                count_i32(b),
+                                count_i32(ds41::INDEX_HEAD_DIM),
+                                count_i32(ds41::HEAD_DIM),
                                 aux_stream.raw(),
                             )
                         },
@@ -562,12 +564,12 @@ impl LayerExecution<'_> {
                                 self.scratch.compress_kv[comp.kv_src_idx]
                                     .as_ptr()
                                     .cast_mut(),
-                                self.scratch.compress_max_lens[comp.kv_src_idx] as i32,
-                                b as i32,
-                                comp.ratio as i32,
-                                ds41::HEAD_DIM as i32,
-                                ds41::INDEX_HEAD_DIM as i32,
-                                ds41::QK_ROPE_HEAD_DIM as i32,
+                                count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
+                                count_i32(b),
+                                count_i32(comp.ratio),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::INDEX_HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
                                 aux_stream.raw(),
                             )
@@ -581,8 +583,8 @@ impl LayerExecution<'_> {
                             scratch.h_norm.as_ptr(),
                             idx.weights_proj.as_ptr(),
                             scratch.idx_w_f32.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::INDEX_N_HEADS as i32,
+                            count_i32(b),
+                            count_i32(ds41::INDEX_N_HEADS),
                             d,
                             aux_stream.raw(),
                         )
@@ -601,9 +603,9 @@ impl LayerExecution<'_> {
                         positions,
                         scratch.kv_cur.as_ptr().cast_mut(),
                         scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
-                        b as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(b),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
                         aux_stream.raw(),
                     )
@@ -621,8 +623,8 @@ impl LayerExecution<'_> {
                     qr_kv_stride,
                     layer.q_norm.as_ptr(),
                     scratch.qr_norm.as_ptr().cast_mut(),
-                    b as i32,
-                    ds41::Q_LORA_RANK as i32,
+                    count_i32(b),
+                    count_i32(ds41::Q_LORA_RANK),
                     ds41::RMS_NORM_EPS,
                     s,
                 )
@@ -657,7 +659,7 @@ impl LayerExecution<'_> {
                     layer.wq_b.project_with_mode(
                         scratch.qr_norm.as_ptr(),
                         scratch.q.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         staging,
                         self.dense_matmul,
                         s,
@@ -672,7 +674,7 @@ impl LayerExecution<'_> {
                     idx.wq_b.project_with_staging(
                         scratch.qr_norm.as_ptr(),
                         scratch.idx_q_bf16.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         staging,
                         s,
                     )
@@ -685,10 +687,10 @@ impl LayerExecution<'_> {
                         scratch.idx_q_bf16.as_ptr().cast_mut(),
                         rope_ptr,
                         positions,
-                        b as i32,
-                        ds41::INDEX_N_HEADS as i32,
-                        ds41::INDEX_HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(b),
+                        count_i32(ds41::INDEX_N_HEADS),
+                        count_i32(ds41::INDEX_HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         0,
                         s,
                     )
@@ -761,18 +763,18 @@ impl LayerExecution<'_> {
                                 .as_ptr()
                                 .add(first * active_stride)
                                 .cast_mut(),
-                            rows as i32,
-                            ds41::SLIDING_WINDOW as i32,
-                            window_ring_cap as i32,
-                            ds41::INDEX_TOPK as i32,
-                            idx.ratio as i32,
-                            max_comp_len as i32,
-                            max_cand_blocks as i32,
-                            ds41::CANDIDATE_TOPK_BLOCKS as i32,
-                            ds41::CANDIDATE_BLOCK_SIZE as i32,
+                            count_i32(rows),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(window_ring_cap),
+                            count_i32(ds41::INDEX_TOPK),
+                            count_i32(idx.ratio),
+                            count_i32(max_comp_len),
+                            count_i32(max_cand_blocks),
+                            count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                            count_i32(ds41::CANDIDATE_BLOCK_SIZE),
                             cand_mode,
-                            ds41::INDEX_N_HEADS as i32,
-                            ds41::INDEX_HEAD_DIM as i32,
+                            count_i32(ds41::INDEX_N_HEADS),
+                            count_i32(ds41::INDEX_HEAD_DIM),
                             s,
                         )
                     },
@@ -790,9 +792,9 @@ impl LayerExecution<'_> {
                         ffi::ds_build_window_topk_idxs_ring(
                             positions,
                             scratch.d_active_topk_idxs.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::SLIDING_WINDOW as i32,
-                            window_ring_cap as i32,
+                            count_i32(b),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(window_ring_cap),
                             s,
                         )
                     },
@@ -831,15 +833,15 @@ impl LayerExecution<'_> {
                     // The attention kernels use this stride only for the slot base.
                     (ptr, 0)
                 } else {
-                    (mapped.as_ptr(), max_comp_len as i32)
+                    (mapped.as_ptr(), count_i32(max_comp_len))
                 };
                 (
                     ptr,
                     stride,
-                    (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) as i32,
+                    count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
                 )
             } else {
-                (std::ptr::null(), 0, ds41::SLIDING_WINDOW as i32)
+                (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
             };
             let original_ids = scratch.d_active_topk_idxs.as_ptr();
             let (values, value_stride, attention_ids) = if let Some(selected) =
@@ -861,9 +863,9 @@ impl LayerExecution<'_> {
                                 original_ids,
                                 selected.values.as_ptr().cast_mut(),
                                 selected.indices.as_ptr().cast_mut(),
-                                window_ring_cap as i32,
+                                count_i32(window_ring_cap),
                                 max_comp,
-                                b as i32,
+                                count_i32(b),
                                 s,
                             )
                         },
@@ -886,14 +888,14 @@ impl LayerExecution<'_> {
                         rope_ptr,
                         positions,
                         scratch.attention_output().cast_mut(),
-                        b as i32,
-                        ds41::NUM_ATTENTION_HEADS as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
-                        window_ring_cap as i32,
+                        count_i32(b),
+                        count_i32(ds41::NUM_ATTENTION_HEADS),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                        count_i32(window_ring_cap),
                         value_stride,
                         topk,
-                        (ds41::HEAD_DIM as f32).sqrt().recip(),
+                        size_f32(ds41::HEAD_DIM).sqrt().recip(),
                         s,
                     )
                 },
@@ -910,12 +912,12 @@ impl LayerExecution<'_> {
                         rope_ptr,
                         positions,
                         scratch.attention_output().cast_mut(),
-                        b as i32,
-                        ds41::NUM_ATTENTION_HEADS as i32,
-                        ds41::HEAD_DIM as i32,
-                        ds41::QK_ROPE_HEAD_DIM as i32,
+                        count_i32(b),
+                        count_i32(ds41::NUM_ATTENTION_HEADS),
+                        count_i32(ds41::HEAD_DIM),
+                        count_i32(ds41::QK_ROPE_HEAD_DIM),
                         8,
-                        (ds41::HEAD_DIM as f32).sqrt().recip(),
+                        size_f32(ds41::HEAD_DIM).sqrt().recip(),
                         s,
                     )
                 },
@@ -933,8 +935,8 @@ impl LayerExecution<'_> {
                         pm_b,
                         scratch.post_mix.as_ptr().cast_mut(),
                         scratch.comb_mix.as_ptr().cast_mut(),
-                        lid as i32,
-                        b as i32,
+                        count_i32(lid),
+                        count_i32(b),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         aux_stream.raw(),
@@ -948,10 +950,10 @@ impl LayerExecution<'_> {
                         pm_b,
                         scratch.post_mix.as_ptr().cast_mut(),
                         scratch.comb_mix.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
-                        ds41::HC_SINKHORN_ITERS as i32,
+                        count_i32(ds41::HC_SINKHORN_ITERS),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         aux_stream.raw(),
@@ -974,7 +976,7 @@ impl LayerExecution<'_> {
                 layer.wo_a.project_grouped_with_mode(
                     scratch.attention_output(),
                     scratch.o_lora.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     staging,
                     self.dense_matmul,
                     s,
@@ -999,7 +1001,7 @@ impl LayerExecution<'_> {
                     layer.wo_b.project_with_mode(
                         scratch.o_lora.as_ptr(),
                         scratch.sub_out.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         staging,
                         self.dense_matmul,
                         s,
@@ -1012,9 +1014,9 @@ impl LayerExecution<'_> {
         // Wait for hc_attn_mixes (finished ~28us ago!) before hc_post_attn
         ev_join_attn.wait_on(stream)?;
 
-        let n_loaded = layer.n_routed_experts as i32;
+        let n_loaded = count_i32(layer.n_routed_experts);
         let use_router_hc_mega =
-            layer.gguf_experts.is_none() && b <= 16 && n_loaded == ds41::N_ROUTED_EXPERTS as i32;
+            layer.gguf_experts.is_none() && b <= 16 && n_loaded == count_i32(ds41::N_ROUTED_EXPERTS);
 
         // 4+5. Fused hc_post_attn + hc_pre_ffn_norm when use_router_hc_mega (saves 40 launches + 40x 40KB*B round-trips!)
         if use_router_hc_mega {
@@ -1030,7 +1032,7 @@ impl LayerExecution<'_> {
                         pm_b,
                         layer.ffn_norm.as_ptr(),
                         scratch.h_norm.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         0,
                         0,
                         if b >= 2 { 1 } else { 0 },
@@ -1049,7 +1051,7 @@ impl LayerExecution<'_> {
                         scratch.post_mix.as_ptr(),
                         scratch.comb_mix.as_ptr(),
                         h_b,
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
                         s,
@@ -1067,7 +1069,7 @@ impl LayerExecution<'_> {
                             pm_b,
                             layer.ffn_norm.as_ptr(),
                             scratch.h_norm.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
@@ -1079,7 +1081,7 @@ impl LayerExecution<'_> {
                             pm_b,
                             layer.ffn_norm.as_ptr(),
                             scratch.h_norm.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             ds41::RMS_NORM_EPS,
@@ -1099,10 +1101,10 @@ impl LayerExecution<'_> {
                         pm_a,
                         scratch.post_mix.as_ptr().cast_mut(),
                         scratch.comb_mix.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         d,
                         hc,
-                        ds41::HC_SINKHORN_ITERS as i32,
+                        count_i32(ds41::HC_SINKHORN_ITERS),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         aux_stream.raw(),
@@ -1141,8 +1143,8 @@ impl LayerExecution<'_> {
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
-                        lid as i32,
-                        b as i32,
+                        count_i32(lid),
+                        count_i32(b),
                         ds41::ROUTED_SCALING_FACTOR,
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
@@ -1173,7 +1175,7 @@ impl LayerExecution<'_> {
                 layer.shared_w13.project_with_mode(
                     scratch.h_norm.as_ptr(),
                     scratch.ffn_gate.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     shared_staging,
                     self.dense_matmul,
                     aux_stream.raw(),
@@ -1186,8 +1188,8 @@ impl LayerExecution<'_> {
                 ffi::ds_swiglu_stacked_bf16(
                     scratch.ffn_gate.as_ptr(),
                     scratch.ffn_act.as_ptr().cast_mut(),
-                    b as i32,
-                    ds41::MOE_INTERMEDIATE_SIZE as i32,
+                    count_i32(b),
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                     ds41::SWIGLU_LIMIT,
                     aux_stream.raw(),
                 )
@@ -1199,7 +1201,7 @@ impl LayerExecution<'_> {
                 layer.shared_w2.project_with_mode(
                     scratch.ffn_act.as_ptr(),
                     scratch.sub_out.as_ptr().cast_mut(),
-                    b as i32,
+                    count_i32(b),
                     shared_staging,
                     self.dense_matmul,
                     aux_stream.raw(),
@@ -1224,8 +1226,8 @@ impl LayerExecution<'_> {
                         pm_a,
                         scratch.post_mix.as_ptr().cast_mut(),
                         scratch.comb_mix.as_ptr().cast_mut(),
-                        lid as i32,
-                        b as i32,
+                        count_i32(lid),
+                        count_i32(b),
                         ds41::RMS_NORM_EPS,
                         ds41::HC_EPS,
                         aux_stream.raw(),
@@ -1241,7 +1243,7 @@ impl LayerExecution<'_> {
             let router_width = if layer.gguf_experts.is_some() {
                 n_loaded
             } else {
-                ds41::N_ROUTED_EXPERTS as i32
+                count_i32(ds41::N_ROUTED_EXPERTS)
             };
             check_cuda(
                 unsafe {
@@ -1250,7 +1252,7 @@ impl LayerExecution<'_> {
                             scratch.h_norm.as_ptr(),
                             layer.gate_weight.as_ptr(),
                             scratch.gate_logits.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             router_width,
                             d,
                             s,
@@ -1260,7 +1262,7 @@ impl LayerExecution<'_> {
                             scratch.h_norm.as_ptr(),
                             layer.gate_weight.as_ptr(),
                             scratch.gate_logits.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             router_width,
                             d,
                             s,
@@ -1282,10 +1284,10 @@ impl LayerExecution<'_> {
                             scratch.moe_weights.as_ptr().cast_mut(),
                             scratch.moe_indices.as_ptr().cast_mut(),
                             scratch.moe_group_ws.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             router_width,
                             n_loaded,
-                            ds41::NUM_EXPERTS_PER_TOK as i32,
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             ds41::ROUTED_SCALING_FACTOR,
                             s,
                         )
@@ -1377,11 +1379,11 @@ impl LayerExecution<'_> {
                     scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                     scratch.moe_group_ws.as_ptr().cast_mut(),
                     std::ptr::null_mut(),
-                    b as i32,
-                    ds41::NUM_EXPERTS_PER_TOK as i32,
+                    count_i32(b),
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
                     n_loaded,
                     d,
-                    ds41::MOE_INTERMEDIATE_SIZE as i32,
+                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                     ds41::SWIGLU_LIMIT,
                     s,
                 )
@@ -1414,10 +1416,10 @@ impl LayerExecution<'_> {
                 let logits = scratch
                     .gate_logits
                     .as_ptr()
-                    .add(first * router_width as usize);
+                    .add(first * idx_usize(router_width));
                 let weights = scratch.moe_weights.as_ptr().cast_mut().add(first * topk);
                 let indices = scratch.moe_indices.as_ptr().cast_mut().add(first * topk);
-                let count = (end - first) as i32;
+                let count = count_i32(end - first);
                 if let Some(cache) = live {
                     ffi::ds_moe_gate_topk_live(
                         logits,
@@ -1437,7 +1439,7 @@ impl LayerExecution<'_> {
                         indices,
                         count,
                         router_width,
-                        topk as i32,
+                        count_i32(topk),
                         ds41::ROUTED_SCALING_FACTOR,
                         stream.raw(),
                     )
@@ -1474,8 +1476,8 @@ impl LayerExecution<'_> {
         fuse_dspark_reject_b6: bool,
         stream: &CudaStream,
     ) -> Result<()> {
-        let d = ds41::HIDDEN_SIZE as i32;
-        let hc = ds41::HC_MULT as i32;
+        let d = count_i32(ds41::HIDDEN_SIZE);
+        let hc = count_i32(ds41::HC_MULT);
         let s = stream.raw();
         let stage = self
             .gguf_gpus
@@ -1498,7 +1500,7 @@ impl LayerExecution<'_> {
             (
                 scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                 2,
-                ds41::NUM_EXPERTS_PER_TOK as i32,
+                count_i32(ds41::NUM_EXPERTS_PER_TOK),
             )
         } else {
             (scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
@@ -1522,7 +1524,7 @@ impl LayerExecution<'_> {
                         pm_a,
                         norm_w,
                         scratch.h_norm.as_ptr().cast_mut(),
-                        b as i32,
+                        count_i32(b),
                         add_mode,
                         topk_p,
                         0,
@@ -1543,8 +1545,8 @@ impl LayerExecution<'_> {
                             scratch.post_mix.as_ptr(),
                             scratch.comb_mix.as_ptr(),
                             h_a,
-                            b as i32,
-                            ds41::NUM_EXPERTS_PER_TOK as i32,
+                            count_i32(b),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
                             d,
                             hc,
                             s,
@@ -1557,7 +1559,7 @@ impl LayerExecution<'_> {
                             scratch.post_mix.as_ptr(),
                             scratch.comb_mix.as_ptr(),
                             h_a,
-                            b as i32,
+                            count_i32(b),
                             d,
                             hc,
                             s,
@@ -1584,7 +1586,7 @@ impl LayerExecution<'_> {
                         dsp.main_proj.project(
                             dsp.main_hidden.as_ptr(),
                             dsp.main_x_raw.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             aux,
                         )
                     },
@@ -1596,7 +1598,7 @@ impl LayerExecution<'_> {
                             dsp.main_x_raw.as_ptr(),
                             dsp.main_norm.as_ptr(),
                             dsp.main_x.as_ptr().cast_mut(),
-                            b as i32,
+                            count_i32(b),
                             d,
                             ds41::RMS_NORM_EPS,
                             aux,
@@ -1610,7 +1612,7 @@ impl LayerExecution<'_> {
                             dlayer.wkv.project(
                                 dsp.main_x.as_ptr(),
                                 dlayer.seed_kv.as_ptr().cast_mut(),
-                                b as i32,
+                                count_i32(b),
                                 aux,
                             )
                         },
@@ -1620,16 +1622,16 @@ impl LayerExecution<'_> {
                         unsafe {
                             ffi::ds_kv_norm_rope_scatter_strided_bf16(
                                 dlayer.seed_kv.as_ptr(),
-                                ds41::HEAD_DIM as i32,
+                                count_i32(ds41::HEAD_DIM),
                                 dlayer.kv_norm.as_ptr(),
                                 self.rope_cos_sin_sw.as_ptr(),
                                 self.scratch.d_pos_ids.as_ptr(),
                                 self.scratch.d_seq_slots.as_ptr(),
                                 dlayer.window_kv.as_ptr().cast_mut(),
-                                WINDOW_RING_CAP as i32,
-                                b as i32,
-                                ds41::HEAD_DIM as i32,
-                                ds41::QK_ROPE_HEAD_DIM as i32,
+                                count_i32(WINDOW_RING_CAP),
+                                count_i32(b),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
                                 aux,
                             )
@@ -1646,8 +1648,8 @@ impl LayerExecution<'_> {
                             scratch.h_norm.as_ptr(),
                             head.as_ptr(),
                             scratch.logits.as_ptr().cast_mut(),
-                            b as i32,
-                            ds41::VOCAB_SIZE as i32,
+                            count_i32(b),
+                            count_i32(ds41::VOCAB_SIZE),
                             d,
                             s,
                         )
@@ -1665,7 +1667,7 @@ impl LayerExecution<'_> {
                                     dsp.d_reject_params.as_ptr(),
                                     dsp.d_reject_tokens.as_ptr().cast_mut(),
                                     dsp.d_reject_count.as_ptr().cast_mut(),
-                                    ds41::VOCAB_SIZE as i32,
+                                    count_i32(ds41::VOCAB_SIZE),
                                     s,
                                 )
                             },
@@ -1678,8 +1680,8 @@ impl LayerExecution<'_> {
                             ffi::ds_argmax_f32(
                                 scratch.logits.as_ptr(),
                                 self.scratch.out_ids.as_ptr().cast_mut(),
-                                b as i32,
-                                ds41::VOCAB_SIZE as i32,
+                                count_i32(b),
+                                count_i32(ds41::VOCAB_SIZE),
                                 s,
                             )
                         },
