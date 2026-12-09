@@ -1,5 +1,7 @@
 //! Coordinate GPU stages and row transfers for prefill, decode and verification.
 
+use crate::nums::{count_i32, id_usize};
+
 use super::{
     Context, CudaStream, ENGRAM_ROW_ELEMS, FlightGuard, FlightPhase, GGUF_COLD_SLAB_MIN_ROWS,
     GGUF_DECODE_ROWS, GGUF_HEAD_GPU, GGUF_MICROBATCH_ROWS, GgufActivationMode, GgufDecodeGraph,
@@ -11,6 +13,15 @@ use super::{
     WINDOW_RING_CAP, check_cuda, ds41, ensure, ffi, gguf_bool_env, next_uniform_f32,
     prefill_chunk_for_stage, thread, uva_store_release,
 };
+
+/// Which half of a microbatch stage handoff `transfer_gguf_microbatch` enqueues.
+#[derive(Clone, Copy)]
+enum MicrobatchHandoff {
+    /// Copy the previous stage's outputs over peer access into this GPU's receive buffers.
+    Prefetch,
+    /// Copy the received buffers into this GPU's stage inputs.
+    Consume,
+}
 
 impl RigModelRunner {
     pub(super) fn cache_gpu<'a>(
@@ -40,6 +51,11 @@ impl RigModelRunner {
         self.stream.sync()
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "shared helper called from layer, prefix-cache and speculation code with a \
+                  plain pipeline flag"
+    )]
     pub(super) fn local_window_layer(is_pipeline: bool, lid: usize) -> usize {
         if is_pipeline {
             lid - ds_config::hw::PIPELINE_LAYER_RANGES[ds_config::hw::layer_gpu_index(lid)].0
@@ -224,9 +240,10 @@ impl RigModelRunner {
         pipeline: &GgufPipeline,
         rows: usize,
         images: Option<GgufVisionInput<'_>>,
-        decode: bool,
+        pass: &GgufForwardPass,
         profile: Option<&GgufStepProfile>,
     ) -> Result<()> {
+        let decode = matches!(pass, GgufForwardPass::Decode);
         for (gpu, stage) in pipeline.gpus.iter().enumerate() {
             self.device.set_device(gpu)?;
             if gpu > 0 {
@@ -256,14 +273,18 @@ impl RigModelRunner {
             } else {
                 None
             };
-            self.launch_gguf_stage(gpu, rows, images, profile, None, graph, !decode)?;
+            self.launch_gguf_stage(gpu, rows, images, profile, None, graph, pass)?;
             GgufStepProfile::finish(profile, total_start, GgufProfilePhase::Total, &stage.stream)?;
             stage.ev_handoff.record(&stage.stream)?;
         }
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private stage launcher shared by whole-batch and microbatch paths; each \
+                  argument is a distinct launch input"
+    )]
     fn launch_gguf_stage(
         &self,
         gpu: usize,
@@ -272,8 +293,9 @@ impl RigModelRunner {
         profile: Option<&GgufStepProfile>,
         microbatch: Option<&GgufStageBuffers>,
         graph: Option<RefMut<'_, GgufDecodeGraph>>,
-        prefill: bool,
+        pass: &GgufForwardPass,
     ) -> Result<()> {
+        let prefill = !matches!(pass, GgufForwardPass::Decode);
         let pipeline = self
             .gguf_pipeline
             .as_ref()
@@ -296,7 +318,7 @@ impl RigModelRunner {
                 let bank = slabs
                     .map(|slabs| slabs.enqueue_next(lid, first, end, work.layers))
                     .transpose()?;
-                let prefill_chunk = mirror_kv.then(|| PrefillChunk {
+                let prefill_chunk = mirror_kv.then_some(PrefillChunk {
                     offset: 0,
                     kv_views: &mut kv_views,
                 });
@@ -333,7 +355,7 @@ impl RigModelRunner {
         };
         let record = |stream: &CudaStream| -> Result<()> {
             if microbatch.is_some() && gpu > 0 {
-                self.transfer_gguf_microbatch(pipeline, gpu, rows, true)?;
+                self.transfer_gguf_microbatch(pipeline, gpu, rows, MicrobatchHandoff::Consume)?;
             }
             record_layers(stream, rows, microbatch)
         };
@@ -352,7 +374,7 @@ impl RigModelRunner {
         pipeline: &GgufPipeline,
         gpu: usize,
         rows: usize,
-        consume: bool,
+        handoff: MicrobatchHandoff,
     ) -> Result<()> {
         let stage = &pipeline.gpus[gpu];
         let first = ds_config::hw::PIPELINE_LAYER_RANGES[gpu].0;
@@ -395,28 +417,35 @@ impl RigModelRunner {
             if bytes == 0 {
                 continue;
             }
-            // SAFETY: Stage output is complete before a peer transfer. The next
-            // graph is ordered after the peer and local copies on its stream.
-            unsafe {
-                if consume {
-                    check_cuda(
+            match handoff {
+                MicrobatchHandoff::Consume => {
+                    // SAFETY: Both buffers live on this GPU and hold at least `bytes` bytes for
+                    // `rows` rows. The receive buffer was filled by the peer copy queued earlier
+                    // on this stream, and the next graph is ordered after this copy.
+                    let status = unsafe {
                         ffi::ds_cuda_memcpy_d2d(
                             local.cast_mut(),
                             receive,
                             bytes,
                             stage.stream.raw(),
-                        ),
-                        "GGUF microbatch receive",
-                    )?;
-                } else {
-                    self.device.memcpy_peer_async(
-                        receive.cast_mut(),
-                        gpu,
-                        source,
-                        gpu - 1,
-                        bytes,
-                        &stage.stream,
-                    )?;
+                        )
+                    };
+                    check_cuda(status, "GGUF microbatch receive")?;
+                }
+                MicrobatchHandoff::Prefetch => {
+                    // SAFETY: Stage output on GPU `gpu - 1` is complete before a peer transfer,
+                    // and both buffers hold at least `bytes` bytes. The next graph on this
+                    // stream is ordered after the peer and local copies.
+                    unsafe {
+                        self.device.memcpy_peer_async(
+                            receive.cast_mut(),
+                            gpu,
+                            source,
+                            gpu - 1,
+                            bytes,
+                            &stage.stream,
+                        )?;
+                    }
                 }
             }
         }
@@ -430,7 +459,7 @@ impl RigModelRunner {
         rows: Vec<GgufDecodeRow>,
         mut complete: impl FnMut(&mut [GgufDecodeRow], &[u32]) -> bool,
     ) -> Result<()> {
-        self.run_gguf_microbatches(rows, GgufMicrobatchPass::Decode, |_, rows, output, _| {
+        self.run_gguf_microbatches(rows, &GgufMicrobatchPass::Decode, |_, rows, output, _| {
             Ok(complete(rows, output))
         })
     }
@@ -465,7 +494,7 @@ impl RigModelRunner {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut predictions = Vec::with_capacity(tokens.len());
-        self.run_gguf_microbatches(rows, GgufMicrobatchPass::Verify, |runner, _, output, _| {
+        self.run_gguf_microbatches(rows, &GgufMicrobatchPass::Verify, |runner, _, output, _| {
             let index = predictions.len();
             let prediction = output[0];
             predictions.push(prediction);
@@ -488,7 +517,7 @@ impl RigModelRunner {
         );
         self.run_gguf_microbatches(
             rows,
-            GgufMicrobatchPass::VerifyPair,
+            &GgufMicrobatchPass::VerifyPair,
             |runner, batch_rows, output, pruned| {
                 on_batch(runner, batch_rows, output, pruned)?;
                 Ok(true)
@@ -533,10 +562,15 @@ impl RigModelRunner {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the microbatch wave loop keeps launch, sampling, seeding and handoff order in \
+                  one visible sequence"
+    )]
     fn run_gguf_microbatches(
         &mut self,
         rows: Vec<GgufDecodeRow>,
-        pass: GgufMicrobatchPass,
+        pass: &GgufMicrobatchPass,
         mut complete: impl FnMut(&Self, &mut [GgufDecodeRow], &[u32], &mut [bool]) -> Result<bool>,
     ) -> Result<()> {
         self.flush_async_prefill()?;
@@ -565,8 +599,8 @@ impl RigModelRunner {
                 );
             }
             ensure!(
-                (row.token as usize) < ds41::VOCAB_SIZE
-                    && (0..self.scratch.max_seq_len as i32).contains(&row.position),
+                id_usize(row.token) < ds41::VOCAB_SIZE
+                    && (0..count_i32(self.scratch.max_seq_len)).contains(&row.position),
                 "GGUF decode microbatch token or position is out of bounds"
             );
             last_position[row.slot] = Some(row.position);
@@ -694,7 +728,7 @@ impl RigModelRunner {
                             None,
                             Some(&stage.microbatch),
                             graph,
-                            false,
+                            &GgufForwardPass::Decode,
                         )?;
                     }
                     Ok(())
@@ -838,7 +872,12 @@ impl RigModelRunner {
                     for gpu in 1..stages.len() {
                         if let Some(batch) = &stages[gpu - 1] {
                             self.device.set_device(gpu)?;
-                            self.transfer_gguf_microbatch(pipeline, gpu, batch.rows.len(), false)?;
+                            self.transfer_gguf_microbatch(
+                                pipeline,
+                                gpu,
+                                batch.rows.len(),
+                                MicrobatchHandoff::Prefetch,
+                            )?;
                             let stage = &pipeline.gpus[gpu];
                             stage.ev_handoff.record(&stage.stream)?;
                         }
@@ -857,15 +896,15 @@ impl RigModelRunner {
             }
             Ok(())
         })();
-        if result.is_err() {
-            if let Some(pipeline) = self.gguf_pipeline.as_ref() {
-                for (gpu, stage) in pipeline.gpus.iter().enumerate() {
-                    if self.device.set_device(gpu).is_ok() {
-                        let _ = stage.aux_stream.sync();
-                        let _ = stage.stream.sync();
-                        if let Some(slabs) = &stage.cold_expert_slabs {
-                            let _ = slabs.transfer.sync();
-                        }
+        if result.is_err()
+            && let Some(pipeline) = self.gguf_pipeline.as_ref()
+        {
+            for (gpu, stage) in pipeline.gpus.iter().enumerate() {
+                if self.device.set_device(gpu).is_ok() {
+                    let _ = stage.aux_stream.sync();
+                    let _ = stage.stream.sync();
+                    if let Some(slabs) = &stage.cold_expert_slabs {
+                        let _ = slabs.transfer.sync();
                     }
                 }
             }
@@ -881,6 +920,21 @@ impl RigModelRunner {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared row-forward entry point called from decode, prefill, speculation and \
+                  tests; one argument per request field"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "input staging, pass dispatch, sampling and error draining share one ordered \
+                  sequence"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the prefill variant's capture is moved out on the pipelined path; callers in \
+                  other modules pass the pass by value"
+    )]
     pub(super) fn forward_gguf_rows(
         &mut self,
         token_ids: &[u32],
@@ -901,16 +955,16 @@ impl RigModelRunner {
             "invalid native GGUF row or input shape"
         );
         ensure!(
-            token_ids.iter().all(|&id| (id as usize) < ds41::VOCAB_SIZE),
+            token_ids.iter().all(|&id| id_usize(id) < ds41::VOCAB_SIZE),
             "native GGUF input contains an invalid embedding ID"
         );
         ensure!(
             seq_slots
                 .iter()
-                .all(|&slot| (0..self.scratch.max_batch as i32).contains(&slot))
+                .all(|&slot| (0..count_i32(self.scratch.max_batch)).contains(&slot))
                 && pos_ids
                     .iter()
-                    .all(|&pos| (0..self.scratch.max_seq_len as i32).contains(&pos)),
+                    .all(|&pos| (0..count_i32(self.scratch.max_seq_len)).contains(&pos)),
             "native GGUF input exceeds the reserved KV slots or context"
         );
         let pipeline = self
@@ -988,7 +1042,7 @@ impl RigModelRunner {
             };
             self.run_gguf_prefill_pipeline(pipeline, segments, images, capture, profile.as_ref())
         } else {
-            self.run_gguf_pipeline(pipeline, rows, images, decode, profile.as_ref())
+            self.run_gguf_pipeline(pipeline, rows, images, &pass, profile.as_ref())
         };
         let result = forwarded
             .and_then(|()| {
@@ -1062,6 +1116,10 @@ impl RigModelRunner {
     /// Evaluate teacher-forced logits while capturing or replaying each layer's router decisions.
     ///
     /// Audited steps bypass CUDA graphs because the pinned trace changes between sequences.
+    ///
+    /// # Errors
+    /// Returns an error when the runner has no GGUF pipeline, teacher forcing fails, or the
+    /// audit trace is missing afterwards.
     pub fn evaluate_gguf_router_audit(
         &mut self,
         tokens: &[u32],
@@ -1095,6 +1153,15 @@ impl RigModelRunner {
     /// Run the native GGUF backbone on fixed teacher tokens and visit the requested logits.
     /// The prompt is processed in full prefill stages. Positions after it use causal decode
     /// batches of at most eight tokens, which also exercises the speculation verification path.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid token range or decode width, without the GGUF rig or
+    /// Engram hasher, with a drafter loaded, or when a forward pass, logit copy or `visit` fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the prefill, verify and decode scoring loops share the same cursor and logit \
+                  buffer"
+    )]
     pub fn evaluate_gguf_teacher_forced(
         &mut self,
         tokens: &[u32],
@@ -1162,7 +1229,7 @@ impl RigModelRunner {
         let mut first = 0;
         while first < unscored_rows {
             let end = (first + unscored_chunk).min(unscored_rows);
-            let positions: Vec<_> = (first..end).map(|pos| pos as i32).collect();
+            let positions: Vec<_> = (first..end).map(count_i32).collect();
             self.forward_gguf_rows(
                 &tokens[first..end],
                 &positions,
@@ -1184,7 +1251,7 @@ impl RigModelRunner {
             } else {
                 (first + decode_width).min(tokens.len())
             };
-            let positions: Vec<_> = (first..end).map(|pos| pos as i32).collect();
+            let positions: Vec<_> = (first..end).map(count_i32).collect();
             if pipeline_verify
                 && !prefill
                 && (2..=ds41::DSPARK_BLOCK_SIZE + 1).contains(&positions.len())
@@ -1241,14 +1308,15 @@ impl RigModelRunner {
             let scored = (|| -> Result<()> {
                 for pos in (first.max(first_scored)..end).step_by(GGUF_DECODE_ROWS) {
                     let rows = (end - pos).min(GGUF_DECODE_ROWS);
+                    let hidden = stage
+                        .scratch
+                        .h_norm
+                        .as_ptr()
+                        .wrapping_add((pos - first) * ds41::HIDDEN_SIZE);
                     // SAFETY: The forward pass completed these contiguous hidden rows.
                     unsafe {
                         pipeline.project_logits(
-                            stage
-                                .scratch
-                                .h_norm
-                                .as_ptr()
-                                .add((pos - first) * ds41::HIDDEN_SIZE),
+                            hidden,
                             stage.scratch.logits.as_ptr().cast_mut(),
                             rows,
                             true,
@@ -1260,7 +1328,7 @@ impl RigModelRunner {
                         .scratch
                         .logits
                         .copy_prefix_to_host(output, &stage.stream)?;
-                    for (offset, row) in output.chunks_exact(ds41::VOCAB_SIZE).enumerate() {
+                    for (offset, row) in output.as_chunks::<{ ds41::VOCAB_SIZE }>().0.iter().enumerate() {
                         visit(pos + offset, row)?;
                     }
                 }
@@ -1273,6 +1341,15 @@ impl RigModelRunner {
         Ok(())
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "shared with the prefix-cache sampler; both flags are independent launch choices"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "`sample` carries the `&mut` RNG states it advances; a shared reference could \
+                  not update them"
+    )]
     pub(super) fn sample_gguf_rows(
         pipeline: &GgufPipeline,
         shared: &ScratchBuffers,
@@ -1294,43 +1371,37 @@ impl RigModelRunner {
         );
         let greedy = sample.temperatures.iter().all(|&temp| temp <= 1e-4);
         if !greedy {
-            // SAFETY: The final stage has not started sampling, and the
-            // preceding call synchronized before returning these mapped slots.
-            unsafe {
-                for i in 0..rows {
-                    shared
-                        .d_sample_temps
-                        .as_ptr()
-                        .cast_mut()
-                        .add(i)
-                        .write(sample.temperatures[i]);
-                    shared
-                        .d_sample_top_ps
-                        .as_ptr()
-                        .cast_mut()
-                        .add(i)
-                        .write(sample.top_ps[i]);
-                    shared
-                        .d_sample_rng_u
-                        .as_ptr()
-                        .cast_mut()
-                        .add(i)
-                        .write(next_uniform_f32(&mut sample.rng_states[i]));
-                }
+            let temps = shared.d_sample_temps.as_ptr().cast_mut();
+            let top_ps = shared.d_sample_top_ps.as_ptr().cast_mut();
+            let rng_u = shared.d_sample_rng_u.as_ptr().cast_mut();
+            // The final stage has not started sampling, and the preceding call synchronized
+            // before returning these mapped slots. The shared scratch holds
+            // `prefill.batch_rows() >= stage_rows >= 256` host rows, and the shape check above
+            // bounds `rows` by `stage_rows.max(GGUF_DECODE_ROWS)`, so slot `i < rows` is in
+            // bounds of each buffer.
+            for i in 0..rows {
+                // SAFETY: In bounds and unread by the GPU, as explained above.
+                unsafe { temps.wrapping_add(i).write(sample.temperatures[i]) };
+                // SAFETY: In bounds and unread by the GPU, as explained above.
+                unsafe { top_ps.wrapping_add(i).write(sample.top_ps[i]) };
+                let uniform = next_uniform_f32(&mut sample.rng_states[i]);
+                // SAFETY: In bounds and unread by the GPU, as explained above.
+                unsafe { rng_u.wrapping_add(i).write(uniform) };
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         }
         let started = GgufStepProfile::start(profile, &stage.stream)?;
         let enqueue = |stream: &CudaStream| -> Result<()> {
-            // SAFETY: The final layer produces one normalized row for every input.
-            // Each sample selects initialized rows and writes into a reserved mapped output.
-            unsafe {
-                if project_head {
-                    let first_hidden = stage
-                        .scratch
-                        .h_norm
-                        .as_ptr()
-                        .add(sample.first_row * ds41::HIDDEN_SIZE);
+            if project_head {
+                let first_hidden = stage
+                    .scratch
+                    .h_norm
+                    .as_ptr()
+                    .wrapping_add(sample.first_row * ds41::HIDDEN_SIZE);
+                // SAFETY: The final layer produces one normalized row for every input, so rows
+                // `first_row..first_row + rows` of `h_norm` are initialized, and the shape check
+                // above keeps `rows` full vocabulary rows inside `logits`.
+                unsafe {
                     pipeline.project_logits(
                         first_hidden,
                         logits.cast_mut(),
@@ -1339,28 +1410,37 @@ impl RigModelRunner {
                         stream,
                     )?;
                 }
-                let status = if greedy {
+            }
+            let status = if greedy {
+                // SAFETY: `logits` holds `rows` full vocabulary rows (shape check above) and
+                // `out_ids` is a reserved mapped output with at least `rows` slots. The kernel
+                // runs on `stream` after the logits it reads.
+                unsafe {
                     ffi::ds_argmax_f32(
                         logits,
                         shared.out_ids.as_ptr().cast_mut(),
-                        rows as i32,
-                        ds41::VOCAB_SIZE as i32,
+                        count_i32(rows),
+                        count_i32(ds41::VOCAB_SIZE),
                         stream.raw(),
                     )
-                } else {
+                }
+            } else {
+                // SAFETY: As for the greedy kernel; the three mapped parameter buffers hold the
+                // `rows` values written and fenced before this launch.
+                unsafe {
                     ffi::ds_sample_top_p_f32(
                         logits,
                         shared.d_sample_temps.as_ptr(),
                         shared.d_sample_top_ps.as_ptr(),
                         shared.d_sample_rng_u.as_ptr(),
                         shared.out_ids.as_ptr().cast_mut(),
-                        rows as i32,
-                        ds41::VOCAB_SIZE as i32,
+                        count_i32(rows),
+                        count_i32(ds41::VOCAB_SIZE),
                         stream.raw(),
                     )
-                };
-                check_cuda(status, "gguf_sample")?;
-            }
+                }
+            };
+            check_cuda(status, "gguf_sample")?;
             Ok(())
         };
         if project_head
@@ -1379,7 +1459,7 @@ impl RigModelRunner {
         stage.stream.sync()?;
         let output = &shared.out_ids.as_slice()[..rows];
         ensure!(
-            output.iter().all(|&id| (id as usize) < ds41::VOCAB_SIZE),
+            output.iter().all(|&id| id_usize(id) < ds41::VOCAB_SIZE),
             "native GGUF logits produced invalid token IDs: {output:?}"
         );
         Ok(output.to_vec())
