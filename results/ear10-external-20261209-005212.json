@@ -1,0 +1,7277 @@
+{
+  "scope": "prefill",
+  "checkpoint": "/mnt/models-2tb/Maya-data/models/DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G",
+  "reference": {
+    "kind": "external_top20_logprobs",
+    "file": "/mnt/models-2tb/quant-quality-data/layer1/depth-reference-32k-20261209-003053-part00.json",
+    "provider": "DeepSeek (via OpenRouter, provider pinned, no fallbacks)",
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "collected": "2026-12-09T00:33Z",
+    "settings": {
+      "temperature": 1,
+      "top_p": 1,
+      "max_tokens": 160,
+      "logprobs": true,
+      "top_logprobs": 20,
+      "reasoning": {
+        "enabled": false
+      },
+      "provider": {
+        "order": [
+          "deepseek"
+        ],
+        "allow_fallbacks": false,
+        "require_parameters": true
+      },
+      "instruction": "\n\n---\nThe text above is a transcript of a coding-agent session, cut off at an arbitrary point. Write a detailed status report of at least 300 words: what the user asked for, what the agent has already found and changed, which decisions were made and why, and what the agent should do next.",
+      "depth_target_tokens": 30000
+    }
+  },
+  "candidate": "default_serving_kernels",
+  "draft": "none",
+  "full_vocab_ear_and_kl": "not measured: the reference returns 20 alternatives",
+  "summary": {
+    "positions": 896,
+    "ear10_mean": 0.8999194833924579,
+    "ear10_median": 0.9868067163286021,
+    "ear10_p5": 0.5620081738088352,
+    "ear10_min": 0.2545021408687684,
+    "top1_agreement": 0.8939732142857143,
+    "top5_agreement": 0.7707589285714277
+  },
+  "by_domain": {
+    "32k-d6d25c53": {
+      "positions": 128,
+      "ear10_mean": 0.8712070819221558,
+      "ear10_median": 0.9663786329021368,
+      "ear10_p5": 0.5105683063161088,
+      "ear10_min": 0.2624783893482313,
+      "top1_agreement": 0.8828125,
+      "top5_agreement": 0.7765624999999988
+    },
+    "32k-6a64ad44": {
+      "positions": 128,
+      "ear10_mean": 0.9045036439694913,
+      "ear10_median": 0.9961745016111494,
+      "ear10_p5": 0.6166049818544924,
+      "ear10_min": 0.3010067380683597,
+      "top1_agreement": 0.8984375,
+      "top5_agreement": 0.745312499999999
+    },
+    "32k-d62-72b7": {
+      "positions": 128,
+      "ear10_mean": 0.8878455306177,
+      "ear10_median": 0.9708361477344208,
+      "ear10_p5": 0.5506486188766527,
+      "ear10_min": 0.2545021408687684,
+      "top1_agreement": 0.8828125,
+      "top5_agreement": 0.8046874999999992
+    },
+    "32k-338d7272": {
+      "positions": 128,
+      "ear10_mean": 0.9487840242586436,
+      "ear10_median": 0.9933665406435052,
+      "ear10_p5": 0.7272906112445845,
+      "ear10_min": 0.5339401593717281,
+      "top1_agreement": 0.9453125,
+      "top5_agreement": 0.7687499999999993
+    },
+    "32k-d8eb2b94": {
+      "positions": 128,
+      "ear10_mean": 0.9253138442629413,
+      "ear10_median": 0.9998957960965827,
+      "ear10_p5": 0.5586796072251076,
+      "ear10_min": 0.3468956651094153,
+      "top1_agreement": 0.9375,
+      "top5_agreement": 0.7234374999999988
+    },
+    "32k-82fd3366": {
+      "positions": 128,
+      "ear10_mean": 0.8999515898479535,
+      "ear10_median": 0.9861901747235133,
+      "ear10_p5": 0.618524312380497,
+      "ear10_min": 0.4468143232347741,
+      "top1_agreement": 0.875,
+      "top5_agreement": 0.7953124999999989
+    },
+    "32k-3665fc64": {
+      "positions": 128,
+      "ear10_mean": 0.8618306688683169,
+      "ear10_median": 0.891850564349705,
+      "ear10_p5": 0.567991378751729,
+      "ear10_min": 0.3852235112748193,
+      "top1_agreement": 0.8359375,
+      "top5_agreement": 0.7812499999999987
+    }
+  },
+  "positions": [
+    {
+      "domain": "32k-d6d25c53",
+      "position": 0,
+      "token": 372,
+      "ear10": 0.403019528344214,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 1,
+      "token": 20673,
+      "ear10": 0.9672420812589989,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 2,
+      "token": 9658,
+      "ear10": 0.8735044300328346,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 3,
+      "token": 271,
+      "ear10": 0.7358258300891692,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 4,
+      "token": 795,
+      "ear10": 0.2624783893482313,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 5,
+      "token": 1999,
+      "ear10": 0.8774226740198096,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 6,
+      "token": 270,
+      "ear10": 0.9974123273393442,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 7,
+      "token": 3967,
+      "ear10": 0.9842314839769694,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 8,
+      "token": 4869,
+      "ear10": 0.9655151845452746,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 9,
+      "token": 362,
+      "ear10": 0.9887604159343656,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 10,
+      "token": 271,
+      "ear10": 0.7146624067349558,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 11,
+      "token": 671,
+      "ear10": 0.9988636032060378,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 12,
+      "token": 3967,
+      "ear10": 0.9994909213557469,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 13,
+      "token": 344,
+      "ear10": 0.9327868156839587,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 14,
+      "token": 3946,
+      "ear10": 0.8910146578841251,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 15,
+      "token": 377,
+      "ear10": 0.996414378654286,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 16,
+      "token": 7888,
+      "ear10": 0.6081335863924721,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 17,
+      "token": 890,
+      "ear10": 0.999973157608323,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 18,
+      "token": 270,
+      "ear10": 0.9263546751233321,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 19,
+      "token": 3608,
+      "ear10": 0.9869418797997714,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 20,
+      "token": 69784,
+      "ear10": 0.9992168903973966,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 21,
+      "token": 8705,
+      "ear10": 0.9999998610953081,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 22,
+      "token": 3820,
+      "ear10": 0.9887775838155145,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 23,
+      "token": 18799,
+      "ear10": 0.9999988807066398,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 24,
+      "token": 66,
+      "ear10": 0.9999976445144192,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 25,
+      "token": 6107,
+      "ear10": 0.7011837008583099,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 26,
+      "token": 17,
+      "ear10": 0.7181165315891342,
+      "top1_agreement": false,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 27,
+      "token": 8272,
+      "ear10": 0.8414654130092175,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 28,
+      "token": 43,
+      "ear10": 0.9999818497220535,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 29,
+      "token": 305,
+      "ear10": 0.8280440677727403,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 30,
+      "token": 10059,
+      "ear10": 0.8008770879009488,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 31,
+      "token": 1694,
+      "ear10": 0.9674805694394714,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 32,
+      "token": 2619,
+      "ear10": 0.5077779745075235,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 33,
+      "token": 12028,
+      "ear10": 0.9981854091649602,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 34,
+      "token": 1502,
+      "ear10": 0.9999928586175773,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 35,
+      "token": 260,
+      "ear10": 0.9792653295238937,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 36,
+      "token": 582,
+      "ear10": 0.33487968038414684,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 37,
+      "token": 23205,
+      "ear10": 0.9999904942544507,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 38,
+      "token": 36443,
+      "ear10": 0.9999693688338842,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 39,
+      "token": 11014,
+      "ear10": 0.9985142293524262,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 40,
+      "token": 4,
+      "ear10": 0.9994189202258604,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 41,
+      "token": 295,
+      "ear10": 0.7815579035171142,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 42,
+      "token": 19556,
+      "ear10": 0.9998404982220763,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 43,
+      "token": 42499,
+      "ear10": 0.5953174638141162,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 44,
+      "token": 33821,
+      "ear10": 0.9067173849645247,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 45,
+      "token": 14,
+      "ear10": 0.998048242821697,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 46,
+      "token": 851,
+      "ear10": 0.9261900388667661,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 47,
+      "token": 1970,
+      "ear10": 0.9890491968833774,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 48,
+      "token": 396,
+      "ear10": 0.3287556251870065,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 49,
+      "token": 80239,
+      "ear10": 0.94223846694074,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 50,
+      "token": 11014,
+      "ear10": 0.9987095401806464,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 51,
+      "token": 304,
+      "ear10": 0.9948277423150497,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 52,
+      "token": 1347,
+      "ear10": 0.9736888563222498,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 53,
+      "token": 270,
+      "ear10": 0.9845292949316271,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 54,
+      "token": 2645,
+      "ear10": 0.9950503580288693,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 55,
+      "token": 3608,
+      "ear10": 0.5266961539881646,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 56,
+      "token": 9951,
+      "ear10": 0.9998977452866846,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 57,
+      "token": 2238,
+      "ear10": 0.9999983546065776,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 58,
+      "token": 67874,
+      "ear10": 0.9999905129653616,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 59,
+      "token": 90,
+      "ear10": 0.9999997906495786,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 60,
+      "token": 13898,
+      "ear10": 0.9999764525122052,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 61,
+      "token": 529,
+      "ear10": 0.9999999212833349,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 62,
+      "token": 15,
+      "ear10": 0.9999818303519324,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 63,
+      "token": 23,
+      "ear10": 0.9999926864597227,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 64,
+      "token": 16,
+      "ear10": 0.9999987055432448,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 65,
+      "token": 22,
+      "ear10": 0.9999645052804176,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 66,
+      "token": 20191,
+      "ear10": 0.9999970298586335,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 67,
+      "token": 75,
+      "ear10": 0.9999998091952446,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 68,
+      "token": 81041,
+      "ear10": 0.7935387557345571,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 69,
+      "token": 16053,
+      "ear10": 0.9999998899279685,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 70,
+      "token": 37419,
+      "ear10": 0.5448536527394803,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 71,
+      "token": 455,
+      "ear10": 0.7443764289854993,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 72,
+      "token": 5118,
+      "ear10": 0.7726183145475999,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 73,
+      "token": 344,
+      "ear10": 0.7829533936202866,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 74,
+      "token": 260,
+      "ear10": 0.5430242180883329,
+      "top1_agreement": false,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 75,
+      "token": 13055,
+      "ear10": 0.9282775933236033,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 76,
+      "token": 7231,
+      "ear10": 0.9576445949348819,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 77,
+      "token": 28,
+      "ear10": 0.5157503511034818,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 78,
+      "token": 33147,
+      "ear10": 0.7554826914736655,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 79,
+      "token": 1479,
+      "ear10": 0.5317686731848185,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 80,
+      "token": 19556,
+      "ear10": 0.9940470853052304,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 81,
+      "token": 22685,
+      "ear10": 0.6218896108196175,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 82,
+      "token": 1009,
+      "ear10": 0.8478263693468916,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 83,
+      "token": 12890,
+      "ear10": 0.8634625719210718,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 84,
+      "token": 79889,
+      "ear10": 0.6530628133888796,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 85,
+      "token": 36443,
+      "ear10": 0.9989865449015564,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 86,
+      "token": 5720,
+      "ear10": 0.6375775630965075,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 87,
+      "token": 305,
+      "ear10": 0.7533696503192615,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 88,
+      "token": 1341,
+      "ear10": 0.6045322223977388,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 89,
+      "token": 270,
+      "ear10": 0.7904544555342222,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 90,
+      "token": 80239,
+      "ear10": 0.4351281315041602,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 91,
+      "token": 11014,
+      "ear10": 0.9998164374056002,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 92,
+      "token": 734,
+      "ear10": 0.8036528905888377,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 93,
+      "token": 2645,
+      "ear10": 0.9994728532232309,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 94,
+      "token": 304,
+      "ear10": 0.9257749917161775,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 95,
+      "token": 270,
+      "ear10": 0.7839652175298644,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 96,
+      "token": 12038,
+      "ear10": 0.8700053984410999,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 97,
+      "token": 1990,
+      "ear10": 0.4729743317146674,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 98,
+      "token": 339,
+      "ear10": 0.9529132199080429,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 99,
+      "token": 795,
+      "ear10": 0.9943968820070623,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 100,
+      "token": 1999,
+      "ear10": 0.9259250499470396,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 101,
+      "token": 270,
+      "ear10": 0.9448704039292127,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 102,
+      "token": 11014,
+      "ear10": 0.9711609016819712,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 103,
+      "token": 769,
+      "ear10": 0.9212388776928877,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 104,
+      "token": 3989,
+      "ear10": 0.7848980291300445,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 105,
+      "token": 832,
+      "ear10": 0.9988114543623128,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 106,
+      "token": 3706,
+      "ear10": 0.9999938923629503,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 107,
+      "token": 271,
+      "ear10": 0.988981214818592,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 108,
+      "token": 671,
+      "ear10": 0.8696670920733484,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 109,
+      "token": 11014,
+      "ear10": 0.9444462140485221,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 110,
+      "token": 10725,
+      "ear10": 0.744634771837417,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 111,
+      "token": 513,
+      "ear10": 0.9457059198190692,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 112,
+      "token": 33755,
+      "ear10": 0.940561919391729,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 113,
+      "token": 436,
+      "ear10": 0.5574712709077579,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 114,
+      "token": 1114,
+      "ear10": 0.9945023620323005,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 115,
+      "token": 33147,
+      "ear10": 0.8042600683976421,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 116,
+      "token": 582,
+      "ear10": 0.9949781073298964,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 117,
+      "token": 36375,
+      "ear10": 0.9998579259291561,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 118,
+      "token": 734,
+      "ear10": 0.6365275691177719,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 119,
+      "token": 11014,
+      "ear10": 0.9999883047192766,
+      "top1_agreement": true,
+      "top5_overlap": 0.2
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 120,
+      "token": 79889,
+      "ear10": 0.9999659816746391,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 121,
+      "token": 36443,
+      "ear10": 0.9999924323134144,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 122,
+      "token": 13055,
+      "ear10": 0.9998489608163625,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 123,
+      "token": 70765,
+      "ear10": 0.9999805118062047,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 124,
+      "token": 305,
+      "ear10": 0.9597138284152078,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 125,
+      "token": 270,
+      "ear10": 0.9988202343662944,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 126,
+      "token": 2573,
+      "ear10": 0.9999271868142059,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d6d25c53",
+      "position": 127,
+      "token": 3277,
+      "ear10": 0.9999813175717905,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 0,
+      "token": 372,
+      "ear10": 0.3010067380683597,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 1,
+      "token": 20673,
+      "ear10": 0.8344614188849737,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 2,
+      "token": 2446,
+      "ear10": 0.7498717384586115,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 3,
+      "token": 271,
+      "ear10": 0.8518914962047235,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 4,
+      "token": 17774,
+      "ear10": 0.44536977568917824,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 5,
+      "token": 4869,
+      "ear10": 0.9754167049520667,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 6,
+      "token": 1234,
+      "ear10": 0.7013642022614758,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 7,
+      "token": 8434,
+      "ear10": 0.8314854528990362,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 8,
+      "token": 2924,
+      "ear10": 0.6924369588914547,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 9,
+      "token": 943,
+      "ear10": 0.8680253019222961,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 10,
+      "token": 10217,
+      "ear10": 0.9240736184916529,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 11,
+      "token": 918,
+      "ear10": 0.999999797458665,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 12,
+      "token": 14,
+      "ear10": 0.7131045386038142,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 13,
+      "token": 270,
+      "ear10": 0.5485620613109661,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 14,
+      "token": 34788,
+      "ear10": 0.8841100913284659,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 15,
+      "token": 45750,
+      "ear10": 0.6934516705145408,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 16,
+      "token": 538,
+      "ear10": 0.9487743863819146,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 17,
+      "token": 471,
+      "ear10": 0.7687395039394179,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 18,
+      "token": 14638,
+      "ear10": 0.9999911355606373,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 19,
+      "token": 8519,
+      "ear10": 0.9999753970604772,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 20,
+      "token": 19,
+      "ear10": 0.9999912278889732,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 21,
+      "token": 42936,
+      "ear10": 0.40457814658135227,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 22,
+      "token": 5395,
+      "ear10": 0.9645526477483157,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 23,
+      "token": 2272,
+      "ear10": 0.9999893006393854,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 24,
+      "token": 14765,
+      "ear10": 0.9999685674703787,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 25,
+      "token": 2193,
+      "ear10": 0.9999979424559177,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 26,
+      "token": 24159,
+      "ear10": 0.722859621484676,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 27,
+      "token": 14638,
+      "ear10": 0.9999522207110403,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 28,
+      "token": 8519,
+      "ear10": 0.9999976372206525,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 29,
+      "token": 19,
+      "ear10": 0.9999988500813539,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 30,
+      "token": 17,
+      "ear10": 0.9999966368389902,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 31,
+      "token": 17315,
+      "ear10": 0.999730890687172,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 32,
+      "token": 918,
+      "ear10": 0.9999999403838556,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 33,
+      "token": 66,
+      "ear10": 0.9992564544358792,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 34,
+      "token": 9682,
+      "ear10": 0.6613367914349108,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 35,
+      "token": 19,
+      "ear10": 0.991367159415781,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 36,
+      "token": 16,
+      "ear10": 0.9998813242634675,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 37,
+      "token": 2355,
+      "ear10": 0.8924513281234551,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 38,
+      "token": 22651,
+      "ear10": 0.9132413711331178,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 39,
+      "token": 4374,
+      "ear10": 0.9998246709284733,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 40,
+      "token": 1465,
+      "ear10": 0.9999888918932518,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 41,
+      "token": 721,
+      "ear10": 0.9488914104981141,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 42,
+      "token": 22,
+      "ear10": 0.9998434716276433,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 43,
+      "token": 32958,
+      "ear10": 0.8621593560200952,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 44,
+      "token": 2123,
+      "ear10": 0.9613271317712268,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 45,
+      "token": 5300,
+      "ear10": 0.7357205492454476,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 46,
+      "token": 58369,
+      "ear10": 0.9967993330862398,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 47,
+      "token": 295,
+      "ear10": 0.7237676197389568,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 48,
+      "token": 270,
+      "ear10": 0.9702307238112273,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 49,
+      "token": 10164,
+      "ear10": 0.8866649085213448,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 50,
+      "token": 10217,
+      "ear10": 0.6992183392503362,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 51,
+      "token": 918,
+      "ear10": 0.9999999216665196,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 52,
+      "token": 7917,
+      "ear10": 0.9975479579901264,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 53,
+      "token": 33,
+      "ear10": 0.8646839649333119,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 54,
+      "token": 1166,
+      "ear10": 0.9336990424509697,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 55,
+      "token": 17228,
+      "ear10": 0.7904660081854541,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 56,
+      "token": 5566,
+      "ear10": 0.6700437760030091,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 57,
+      "token": 3608,
+      "ear10": 0.9753317300842893,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 58,
+      "token": 73249,
+      "ear10": 0.9955496701360591,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 59,
+      "token": 565,
+      "ear10": 0.9878301957210011,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 60,
+      "token": 8391,
+      "ear10": 0.9999985207746486,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 61,
+      "token": 15923,
+      "ear10": 0.9999833067632772,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 62,
+      "token": 5042,
+      "ear10": 0.9923708228072042,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 63,
+      "token": 2272,
+      "ear10": 0.9999624774113579,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 64,
+      "token": 14765,
+      "ear10": 0.9996593378951734,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 65,
+      "token": 2193,
+      "ear10": 0.999996357195473,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 66,
+      "token": 24159,
+      "ear10": 0.9999439383790429,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 67,
+      "token": 14638,
+      "ear10": 0.999960801849736,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 68,
+      "token": 8519,
+      "ear10": 0.9999857666301304,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 69,
+      "token": 19,
+      "ear10": 0.999997968418753,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 70,
+      "token": 17,
+      "ear10": 0.9999902961122981,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 71,
+      "token": 17315,
+      "ear10": 0.9999696519254715,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 72,
+      "token": 918,
+      "ear10": 0.9999999827913243,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 73,
+      "token": 26432,
+      "ear10": 0.9999944502850027,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 74,
+      "token": 64258,
+      "ear10": 0.9999971923012957,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 75,
+      "token": 7923,
+      "ear10": 0.9999919770282634,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 76,
+      "token": 66469,
+      "ear10": 0.9999933491804474,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 77,
+      "token": 97246,
+      "ear10": 0.999883580288018,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 78,
+      "token": 17,
+      "ear10": 0.9999962056649602,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 79,
+      "token": 35102,
+      "ear10": 0.9999996453149901,
+      "top1_agreement": true,
+      "top5_overlap": 0.2
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 80,
+      "token": 17145,
+      "ear10": 0.9999995625021623,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 81,
+      "token": 369,
+      "ear10": 0.9999048770634064,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 82,
+      "token": 568,
+      "ear10": 0.9999947035752914,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 83,
+      "token": 66,
+      "ear10": 0.9986737893282599,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 84,
+      "token": 305,
+      "ear10": 0.7589533110342737,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 85,
+      "token": 1539,
+      "ear10": 0.6047435611883853,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 86,
+      "token": 11693,
+      "ear10": 0.8156833902072983,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 87,
+      "token": 3608,
+      "ear10": 0.9999688285135162,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 88,
+      "token": 2533,
+      "ear10": 0.9999843651740618,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 89,
+      "token": 918,
+      "ear10": 0.9999999650986348,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 90,
+      "token": 15020,
+      "ear10": 0.99985026812512,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 91,
+      "token": 16781,
+      "ear10": 0.9827779950341652,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 92,
+      "token": 790,
+      "ear10": 0.6240531039244274,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 93,
+      "token": 5847,
+      "ear10": 0.6292646597458748,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 94,
+      "token": 1119,
+      "ear10": 0.9998993480416398,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 95,
+      "token": 22651,
+      "ear10": 0.99992729979334,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 96,
+      "token": 4374,
+      "ear10": 0.9999664929548493,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 97,
+      "token": 1465,
+      "ear10": 0.9999987895101241,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 98,
+      "token": 6536,
+      "ear10": 0.935695695690037,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 99,
+      "token": 295,
+      "ear10": 0.5092124256531475,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 100,
+      "token": 270,
+      "ear10": 0.9949312353820577,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 101,
+      "token": 6009,
+      "ear10": 0.856616089826878,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 102,
+      "token": 264,
+      "ear10": 0.9999750014070936,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 103,
+      "token": 16,
+      "ear10": 0.8827610885017554,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 104,
+      "token": 1166,
+      "ear10": 0.9318781489245872,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 105,
+      "token": 14445,
+      "ear10": 0.6273265329370861,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 106,
+      "token": 1234,
+      "ear10": 0.9902700701544287,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 107,
+      "token": 31159,
+      "ear10": 0.8355958653275668,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 108,
+      "token": 92684,
+      "ear10": 0.9999968257932438,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 109,
+      "token": 14,
+      "ear10": 0.7776736178645276,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 110,
+      "token": 5582,
+      "ear10": 0.6125944545860659,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 111,
+      "token": 260,
+      "ear10": 0.7344410293057251,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 112,
+      "token": 4912,
+      "ear10": 0.9051394633481576,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 113,
+      "token": 304,
+      "ear10": 0.9997222285149363,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 114,
+      "token": 411,
+      "ear10": 0.8912492026032212,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 115,
+      "token": 2137,
+      "ear10": 0.9862008572552771,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 116,
+      "token": 2411,
+      "ear10": 0.9519445205016762,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 117,
+      "token": 42936,
+      "ear10": 0.7359543309530956,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 118,
+      "token": 5395,
+      "ear10": 0.9328291606393019,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 119,
+      "token": 2272,
+      "ear10": 0.9999884320962125,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 120,
+      "token": 90,
+      "ear10": 0.9994379698843111,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 121,
+      "token": 2193,
+      "ear10": 0.9999912063018176,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 122,
+      "token": 2731,
+      "ear10": 0.9999243899808897,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 123,
+      "token": 4247,
+      "ear10": 0.9996375707501405,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 124,
+      "token": 69,
+      "ear10": 0.9999923224034432,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 125,
+      "token": 350,
+      "ear10": 0.9999985406268135,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 126,
+      "token": 17,
+      "ear10": 0.9999753383916191,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-6a64ad44",
+      "position": 127,
+      "token": 19027,
+      "ear10": 0.9993441512135672,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 0,
+      "token": 372,
+      "ear10": 0.7062642279307904,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 1,
+      "token": 20673,
+      "ear10": 0.9056878882495228,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 2,
+      "token": 9658,
+      "ear10": 0.5255161312491664,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 3,
+      "token": 271,
+      "ear10": 0.8024850982430644,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 4,
+      "token": 795,
+      "ear10": 0.2545021408687684,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 5,
+      "token": 1999,
+      "ear10": 0.9479530098004145,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 6,
+      "token": 270,
+      "ear10": 0.9793933343309389,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 7,
+      "token": 3967,
+      "ear10": 0.9873171137796841,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 8,
+      "token": 4869,
+      "ear10": 0.9732212437153586,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 9,
+      "token": 362,
+      "ear10": 0.9909021625909032,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 10,
+      "token": 271,
+      "ear10": 0.9309459949135505,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 11,
+      "token": 671,
+      "ear10": 0.5681905616352212,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 12,
+      "token": 3967,
+      "ear10": 0.9700612799448959,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 13,
+      "token": 26422,
+      "ear10": 0.7933920738592111,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 14,
+      "token": 260,
+      "ear10": 0.9611347950401629,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 15,
+      "token": 8068,
+      "ear10": 0.49332983165443334,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 16,
+      "token": 35155,
+      "ear10": 0.9508069827984913,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 17,
+      "token": 334,
+      "ear10": 0.7940393642324604,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 18,
+      "token": 4493,
+      "ear10": 0.9999946597589289,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 19,
+      "token": 264,
+      "ear10": 0.9999684701586662,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 20,
+      "token": 72,
+      "ear10": 0.9993730254499406,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 21,
+      "token": 35312,
+      "ear10": 0.9946063398435054,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 22,
+      "token": 2765,
+      "ear10": 0.7843615161676637,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 23,
+      "token": 270,
+      "ear10": 0.9780592298802127,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 24,
+      "token": 2619,
+      "ear10": 0.6377604008743039,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 25,
+      "token": 110987,
+      "ear10": 0.9990520086015915,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 26,
+      "token": 111655,
+      "ear10": 0.9784164418236209,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 27,
+      "token": 54961,
+      "ear10": 0.5579352007566019,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 28,
+      "token": 2689,
+      "ear10": 0.9780841634427576,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 29,
+      "token": 1715,
+      "ear10": 0.9999732340187428,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 30,
+      "token": 34929,
+      "ear10": 0.9999999632381841,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 31,
+      "token": 223,
+      "ear10": 0.9483031019628106,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 32,
+      "token": 19,
+      "ear10": 0.9999757908047524,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 33,
+      "token": 47,
+      "ear10": 0.9953302936994541,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 34,
+      "token": 9607,
+      "ear10": 0.7034685187730891,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 35,
+      "token": 377,
+      "ear10": 0.880999450702185,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 36,
+      "token": 9607,
+      "ear10": 0.9989885504843391,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 37,
+      "token": 1683,
+      "ear10": 0.999997291168237,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 38,
+      "token": 42499,
+      "ear10": 0.870955134715975,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 39,
+      "token": 15383,
+      "ear10": 0.7836227853682423,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 40,
+      "token": 7172,
+      "ear10": 0.9341609594714563,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 41,
+      "token": 538,
+      "ear10": 0.6830187422409716,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 42,
+      "token": 270,
+      "ear10": 0.9991051472684666,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 43,
+      "token": 7231,
+      "ear10": 0.5954493837416228,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 44,
+      "token": 9708,
+      "ear10": 0.42539379572574887,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 45,
+      "token": 979,
+      "ear10": 0.9868737769054928,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 46,
+      "token": 15,
+      "ear10": 0.9869727026197679,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 47,
+      "token": 19633,
+      "ear10": 0.7210928731748463,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 48,
+      "token": 270,
+      "ear10": 0.6389332197125941,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 49,
+      "token": 20928,
+      "ear10": 0.8060170557962019,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 50,
+      "token": 7110,
+      "ear10": 0.8276329442799275,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 51,
+      "token": 28,
+      "ear10": 0.5467250747874494,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 52,
+      "token": 334,
+      "ear10": 0.9595672308423572,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 53,
+      "token": 4493,
+      "ear10": 0.999994330417773,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 54,
+      "token": 264,
+      "ear10": 0.9999846308351406,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 55,
+      "token": 72,
+      "ear10": 0.999901416756865,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 56,
+      "token": 345,
+      "ear10": 0.8325177989179435,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 57,
+      "token": 19,
+      "ear10": 0.992374926700727,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 58,
+      "token": 14,
+      "ear10": 0.9693979284264593,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 59,
+      "token": 3608,
+      "ear10": 0.5886187861068756,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 60,
+      "token": 10554,
+      "ear10": 0.4261303642766048,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 61,
+      "token": 47072,
+      "ear10": 0.9035686759127882,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 62,
+      "token": 223,
+      "ear10": 0.9680755587467135,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 63,
+      "token": 22,
+      "ear10": 0.999882697695621,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 64,
+      "token": 16781,
+      "ear10": 0.9984323471673224,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 65,
+      "token": 3608,
+      "ear10": 0.9716110155239458,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 66,
+      "token": 89,
+      "ear10": 0.999905964789297,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 67,
+      "token": 1896,
+      "ear10": 0.9999719119034947,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 68,
+      "token": 1425,
+      "ear10": 0.9999673822358521,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 69,
+      "token": 223,
+      "ear10": 0.9289089286853802,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 70,
+      "token": 19,
+      "ear10": 0.9999548540231674,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 71,
+      "token": 16781,
+      "ear10": 0.9998000571032395,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 72,
+      "token": 36994,
+      "ear10": 0.9653776327990564,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 73,
+      "token": 4346,
+      "ear10": 0.9410162454415626,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 74,
+      "token": 223,
+      "ear10": 0.9877383972817175,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 75,
+      "token": 16006,
+      "ear10": 0.9999991266769729,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 76,
+      "token": 14,
+      "ear10": 0.899609759189497,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 77,
+      "token": 5238,
+      "ear10": 0.9959791564607935,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 78,
+      "token": 223,
+      "ear10": 0.9944139967838609,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 79,
+      "token": 2892,
+      "ear10": 0.999259119206471,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 80,
+      "token": 14,
+      "ear10": 0.9171960184998028,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 81,
+      "token": 716,
+      "ear10": 0.843083052944923,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 82,
+      "token": 15,
+      "ear10": 0.9999567212897184,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 83,
+      "token": 10554,
+      "ear10": 0.9999985580987077,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 84,
+      "token": 56734,
+      "ear10": 0.9999882629319289,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 85,
+      "token": 223,
+      "ear10": 0.9998809327006376,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 86,
+      "token": 4870,
+      "ear10": 0.9991670718885423,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 87,
+      "token": 85,
+      "ear10": 0.7759011619588768,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 88,
+      "token": 14,
+      "ear10": 0.9976009696378658,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 89,
+      "token": 5217,
+      "ear10": 0.9987295591095093,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 90,
+      "token": 56734,
+      "ear10": 0.7601159417927883,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 91,
+      "token": 223,
+      "ear10": 0.9999763199226821,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 92,
+      "token": 4314,
+      "ear10": 0.9999111596478204,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 93,
+      "token": 85,
+      "ear10": 0.9994237343010772,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 94,
+      "token": 16,
+      "ear10": 0.8881226326215228,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 95,
+      "token": 12443,
+      "ear10": 0.7348617837899781,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 96,
+      "token": 687,
+      "ear10": 0.9998250099513506,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 97,
+      "token": 710,
+      "ear10": 0.8569269392318273,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 98,
+      "token": 223,
+      "ear10": 0.9367604273688538,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 99,
+      "token": 22,
+      "ear10": 0.9999944737005095,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 100,
+      "token": 9720,
+      "ear10": 0.9997297268660633,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 101,
+      "token": 16649,
+      "ear10": 0.9079624622742741,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 102,
+      "token": 304,
+      "ear10": 0.9274985282443012,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 103,
+      "token": 15982,
+      "ear10": 0.997999117337802,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 104,
+      "token": 418,
+      "ear10": 0.654936747418479,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 105,
+      "token": 6319,
+      "ear10": 0.6938224241134118,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 106,
+      "token": 223,
+      "ear10": 0.9098181074974742,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 107,
+      "token": 2892,
+      "ear10": 0.9999948108397011,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 108,
+      "token": 2364,
+      "ear10": 0.8947867252120373,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 109,
+      "token": 6618,
+      "ear10": 0.9999984917754399,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 110,
+      "token": 9607,
+      "ear10": 0.9322264735185823,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 111,
+      "token": 5238,
+      "ear10": 0.6434134382047278,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 112,
+      "token": 305,
+      "ear10": 0.6800188075187004,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 113,
+      "token": 28729,
+      "ear10": 0.818723666004158,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 114,
+      "token": 17448,
+      "ear10": 0.9845248355789077,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 115,
+      "token": 29,
+      "ear10": 0.7770132980736442,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 116,
+      "token": 6409,
+      "ear10": 0.817301399405262,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 117,
+      "token": 418,
+      "ear10": 0.8554455104003931,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 118,
+      "token": 260,
+      "ear10": 0.9874137812093486,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 119,
+      "token": 15360,
+      "ear10": 0.9998836837797691,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 120,
+      "token": 5610,
+      "ear10": 0.9999284086157146,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 121,
+      "token": 855,
+      "ear10": 0.9812087321212586,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 122,
+      "token": 3608,
+      "ear10": 0.9997505585510845,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 123,
+      "token": 62918,
+      "ear10": 0.9999988735540434,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 124,
+      "token": 17856,
+      "ear10": 0.9999846697550119,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 125,
+      "token": 376,
+      "ear10": 0.9999998122809128,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 126,
+      "token": 66,
+      "ear10": 0.9997382319712145,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d62-72b7",
+      "position": 127,
+      "token": 17,
+      "ear10": 0.3759811423920544,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 0,
+      "token": 5,
+      "ear10": 0.9361962507007896,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 1,
+      "token": 20673,
+      "ear10": 0.9788549154001083,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 2,
+      "token": 9658,
+      "ear10": 0.994605141704676,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 3,
+      "token": 28,
+      "ear10": 0.9209532196160991,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 4,
+      "token": 374,
+      "ear10": 0.9785531179668088,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 5,
+      "token": 3699,
+      "ear10": 0.9999918462161378,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 6,
+      "token": 47,
+      "ear10": 0.9999961571762109,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 7,
+      "token": 37605,
+      "ear10": 0.9369646123208903,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 8,
+      "token": 5871,
+      "ear10": 0.9824576573739287,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 9,
+      "token": 106134,
+      "ear10": 0.9999954330832941,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 10,
+      "token": 47266,
+      "ear10": 0.5339401593717281,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 11,
+      "token": 377,
+      "ear10": 0.9416149735034318,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 12,
+      "token": 9607,
+      "ear10": 0.9721784752479433,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 13,
+      "token": 1683,
+      "ear10": 0.9999984310287978,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 14,
+      "token": 271,
+      "ear10": 0.9996293339777546,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 15,
+      "token": 372,
+      "ear10": 0.9781065651498775,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 16,
+      "token": 1999,
+      "ear10": 0.9829858995236815,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 17,
+      "token": 270,
+      "ear10": 0.9984808556983015,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 18,
+      "token": 3967,
+      "ear10": 0.991435780382036,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 19,
+      "token": 4869,
+      "ear10": 0.9940216878091429,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 20,
+      "token": 362,
+      "ear10": 0.9997373881256048,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 21,
+      "token": 201,
+      "ear10": 0.7224143475045378,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 22,
+      "token": 671,
+      "ear10": 0.9928262708148001,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 23,
+      "token": 3967,
+      "ear10": 0.8471696979910094,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 24,
+      "token": 12122,
+      "ear10": 0.8789436540235521,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 25,
+      "token": 260,
+      "ear10": 0.9136842045019887,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 26,
+      "token": 374,
+      "ear10": 0.9866820996301439,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 27,
+      "token": 3699,
+      "ear10": 0.999955246259648,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 28,
+      "token": 47,
+      "ear10": 0.9999989915035326,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 29,
+      "token": 15012,
+      "ear10": 0.9098028232776658,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 30,
+      "token": 377,
+      "ear10": 0.7985854873483486,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 31,
+      "token": 3608,
+      "ear10": 0.9594337671047842,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 32,
+      "token": 25164,
+      "ear10": 0.9999931607844974,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 33,
+      "token": 1683,
+      "ear10": 0.9999988188742407,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 34,
+      "token": 66,
+      "ear10": 0.9998309617930317,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 35,
+      "token": 343,
+      "ear10": 0.6264831358627997,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 36,
+      "token": 65103,
+      "ear10": 0.8330417526060236,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 37,
+      "token": 37094,
+      "ear10": 0.9999870112693028,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 38,
+      "token": 14,
+      "ear10": 0.9957998038377947,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 39,
+      "token": 223,
+      "ear10": 0.9992882922070292,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 40,
+      "token": 22,
+      "ear10": 0.9999922934065676,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 41,
+      "token": 4792,
+      "ear10": 0.9998531111767883,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 42,
+      "token": 18086,
+      "ear10": 0.9662303250415356,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 43,
+      "token": 18,
+      "ear10": 0.9999604297661763,
+      "top1_agreement": true,
+      "top5_overlap": 0.2
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 44,
+      "token": 11,
+      "ear10": 0.932260106021934,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 45,
+      "token": 14914,
+      "ear10": 0.989807188048842,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 46,
+      "token": 3608,
+      "ear10": 0.9394639944301242,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 47,
+      "token": 1239,
+      "ear10": 0.9996343648359375,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 48,
+      "token": 110614,
+      "ear10": 0.9999977790207051,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 49,
+      "token": 11775,
+      "ear10": 0.9999263944934756,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 50,
+      "token": 66035,
+      "ear10": 0.9999979236273329,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 51,
+      "token": 19566,
+      "ear10": 0.9999999659977948,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 52,
+      "token": 21,
+      "ear10": 0.9999998706536593,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 53,
+      "token": 16,
+      "ear10": 0.9999960716602404,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 54,
+      "token": 24,
+      "ear10": 0.9999017496873882,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 55,
+      "token": 15,
+      "ear10": 0.9999909690100186,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 56,
+      "token": 1477,
+      "ear10": 0.9999999388408615,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 57,
+      "token": 36,
+      "ear10": 0.9999998986095405,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 58,
+      "token": 6526,
+      "ear10": 0.9999898130882203,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 59,
+      "token": 57,
+      "ear10": 0.9999882165084171,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 60,
+      "token": 51,
+      "ear10": 0.9999999852559348,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 61,
+      "token": 5871,
+      "ear10": 0.9999780189246151,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 62,
+      "token": 40,
+      "ear10": 0.9999996174502267,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 63,
+      "token": 926,
+      "ear10": 0.9999995247368341,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 64,
+      "token": 15,
+      "ear10": 0.9999958483546042,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 65,
+      "token": 15918,
+      "ear10": 0.9999972360664685,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 66,
+      "token": 22,
+      "ear10": 0.9999997663424585,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 67,
+      "token": 37419,
+      "ear10": 0.899745092852335,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 68,
+      "token": 334,
+      "ear10": 0.9333164030113509,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 69,
+      "token": 2004,
+      "ear10": 0.9535371569686175,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 70,
+      "token": 62284,
+      "ear10": 0.9998702501198288,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 71,
+      "token": 35312,
+      "ear10": 0.9980376245857452,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 72,
+      "token": 32093,
+      "ear10": 0.77989697651219,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 73,
+      "token": 16649,
+      "ear10": 0.9043628457126576,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 74,
+      "token": 418,
+      "ear10": 0.9999294324950307,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 75,
+      "token": 6892,
+      "ear10": 0.8269467849674879,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 76,
+      "token": 22104,
+      "ear10": 0.9994040591929929,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 77,
+      "token": 305,
+      "ear10": 0.9657392618990968,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 78,
+      "token": 9285,
+      "ear10": 0.9608578963344381,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 79,
+      "token": 2619,
+      "ear10": 0.9168205347449674,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 80,
+      "token": 15566,
+      "ear10": 0.9989596887827196,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 81,
+      "token": 5238,
+      "ear10": 0.9936161422310772,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 82,
+      "token": 666,
+      "ear10": 0.882456954014289,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 83,
+      "token": 2136,
+      "ear10": 0.8407599452727403,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 84,
+      "token": 270,
+      "ear10": 0.9990948224582308,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 85,
+      "token": 2645,
+      "ear10": 0.9999351948923753,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 86,
+      "token": 52605,
+      "ear10": 0.8466386966628255,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 87,
+      "token": 1009,
+      "ear10": 0.9085262365758615,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 88,
+      "token": 5221,
+      "ear10": 0.9783436727508936,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 89,
+      "token": 17840,
+      "ear10": 0.9906883121234401,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 90,
+      "token": 9296,
+      "ear10": 0.9999643477471619,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 91,
+      "token": 6352,
+      "ear10": 0.6619941789390985,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 92,
+      "token": 3608,
+      "ear10": 0.9058704693523819,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 93,
+      "token": 61,
+      "ear10": 0.9999081740182553,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 94,
+      "token": 37947,
+      "ear10": 0.9999761019530847,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 95,
+      "token": 63,
+      "ear10": 0.998899532884351,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 96,
+      "token": 66,
+      "ear10": 0.9765536818255375,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 97,
+      "token": 14889,
+      "ear10": 0.9488971932854683,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 98,
+      "token": 305,
+      "ear10": 0.9931169390559331,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 99,
+      "token": 3214,
+      "ear10": 0.5496058127346338,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 100,
+      "token": 99938,
+      "ear10": 0.9967394169955434,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 101,
+      "token": 411,
+      "ear10": 0.736346529618957,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 102,
+      "token": 3287,
+      "ear10": 0.9998590566928878,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 103,
+      "token": 16,
+      "ear10": 0.9783853258877081,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 104,
+      "token": 455,
+      "ear10": 0.5698674429246067,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 105,
+      "token": 7231,
+      "ear10": 0.5887118729702364,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 106,
+      "token": 344,
+      "ear10": 0.9041832172342237,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 107,
+      "token": 304,
+      "ear10": 0.995940021923717,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 108,
+      "token": 11167,
+      "ear10": 0.9071908016201524,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 109,
+      "token": 890,
+      "ear10": 0.9603719948571459,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 110,
+      "token": 260,
+      "ear10": 0.9998008711053014,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 111,
+      "token": 2619,
+      "ear10": 0.9594374350353156,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 112,
+      "token": 13648,
+      "ear10": 0.9991684389179097,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 113,
+      "token": 14,
+      "ear10": 0.9998045220179076,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 114,
+      "token": 3375,
+      "ear10": 0.9990553786174705,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 115,
+      "token": 6892,
+      "ear10": 0.9831122838676749,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 116,
+      "token": 9296,
+      "ear10": 0.9962494192929057,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 117,
+      "token": 666,
+      "ear10": 0.9848313101266594,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 118,
+      "token": 832,
+      "ear10": 0.9922174547234932,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 119,
+      "token": 270,
+      "ear10": 0.9541996174486111,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 120,
+      "token": 2645,
+      "ear10": 0.9999952574160459,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 121,
+      "token": 21658,
+      "ear10": 0.9867396557517112,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 122,
+      "token": 890,
+      "ear10": 0.9911668729866847,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 123,
+      "token": 304,
+      "ear10": 0.9999939663642957,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 124,
+      "token": 260,
+      "ear10": 0.9991739420327024,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 125,
+      "token": 6461,
+      "ear10": 0.9705213508775777,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 126,
+      "token": 14,
+      "ear10": 0.9981015090739854,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-338d7272",
+      "position": 127,
+      "token": 344,
+      "ear10": 0.9693418921391777,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 0,
+      "token": 5,
+      "ear10": 0.5485298159394367,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 1,
+      "token": 20673,
+      "ear10": 0.9973580895591068,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 2,
+      "token": 2446,
+      "ear10": 0.4371781797238249,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 3,
+      "token": 271,
+      "ear10": 0.8850129819119877,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 4,
+      "token": 372,
+      "ear10": 0.3928414746278043,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 5,
+      "token": 1999,
+      "ear10": 0.9442253180096487,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 6,
+      "token": 270,
+      "ear10": 0.985567550247723,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 7,
+      "token": 3967,
+      "ear10": 0.9982089621796577,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 8,
+      "token": 4869,
+      "ear10": 0.994578110918849,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 9,
+      "token": 362,
+      "ear10": 0.9971155407668436,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 10,
+      "token": 271,
+      "ear10": 0.998157230666918,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 11,
+      "token": 671,
+      "ear10": 0.985949572403112,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 12,
+      "token": 3967,
+      "ear10": 0.9915782760797236,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 13,
+      "token": 21361,
+      "ear10": 0.5909758225124977,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 14,
+      "token": 260,
+      "ear10": 0.9859317356270079,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 15,
+      "token": 2619,
+      "ear10": 0.9043830421787219,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 16,
+      "token": 1795,
+      "ear10": 0.9981327477928585,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 17,
+      "token": 38593,
+      "ear10": 0.9997094904492486,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 18,
+      "token": 27257,
+      "ear10": 0.8365887538998291,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 19,
+      "token": 13973,
+      "ear10": 0.999474527548298,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 20,
+      "token": 14626,
+      "ear10": 0.9646221250075521,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 21,
+      "token": 666,
+      "ear10": 0.5775292196127819,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 22,
+      "token": 362,
+      "ear10": 0.6432238166531022,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 23,
+      "token": 260,
+      "ear10": 0.7147108743647048,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 24,
+      "token": 2775,
+      "ear10": 0.7929166195966214,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 25,
+      "token": 3252,
+      "ear10": 0.9479804200410372,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 26,
+      "token": 582,
+      "ear10": 0.8709419269365134,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 27,
+      "token": 72836,
+      "ear10": 0.8104779392668916,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 28,
+      "token": 12370,
+      "ear10": 0.9999970289440194,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 29,
+      "token": 3973,
+      "ear10": 0.9999978807664919,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 30,
+      "token": 4,
+      "ear10": 0.8444909293278414,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 31,
+      "token": 377,
+      "ear10": 0.997954696828852,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 32,
+      "token": 3608,
+      "ear10": 0.6325083431946886,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 33,
+      "token": 25164,
+      "ear10": 0.9999994733964961,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 34,
+      "token": 1683,
+      "ear10": 0.999999490343786,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 35,
+      "token": 16781,
+      "ear10": 0.9174244250094276,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 36,
+      "token": 4866,
+      "ear10": 0.5470228568831909,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 37,
+      "token": 304,
+      "ear10": 0.7066520991508137,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 38,
+      "token": 3608,
+      "ear10": 0.8998181468806113,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 39,
+      "token": 84,
+      "ear10": 0.9999965899877363,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 40,
+      "token": 9921,
+      "ear10": 0.9999999804049838,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 41,
+      "token": 6761,
+      "ear10": 0.999998694636822,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 42,
+      "token": 15401,
+      "ear10": 0.9999998073098519,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 43,
+      "token": 7549,
+      "ear10": 0.999999703430996,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 44,
+      "token": 630,
+      "ear10": 0.999998846745482,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 45,
+      "token": 34414,
+      "ear10": 0.9999954970339311,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 46,
+      "token": 41655,
+      "ear10": 0.9999974819639385,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 47,
+      "token": 15,
+      "ear10": 0.9999988687636137,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 48,
+      "token": 939,
+      "ear10": 0.9999994888125082,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 49,
+      "token": 25543,
+      "ear10": 0.9999688867315595,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 50,
+      "token": 1349,
+      "ear10": 0.9999998329967642,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 51,
+      "token": 17,
+      "ear10": 0.9999477145687061,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 52,
+      "token": 49113,
+      "ear10": 0.9999874758280021,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 53,
+      "token": 1761,
+      "ear10": 0.9999931808805905,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 54,
+      "token": 26887,
+      "ear10": 0.9999966376637399,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 55,
+      "token": 37419,
+      "ear10": 0.9558826624428535,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 56,
+      "token": 455,
+      "ear10": 0.9469566222419662,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 57,
+      "token": 7231,
+      "ear10": 0.3468956651094153,
+      "top1_agreement": false,
+      "top5_overlap": 0.2
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 58,
+      "token": 12038,
+      "ear10": 0.6837924403538391,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 59,
+      "token": 979,
+      "ear10": 0.5320281283788483,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 60,
+      "token": 15,
+      "ear10": 0.8032396624787116,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 61,
+      "token": 2619,
+      "ear10": 0.9940001438971742,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 62,
+      "token": 10720,
+      "ear10": 0.7772617948687383,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 63,
+      "token": 85,
+      "ear10": 0.9912910793837835,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 64,
+      "token": 304,
+      "ear10": 0.988701516149729,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 65,
+      "token": 1733,
+      "ear10": 0.9942006390304261,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 66,
+      "token": 11490,
+      "ear10": 0.9399934617791122,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 67,
+      "token": 3608,
+      "ear10": 0.9173186141428737,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 68,
+      "token": 84,
+      "ear10": 0.9969181567908013,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 69,
+      "token": 9921,
+      "ear10": 0.999999918898522,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 70,
+      "token": 6761,
+      "ear10": 0.999944883441768,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 71,
+      "token": 15401,
+      "ear10": 0.9999994785906915,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 72,
+      "token": 7549,
+      "ear10": 0.9999995552057741,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 73,
+      "token": 630,
+      "ear10": 0.9999996153693821,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 74,
+      "token": 34414,
+      "ear10": 0.9999884872882066,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 75,
+      "token": 41655,
+      "ear10": 0.9999983835968766,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 76,
+      "token": 15,
+      "ear10": 0.9999999022399038,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 77,
+      "token": 939,
+      "ear10": 0.9999999867547996,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 78,
+      "token": 25543,
+      "ear10": 0.9999917905241604,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 79,
+      "token": 1349,
+      "ear10": 0.9999999254007644,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 80,
+      "token": 19716,
+      "ear10": 0.999868222661023,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 81,
+      "token": 2048,
+      "ear10": 0.9999999414319286,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 82,
+      "token": 23706,
+      "ear10": 0.9999939742995626,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 83,
+      "token": 5770,
+      "ear10": 0.9999964459705956,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 84,
+      "token": 1964,
+      "ear10": 0.9999233695321424,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 85,
+      "token": 93569,
+      "ear10": 0.9999987062219039,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 86,
+      "token": 26887,
+      "ear10": 0.9999999897721957,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 87,
+      "token": 16781,
+      "ear10": 0.8000414930355889,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 88,
+      "token": 4868,
+      "ear10": 0.8074130029088101,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 89,
+      "token": 223,
+      "ear10": 0.9999355079146184,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 90,
+      "token": 21,
+      "ear10": 0.9999783729500311,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 91,
+      "token": 16,
+      "ear10": 0.9999975075339106,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 92,
+      "token": 20,
+      "ear10": 0.99999810764016,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 93,
+      "token": 294,
+      "ear10": 0.9998598741274364,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 94,
+      "token": 270,
+      "ear10": 0.5293484714798052,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 95,
+      "token": 4468,
+      "ear10": 0.9966926339881488,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 96,
+      "token": 111696,
+      "ear10": 0.7544064721485204,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 97,
+      "token": 33793,
+      "ear10": 0.9999958414056737,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 98,
+      "token": 17,
+      "ear10": 0.9997486274428264,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 99,
+      "token": 5976,
+      "ear10": 0.9999995825556881,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 100,
+      "token": 85359,
+      "ear10": 0.9999617320751363,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 101,
+      "token": 3095,
+      "ear10": 0.9999975396708383,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 102,
+      "token": 5920,
+      "ear10": 0.9999996019723592,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 103,
+      "token": 29955,
+      "ear10": 0.999982108353687,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 104,
+      "token": 27236,
+      "ear10": 0.9999997980638582,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 105,
+      "token": 2417,
+      "ear10": 0.9999979322685887,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 106,
+      "token": 15401,
+      "ear10": 0.9999999513309371,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 107,
+      "token": 50113,
+      "ear10": 0.9999910365926367,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 108,
+      "token": 2719,
+      "ear10": 0.9999944518637862,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 109,
+      "token": 26887,
+      "ear10": 0.9999395997403246,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 110,
+      "token": 16781,
+      "ear10": 0.9960594230302644,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 111,
+      "token": 270,
+      "ear10": 0.918142519682298,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 112,
+      "token": 6690,
+      "ear10": 0.9880483299870947,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 113,
+      "token": 4606,
+      "ear10": 0.9999724441959736,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 114,
+      "token": 4688,
+      "ear10": 0.9999460627700827,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 115,
+      "token": 8929,
+      "ear10": 0.7348247552963842,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 116,
+      "token": 3608,
+      "ear10": 0.9991019176545587,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 117,
+      "token": 72,
+      "ear10": 0.9999989969684864,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 118,
+      "token": 23,
+      "ear10": 0.9999987347573359,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 119,
+      "token": 70,
+      "ear10": 0.9999991436068953,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 120,
+      "token": 3565,
+      "ear10": 0.9999973351159517,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 121,
+      "token": 5920,
+      "ear10": 0.9999990232023437,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 122,
+      "token": 22,
+      "ear10": 0.9999694905582491,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 123,
+      "token": 16781,
+      "ear10": 0.9999308539374273,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 124,
+      "token": 270,
+      "ear10": 0.7195222594406911,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 125,
+      "token": 582,
+      "ear10": 0.9896427236966326,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 126,
+      "token": 84351,
+      "ear10": 0.9999274349180047,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-d8eb2b94",
+      "position": 127,
+      "token": 14961,
+      "ear10": 0.9999839825181953,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 0,
+      "token": 5,
+      "ear10": 0.6101808957720505,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 1,
+      "token": 20673,
+      "ear10": 0.995188384400292,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 2,
+      "token": 9658,
+      "ear10": 0.9886859673461231,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 3,
+      "token": 28,
+      "ear10": 0.9212871264598202,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 4,
+      "token": 327,
+      "ear10": 0.8391142410004027,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 5,
+      "token": 19385,
+      "ear10": 0.9557416830866895,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 6,
+      "token": 555,
+      "ear10": 0.9998747074541857,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 7,
+      "token": 1646,
+      "ear10": 0.9915088451317182,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 8,
+      "token": 19566,
+      "ear10": 0.999997228328166,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 9,
+      "token": 21,
+      "ear10": 0.9967582474576442,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 10,
+      "token": 16,
+      "ear10": 0.9999882940842851,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 11,
+      "token": 23,
+      "ear10": 0.9999974887796979,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 12,
+      "token": 15,
+      "ear10": 0.9956843359076148,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 13,
+      "token": 1477,
+      "ear10": 0.9999992220826626,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 14,
+      "token": 36,
+      "ear10": 0.999988762743408,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 15,
+      "token": 471,
+      "ear10": 0.6340192289390405,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 16,
+      "token": 1054,
+      "ear10": 0.9998046320578498,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 17,
+      "token": 2187,
+      "ear10": 0.9998975361148572,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 18,
+      "token": 24800,
+      "ear10": 0.8696511621060902,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 19,
+      "token": 42159,
+      "ear10": 0.9860752280017545,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 20,
+      "token": 271,
+      "ear10": 0.9989960784913897,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 21,
+      "token": 372,
+      "ear10": 0.9803288637351824,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 22,
+      "token": 1999,
+      "ear10": 0.9101670111248421,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 23,
+      "token": 270,
+      "ear10": 0.9947914257746465,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 24,
+      "token": 10037,
+      "ear10": 0.667312566598139,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 25,
+      "token": 37981,
+      "ear10": 0.986305121445272,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 26,
+      "token": 1884,
+      "ear10": 0.9979390829923626,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 27,
+      "token": 271,
+      "ear10": 0.9793130801842493,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 28,
+      "token": 671,
+      "ear10": 0.9997185905379341,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 29,
+      "token": 3967,
+      "ear10": 0.997866082164091,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 30,
+      "token": 5768,
+      "ear10": 0.8967878748843573,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 31,
+      "token": 396,
+      "ear10": 0.9915994136695263,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 32,
+      "token": 786,
+      "ear10": 0.989854037446434,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 33,
+      "token": 327,
+      "ear10": 0.9554297802785197,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 34,
+      "token": 19385,
+      "ear10": 0.9999912748463975,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 35,
+      "token": 555,
+      "ear10": 0.9999652388360608,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 36,
+      "token": 14914,
+      "ear10": 0.5255450034568918,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 37,
+      "token": 294,
+      "ear10": 0.4806926017950178,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 38,
+      "token": 1646,
+      "ear10": 0.563365831492913,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 39,
+      "token": 19566,
+      "ear10": 0.9999976413381311,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 40,
+      "token": 21,
+      "ear10": 0.9949924377122563,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 41,
+      "token": 16,
+      "ear10": 0.9999872666230737,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 42,
+      "token": 23,
+      "ear10": 0.9999994575766313,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 43,
+      "token": 15,
+      "ear10": 0.9998307651787359,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 44,
+      "token": 1477,
+      "ear10": 0.9999998454147058,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 45,
+      "token": 36,
+      "ear10": 0.9999997702975907,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 46,
+      "token": 344,
+      "ear10": 0.6800710940487096,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 47,
+      "token": 15863,
+      "ear10": 0.9866028705632781,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 48,
+      "token": 107121,
+      "ear10": 0.4468143232347741,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 49,
+      "token": 126010,
+      "ear10": 0.4961349516869655,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 50,
+      "token": 5238,
+      "ear10": 0.9933384509574117,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 51,
+      "token": 2136,
+      "ear10": 0.8306920869730131,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 52,
+      "token": 11359,
+      "ear10": 0.7593057573705178,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 53,
+      "token": 14,
+      "ear10": 0.6893621466461314,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 54,
+      "token": 411,
+      "ear10": 0.5638923859016397,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 55,
+      "token": 31484,
+      "ear10": 0.757495484218369,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 56,
+      "token": 42039,
+      "ear10": 0.987753903735691,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 57,
+      "token": 294,
+      "ear10": 0.9977080232057421,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 58,
+      "token": 270,
+      "ear10": 0.7896394655322609,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 59,
+      "token": 17132,
+      "ear10": 0.9713911516557859,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 60,
+      "token": 582,
+      "ear10": 0.8705654636552971,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 61,
+      "token": 458,
+      "ear10": 0.6613062548483755,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 62,
+      "token": 6687,
+      "ear10": 0.9997238342194386,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 63,
+      "token": 14,
+      "ear10": 0.8551196330112161,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 64,
+      "token": 305,
+      "ear10": 0.9959286542442698,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 65,
+      "token": 6687,
+      "ear10": 0.9940615617981386,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 66,
+      "token": 14,
+      "ear10": 0.7359573779168537,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 67,
+      "token": 305,
+      "ear10": 0.854693805619073,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 68,
+      "token": 6687,
+      "ear10": 0.9675486484172728,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 69,
+      "token": 1248,
+      "ear10": 0.6695011511763304,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 70,
+      "token": 3305,
+      "ear10": 0.892137572415943,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 71,
+      "token": 2359,
+      "ear10": 0.7257978910461533,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 72,
+      "token": 25512,
+      "ear10": 0.7414472507079214,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 73,
+      "token": 28928,
+      "ear10": 0.8190770940491259,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 74,
+      "token": 396,
+      "ear10": 0.8316681586533934,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 75,
+      "token": 327,
+      "ear10": 0.8136167236100753,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 76,
+      "token": 19385,
+      "ear10": 0.999982694803773,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 77,
+      "token": 555,
+      "ear10": 0.999996494310287,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 78,
+      "token": 734,
+      "ear10": 0.9991065425436858,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 79,
+      "token": 6723,
+      "ear10": 0.918790949978336,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 80,
+      "token": 19058,
+      "ear10": 0.9996402079053582,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 81,
+      "token": 8252,
+      "ear10": 0.9999430499927683,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 82,
+      "token": 696,
+      "ear10": 0.8392463554683809,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 83,
+      "token": 554,
+      "ear10": 0.9997457721568295,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 84,
+      "token": 6614,
+      "ear10": 0.99959622591713,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 85,
+      "token": 270,
+      "ear10": 0.9449853118553837,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 86,
+      "token": 11786,
+      "ear10": 0.9229915172775905,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 87,
+      "token": 24133,
+      "ear10": 0.6874408688222762,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 88,
+      "token": 5426,
+      "ear10": 0.9999829074530663,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 89,
+      "token": 11906,
+      "ear10": 0.7007257548586243,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 90,
+      "token": 66035,
+      "ear10": 0.9627572832435219,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 91,
+      "token": 19566,
+      "ear10": 0.9999797765322586,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 92,
+      "token": 9353,
+      "ear10": 0.9618148863170325,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 93,
+      "token": 70994,
+      "ear10": 0.9979403795355711,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 94,
+      "token": 16,
+      "ear10": 0.6772401164693009,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 95,
+      "token": 25325,
+      "ear10": 0.7442989705409944,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 96,
+      "token": 295,
+      "ear10": 0.9286415716012875,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 97,
+      "token": 270,
+      "ear10": 0.9998708382588197,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 98,
+      "token": 10997,
+      "ear10": 0.9420932522108632,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 99,
+      "token": 14,
+      "ear10": 0.9577351621630045,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 100,
+      "token": 270,
+      "ear10": 0.9471201813481981,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 101,
+      "token": 3967,
+      "ear10": 0.9999667367406815,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 102,
+      "token": 23296,
+      "ear10": 0.817285684094014,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 103,
+      "token": 270,
+      "ear10": 0.9288597645049977,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 104,
+      "token": 6805,
+      "ear10": 0.756374186528766,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 105,
+      "token": 11786,
+      "ear10": 0.7330671830404428,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 106,
+      "token": 6892,
+      "ear10": 0.6887024127294251,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 107,
+      "token": 60906,
+      "ear10": 0.9995419510288738,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 108,
+      "token": 8252,
+      "ear10": 0.6989716985586211,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 109,
+      "token": 362,
+      "ear10": 0.8114755017032915,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 110,
+      "token": 19041,
+      "ear10": 0.9261266418543307,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 111,
+      "token": 20255,
+      "ear10": 0.9996467167294147,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 112,
+      "token": 10017,
+      "ear10": 0.9872399290456363,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 113,
+      "token": 28,
+      "ear10": 0.8289140138104456,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 114,
+      "token": 3608,
+      "ear10": 0.8601324021967509,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 115,
+      "token": 88634,
+      "ear10": 0.9999969080554074,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 116,
+      "token": 31,
+      "ear10": 0.9999953909967709,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 117,
+      "token": 18,
+      "ear10": 0.9999985241468119,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 118,
+      "token": 16,
+      "ear10": 0.9999996093530334,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 119,
+      "token": 24,
+      "ear10": 0.9999980242639681,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 120,
+      "token": 14,
+      "ear10": 0.9532818776047655,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 121,
+      "token": 2656,
+      "ear10": 0.9999983021049031,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 122,
+      "token": 5224,
+      "ear10": 0.999998101120681,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 123,
+      "token": 31,
+      "ear10": 0.9999996450509694,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 124,
+      "token": 18,
+      "ear10": 0.999997667276948,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 125,
+      "token": 16,
+      "ear10": 0.9999997343536469,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 126,
+      "token": 2875,
+      "ear10": 0.9999978353170056,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-82fd3366",
+      "position": 127,
+      "token": 14,
+      "ear10": 0.99999745449424,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 0,
+      "token": 5,
+      "ear10": 0.49020587895773277,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 1,
+      "token": 20673,
+      "ear10": 0.9350500762728625,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 2,
+      "token": 9658,
+      "ear10": 0.9860710157428343,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 3,
+      "token": 271,
+      "ear10": 0.8839474721296023,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 4,
+      "token": 372,
+      "ear10": 0.7295896304647537,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 5,
+      "token": 455,
+      "ear10": 0.9544282050742503,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 6,
+      "token": 5118,
+      "ear10": 0.565457497537539,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 7,
+      "token": 271,
+      "ear10": 0.8292055810394423,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 8,
+      "token": 17774,
+      "ear10": 0.5538001411429879,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 9,
+      "token": 4869,
+      "ear10": 0.9336362411104123,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 10,
+      "token": 330,
+      "ear10": 0.839107997981944,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 11,
+      "token": 1933,
+      "ear10": 0.9998566561191388,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 12,
+      "token": 304,
+      "ear10": 0.7548852265072922,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 13,
+      "token": 582,
+      "ear10": 0.7163439338483567,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 14,
+      "token": 29295,
+      "ear10": 0.9998907467531681,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 15,
+      "token": 260,
+      "ear10": 0.99998493221473,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 16,
+      "token": 46286,
+      "ear10": 0.9999453760787274,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 17,
+      "token": 75821,
+      "ear10": 0.8079248486066336,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 18,
+      "token": 5392,
+      "ear10": 0.9997605629049457,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 19,
+      "token": 3917,
+      "ear10": 0.9999964080283933,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 20,
+      "token": 396,
+      "ear10": 0.9990590322496514,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 21,
+      "token": 342,
+      "ear10": 0.9985895107137277,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 22,
+      "token": 588,
+      "ear10": 0.9999716813864007,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 23,
+      "token": 1946,
+      "ear10": 0.9999859718484727,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 24,
+      "token": 295,
+      "ear10": 0.9999934990652738,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 25,
+      "token": 270,
+      "ear10": 0.9999288996090934,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 26,
+      "token": 18153,
+      "ear10": 0.9999491791293905,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 27,
+      "token": 3184,
+      "ear10": 0.5356105397140476,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 28,
+      "token": 25512,
+      "ear10": 0.8540850020340961,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 29,
+      "token": 304,
+      "ear10": 0.3852235112748193,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 30,
+      "token": 366,
+      "ear10": 0.9151988707371708,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 31,
+      "token": 7379,
+      "ear10": 0.9867205451849513,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 32,
+      "token": 295,
+      "ear10": 0.8624770849868663,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 33,
+      "token": 260,
+      "ear10": 0.9949737691106328,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 34,
+      "token": 2619,
+      "ear10": 0.9106511738842902,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 35,
+      "token": 59206,
+      "ear10": 0.9999512612463833,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 36,
+      "token": 20289,
+      "ear10": 0.9987671872414351,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 37,
+      "token": 1099,
+      "ear10": 0.8831243531932889,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 38,
+      "token": 270,
+      "ear10": 0.892538338926537,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 39,
+      "token": 2573,
+      "ear10": 0.999934901421906,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 40,
+      "token": 3946,
+      "ear10": 0.999975839759928,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 41,
+      "token": 20289,
+      "ear10": 0.9996568617890729,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 42,
+      "token": 42499,
+      "ear10": 0.8419677799572289,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 43,
+      "token": 455,
+      "ear10": 0.8695172891640077,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 44,
+      "token": 274,
+      "ear10": 0.6186978580405778,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 45,
+      "token": 25913,
+      "ear10": 0.9999555255740736,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 46,
+      "token": 344,
+      "ear10": 0.5992950257333041,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 47,
+      "token": 111696,
+      "ear10": 0.9997666391081959,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 48,
+      "token": 21983,
+      "ear10": 0.9999985938592753,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 49,
+      "token": 13580,
+      "ear10": 0.9999496008823228,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 50,
+      "token": 475,
+      "ear10": 0.9999973321429892,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 51,
+      "token": 13898,
+      "ear10": 0.9999425778121884,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 52,
+      "token": 2110,
+      "ear10": 0.9999997345905092,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 53,
+      "token": 66,
+      "ear10": 0.8570558434684317,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 54,
+      "token": 343,
+      "ear10": 0.868793945241263,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 55,
+      "token": 15566,
+      "ear10": 0.8265578021933313,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 56,
+      "token": 509,
+      "ear10": 0.7696545929935805,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 57,
+      "token": 25314,
+      "ear10": 0.7721837573174383,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 58,
+      "token": 797,
+      "ear10": 0.7862117987946481,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 59,
+      "token": 3011,
+      "ear10": 0.5374437163438855,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 60,
+      "token": 3780,
+      "ear10": 0.848908142641776,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 61,
+      "token": 18643,
+      "ear10": 0.7344643323056992,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 62,
+      "token": 881,
+      "ear10": 0.9586158284391115,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 63,
+      "token": 2910,
+      "ear10": 0.9554655243287106,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 64,
+      "token": 943,
+      "ear10": 0.767669446163229,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 65,
+      "token": 7713,
+      "ear10": 0.7661035826172669,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 66,
+      "token": 5392,
+      "ear10": 0.9573331097932513,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 67,
+      "token": 14,
+      "ear10": 0.9974441823918606,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 68,
+      "token": 4807,
+      "ear10": 0.8481339980615101,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 69,
+      "token": 14,
+      "ear10": 0.9621325553278991,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 70,
+      "token": 469,
+      "ear10": 0.906981070211262,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 71,
+      "token": 38937,
+      "ear10": 0.7020148120074716,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 72,
+      "token": 339,
+      "ear10": 0.6283337245012162,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 73,
+      "token": 372,
+      "ear10": 0.994469128494388,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 74,
+      "token": 1999,
+      "ear10": 0.6784903900128029,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 75,
+      "token": 270,
+      "ear10": 0.7803104321881406,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 76,
+      "token": 11014,
+      "ear10": 0.9738229996693276,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 77,
+      "token": 769,
+      "ear10": 0.9166412873427591,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 78,
+      "token": 2006,
+      "ear10": 0.877762633628484,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 79,
+      "token": 271,
+      "ear10": 0.6945514218421581,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 80,
+      "token": 666,
+      "ear10": 0.5221549925144233,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 81,
+      "token": 13277,
+      "ear10": 0.8748056105933968,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 82,
+      "token": 30489,
+      "ear10": 0.6703250355632693,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 83,
+      "token": 2791,
+      "ear10": 0.9999203660973889,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 84,
+      "token": 2501,
+      "ear10": 0.7107368136839383,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 85,
+      "token": 28,
+      "ear10": 0.6812945567558066,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 86,
+      "token": 5866,
+      "ear10": 0.9989923230175868,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 87,
+      "token": 15,
+      "ear10": 0.9994069783341917,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 88,
+      "token": 111696,
+      "ear10": 0.9027400560527851,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 89,
+      "token": 21983,
+      "ear10": 0.999951471189444,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 90,
+      "token": 13580,
+      "ear10": 0.9999455181463334,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 91,
+      "token": 475,
+      "ear10": 0.9999979411796672,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 92,
+      "token": 13898,
+      "ear10": 0.9959444923928554,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 93,
+      "token": 2110,
+      "ear10": 0.999996075896857,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 94,
+      "token": 66,
+      "ear10": 0.9999126023045088,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 95,
+      "token": 344,
+      "ear10": 0.8911627897728731,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 96,
+      "token": 11181,
+      "ear10": 0.9843688878370469,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 97,
+      "token": 29,
+      "ear10": 0.7192778504939672,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 98,
+      "token": 1119,
+      "ear10": 0.822574745719977,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 99,
+      "token": 5115,
+      "ear10": 0.819177457997007,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 100,
+      "token": 4181,
+      "ear10": 0.7568686308877025,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 101,
+      "token": 469,
+      "ear10": 0.8080605798783512,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 102,
+      "token": 120158,
+      "ear10": 0.5744067088876976,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 103,
+      "token": 12036,
+      "ear10": 0.8360778314875958,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 104,
+      "token": 603,
+      "ear10": 0.9194615682472975,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 105,
+      "token": 15,
+      "ear10": 0.9999740714640781,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 106,
+      "token": 31322,
+      "ear10": 0.735544659255929,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 107,
+      "token": 344,
+      "ear10": 0.6786891082393856,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 108,
+      "token": 2619,
+      "ear10": 0.5726971581495104,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 109,
+      "token": 65103,
+      "ear10": 0.9995587239316426,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 110,
+      "token": 37094,
+      "ear10": 0.9999910896353136,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 111,
+      "token": 223,
+      "ear10": 0.9999817038775992,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 112,
+      "token": 1450,
+      "ear10": 0.9999991830202988,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 113,
+      "token": 16,
+      "ear10": 0.9999919857931723,
+      "top1_agreement": true,
+      "top5_overlap": 0.4
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 114,
+      "token": 3663,
+      "ear10": 0.999971332094028,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 115,
+      "token": 666,
+      "ear10": 0.8433634779167947,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 116,
+      "token": 343,
+      "ear10": 0.8243571734398851,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 117,
+      "token": 2869,
+      "ear10": 0.7586243050022691,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 118,
+      "token": 411,
+      "ear10": 0.8709827760786555,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 119,
+      "token": 22432,
+      "ear10": 0.8792966855917088,
+      "top1_agreement": true,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 120,
+      "token": 18060,
+      "ear10": 0.999999900407425,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 121,
+      "token": 5908,
+      "ear10": 0.6164143351944544,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 122,
+      "token": 14,
+      "ear10": 0.7893969715687152,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 123,
+      "token": 10313,
+      "ear10": 0.7054539878452384,
+      "top1_agreement": false,
+      "top5_overlap": 1.0
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 124,
+      "token": 270,
+      "ear10": 0.6527366413312728,
+      "top1_agreement": false,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 125,
+      "token": 2775,
+      "ear10": 0.6465683972364269,
+      "top1_agreement": false,
+      "top5_overlap": 0.6
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 126,
+      "token": 12846,
+      "ear10": 0.9204997586735862,
+      "top1_agreement": true,
+      "top5_overlap": 0.8
+    },
+    {
+      "domain": "32k-3665fc64",
+      "position": 127,
+      "token": 31413,
+      "ear10": 0.8405768462564431,
+      "top1_agreement": true,
+      "top5_overlap": 0.6
+    }
+  ]
+}

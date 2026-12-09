@@ -1,4 +1,4 @@
-# Benchmarking and receipts on server60
+# Benchmarking and receipts on Gargantua
 
 Use `./scripts/run_test_cycle.sh` for every test or benchmark cycle. The
 runner accepts an integer `MAX_CYCLE_SECONDS` of 1–300, budgets time for

@@ -5241,7 +5241,7 @@ mod tests {
             assert!((csum - 1.0).abs() < 1e-3, "Sinkhorn col {c} sum = {csum}");
         }
 
-        // 3. MXFP4 GEMV verification from BOTH HBM3e and Grace C2C UVA PinnedArena!
+        // 3. MXFP4 GEMV verification from BOTH VRAM and mapped-host UVA PinnedArena!
         let n = 64usize;
         let k = 256usize;
         // Pack all FP4 nibbles as 0x22 -> each nibble is 0b0010 = 1.0
@@ -5257,9 +5257,9 @@ mod tests {
         check_cuda(
             unsafe {
                 ffi::ds_mxfp4_gemm_bf16(
-                    a_uva.as_ptr(), // Grace C2C UVA activation!
-                    b_uva.as_ptr(), // Grace C2C UVA MXFP4 weight!
-                    s_uva.as_ptr(), // Grace C2C UVA UE8M0 scale!
+                    a_uva.as_ptr(), // mapped-host UVA activation!
+                    b_uva.as_ptr(), // mapped-host UVA MXFP4 weight!
+                    s_uva.as_ptr(), // mapped-host UVA UE8M0 scale!
                     c_dev.as_mut_ptr(),
                     1,
                     n as i32,

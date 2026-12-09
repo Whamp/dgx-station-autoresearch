@@ -388,7 +388,7 @@ __global__ void __launch_bounds__(128, 8) moe_routed_w13_swiglu_bf_m1_kernel(
 }
 
 // Direct M=1 zero-spill 2-row 8-lane sub-warp (32 rows/block = 960 blocks, LDS.128 + ld128_na!) w2 -> partial!
-// Shares every LDS.128 s_a load across 2 rows and doubles HBM3e/UVA MLP with 0 spills at (128, 8)!
+// Shares every LDS.128 s_a load across 2 rows and doubles VRAM/UVA MLP with 0 spills at (128, 8)!
 __global__ void __launch_bounds__(128, 8) moe_routed_w2_bf_m1_kernel(
     const __half* __restrict__ act_f16, // [topk, inter_dim]
     const DsMxfp4ExpertPtrs* __restrict__ experts,
@@ -2787,7 +2787,7 @@ __global__ void moe_group_routes_kernel(
 
 // High-occupancy 8-warp (256 threads, 1 row/warp -> ~38 regs -> 6 blocks/SM = 75% occupancy!)
 // MXFP4 stacked w13 kernel with grid = (max_groups, n_blocks) so EVERY SM wave overlaps
-// HBM3e experts and Grace-C2C UVA experts simultaneously! Uses __ldcs streaming loads for weights!
+// VRAM experts and mapped-host UVA experts simultaneously! Uses __ldcs streaming loads for weights!
 template <int C_TILE>
 __global__ void __launch_bounds__(256, 4) moe_grouped_w13_unfused_hfma2_kernel(
     const __half* __restrict__ a_f16,
@@ -3443,7 +3443,7 @@ __global__ void moe_routed_w13_swiglu_m1_kernel(
     }
 }
 
-// Parallel topk=6 w2 for M==1 (overlaps HBM3e + Grace-C2C UVA instead of serializing 6 experts!)
+// Parallel topk=6 w2 for M==1 (overlaps VRAM + mapped-host UVA instead of serializing 6 experts!)
 __global__ void moe_routed_w2_parallel_m1_2x_kernel(
     const uint16_t* __restrict__ act_bf16,
     const DsMxfp4ExpertPtrs* __restrict__ experts,
@@ -3741,7 +3741,7 @@ __global__ void grouped_wo_a_fp8_hfma2_kernel(
 // High-Occupancy 2-Row-Per-Subwarp SMEM-Shared FP8 (32x32 UE8M0) M=1 GEMV
 // - Computes 2 consecutive rows (r0, r1) in the SAME 32-row scale group per thread!
 // - Shares EVERY s_a LDS.128 load AND EVERY b_scale load across BOTH rows (2x fewer SMEM/scale loads!)
-// - 2 independent HBM3e row streams per thread double MLP with ZERO spills at full (128, 8) occupancy!
+// - 2 independent VRAM row streams per thread double MLP with ZERO spills at full (128, 8) occupancy!
 // ============================================================================
 template <int MAX_KBLKS, int SUB_LANES, bool FUSED_RMSNORM>
 __global__ void __launch_bounds__(128, 8) fp8_block32_gemv_bf_m1_kernel(
@@ -4153,7 +4153,7 @@ int ds_moe_grouped_mxfp4_forward(
         }
         __half* moe_act_f16 = reinterpret_cast<__half*>(moe_act_bf16);
         // UVA-first wave-aligned grid dim3(n_blocks, max_groups) with 2-UVA+4-HBM interleaving:
-        // launches ALL CTAs of cold UVA experts in Wave 0 alongside HBM experts so Grace-C2C latency
+        // launches ALL CTAs of cold UVA experts in Wave 0 alongside HBM experts so PCIe host latency
         // finishes completely hidden behind HBM work (zero exposed UVA tail + 100% L2 s_a locality!).
         dim3 g1((inter_dim + 15) / 16, max_groups);
         moe_grouped_w13_swiglu_bf_stream_kernel<<<g1, 256, 0, st>>>(

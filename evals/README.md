@@ -1,4 +1,4 @@
-# `evals/` — LightEval + Terminal-Bench Suite for `deepseek-scratch`
+# `evals/` — LightEval + Terminal-Bench Suite for `ds serve`
 
 Self-contained `uv` project wrapping Hugging Face **LightEval** (`0.13.0`, Inspect-AI `0.3.264` backend) with coherence/quality tasks, subject-balanced MMLU-Pro, and sandboxed Terminal-Bench tasks. All runs must stay bounded inside `../scripts/run_test_cycle.sh --command` (300s cap).
 
@@ -36,16 +36,14 @@ contract requirement that is known unmet but must not block the suite; such
 failures print as **KNOWN GAP** and `--strict-gaps` promotes them to gates. No
 check is currently a `gap`.
 
-Current result against the live GB300 server (2026-11-29, `prefix-tokens=5000`):
-all 7 gates pass. Whole-prompt repeats reuse KV (`5725/5726` cached, TTFT
+Last recorded result (2026-11-29, `prefix-tokens=5000`) came from the upstream
+GB300 engine before the GGUF port. It has **not been re-run on Gargantua**:
+all 7 gates passed. Whole-prompt repeats reuse KV (`5725/5726` cached, TTFT
 `5774ms -> 155ms`, `37.3x`) and so do *shared prefixes*: an identical `5709`-token
 prefix with a different tail reuses `5720` tokens (`TTFT 151.6ms -> 156.2ms`).
 The `no_stale_kv` gate shows the reuse is content-correct: two prompts sharing a
 5.7k-token prefix but carrying different facts at 60% depth reused `3436` tokens
-and each returned its own fact. Reuse comes from the GPU prefix-snapshot path
-(`save_prefix_snapshot` / `restore_prefix_snapshot` -> `seq.cached_tokens`), not
-from the paged allocator's `match_prefix`, which `Gb300Full` does not feed into
-the runner. Correctness holds on both the cold and cache-hit path.
+and each returned its own fact. Correctness held on both the cold and cache-hit path.
 
 ```bash
 # Direct, against the auto-detected live server
@@ -168,9 +166,14 @@ rather than mixing old and new results. To pause cleanly after the active batch,
 create `pause.request` in the campaign directory; remove it before a deliberate
 resume. Old campaign concurrency is frozen in its plan, not changed on resume.
 
-### Native ARM64 images
+### Native ARM64 images (ARM64 hosts only)
 
-The registry's prebuilt images can be AMD64-only. On this ARM64 host, rebuild
+**Skip this section on Gargantua.** Gargantua is x86_64, so the registry's
+prebuilt AMD64 images already run natively and no `--terminal-images` manifest
+is needed. This tool came from the upstream ARM64 (Grace) host and refuses to
+run anywhere else.
+
+The registry's prebuilt images can be AMD64-only. On an ARM64 host, rebuild
 from each task's **original `environment/Dockerfile`** instead of enabling host
 emulation or changing task/verifier files:
 

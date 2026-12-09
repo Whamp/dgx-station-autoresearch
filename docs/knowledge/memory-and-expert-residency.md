@@ -1,4 +1,4 @@
-# Memory and expert residency on server60
+# Memory and expert residency on Gargantua
 
 The four RTX 3090s provide 24 GiB each. The operating system has ~123 GiB
 usable DDR4 and zero swap. Engram backing lives on the 1.9 TiB NVMe mount

@@ -1,14 +1,16 @@
 # DeepSeek-V4.1-Flash-1017: the shape that matters
 
-Source of truth: `models/deepseek-4.1-flash-1017/config.json` (checkpoint metadata,
-not configuration) and the compile-time mirror in `crates/ds-config/src/lib.rs`
-(`mod ds41`). A `#[test]` asserts the mirror against the real `config.json` when the
-symlink resolves.
+Source of truth: the linked checkpoint's `maya-ds4/ds4.txt` metadata, read by
+`ModelConfig::load_from_dir`, and the compile-time mirror `mod ds41`, both in
+`crates/ds-config/src/lib.rs`. The `loads_real_maya_deepseek_v41_config` test
+checks the mirror against the real metadata when
+`models/deepseek-4.1-flash-1017` resolves.
 
-Checkpoint: **475.24 GiB**, 48 safetensors shards, 96,085 tensors.
-Quantization: `quant_method: fp8`, `activation_scheme: dynamic`, weight block
-`[32, 32]`, `scale_fmt: ue8m0`, `expert_dtype: fp4`. Dense/attention/Engram weights
-are FP8 block-32; routed experts are MXFP4 E2M1 with UE8M0 scales.
+Checkpoints: Project Maya GGUFs, not the upstream FP8 safetensors release.
+`Mix-128G` is five GGUF shards (107 GiB) and `Maya-S` is 166 GiB. Each tensor
+keeps the quant type recorded in its GGUF header. See the
+[checkpoint table](../../AGENTS.md#deepseek-v41-flash-1017-ggufs) for the types. The
+DSpark draft weights (`dspark.bin`) use MXFP4 and Q8_0.
 
 ## Backbone
 
@@ -39,14 +41,14 @@ Consequence: the whole 40-layer model caches **~3.12 GiB per 1,048,576-token
 request** (arithmetic in
 [memory-and-expert-residency.md](memory-and-expert-residency.md)), i.e. ~3.35 KB per
 token. That is roughly an order of magnitude below a KV-per-layer layout and it is
-the reason 16 full-context slots fit at all. Any change that makes KV per-layer
-again would end the serving contract on this box.
+the reason four 1M-token slots fit in 12.5 GiB on this rig. Any change that makes
+KV per-layer again would end the serving contract on this box.
 
-`compress_ratios` in `config.json` is `2` for layers 2..19 and `1` for layers
-20..39, which is what produces `compress_max_lens = [524288, 524288, 524288,
+`compress_ratios` in the checkpoint metadata is `2` for layers 2..19 and `1` for
+layers 20..39, which is what produces `compress_max_lens = [524288, 524288, 524288,
 1048576]` in `ScratchBuffers::alloc`.
 
-## Engram: 189.1 GiB of CPU-resident n-gram memory
+## Engram: n-gram memory on NVMe and host RAM
 
 `engram_layer_ids = [1, 14]`, `engram_num_embeddings = [384,006,168, 384,016,682]`,
 `engram_max_ngram_size = 4`, `engram_vocab_size = 16,000,000`,
@@ -59,8 +61,9 @@ reverse-engineered from the reference `engram.py`
 (`np.random.default_rng(10007 * layer_id)`). There is no way to re-derive them
 cheaply — treat them as checkpoint data.
 
-On server60, the Engram worker hashes n-grams and gathers 24 × 256 BF16 elements
-per token from the Q6_K tables. It writes to mapped pinned DDR4 and publishes a
+The checkpoint ships Engram as 151 GiB of Q6_K tables on NVMe. On Gargantua, the
+Engram worker hashes n-grams and gathers 24 × 256 BF16 elements per token from
+the Q6_K tables. It writes to mapped pinned DDR4 and publishes a
 system-scope epoch. The GPU stage waits for that epoch with
 `ds_wait_uva_flag_u32` before reading the embeddings over PCIe.
 
@@ -71,23 +74,23 @@ system-scope epoch. The GPU stage waits for that epoch with
 `dspark_num_experts_per_tok = 3`, `dspark_noise_token_id = 128,799`.
 
 Engine shape: a B=5 draft graph proposes 5 tokens, a B=6 causal verify graph scores
-them, ~4.85 are accepted per step. It is **lossless** — the target model verifies
-every token, so the output distribution is the target's, not a compromise. That is
+them. Acceptance depends on the workload; see the current receipts. It is
+**lossless** — the target model verifies every token, so the output distribution is the target's, not a compromise. That is
 what makes speculation legal under the no-quality-loss rule, and it is also why
-pruning the draft (autoresearch #45, Cauchy-Schwarz on the Markov head) is legal:
+pruning the draft (an upstream experiment on the Markov head) would be legal:
 a worse draft only changes the acceptance rate.
 
 ## HC and the indexer
 
 `hc_mult = 4`, `hc_sinkhorn_iters = 20`, `hc_eps = 1e-6`, `MIX_HC = 24` mixing
 columns. The activation is `sqrtsoftplus`: `sqrt(max(x,0) + log(1 + exp(-|x|)))`,
-computed in a numerically stable form in `ds_megakernel.cu` as `r_sqrt_softplus`.
+computed in a numerically stable form in `ds_moe.cu` as `sqrt_softplus`.
 
 The indexer is a sparse-attention selector: `index_source_layer_ids` (8 layers),
 `index_n_heads = 32`, `index_head_dim = 128`, `index_topk = 512`, plus
 `candidate_source_layer_id = 20`, `candidate_topk_blocks = 2048`,
-`candidate_block_size = 8`. `ds_attention.cu` consumes the resulting topk as
-`sparse_mla_attn`.
+`candidate_block_size = 8`. `ds_attention.cu` consumes the resulting topk in the
+`ds_sparse_mla_attn_*` kernels.
 
 ## Prompt format is native
 

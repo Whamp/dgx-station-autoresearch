@@ -592,7 +592,7 @@ __device__ __forceinline__ void hc_mma_m16n8k8_tf32(
 // - Lossless 3-term Ozaki TF32 decomposition (w = b0 + b1 + b2 exact to all 23 FP32 mantissa bits;
 //   BF16 x_hc has 7 explicit mantissa bits <= 10 TF32 bits -> 100% exact in TF32 with zero quantization!)
 // - Executes [16, 20480] x [24, 20480]^T on Ampere TF32 Tensor Cores (mma.sync.m16n8k8.tf32)
-//   at HBM3e bandwidth ceiling instead of scalar FP32 CUDA cores (~5-6x faster, 0 spills, 16.5 KiB SMEM)!
+//   at VRAM bandwidth ceiling instead of scalar FP32 CUDA cores (~5-6x faster, 0 spills, 16.5 KiB SMEM)!
 __global__ void __launch_bounds__(256, 3) hc_mixes_dot_sq_m16_kernel(
     const uint16_t* __restrict__ x_hc, // [n_tokens, hc_dim] BF16
     const float* __restrict__ hc_fn,   // [24, hc_dim] F32
@@ -2109,7 +2109,7 @@ static DsDeviceWorkspace<float> dspark_am_values;
 static DsDeviceWorkspace<uint32_t> dspark_am_indices;
 static constexpr int DSPARK_AM_BLOCKS = 328; // Exact 4 CTAs/SM x 82 SMs on RTX 3090 (sm_86)
 
-// Zero-CE-blocking Compute-Engine expert table + HBM mask patcher (~1.5us over ATS UVA).
+// Zero-CE-blocking Compute-Engine expert table + HBM mask patcher (~1.5us over mapped-host UVA).
 // Never touches the hardware H2D Copy Engine, eliminating 500-700us head-of-line blocking behind swap_stream!
 __global__ void patch_expert_tables_kernel(
     const DsExpertPtrPatch* __restrict__ ptr_patches,
@@ -2536,8 +2536,8 @@ __device__ __forceinline__ void indexer_mma_m16n8k16_bf16_f32(
 // Each warp owns 1 Q token (holding all 32 heads in registers across 2x 16-head halves),
 // so a CTA processes Q_TILE (8 or 16) Q tokens simultaneously.
 // - Shared-slot fast path (all prefill chunks & DSpark verify): all Q_TILE warps cooperatively
-//   load each 32-key K_idx tile ONCE from Grace-ATS UVA into double-buffered bank-conflict-free
-//   SMEM s_k[2][32][68] via cp.async, eliminating Q_TILE-way redundant Grace-C2C K reads and
+//   load each 32-key K_idx tile ONCE from mapped-host UVA into double-buffered bank-conflict-free
+//   SMEM s_k[2][32][68] via cp.async, eliminating Q_TILE-way redundant PCIe host K reads and
 //   all post-MMA shared-memory reductions (100% bit-exact parity with indexer_score_tc_32x128_kernel).
 // - Per-token fallback (concurrent multi-seq decode OR Level-2 candidate blocks at >16k context):
 //   each warp scores its own K stream in lockstep with zero barriers, maximizing SM occupancy
@@ -5198,7 +5198,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                 index_topk, compress_ratio, max_comp_len, score_stride);
         } else if (n_tokens <= 8) {
-            // L20 full-context indexer (incl. >32k Grace-C2C overflow): 6x fewer index_k reads!
+            // L20 full-context indexer (incl. >32k PCIe host overflow): 6x fewer index_k reads!
             dim3 grid_s(1, 160);
             indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,

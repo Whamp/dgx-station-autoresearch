@@ -693,8 +693,8 @@ int ds_fp8_block32_gemm_bf16(
 
 int ds_mxfp4_gemm_bf16(
     const uint16_t* a_bf16,    // [M, K] BF16
-    const uint8_t* b_fp4,      // [N, K/2] packed 2x FP4 E2M1 along K (HBM or Grace C2C UVA!)
-    const uint8_t* b_scale,    // [N, K/32] F8_E8M0 (HBM or Grace C2C UVA!)
+    const uint8_t* b_fp4,      // [N, K/2] packed 2x FP4 E2M1 along K (HBM or mapped-host UVA!)
+    const uint8_t* b_scale,    // [N, K/32] F8_E8M0 (HBM or mapped-host UVA!)
     uint16_t* c_bf16,          // [M, N] BF16
     int m,
     int n,
@@ -969,7 +969,7 @@ int ds_fp8_w13_swiglu_bf16(
 
 int ds_moe_routed_w13_swiglu_mxfp4(
     const uint16_t* a_bf16,              // [M, K] BF16
-    const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table (HBM or Grace UVA ptrs!)
+    const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table (HBM or mapped-host UVA ptrs!)
     const int32_t* moe_indices,          // [M, topk]
     const float* moe_weights,            // [M, topk]
     uint16_t* out_act_bf16,              // [M, topk, inter_dim] BF16

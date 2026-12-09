@@ -2,7 +2,8 @@
 
 Measurements used the Mix-128G checkpoint on four RTX 3090s. Each entry
 identifies the last revision with the runtime selector. The local experiment
-directory names refer to the original benchmark runs on server60.
+directory names refer to the original benchmark runs on Gargantua (then named
+server60).
 
 | Experiment and hypothesis | Measured result and decision | Recovery revision |
 | --- | --- | --- |
@@ -13,7 +14,8 @@ directory names refer to the original benchmark runs on server60.
 
 The original measurements are in `results/cycle11-evidence/cycle11.md`,
 `results/cycle12.md`, the `ear-*.log` files under `results/cycle13-evidence`,
-and `results/cycle19-evidence/cycle18.md` in the rig checkout.
+and `results/cycle19-evidence/cycle18.md`. Those local files were never
+committed and are no longer in the rig checkout.
 
 ## Fixed kernel choices
 

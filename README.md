@@ -26,13 +26,17 @@ C=2 and C=4 are aggregate end-to-end tokens/s across concurrent requests.
 | C=4 counting, greedy DSpark | 76.52 | 84.24 |
 
 In the preceding Maya study, short code reached 54.74 tok/s plain and
-88.80 tok/s with DSpark. See the [Cycle 25 measurements](results/latest.md)
+88.80 tok/s with DSpark. See the [latest cycle receipt](results/latest.md)
 for TTFT, long-context quality, counter definitions, and the remaining gap.
 Start the engine with `DS_GGUF_LIVE_EXPERTS=0` to reproduce static placement.
 The [expert residency guide](docs/knowledge/memory-and-expert-residency.md)
 describes the memory trade-off and per-GPU metrics.
 
-## Project Maya and Cycle 23 baselines
+## Cycle 23 comparison with Project Maya (historical)
+
+This table is a Cycle 23 snapshot. Later matched DSpark runs favor this engine
+on both checkpoints. See the
+[drafted single-user results](docs/knowledge/project-maya-decode.md#drafted-single-user-results).
 
 The live baseline uses the same Mix-128G GGUFs on four PCIe Gen4 ×16 links.
 C is the number of concurrent requests. With drafting disabled, the target
@@ -61,103 +65,10 @@ Four simultaneous requests each retrieved a different ledger entry from a
 shared 1,048,572-token prompt with four output tokens allowed. The default
 four slots reserve 12.50 GiB of native BF16 KV payload. See the
 [cycle receipt](results/latest.md) for prefix reuse, latency, run-to-run
-variation and test scope. Earlier cycles below used different workloads
-or hardware states.
+variation and test scope. Earlier cycles used different workloads or
+hardware states.
 
-### Cycle 9B drafter comparison
-
-All modes used the same release binary, Responses SSE, greedy decoding, and
-reasoning disabled. Mix-128G used eight 1M slots. Maya-S used one 1M slot.
-
-| Checkpoint and fixture | AR=1 tok/s | DSpark K=4 tok/s | DFly2 B=6 tok/s |
-| --- | ---: | ---: | ---: |
-| Mix-128G Fibonacci 96 | 36.09 | 36.53 | 39.96 |
-| Mix-128G Fibonacci 208 | 33.95 | 32.91 | 30.15 |
-| Mix-128G Counting 64 | 33.89 | 29.33 | 30.46 |
-| Mix-128G 16,384-token generation | 33.01 | 23.54 | 16.60 |
-| Maya-S Fibonacci 96 | 6.49 | 16.00 | 15.45 |
-| Maya-S Fibonacci 208 | 11.24 | 14.59 | 13.48 |
-| Maya-S 4,096-token generation | 14.40 | 12.29 | 9.52 |
-| Maya-S 16,384-token generation | 14.62 | 7.58 | 9.64 |
-
-At 16K, DSpark accepted 75/144 proposals (52.1%). DFly2 accepted 68/220
-(30.9%). All three modes returned `47` cold and from 16,383 cached prompt
-tokens. DFly2 reused the target KV and index picks with zero drafter KV
-seeding. On non-abliterated Maya-S at 16K, DSpark accepted 64/120 proposals
-(53.3%) and DFly2 accepted 62/170 (36.5%). The DSpark measurement includes
-a 5.18 s single-token fallback. TTFT, ITL, acceptance, kernel timings, and
-memory measurements are in the [Cycle 9B receipt](results/cycle10-evidence/cycle9b.md).
-
-### Cycle 10 Mix-128G kernel and serving results
-
-Cycle 10 stages packed GGUF blocks cooperatively and uses exact BF16
-tensor-core fragments with FP32 scales. The runs use four RTX 3090s,
-[11, 8, 11, 10] layers, and eight 1M-token KV slots. Cold-expert
-prefill defaults to mapped host weights. DS_GGUF_PREFILL_DMA=1 enables
-the experimental transfer-bank path.
-
-| Measure | Cycle 8 or 9B | Cycle 10 | Project Maya reference |
-| --- | ---: | ---: | ---: |
-| Cold prefill, 4K | 379.15 tok/s | 420.73 tok/s | 1,821 tok/s at 131K |
-| Cold prefill, 16K | 373.80 tok/s | 404.55 tok/s | 1,821 tok/s at 131K |
-| GPU 1 resident MoE, 1,024 rows | 43.90 ms/layer | 44.61 ms/layer | — |
-| Fibonacci 96, AR=1 | 36.09 tok/s | 36.20 tok/s | ~37.9 tok/s |
-| Fibonacci 96, DSpark K=4 | 36.53 tok/s | 38.09 tok/s | ~48.1 tok/s at 131K |
-| Fibonacci 96, DFly2 B=6 | 39.96 tok/s | 38.68 tok/s | — |
-
-The Project Maya figures use the reference workloads in the baseline table.
-On the matched 669b896 control, native prefill was 132.34 and
-135.85 tok/s at 4K and 16K. Every cold and restored retrieval
-through 16K returned 47. The worst real-weight FP32 relative RMS was
-3.43e-07. The [Cycle 10 receipt](results/cycle10-evidence/cycle10.md) includes the
-projection sweep, TTFT, target verification, concurrency, and parity.
-
-### Cycle 11 Mix-128G prefill on four Gen4 ×16 links
-
-The backbone now uses ten layers per GPU. Native BF16 cold prefill
-reached **491.04 tok/s at 4K** and **475.33 tok/s at 16K**. Cold and
-restored retrieval returned 47 at 1,317, 4,096, 16,384, and 32,768
-tokens. Project Maya's 1,821 tok/s reference uses a 131K prompt.
-
-The dense FP16 cuBLASLt trial reached 587.72 tok/s at 4K and failed
-the serial-versus-pipeline logit gate. The default uses native BF16
-and 1,024-row stages. See the [retired experiments](docs/knowledge/retired-experiments.md) for the FP16 results. `DS_GGUF_PREFILL_STAGE_ROWS=adaptive`
-enables 1,024–4,096 rows for benchmarks. See the
-[Cycle 11 receipt](results/cycle11-evidence/cycle11.md) for parity, concurrency, and
-the kernel results.
-
-
-### Cycle 12 Mix-128G prefill experiments
-
-The four-GPU pipeline now finishes transferring a stage’s previous output
-before it receives new input into the same buffers. The prefill trials use
-packed native GGUF slabs in one or two device banks per GPU. CUDA events
-order each DMA copy and keep the bank live until the routed experts finish.
-
-| Run and measure | 4,096 tokens | 16,384 tokens | 32,768 tokens |
-| --- | ---: | ---: | ---: |
-| Cycle 11 native engine prefill | 491.04 tok/s | 475.33 tok/s | 420.56 tok/s |
-| Cycle 12 mapped control, input tokens divided by SSE TTFT | 478.57 tok/s | 467.13 tok/s | 417.96 tok/s |
-| Cycle 12 one bank and four-chunk waves, input tokens divided by SSE TTFT | 441.23 tok/s | 496.99 tok/s | 451.72 tok/s |
-| Cycle 12 one-bank wave, engine diagnostic | 463.24 tok/s | 501.46 tok/s | 451.47 tok/s |
-| Cycle 12 16-chunk mapped pipeline, input tokens divided by SSE TTFT | 443.17 tok/s | 625.20 tok/s | 588.42 tok/s |
-
-The wave returned 47 cold and restored at all four lengths through 32K
-and matched mapped serial logits at 16K. It improved the tested long
-prefills by 6–8% and reduced Fibonacci 96 decode from 36.57 to 31.96 tok/s.
-Project Maya's **1,821 tok/s** engine reference uses a 131K prompt. The Cycle 12
-runs are shorter and use separate API and engine timings. The default uses
-native BF16 with mapped cold experts. Opt into slab trials with
-`DS_GGUF_PREFILL_COLD_BANKS=1` or `2`. Use
-`DS_GGUF_PREFILL_WAVE_CHUNKS=4` for the long-prompt layer-major schedule.
-The fastest native long-prompt trial used `DS_GGUF_PREFILL_CHUNKS=16`
-with fixed 1,024-row stages and chunk-major execution. The wider batch
-reserved more sliding-window memory and reduced Fibonacci 96 decode to
-33.78 tok/s.
-See the [Cycle 12 receipt](results/cycle12.md) for parity, serving, and
-the decode cost of reserving the banks.
-
-### Cycle 13 rolling prefill and q8_1 trials
+### Rolling prefill, q8_1 trials, and the EAR@10 audit
 
 Each GPU stage holds a 1,152-row sliding-window ring at the default 1,024-row
 stage size. During prefill it copies completed 128-token prefix blocks to
@@ -187,7 +98,10 @@ Use `--ear10-domain` to run one of the Rust, Python, math, technical, or
 4K needle cases in a separate cycle. The JSON report contains per-position
 metrics and aggregate EAR@10, full-vocabulary EAR, KL divergence, and top-token
 agreement. The benchmark exits with status 1 if a candidate mean EAR@10 falls
-below 0.98. See the [Cycle 13 receipt](results/latest.md) for measured results.
+below 0.98. The measured q8_1 results are in the
+[retired experiments](docs/knowledge/retired-experiments.md). Earlier Cycle 9B–12
+drafter and prefill measurements are in
+[early GGUF cycles](docs/knowledge/early-gguf-cycles.md).
 
 ## Hardware
 
@@ -217,7 +131,7 @@ are in `/usr/include` and cuBLASLt is
 ## Memory and KV budget
 
 ```text
-                 server60 placement plan
+                 Gargantua placement plan
 +-----------------------------------------------------------+
 | GPU VRAM: 96 GiB gross in four separate 24 GiB budgets     |
 | [GPU 0: 24] [GPU 1: 24] [GPU 2: 24] [GPU 3: 24]           |
@@ -315,7 +229,8 @@ The scheduler uses single-stream DFly2 speculation and the existing batched
 target path when several streams are ready to decode. The AngelSpec gate
 requires layer-0 operations and synthetic correction steps below 0.25%
 RMS with identical inputs, the full chain below 3.0% RMS, and all five
-greedy proposal IDs to match. See the [Cycle 9B receipt](results/latest.md).
+greedy proposal IDs to match. See the
+[Cycle 9B comparison](docs/knowledge/early-gguf-cycles.md#cycle-9b-drafter-comparison).
 
 ## Build and use
 
@@ -340,6 +255,11 @@ in an operator-approved window with verified free VRAM on each GPU.
 ./scripts/run_test_cycle.sh --mode rig
 ./target/release/ds serve --engine rig --port 8002
 ```
+
+`ds serve` reserves `--max-num-seqs` KV slots (default 4, at most 8) of
+`--max-context` tokens each: `256k`, `512k`, or `1m` (default). Smaller
+total KV (slots × context) lets Maya-S keep more movable experts in pinned
+host RAM.
 
 `--engine probe` is for layer-level diagnostics. Use `--engine mock` for
 protocol work and `--engine rig` for full-model execution. `query`, `chat`,

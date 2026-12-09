@@ -9,7 +9,7 @@ independently scored samples and cannot observe cross-request cache state, so
 this lives beside `custom_tasks.py` as its own bounded runner instead of being
 registed as a `@task`.
 
-What it measures on a real GB300 server:
+What it measures on a live `ds serve` server:
 
   gate `cold_miss`              first request of a unique prompt reports 0 cached tokens
   gate `exact_repeat_hit`       an identical repeat reports ~all prompt tokens cached

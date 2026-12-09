@@ -24,6 +24,7 @@ use serde::Serialize;
 use serde_json::json;
 
 mod ear;
+mod ear_external;
 mod rig_bench;
 
 use rig_bench::{KernelBenchResult, bench_sm86_kernels};
@@ -67,6 +68,13 @@ struct Args {
     /// Compare with free routing using the 0.97 native kernel quality gate.
     #[arg(long, requires = "ear10_read_native_logits")]
     ear10_free_router: bool,
+    /// Score teacher-forced logits against a hosted top-20 log-probability reference.
+    #[arg(
+        long,
+        requires = "ear10",
+        conflicts_with_all = ["ear10_domain", "ear10_write_native_logits", "ear10_read_native_logits", "ear10_fixed_router"]
+    )]
+    ear10_external: Option<PathBuf>,
     /// Optional external Responses API URL (e.g. <http://127.0.0.1:8080/v1/responses>).
     #[arg(long)]
     url: Option<String>,
@@ -1605,6 +1613,9 @@ fn run_main() -> Result<u8> {
                 && hardware.gpus.len() == 4,
             "EAR requires the operator-approved four-GPU window with Project Maya idle"
         );
+        if let Some(reference) = args.ear10_external.as_deref() {
+            return ear_external::run(scope, reference, &args.results_dir, &cycle_stamp, deadline);
+        }
         return ear::run(
             scope,
             args.ear10_domain.as_deref(),
