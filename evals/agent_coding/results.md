@@ -2,6 +2,49 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-09: where Maya-S decode time goes at C=1/4/8 (`703a77e`, measurement only)
+
+Receipt: [`runs/2026-12-09-maya-s-decode-breakdown/receipt-phase1.json`](runs/2026-12-09-maya-s-decode-breakdown/receipt-phase1.json). Scripts are in the same folder. Setup: Maya-S, `--max-context 256k --max-num-seqs 8`, DSpark on, the 22K Pi cuts from the context sweep, temperature 1.0, 384 output tokens, every wave inside `./scripts/run_test_cycle.sh`, port 18103, no other GPU users.
+
+**Clean waves** (two sessions, no profiler). Aggregate decode tok/s, per-stream median in brackets.
+
+| C | Session 3 | Session 4 |
+|---|---|---|
+| 1 | 53.1, 55.7 | 53.0, 55.5 |
+| 4 | 92.0 (23.5), 96.7 (24.8) | 93.0 (23.8), 93.2 (24.0) |
+| 8 | 56.5 (13.5), 88.6 (13.4) | 116.9 (15.1), 36.2 (14.4; slowest stream 4.6) |
+
+**The largest end-to-end cost is the post-decode prefix snapshot, not a kernel.** Each 22K snapshot holds about 1.04 GB of host RAM, mostly 128-token window blocks. After about 30 saves, available RAM reaches the 6 GiB prefix reserve. Each later save then blocks the engine thread for 12–33 s, while it moves older snapshots to NVMe and writes the new one there. In session 4 these saves took 36.6% of the traced engine time, and the second C=8 wave fell from 116.9 to 36.2 tok/s. The debug log shows `window_drain_us` of 32.8 s, 12.2 s, 7.2 s and 18.7 s. During the stalls, the engine thread stayed in the running state, the kernel's direct-reclaim stall counter (`allocstall`) rose about 300 per second, and dirty pages grew only about 10 MB/s. The C=8 regression against the context sweep (120.8 tok/s) comes from these stalls. Not established: whether the time is spent in kernel reclaim or in user space, because `perf` and root tracing are not available.
+
+**Kernel time per layer pass, C=1 with DSpark** (Nsight Systems, all streams, µs). The PCIe stage copy runs on a side stream while the VRAM experts compute.
+
+| GPU | Dense Q8_0 | PCIe stage copy | VRAM experts | Cold experts | Attention | HC/norm | Router | Passes with a copy | Exposed PCIe wait, mean (median) |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | 282 | 274 | 177 | 54 | 52 | 51 | 11 | 59% | 229 (10) |
+| 1 | 277 | 276 | 165 | 55 | 52 | 51 | 11 | 57% | 232 (10) |
+| 2 | 258 | 171 | 166 | 38 | 60 | 51 | 11 | 49% | 143 (9) |
+| 3 | 357 | 270 | 168 | 50 | 54 | 51 | 10 | 50% | 229 (10) |
+
+At C=8 (two-row microbatches, tail of a wave) 81–95% of passes copy a cold expert. The copy takes 870–1,130 µs, the exposed wait averages 455–785 µs, and the VRAM experts take 273–295 µs. At C=8 the VRAM expert compute is therefore hidden behind PCIe on most passes. Step trace p50: one C=4 step (four one-row microbatches) 10.0 ms, one C=8 step 15.6 ms, one C=1 DSpark verify step (6 rows) 58.3 ms.
+
+**Kernel efficiency** (GPU 0, VRAM-resident experts, L2 defeated; `ncu` single launch).
+
+| Kernel | Rows | µs | Weight GB/s (of 936) | Notes |
+|---|---|---|---|---|
+| IQ2_XXS w13 + IQ3_XXS w2, 6 experts | 1 | 159.5 | 399 | w13: DRAM 39%, issue 66%, LSU pipe 77%, occupancy 59%, 8.7 instructions per weight |
+| same | 2 | 315.4 | 403 | w13 DRAM 42%, w2 DRAM 60% |
+| grouped IQ kernel | 3 / 4 / 6 | 892 / 1,048 / 1,632 | 214 / 243 / 234 | used for 3–8 rows |
+| IQ2_S w13 + IQ3_S w2 (layer 1) | 1 / 2 | 161 / 356 | 470 / 425 | |
+| Q8_0 `attn_q_b` | 1 / 2 | 53.4 / 62.5 | 835 / 713 | DRAM 91% at 1 row |
+| Q8_0 `attn_output_b` | 1 / 2 | 58.0 / 56.6 | 768 / 788 | |
+| Q8_0 shared expert, `attn_q_a` | 1 | 18.2, 17.9, 12.8 | 687, 701, 543 | |
+
+The IQ expert kernels are limited by instruction issue and the load/store pipe (warp shuffles and codebook loads), not by DRAM. The static SASS audit finds no spills in the Maya-S decode kernels. Dense Q8_0 is already near the bandwidth limit.
+
+**What this means for optimization.** Faster VRAM expert kernels help only on passes without a cold-expert copy: about 45% of C=1 passes and 5–19% of C=8 passes. A bit-exact cut in instructions per weight could save about 20–40 µs on such a pass. Larger gains (tensor-core MMA on the codebook values) change summation order and need the EAR gate. The PCIe-side costs are larger at C≥4. Possible next steps: prefetch layer L+1's cold experts from layer L's router input (exact, but needs a hit-rate measurement and ring protocol changes); more VRAM for experts; and expert de-duplication across the six DSpark verify rows (external note `moe/unique-expert-dedup-token-grouping.md` measured 20.9 distinct experts for 36 routes).
+
+Not measured: a DSpark-off C=1 breakdown, a C=4 Nsight trace (the window missed the wave), indexer host-KV reads and Engram wait as separate numbers, clean per-GPU pipeline bubbles, and Mix-128G.
+
 ## 2026-12-09: NVMe tier for prefix snapshots fixes 512K and 1M with DSpark (`1a2f927`)
 
 Receipt: [`runs/2026-12-09-maya-s-nvme-prefix-tier.json`](runs/2026-12-09-maya-s-nvme-prefix-tier.json). Baseline: the context sweep below.

@@ -7553,6 +7553,194 @@ mod tests {
         );
     }
 
+    /// Timing probe for the Maya-S dense `Q8_0` decode projections at their real shapes.
+    ///
+    /// Run alone on an idle GPU (ignored by default), optionally under Nsight Compute. Prints one
+    /// `DENSE_Q8_PROBE` line per shape and row count with the mean time and weight bandwidth.
+    #[test]
+    #[ignore = "GPU timing probe; run explicitly on an idle RTX 3090"]
+    fn gguf_q8_0_decode_dense_probe() {
+        const COPIES: usize = 3;
+        const ITERS: usize = 60;
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        rig.set_device(0).unwrap();
+        let stream = rig.create_stream().unwrap();
+        let rows_env = std::env::var("DS_PROBE_ROWS").unwrap_or_else(|_| "1,2".to_owned());
+        let rows_list: Vec<usize> = rows_env.split(',').map(|s| s.trim().parse().unwrap()).collect();
+        // (name, n, k): attn_q_b, attn_output_b, shared gate/up, shared down, attn_q_a.
+        for (name, n, k) in [("q_b", 32768usize, 1280usize), ("o_b", 5120, 8192), ("shexp_gate", 2304, 5120),
+                             ("shexp_down", 5120, 2304), ("q_a", 1280, 5120)] {
+            let bytes = n * k / 32 * 34;
+            let mut host = vec![0u8; bytes];
+            for (b, block) in host.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+                block[0] = 0x10;
+                block[1] = 0x18;
+                for (j, q) in block[2..].iter_mut().enumerate() {
+                    *q = u8::try_from((b * 13 + j * 7) & 0xff).unwrap();
+                }
+            }
+            let copies: Vec<DeviceBuf<u8>> = (0..COPIES).map(|_| DeviceBuf::from_slice(&host, &stream).unwrap()).collect();
+            let x = DeviceBuf::from_slice(&gguf_test_input(8 * k), &stream).unwrap();
+            let mut y = DeviceBuf::<u16>::alloc(8 * n).unwrap();
+            for &m in &rows_list {
+                let mut run = |i: usize| {
+                    check_cuda(
+                        // SAFETY: `x` holds 8 rows of `k` inputs, `y` 8 rows of `n` outputs, and each
+                        // copy holds the `n * k` Q8_0 weights; `m <= 8`.
+                        unsafe {
+                            ffi::ds_gguf_gemv_bf16(
+                                DsGgufType::Q8_0.abi_code(), x.as_ptr(), copies[i % COPIES].as_ptr(),
+                                y.as_mut_ptr(), i32_of(m), i32_of(n), i32_of(k), stream.raw(),
+                            )
+                        },
+                        "probe q8_0 gemv",
+                    )
+                    .unwrap();
+                };
+                for i in 0..4 {
+                    run(i);
+                }
+                stream.sync().unwrap();
+                let t = std::time::Instant::now();
+                for i in 0..ITERS {
+                    run(i);
+                }
+                stream.sync().unwrap();
+                let us = t.elapsed().as_secs_f64() * 1e6 / f64::from(i32_of(ITERS));
+                eprintln!(
+                    "DENSE_Q8_PROBE {name} n={n} k={k} m={m} us_per_call={us:.1} weight_GBps={:.0}",
+                    f64::from(i32_of(bytes)) / us / 1e3
+                );
+            }
+        }
+    }
+
+    /// Timing probe for the Maya-S decode expert kernels with every expert in VRAM.
+    ///
+    /// Run alone on an idle GPU (it is ignored by default), optionally under
+    /// `ncu --launch-skip 3 --launch-count 1`. Prints one `VRAM_EXPERT_PROBE` line per
+    /// format pair and row count with the mean time per call and the achieved weight
+    /// bandwidth over the distinct experts read.
+    #[test]
+    #[ignore = "GPU timing probe; run explicitly on an idle RTX 3090"]
+    fn gguf_iq_decode_vram_expert_probe() {
+        const HIDDEN: usize = 5120;
+        const INTER: usize = 2304;
+        const TOP_K: usize = 6;
+        const N_EXP: usize = 60;
+        const BLOCKS: usize = HIDDEN * INTER / 256;
+        const ITERS: usize = 60;
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        rig.set_device(0).unwrap();
+        let stream = rig.create_stream().unwrap();
+        let stage_stream = rig.create_stream().unwrap();
+        let ev_start = CudaEvent::new().unwrap();
+        let ev_done = CudaEvent::new().unwrap();
+        let rows_env = std::env::var("DS_PROBE_ROWS").unwrap_or_else(|_| "1,2".to_owned());
+        let rows_list: Vec<usize> = rows_env.split(',').map(|s| s.trim().parse().unwrap()).collect();
+        for (w13, w2) in [(DsGgufType::IQ2_XXS, DsGgufType::IQ3_XXS), (DsGgufType::IQ2_S, DsGgufType::IQ3_S)] {
+            let gate_block = w13.block_bytes();
+            let down_block = w2.block_bytes();
+            let gate_bytes = BLOCKS * gate_block;
+            let down_bytes = BLOCKS * down_block;
+            let exp_bytes = 2 * gate_bytes + down_bytes;
+            let mut host = vec![0u8; N_EXP * exp_bytes];
+            for (e, expert) in host.chunks_exact_mut(exp_bytes).enumerate() {
+                for (part, (offset, len, block)) in [
+                    (0, gate_bytes, gate_block),
+                    (gate_bytes, down_bytes, down_block),
+                    (gate_bytes + down_bytes, gate_bytes, gate_block),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    for b in 0..len / block {
+                        let base = offset + b * block;
+                        expert[base] = 0x10;
+                        expert[base + 1] = 0x18;
+                        for j in 2..block {
+                            expert[base + j] = u8::try_from((b * 31 + j * 17 + e * 53 + part * 7) & 0xff).unwrap();
+                        }
+                    }
+                }
+            }
+            let slab = DeviceBuf::from_slice(&host, &stream).unwrap();
+            drop(host);
+            let table: Vec<_> = (0..N_EXP)
+                .map(|e| {
+                    let base = slab.as_ptr().wrapping_add(e * exp_bytes);
+                    ffi::DsGgufExpertPtrs {
+                        w1: base,
+                        w2: base.wrapping_add(gate_bytes),
+                        w3: base.wrapping_add(gate_bytes + down_bytes),
+                        is_vram: 1,
+                        dtype_w1: w13.abi_code(),
+                        dtype_w2: w2.abi_code(),
+                        dtype_w3: w13.abi_code(),
+                    }
+                })
+                .collect();
+            let table_dev = DeviceBuf::from_slice(&table, &stream).unwrap();
+            let staging_bytes = 64 * 1024 * 1024usize;
+            let staging = DeviceBuf::<u8>::alloc(staging_bytes).unwrap();
+            let mut scratch = DeviceBuf::<u16>::alloc(8 * TOP_K * INTER).unwrap();
+            let mut out = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
+            // SAFETY: This query only uses scalar dimensions.
+            let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(8, i32_of(TOP_K), i32_of(N_EXP)) };
+            let mut plan = DeviceBuf::<i32>::alloc(plan_elems).unwrap();
+            let mut partials = DeviceBuf::<f32>::alloc(8 * TOP_K * HIDDEN).unwrap();
+            let x_dev = DeviceBuf::from_slice(&gguf_test_input(8 * HIDDEN), &stream).unwrap();
+            for &m in &rows_list {
+                // Each call reads m * TOP_K distinct experts; consecutive calls rotate through
+                // the slab so the 6 MiB L2 holds no weights from the previous call.
+                let calls: Vec<(DeviceBuf<i32>, DeviceBuf<f32>)> = (0..ITERS)
+                    .map(|i| {
+                        let ids: Vec<i32> = (0..m * TOP_K).map(|r| i32_of((i * m * TOP_K + r) % N_EXP)).collect();
+                        let weights: Vec<f32> = (0..m * TOP_K).map(|r| 0.15 + 0.02 * size_f32(r % TOP_K)).collect();
+                        (DeviceBuf::from_slice(&ids, &stream).unwrap(), DeviceBuf::from_slice(&weights, &stream).unwrap())
+                    })
+                    .collect();
+                let mut run = |ids: &DeviceBuf<i32>, w: &DeviceBuf<f32>| {
+                    check_cuda(
+                        // SAFETY: ids, weights, outputs, scratch, plan and partials are sized for
+                        // up to 8 tokens; `staging` holds `staging_bytes`; no ring is passed;
+                        // both streams and events are live.
+                        unsafe {
+                            ffi::ds_gguf_moe_routed_decode_overlapped(
+                                x_dev.as_ptr(), ids.as_ptr(), w.as_ptr(), table_dev.as_ptr(),
+                                scratch.as_mut_ptr(), out.as_mut_ptr(),
+                                i32_of(m), i32_of(TOP_K), i32_of(HIDDEN), i32_of(INTER), 7.0, 1.0, 1,
+                                i32_of(N_EXP), w13.abi_code(), w2.abi_code(),
+                                plan.as_mut_ptr(), partials.as_mut_ptr(),
+                                staging.as_ptr().cast_mut().cast(), staging_bytes,
+                                std::ptr::null_mut(), 0,
+                                stream.raw(), stage_stream.raw(), ev_start.raw(), ev_done.raw(),
+                            )
+                        },
+                        "probe decode",
+                    )
+                    .unwrap();
+                };
+                for (ids, w) in calls.iter().take(4) {
+                    run(ids, w);
+                }
+                stream.sync().unwrap();
+                let t = std::time::Instant::now();
+                for (ids, w) in &calls {
+                    run(ids, w);
+                }
+                stream.sync().unwrap();
+                let us = t.elapsed().as_secs_f64() * 1e6 / f64::from(i32_of(ITERS));
+                let bytes = f64::from(i32_of(m * TOP_K * exp_bytes));
+                eprintln!(
+                    "VRAM_EXPERT_PROBE w13={w13:?} w2={w2:?} m={m} experts={} us_per_call={us:.1} weight_GBps={:.0}",
+                    m * TOP_K,
+                    bytes / us / 1e3
+                );
+            }
+        }
+    }
+
     #[test]
     fn gguf_iq3_decode_ring_reuses_staged_experts_bit_exactly() {
         const HIDDEN: usize = 5120;
