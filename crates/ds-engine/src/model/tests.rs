@@ -1,4 +1,5 @@
 use super::*;
+use crate::nums::{count_i32, count_u32, size_f64};
 
 #[test]
 fn draft_mxfp4_unpack_keeps_the_checkpoint_nibbles_and_scale() {
@@ -27,8 +28,8 @@ fn maya_checkpoint_reads_norm_and_q6k_engram_without_cuda() -> Result<()> {
     }
     let store = GgufWeightStore::open(dir, ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER)?;
     let norm = bf16_values(&store, "norm.weight")?;
-    assert_eq!(norm.len(), ds41::HIDDEN_SIZE);
-    assert!(norm.iter().all(|&bits| bf16::from_bits(bits).is_finite()));
+    ensure!(norm.len() == ds41::HIDDEN_SIZE);
+    ensure!(norm.iter().all(|&bits| bf16::from_bits(bits).is_finite()));
 
     let hasher = EngramHasher::from_model_dir(store.model_dir())?;
     let tables = EngramTables::from_store(&store)?;
@@ -36,10 +37,10 @@ fn maya_checkpoint_reads_norm_and_q6k_engram_without_cuda() -> Result<()> {
     let histories = [[hasher.pad_compressed_id(); 3]];
     let mut values = vec![bf16::ZERO; ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
     for (layer, table) in tables.tables.iter().enumerate() {
-        assert_eq!(table.format(), ds_engram::EngramFormat::Q6K);
+        ensure!(table.format() == ds_engram::EngramFormat::Q6K);
         hasher.hash_and_gather_table_bf16(layer, &token, &histories, table, &mut values)?;
-        assert!(values.iter().all(|x| x.is_finite()));
-        assert!(values.iter().any(|&x| x != bf16::ZERO));
+        ensure!(values.iter().all(|x| x.is_finite()));
+        ensure!(values.iter().any(|&x| x != bf16::ZERO));
     }
     Ok(())
 }
@@ -52,7 +53,7 @@ fn rig_layer_zero_probe_dispatches_native_experts() -> Result<()> {
     let store = GgufWeightStore::open(dir, 12)?;
     let mut runner = RigModelRunner::load_single_layer_probe(&store, 1)?;
     let breakdown = runner.profile_layer0(1)?;
-    assert!(
+    ensure!(
         breakdown
             .iter()
             .any(|&(op, elapsed)| op == "moe_routed_gguf" && elapsed > 0.0)
@@ -178,9 +179,9 @@ fn seq_slot_reuse_write_before_read_invariants_hold_from_pos_zero() {
                 }
             }
             let comp_len_r2 = pos.div_ceil(2).min(MAX_COMP);
-            for c in 0..comp_len_r2 {
+            for (c, &tag) in comp_kv_r2_tag.iter().enumerate().take(comp_len_r2) {
                 assert_eq!(
-                    comp_kv_r2_tag[c], seq_tag,
+                    tag, seq_tag,
                     "stale compress_kv(ratio=2) read at seq={seq_tag} pos={pos} c={c}"
                 );
             }
@@ -190,9 +191,9 @@ fn seq_slot_reuse_write_before_read_invariants_hold_from_pos_zero() {
                 comp_kv_r1_tag[pos] = seq_tag;
             }
             let comp_len_r1 = (pos + 1).min(MAX_COMP);
-            for c in 0..comp_len_r1 {
+            for (c, &tag) in comp_kv_r1_tag.iter().enumerate().take(comp_len_r1) {
                 assert_eq!(
-                    comp_kv_r1_tag[c], seq_tag,
+                    tag, seq_tag,
                     "stale compress_kv(ratio=1) read at seq={seq_tag} pos={pos} c={c}"
                 );
             }
@@ -201,11 +202,15 @@ fn seq_slot_reuse_write_before_read_invariants_hold_from_pos_zero() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat table of boundary cases reads best as a single test"
+)]
 fn runner_bounds_reject_invalid_n_tokens_seq_slot_and_pos_before_cuda() {
     // Boundary: n_tokens == 64 allowed when max_batch == 64; 0 and 65 rejected.
     let tids64 = vec![1u32; MAX_RUNNER_TOKENS];
     let pos64 = vec![0i32; MAX_RUNNER_TOKENS];
-    let slots64: Vec<i32> = (0..MAX_RUNNER_TOKENS as i32).collect();
+    let slots64: Vec<i32> = (0..count_i32(MAX_RUNNER_TOKENS)).collect();
     let hist64 = vec![[2i64; 3]; MAX_RUNNER_TOKENS];
     let temps64 = vec![0.0f32; MAX_RUNNER_TOKENS];
     let top_ps64 = vec![1.0f32; MAX_RUNNER_TOKENS];
@@ -247,7 +252,7 @@ fn runner_bounds_reject_invalid_n_tokens_seq_slot_and_pos_before_cuda() {
     // n_tokens == 65 rejected even if max_batch >= 65
     let tids65 = vec![1u32; MAX_RUNNER_TOKENS + 1];
     let pos65 = vec![0i32; MAX_RUNNER_TOKENS + 1];
-    let slots65: Vec<i32> = (0..=(MAX_RUNNER_TOKENS as i32)).collect();
+    let slots65: Vec<i32> = (0..=count_i32(MAX_RUNNER_TOKENS)).collect();
     let hist65 = vec![[2i64; 3]; MAX_RUNNER_TOKENS + 1];
     let temps65 = vec![0.0f32; MAX_RUNNER_TOKENS + 1];
     let top_ps65 = vec![1.0f32; MAX_RUNNER_TOKENS + 1];
@@ -314,7 +319,7 @@ fn runner_bounds_reject_invalid_n_tokens_seq_slot_and_pos_before_cuda() {
     // pos boundaries: 1_048_575 ok, 1_048_576 and -1 rejected
     validate_forward_real_step_inputs(
         &[1],
-        &[(RIG_ACTUAL_MAX_CONTEXT_TOKENS - 1) as i32],
+        &[count_i32(RIG_ACTUAL_MAX_CONTEXT_TOKENS - 1)],
         &[0],
         &[[2; 3]],
         &[0.0],
@@ -326,7 +331,7 @@ fn runner_bounds_reject_invalid_n_tokens_seq_slot_and_pos_before_cuda() {
     assert!(
         validate_forward_real_step_inputs(
             &[1],
-            &[RIG_ACTUAL_MAX_CONTEXT_TOKENS as i32],
+            &[count_i32(RIG_ACTUAL_MAX_CONTEXT_TOKENS)],
             &[0],
             &[[2; 3]],
             &[0.0],
@@ -351,7 +356,7 @@ fn runner_bounds_reject_invalid_n_tokens_seq_slot_and_pos_before_cuda() {
     );
 
     // token_id >= VOCAB_SIZE (including u32::MAX sentinel) rejected before CUDA
-    for bad_tok in [ds41::VOCAB_SIZE as u32, u32::MAX] {
+    for bad_tok in [count_u32(ds41::VOCAB_SIZE), u32::MAX] {
         assert!(
             validate_forward_step_inputs(&[bad_tok], &[0], 4, RIG_ACTUAL_MAX_CONTEXT_TOKENS,)
                 .is_err()
@@ -406,7 +411,13 @@ fn prefill_dspark_seed_window_skips_early_chunks_and_covers_tail_ring() {
 
 #[test]
 #[ignore = "requires a 4K or 16K retrieval fixture and an idle four-GPU rig"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end rig scenario: serial prefill, pipelined prefill, then comparison"
+)]
 fn rig_four_chunk_prefill_matches_serial_logits() -> Result<()> {
+    use ds_frontend::template::{ASSISTANT_TOKEN, BOS_TOKEN, THINK_END, USER_TOKEN};
+
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = root.join(ds_config::DEFAULT_MODEL_DIR);
     let store = Arc::new(GgufWeightStore::open(
@@ -415,10 +426,9 @@ fn rig_four_chunk_prefill_matches_serial_logits() -> Result<()> {
     )?);
     let tokenizer = ds_frontend::DeepSeekTokenizer::from_model_dir(&dir)?;
     let fixture = std::fs::read_to_string(std::env::var("DS_GGUF_PREFILL_PARITY_FIXTURE")?)?;
-    use ds_frontend::template::{ASSISTANT_TOKEN, BOS_TOKEN, THINK_END, USER_TOKEN};
     let prompt = format!("{BOS_TOKEN}{USER_TOKEN}{fixture}{ASSISTANT_TOKEN}{THINK_END}");
     let tokens = tokenizer.encode(&prompt)?;
-    assert!(matches!(tokens.len(), 4096 | 16384));
+    ensure!(matches!(tokens.len(), 4096 | 16384));
     let mut runner = RigModelRunner::load_full_with_engram(store, None, 8, |_| {})?;
     let layout = runner
         .gguf_pipeline
@@ -426,8 +436,8 @@ fn rig_four_chunk_prefill_matches_serial_logits() -> Result<()> {
         .context("missing GGUF pipeline")?
         .prefill;
     let stage_rows = layout.segment_rows(tokens.len());
-    assert_eq!(stage_rows, 1024);
-    assert!(layout.chunks >= 4);
+    ensure!(stage_rows == 1024);
+    ensure!(layout.chunks >= 4);
     let hasher = runner
         .engram_hasher
         .as_ref()
@@ -441,8 +451,8 @@ fn rig_four_chunk_prefill_matches_serial_logits() -> Result<()> {
             input
         })
         .collect();
-    assert!(tokens.len() <= layout.batch_rows());
-    let positions: Vec<i32> = (0..tokens.len() as i32).collect();
+    ensure!(tokens.len() <= layout.batch_rows());
+    let positions: Vec<i32> = (0..count_i32(tokens.len())).collect();
     // The reference reads mapped experts with the same static placement.
     // Save both staging options so the rolling pass uses the tested mode.
     let pipeline = runner
@@ -535,21 +545,21 @@ fn rig_four_chunk_prefill_matches_serial_logits() -> Result<()> {
         },
     )?;
     runner.finish_rolling_window_capture(capture, None)?;
-    assert_eq!(runner.slot_win_blocks[0].len(), end_block);
-    assert_eq!(runner.slot_win_blocks[1].len(), end_block);
+    ensure!(runner.slot_win_blocks[0].len() == end_block);
+    ensure!(runner.slot_win_blocks[1].len() == end_block);
     for (index, (expected, actual)) in runner.slot_win_blocks[0]
         .iter()
         .zip(&runner.slot_win_blocks[1])
         .enumerate()
     {
-        assert!(
+        ensure!(
             expected.window_kv == actual.window_kv,
             "rolling prefix block {index} differs"
         );
     }
     eprintln!("{end_block} captured prefix blocks match across ring wraps");
     let pipelined = read_logits(&runner)?;
-    assert!(
+    ensure!(
         serial
             .iter()
             .chain(&pipelined)
@@ -569,7 +579,7 @@ fn rig_four_chunk_prefill_matches_serial_logits() -> Result<()> {
             .iter()
             .map(|&value| f64::from(value).powi(2))
             .sum::<f64>()
-            / values.len() as f64)
+            / size_f64(values.len()))
             .sqrt()
     };
     let errors: Vec<_> = serial.iter().zip(&pipelined).map(|(a, b)| a - b).collect();
@@ -581,8 +591,8 @@ fn rig_four_chunk_prefill_matches_serial_logits() -> Result<()> {
             .collect();
         std::fs::write(path, values)?;
     }
-    assert_eq!(max_abs, 0.0);
-    assert_eq!(argmax_logits(&serial)?, argmax_logits(&pipelined)?);
+    ensure!(max_abs == 0.0, "serial and pipelined logits differ by up to {max_abs}");
+    ensure!(argmax_logits(&serial)? == argmax_logits(&pipelined)?);
     Ok(())
 }
 
@@ -684,6 +694,10 @@ fn decode_window_block_and_speculative_dirty_tail_bounds() {
 
 #[test]
 #[ignore = "requires an operator-approved four-GPU window, DS_GGUF_EXACT_REF=1, and DS_GGUF_PREFILL_STAGE_ROWS=256"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end rig scenario: decode, snapshot, then exact and partial restores"
+)]
 fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<()> {
     ensure!(
         std::env::var_os("DS_GGUF_EXACT_REF").as_deref() == Some(std::ffi::OsStr::new("1"))
@@ -701,7 +715,7 @@ fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<(
     )?);
     let engram_hasher = Some(Arc::new(EngramHasher::from_model_dir(&dir)?));
     let mut runner = RigModelRunner::load_full_with_engram(store, engram_hasher, 4, |_| {})?;
-    assert_eq!(runner.scratch.window_ring_cap, ds41::SLIDING_WINDOW + 256);
+    ensure!(runner.scratch.window_ring_cap == ds41::SLIDING_WINDOW + 256);
 
     let read_logits = |runner: &RigModelRunner| -> Result<Vec<f32>> {
         let gpu = ds_config::hw::NUM_GPUS - 1;
@@ -733,7 +747,7 @@ fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<(
             let k = rem.min(256);
             let is_final = pos + k >= tokens.len();
             let (tok_opt, next_hist) = runner.forward_real_prefill_chunk(
-                slot as i32,
+                count_i32(slot),
                 pos,
                 &tokens[pos..pos + k],
                 None,
@@ -769,7 +783,7 @@ fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<(
         "Keep functions small and explicit. ".repeat(35),
     );
     let turn1_prompt = tokenizer.encode(&base_text)?;
-    assert!(turn1_prompt.len() >= 180);
+    ensure!(turn1_prompt.len() >= 180);
 
     // Turn 1: prefill + DSpark-5 speculative decode for >= 450 tokens (wrapping 384-token ring).
     runner.reset_slot_prefix_blocks(0);
@@ -788,7 +802,7 @@ fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<(
         dirty_end = dirty_end.max(pos + 1 + ds41::DSPARK_BLOCK_SIZE);
         pos += emitted.len();
         hist = next_hist;
-        assert_eq!(full_tokens.len(), pos);
+        ensure!(full_tokens.len() == pos);
         runner.capture_decode_window_blocks(0, pos, dirty_end, true)?;
     }
     runner.save_post_decode_snapshot(0, &full_tokens, hist, true, dirty_end)?;
@@ -803,8 +817,8 @@ fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<(
     let (restored_exact, hist_exact, dspark_exact) = runner
         .restore_prefix_snapshot(1, &turn2_exact)?
         .context("exact post-decode snapshot miss")?;
-    assert_eq!(restored_exact, full_tokens.len());
-    assert!(dspark_exact, "exact post-decode restore must restore DSpark KV");
+    ensure!(restored_exact == full_tokens.len());
+    ensure!(dspark_exact, "exact post-decode restore must restore DSpark KV");
     let (pred_2a_live, _) = prefill_all(&mut runner, 0, &turn2_exact, full_tokens.len(), hist, false)?;
     let logits_2a_live = read_logits(&runner)?;
     let (pred_2a_cached, _) = prefill_all(&mut runner, 1, &turn2_exact, restored_exact, hist_exact, false)?;
@@ -828,15 +842,15 @@ fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<(
         full_tokens.len(),
         dirty_end
     );
-    assert_eq!(
-        max_abs_live_vs_cached, 0.0,
+    ensure!(
+        max_abs_live_vs_cached == 0.0,
         "exact post-decode save+restore must be bit-identical to continuing live slot 0"
     );
-    assert_eq!(pred_2a_live, pred_2a_cached);
+    ensure!(pred_2a_live == pred_2a_cached);
 
     // 2. Partial mid-decode WindowBlock restore outside 384-token backbone tail ring!
     let diverge_at = (turn1_prompt.len() + 180) & !1;
-    assert!(
+    ensure!(
         !window_snapshot_covers(diverge_at, dirty_end, runner.scratch.window_ring_cap),
         "diverge_at={diverge_at} must lie outside tail ring for dirty_end={dirty_end}"
     );
@@ -845,28 +859,28 @@ fn rig_post_decode_snapshot_matches_fresh_prefill_logits_bit_exact() -> Result<(
     let (restored_partial, hist_partial, dspark_partial) = runner
         .restore_prefix_snapshot(1, &turn2_partial)?
         .context("partial decode WindowBlock snapshot miss")?;
-    assert_eq!(restored_partial, diverge_at);
-    assert!(
+    ensure!(restored_partial == diverge_at);
+    ensure!(
         dspark_partial,
         "partial decode WindowBlock restore must also restore DSpark MTP KV"
     );
-    let (pred_2b_cached, _) =
+    let (pred_partial_cached, _) =
         prefill_all(&mut runner, 1, &turn2_partial, restored_partial, hist_partial, false)?;
-    let logits_2b_cached = read_logits(&runner)?;
+    let logits_partial_cached = read_logits(&runner)?;
 
     runner.reset_slot_prefix_blocks(2);
-    let (pred_2b_fresh, _) = prefill_all(&mut runner, 2, &turn2_partial, 0, [pad_cid; 3], false)?;
-    let logits_2b_fresh = read_logits(&runner)?;
-    let max_abs_2b = logits_2b_cached
+    let (pred_partial_fresh, _) = prefill_all(&mut runner, 2, &turn2_partial, 0, [pad_cid; 3], false)?;
+    let logits_partial_fresh = read_logits(&runner)?;
+    let max_abs_partial = logits_partial_cached
         .iter()
-        .zip(&logits_2b_fresh)
+        .zip(&logits_partial_fresh)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
     eprintln!(
-        "Partial decode WindowBlock restore (diverge_at={diverge_at}, full={}): cached_vs_fresh={max_abs_2b:.9} (pred {pred_2b_cached} vs {pred_2b_fresh})",
+        "Partial decode WindowBlock restore (diverge_at={diverge_at}, full={}): cached_vs_fresh={max_abs_partial:.9} (pred {pred_partial_cached} vs {pred_partial_fresh})",
         full_tokens.len()
     );
-    assert_eq!(pred_2b_cached, pred_2b_fresh, "partial decode WindowBlock restore must match fresh argmax");
+    ensure!(pred_partial_cached == pred_partial_fresh, "partial decode WindowBlock restore must match fresh argmax");
     Ok(())
 }
 
@@ -918,7 +932,7 @@ fn prefill_m8192_ring_aliases_and_strip_decomposition_invariants() {
     assert_eq!(EXP_STRIDE, 18_800_640);
     // Rolling ring must hold prior SLIDING_WINDOW (128) + PREFILL_ATTN_STRIP_M (512) with zero
     // wraparound within any strip, and be an exact multiple of 128 (WindowBlock) and 256 (WINDOW_RING_CAP).
-    assert!(PREFILL_WIN_RING >= ds41::SLIDING_WINDOW + PREFILL_ATTN_STRIP_M);
+    const { assert!(PREFILL_WIN_RING >= ds41::SLIDING_WINDOW + PREFILL_ATTN_STRIP_M) };
     assert_eq!(PREFILL_WIN_RING % PREFIX_WIN_BLOCK, 0);
     assert_eq!(PREFILL_WIN_RING % WINDOW_RING_CAP, 0);
     assert_eq!(MAX_WIN_BOUNCE_SLOTS, 64);
@@ -1150,7 +1164,7 @@ fn everystate_conform_completed_prompt_logits() -> Result<()> {
         (b, 1, true, false, 10),
     ] {
         let hit = completed_prompt_logits(saved, row, key, needs_draft, seeded).is_some();
-        assert_eq!(hit, expected_hit);
+        ensure!(hit == expected_hit);
         let sampled_from = if hit { saved } else { key };
         let room = prefix_budget::prefix_copy_budget(available, 3) >= 1;
         let copied = !hit && room;
