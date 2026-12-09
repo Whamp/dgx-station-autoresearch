@@ -33,6 +33,10 @@ pub struct ResponsesRequest {
     /// Reasoning settings, including the reasoning effort.
     #[serde(default)]
     pub reasoning: Option<ResponsesReasoning>,
+    /// Reasoning token budget for this turn (vLLM's field name): a count of `0` or more caps
+    /// the reasoning, `-1` lifts the server's `--thinking-budget`, and absent uses it.
+    #[serde(default)]
+    pub thinking_token_budget: Option<i64>,
     /// Stream the response as server-sent events.
     #[serde(default)]
     pub stream: Option<bool>,
@@ -678,6 +682,9 @@ pub struct ChatCompletionRequest {
     /// Reasoning settings.
     #[serde(default)]
     pub reasoning: Option<ResponsesReasoning>,
+    /// Reasoning token budget for this turn; see [`ResponsesRequest::thinking_token_budget`].
+    #[serde(default)]
+    pub thinking_token_budget: Option<i64>,
     /// Template options; `thinking` or `enable_thinking` set to `false` turns reasoning off.
     #[serde(default)]
     pub chat_template_kwargs: Option<Value>,
@@ -876,6 +883,7 @@ impl ChatCompletionRequest {
             parallel_tool_calls: self.parallel_tool_calls,
             max_output_tokens: self.max_completion_tokens.or(self.max_tokens),
             reasoning,
+            thinking_token_budget: self.thinking_token_budget,
             stream: self.stream,
             temperature: self.temperature,
             top_p: self.top_p,

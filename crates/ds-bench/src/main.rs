@@ -1748,6 +1748,7 @@ fn run_main() -> Result<u8> {
                     "current".into(),
                     "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
                 ],
+                thinking_budget: None,
             });
             let addr: std::net::SocketAddr = "127.0.0.1:0".parse()?;
             let srv = spawn_monoio_server(addr, &state, DEFAULT_MONOIO_WORKERS)?;

@@ -276,6 +276,40 @@ explicit `--url` fails. A session-owned Pi bridge closes when Pi exits.
   `GET /health` for readiness, and `GET /metrics` for serving metrics.
 - `POST /v1/chat/completions` for compatibility clients.
 
+### Thinking budget (off by default)
+
+`ds serve --thinking-budget <tokens>` caps each turn's reasoning the way
+Project Maya does. After the budget, the reasoning ends after the next
+sentence or line end, and never more than 512 tokens later. The engine then
+writes `</think>`, and the model goes on to its answer or tool call. If the
+output limit is 1,024 tokens or fewer, the engine lowers the budget instead,
+so the answer keeps room. The rule follows Maya's `lowered_think_budget` and
+`think_boundary` in `serve/server.py`.
+
+A request can set `thinking_token_budget` on `/v1/responses` or
+`/v1/chat/completions`. This is the top-level field that vLLM uses and that
+Pi's chat-completions provider sends. A value of `0` or more replaces the
+server's budget for that request, and `-1` turns the cap off. With no flag
+and no field, decoding is unchanged. The OpenAI Responses API has only
+`reasoning.effort`, and Pi's Responses provider sends only that and
+`max_output_tokens`, so a Pi session on `/v1/responses` uses the server
+flag. `usage.output_tokens_details.reasoning_tokens` reports the reasoning
+tokens. With `RUST_LOG=ds_engine::scheduler=info`, the server log records each turn that the budget closed.
+
+The cap works with DSpark, DFly2, and lookup verification. A speculative step
+stops at the token that decides the close, and `</think>` replaces the token
+of the next one-token step, before the engine writes that token to the KV
+cache.
+
+The budget is a token cap. It is separate from `reasoning.effort`, which the
+prompt renderer writes as DeepSeek's `Reasoning Effort: N` line. Use effort
+first to shorten reasoning. A hard cap changes the task, not only its length.
+Another engine on two RTX 3090s reported that a 512-token cap closed the
+reasoning where asked but passed none of its agent tasks, and a 2,048-token cap
+passed two of three
+([reasoning-effort mapping note](https://github.com/lxe/inference-optimization/blob/main/techniques/serving-system/reasoning-effort-mapping-and-prompt-parity.md)).
+This engine has not measured the quality cost of a cap.
+
 Report context and cached tokens from the engine's actual capacity and
 prefix reuse. Include expected generation in the context check and expose
 the stopping reason when the request reaches its allowance.

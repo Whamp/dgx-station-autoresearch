@@ -189,6 +189,11 @@ enum Command {
         /// Toggle live SIGUSR1 trace capture (`requests.jsonl` + `steps.jsonl` + `summary.md`) on a running `ds serve`.
         #[arg(long, default_value_t = false)]
         trace: bool,
+        /// Cap reasoning at about this many tokens per turn, as Project Maya does: past it the
+        /// reasoning closes at the next sentence or line end, at most 512 tokens later. Off by
+        /// default. A request's `thinking_token_budget` overrides it (`-1` lifts it).
+        #[arg(long, value_name = "TOKENS")]
+        thinking_budget: Option<usize>,
     },
 
     /// Run any command with `PORT` and `OPENAI_*` envs pointing at :8002 (or a private `--local`/`--self` server).
@@ -413,6 +418,7 @@ fn main() -> Result<()> {
             max_context,
             reload,
             trace,
+            thinking_budget,
         } => {
             // Keep logs quiet during the startup UI unless RUST_LOG is explicitly set
             if std::env::var("RUST_LOG").is_ok() {
@@ -427,7 +433,15 @@ fn main() -> Result<()> {
             } else {
                 ServeAction::Start
             };
-            cmd_serve(&host, port, engine, max_num_seqs, max_context, action)
+            cmd_serve(
+                &host,
+                port,
+                engine,
+                max_num_seqs,
+                max_context,
+                thinking_budget,
+                action,
+            )
         }
         Command::Exec {
             host,
@@ -701,6 +715,10 @@ type BootedServer = (
     Arc<EngineMetrics>,
 );
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each caller passes its own listen address, engine shape and serving options"
+)]
 fn boot_local_server(
     title: &str,
     host: &str,
@@ -709,6 +727,7 @@ fn boot_local_server(
     max_num_seqs: usize,
     max_context_tokens: usize,
     monoio_workers: usize,
+    thinking_budget: Option<usize>,
 ) -> Result<BootedServer> {
     let model_dir = prepare_local_model(mode)?;
     // Pre-bind the listening port BEFORE loading checkpoint weights so port conflicts
@@ -768,6 +787,7 @@ fn boot_local_server(
             "current".to_string(),
             "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
         ],
+        thinking_budget,
     });
     // Release preflight probe socket and bind Monoio `SO_REUSEPORT` `io_uring` listeners.
     drop(preflight_listener);
@@ -1027,6 +1047,7 @@ fn cmd_serve(
     engine_arg: EngineArg,
     max_num_seqs: usize,
     max_context: ContextArg,
+    thinking_budget: Option<usize>,
     action: ServeAction,
 ) -> Result<()> {
     let mode: EngineMode = engine_arg.into();
@@ -1173,6 +1194,7 @@ fn cmd_serve(
         max_num_seqs,
         max_context.tokens(),
         DEFAULT_MONOIO_WORKERS,
+        thinking_budget,
     )?;
 
     let pid_guard = PidFileGuard::write(host, addr.port());
@@ -1203,9 +1225,11 @@ fn cmd_serve(
             (
                 "Engine".into(),
                 format!(
-                    "{mode:?} · max_seqs={max_num_seqs} · ctx={} · monoio io_uring ×{}",
+                    "{mode:?} · max_seqs={max_num_seqs} · ctx={} · monoio io_uring ×{}{}",
                     max_context.label(),
-                    server.workers()
+                    server.workers(),
+                    thinking_budget
+                        .map_or_else(String::new, |n| format!(" · thinking budget {n}"))
                 ),
             ),
             (
@@ -1456,6 +1480,7 @@ impl SessionEndpoint {
                 max_num_seqs,
                 max_context.tokens(),
                 1,
+                None,
             )?;
             let bound_port = bound_addr.port();
             let base = format!("http://127.0.0.1:{bound_port}");
@@ -1959,6 +1984,7 @@ fn run_turn_local(
             effort: Some(if thinking.enabled() { "medium" } else { "none" }.to_string()),
             summary: None,
         }),
+        thinking_token_budget: None,
         stream: Some(true),
         max_output_tokens: max_tokens,
         temperature: Some(temperature),
@@ -1988,6 +2014,7 @@ fn run_turn_local(
         ignore_eos: false,
         has_tools: false,
         thinking_enabled,
+        thinking_budget: None,
         images: Vec::new(),
     };
 
