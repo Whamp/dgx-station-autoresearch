@@ -2,6 +2,24 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-09: the server recovers tool calls the model wrote as plain text (branch `fix/recover-plain-text-tool-calls`)
+
+In the runs below, DeepSeek-V4.1 three times wrote a tool call as plain text instead of a `<｜DSML｜ calls>` block. The server returned no function call, so Pi took the reply as a final answer: two agent sessions ended on turn 1, and one 19,072-token replay reply was wasted. Each slip used a different made-up format:
+
+| Where | What the model wrote |
+|---|---|
+| Maya, C=1, `cron_next` turn 1 (107 tokens) | `<read>` with a `<path>` child, then `<bash>` with a `<command>` child, then a stray `</read>` |
+| Native, C=2, `cron_next` turn 1 (227 tokens) | `<bash_k2_INPUT>` around three JSON strings such as `"{\"tool\":\"bash\",…,\"arguments\":{\"command\":…}"`, each missing its outer `}`, which follows the string |
+| Maya chat replay, `cron_next` cut (19,072 tokens) | `<tool call:write path="…">` and a file, stray closers, a paragraph of reasoning, then a corrected `<tool call:write …>` and a run of junk closing tags |
+
+The prompt does not cause the slips. The rendered tools section matches the template embedded in the Maya-S GGUF, and Maya's chat path, which sends identical prompt tokens, slips the same way. Two of the three slips came on turn 1 after 0 and 9 reasoning tokens.
+
+Fix: the output parser now turns such text into function calls on `/v1/responses` (SSE and JSON) and `/v1/chat/completions`. It acts only when the opening tag is alone on a line of visible text outside a code fence, names a declared tool, is closed, and ends the reply (only stray tag lines may follow), and when every argument is a declared parameter and every required one is present. Text from such a line is held back until the reply ends, then sent either as calls or as the original text, never both. `specs/DsmlParser.tla` models the hold, and the new `DsmlParserBrokenLeak.cfg` mutation shows that streaming held text breaks `HeldTextNotDuplicated`.
+
+Evidence (CPU only): all three real replies recover, at every split point and one character at a time. They give `read` + `bash`, three `bash` calls, and the final corrected `write` (6,362 bytes of content, with the abandoned attempt kept as text). Eleven look-alike replies stay text byte for byte: fenced examples, an unclosed fence, prose after a call, inline mentions, undeclared tools, unknown or missing parameters, an unclosed call cut off at the token limit, and text after the opening tag. Reasoning is never recovered. Server tests stream the Maya reply through the Responses SSE and JSON paths and the chat JSON path. They check event order: the message text first, then two `function_call` items, then `response.completed` (`finish_reason: "tool_calls"` on chat).
+
+**Not measured:** the slip rate in live agent sessions after the fix. Slips came in about 1 of 32 to 48 replies, too rare for one bounded cycle. No real-weight run was made for this change.
+
 ## 2026-12-09: NVMe tier for prefix snapshots fixes 512K and 1M with DSpark (`1a2f927`)
 
 Receipt: [`runs/2026-12-09-maya-s-nvme-prefix-tier.json`](runs/2026-12-09-maya-s-nvme-prefix-tier.json). Baseline: the context sweep below.
