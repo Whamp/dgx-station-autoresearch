@@ -90,6 +90,7 @@ check_pass "DsmlParser"               specs/DsmlParser.cfg             specs/Dsm
 check_pass "IdleWarmup"               specs/IdleWarmup.cfg             specs/IdleWarmup.tla          auto
 check_pass "IdleWarmup (liveness)"    specs/IdleWarmupLiveness.cfg     specs/IdleWarmup.tla          1
 check_pass "VisionCache"              specs/VisionCache.cfg            specs/VisionCache.tla         auto
+check_pass "GgufDecodeRing"           specs/GgufDecodeRing.cfg         specs/GgufDecodeRing.tla      auto
 
 # 2. Broken-mutation configs must keep catching their exact real-world bugs.
 check_expected_fail "RigEngineDeadlock"            specs/RigEngineDeadlock.cfg            specs/RigEngine.tla         11 deadlock
@@ -102,6 +103,9 @@ check_expected_fail "GgufPrefillKvBrokenPublish" specs/GgufPrefillKvBrokenPublis
 check_expected_fail "GgufPrefillKvBrokenOverwrite" specs/GgufPrefillKvBrokenOverwrite.cfg specs/GgufPrefillKv.tla 12 invariant
 check_expected_fail "GgufGpuExpertStageBrokenCopy" specs/GgufGpuExpertStageBrokenCopy.cfg specs/GgufGpuExpertStage.tla 12 invariant
 check_expected_fail "GgufGpuExpertStageBrokenReuse" specs/GgufGpuExpertStageBrokenReuse.cfg specs/GgufGpuExpertStage.tla 12 invariant
+check_expected_fail "GgufDecodeRingBrokenStart" specs/GgufDecodeRingBrokenStart.cfg specs/GgufDecodeRing.tla 12 invariant
+check_expected_fail "GgufDecodeRingBrokenDone" specs/GgufDecodeRingBrokenDone.cfg specs/GgufDecodeRing.tla 12 invariant
+check_expected_fail "GgufDecodeRingBrokenUsed" specs/GgufDecodeRingBrokenUsed.cfg specs/GgufDecodeRing.tla 12 invariant
 check_expected_fail "GgufLiveExpertsBrokenEarlyPublish" specs/GgufLiveExpertsBrokenEarlyPublish.cfg specs/GgufLiveExperts.tla 12 invariant
 check_expected_fail "GgufColdSlabsBrokenOverwrite" specs/GgufColdSlabsBrokenOverwrite.cfg specs/GgufColdSlabs.tla 12 invariant
 check_expected_fail "PrefixChunkChargeBrokenDouble" specs/PrefixChunkChargeBrokenDouble.cfg specs/PrefixChunkCharge.tla 12 invariant
@@ -131,4 +135,4 @@ check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirty
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
 
-echo "=== All 25 spec configurations (including 4 liveness checks) + 38 mutation checks verified ==="
+echo "=== All 26 spec configurations (including 4 liveness checks) + 41 mutation checks verified ==="

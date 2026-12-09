@@ -7,7 +7,7 @@ covering the core concurrent GPU, scheduling, streaming-API, and CLI state machi
 ## Run the checks
 
 ```bash
-# Check 25 configurations, including 4 liveness checks, and 38 broken mutations.
+# Check 26 configurations, including 4 liveness checks, and 41 broken mutations.
 just verify-specs
 
 # Run Rust trace-conformance tests (`everystate conform` inside `cargo test`):
@@ -22,6 +22,7 @@ just test-conform
 | `GgufPrefillHandoff.tla` | `crates/ds-engine/src/model/layer.rs` and `model/pipeline.rs` (CUDA prefill waves and chunk-level Engram flags) | Causal stage input, unread stage output, rolling KV capture before reuse, and Engram publication before each chunk consumes it | `GgufPrefillHandoffBrokenOverwrite.cfg`, `GgufPrefillHandoffBrokenIngress.cfg`, `GgufPrefillHandoffBrokenWindow.cfg`, and `GgufPrefillHandoffBrokenEngram.cfg` (exit 12) |
 | `GgufPrefillKv.tla` | `crates/ds-engine/src/model/layer.rs` (compressed BF16 KV and index-key copies) | Mapped data is published before copying and each device view is read before reuse | `GgufPrefillKvBrokenPublish.cfg`, `GgufPrefillKvBrokenOverwrite.cfg` (exit 12) |
 | `GgufGpuExpertStage.tla` | `crates/ds-cuda/csrc/ds_gguf_gemm.cu` (GPU route selection and expert staging) | Both routed MMA kernels see the current packed weights and the scratch survives until down projection completes | `GgufGpuExpertStageBrokenCopy.cfg`, `GgufGpuExpertStageBrokenReuse.cfg` (exit 12) |
+| `GgufDecodeRing.tla` | `crates/ds-cuda/csrc/ds_gguf_gemm.cu` (per-layer decode expert-reuse ring: `stage_iq3_decode_plan`, `stage_iq3_decode_copy`, `start_ev`/`done_ev` ordering) | Cold-expert compute reads only slots that hold its expert's bytes, ring metadata matches slot bytes between steps (so hits are never stale), across hits, misses, the shared buffer and host fallback | `GgufDecodeRingBrokenStart.cfg` (stage skips `start_ev`, overwrites a slot the previous step still reads), `GgufDecodeRingBrokenDone.cfg` (compute skips `done_ev`), `GgufDecodeRingBrokenUsed.cfg` (a miss evicts a slot used this step) (exit 12) |
 | `GgufLiveExperts.tla` | GGUF decode promotion in `model/live_experts.rs` | Active descriptors reference completed copies. A decode finishes before its resident slot becomes spare. | `GgufLiveExpertsBrokenEarlyPublish.cfg` |
 | `GgufColdSlabs.tla` | `crates/ds-engine/src/model.rs` (packed cold expert banks) | Read after DMA completion and wait for all layer use before overwriting a bank. Checked with one and two banks | `GgufColdSlabsBrokenOverwrite.cfg` (exit 12) |
 | `PrefixChunkCharge.tla` | Host snapshot accounting in `model/prefix_budget.rs` | Two histories own one four-byte chunk. Each pays for its private bytes, and the backing stays charged until the last owner leaves. | `PrefixChunkChargeBrokenDouble.cfg`, `PrefixChunkChargeBrokenDrop.cfg` |
@@ -63,6 +64,9 @@ Run the Rust trace-conformance tests with `just test-conform`. The tests feed JS
 - `ds-server`: `tests::everystate_conform_chat_completions_sse_trace` → `specs/ChatCompletionsSse.tla`
 - `ds-server`: `tests::everystate_conform_http_api_surface_trace` → `specs/HttpApiSurface.tla`
 - `ds-cli`: `ui::printer_fsm_tests::everystate_conform_stream_printer_trace` → `specs/StreamPrinter.tla`
+
+`GgufDecodeRing.tla` has no trace test yet: its plan logic runs inside a CUDA kernel, so a
+Rust-side trace would only restate the spec. Checking it needs a device-side trace of real plans.
 
 ## Bounds and scope
 
