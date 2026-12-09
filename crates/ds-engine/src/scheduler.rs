@@ -1352,8 +1352,12 @@ impl EngineHandle {
                                         for (row, &token) in batch.iter_mut().zip(output) {
                                             let idx = active.iter().position(|seq| seq.seq_slot == row.slot)
                                                 .expect("decode slot remains active until its microbatch finishes");
-                                            let woke = slot_pair_window[row.slot]
-                                                .on_ar_token(token == ds41::THINK_END_TOKEN_ID);
+                                            let window = &mut slot_pair_window[row.slot];
+                                            let woke = if token == ds41::THINK_END_TOKEN_ID {
+                                                window.on_think_end()
+                                            } else {
+                                                window.on_ar_token()
+                                            };
                                             if is_pair_decode && woke {
                                                 reprobe_pair = true;
                                             }
@@ -1566,7 +1570,7 @@ impl EngineHandle {
                                                     slot_pair_window[slot_u].record_step(n_acc);
                                                 }
                                                 if emitted.contains(&ds41::THINK_END_TOKEN_ID) {
-                                                    slot_pair_window[slot_u].on_ar_token(true);
+                                                    slot_pair_window[slot_u].on_think_end();
                                                 }
                                                 if let Some(snap) = emit_rig_tokens_and_retire(
                                                     &mut active,
