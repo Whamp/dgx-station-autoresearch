@@ -3810,6 +3810,16 @@ pub fn precompute_yarn_cos_sin(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "each GPU test sets up and checks one end-to-end kernel scenario; splitting them would \
+              scatter shared setup across helpers"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "tests assert inside Result-returning test functions; a failed assertion is the test \
+              failure"
+)]
 mod tests {
     use super::*;
     use half::bf16;
@@ -3971,7 +3981,7 @@ mod tests {
                         let shift = if format == Ty::IQ1_S { 0 } else { group / 2 };
                         let scale = (chunk + shift + seed) % 8;
                         let negative =
-                            (chunk + group * usize::from(format == Ty::IQ1_M) + seed) % 2 != 0;
+                            !(chunk + group * usize::from(format == Ty::IQ1_M) + seed).is_multiple_of(2);
                         if format == Ty::IQ1_S {
                             packed[2 + 4 * chunk + group] = low_byte(index);
                             headers |= u16::try_from(index >> 8).unwrap() << (3 * group);
@@ -4181,10 +4191,10 @@ mod tests {
 
     #[test]
     fn cublaslt_tensor_types_match_every_gpu_after_device_switch() -> Result<()> {
-        let rig = RigCluster::init()?;
         const M: usize = 16;
         const N: usize = 24;
         const K: usize = 32;
+        let rig = RigCluster::init()?;
         for gpu in [0, 1, 2, 3, 0] {
             rig.set_device(gpu)?;
             let stream = rig.create_stream()?;
@@ -4297,18 +4307,20 @@ mod tests {
 
     #[test]
     fn gguf_prefill_m64_preserves_tiled_output_and_native_weight_precision() -> Result<()> {
-        let rig = RigCluster::init()?;
-        rig.set_device(0)?;
-        let stream = rig.create_stream()?;
         const M: usize = 64;
         const N: usize = 2304;
         const K: usize = 5120;
         const TILE: usize = 1024;
+        const SMALL_N: usize = 16;
+        const SMALL_K: usize = 64;
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
         // Q8_0 rows with exactly representable weights, different row scales and
         // more than one tile. Each row's dot product is exactly representable in FP32.
         let mut packed = vec![0; N * K / 32 * 34];
-        for (row, blocks) in packed.chunks_exact_mut(K / 32 * 34).enumerate() {
-            for block in blocks.chunks_exact_mut(34) {
+        for (row, blocks) in packed.as_chunks_mut::<{ K / 32 * 34 }>().0.iter_mut().enumerate() {
+            for block in blocks.as_chunks_mut::<34>().0.iter_mut() {
                 block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
                 block[2..].fill(u8::try_from(row % 7 + 1).unwrap());
             }
@@ -4352,10 +4364,8 @@ mod tests {
             native_us / staged_us
         );
 
-        const SMALL_N: usize = 16;
-        const SMALL_K: usize = 64;
         let mut mixed_rows = vec![0; SMALL_N * 2 * 34];
-        for (row, blocks) in mixed_rows.chunks_exact_mut(68).enumerate() {
+        for (row, blocks) in mixed_rows.as_chunks_mut::<68>().0.iter_mut().enumerate() {
             let delta: u16 = if row % 2 == 0 { 0x3c00 } else { 0x3c01 };
             blocks[..2].copy_from_slice(&delta.to_le_bytes());
             blocks[2] = 1;
@@ -4388,14 +4398,14 @@ mod tests {
 
     #[test]
     fn gguf_prefill_preserves_weight_residual_and_large_bf16_activations() -> Result<()> {
-        let rig = RigCluster::init()?;
-        rig.set_device(0)?;
-        let stream = rig.create_stream()?;
         const M: usize = 16;
         const N: usize = 16;
         const K: usize = 256;
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
         let mut packed = vec![0; N * K / 32 * 34];
-        for (row, blocks) in packed.chunks_exact_mut(K / 32 * 34).enumerate() {
+        for (row, blocks) in packed.as_chunks_mut::<{ K / 32 * 34 }>().0.iter_mut().enumerate() {
             let scale = if row % 2 == 0 { 0x3c00u16 } else { 0x3c01 };
             blocks[..2].copy_from_slice(&scale.to_le_bytes());
             blocks[2] = 3;
@@ -4426,7 +4436,7 @@ mod tests {
         let mut actual = vec![0; M * N];
         output.copy_to_host(&mut actual, &stream)?;
         for (i, got) in actual.into_iter().enumerate() {
-            let expected = if i % N % 2 == 0 {
+            let expected = if (i % N).is_multiple_of(2) {
                 0.0
             } else {
                 3.0 / 1024.0 * input_value(i / N)
@@ -4483,7 +4493,7 @@ mod tests {
             let mut single = DeviceBuf::alloc(N)?;
             for (row, expected) in activations
                 .chunks_exact(k)
-                .zip(reference.chunks_exact_mut(N))
+                .zip(reference.as_chunks_mut::<N>().0.iter_mut())
             {
                 let single_input = DeviceBuf::from_slice(row, &stream)?;
                 gguf_gemv_f32(
@@ -4525,6 +4535,8 @@ mod tests {
     #[test]
     #[ignore = "requires the installed Mix-128G checkpoint and an idle GPU rig"]
     fn gguf_prefill_matches_native_fp32_on_mix_128g() -> Result<()> {
+        const ROWS: [usize; 11] = [2, 4, 5, 6, 8, 16, 32, 64, 65, 256, 1024];
+        const MAX_ROWS: usize = 1024;
         use anyhow::Context as _;
         use ds_weights::DType;
 
@@ -4534,8 +4546,6 @@ mod tests {
         let rig = RigCluster::init()?;
         rig.set_device(0)?;
         let stream = rig.create_stream()?;
-        const ROWS: [usize; 11] = [2, 4, 5, 6, 8, 16, 32, 64, 65, 256, 1024];
-        const MAX_ROWS: usize = 1024;
         for (dtype, format) in [
             (DType::Q4_K, DsGgufType::Q4_K),
             (DType::Q5_K, DsGgufType::Q5_K),
@@ -4649,13 +4659,13 @@ mod tests {
 
     #[test]
     fn gguf_expert_prefill_handles_busy_mapped_and_sparse_resident_routes() -> Result<()> {
-        let rig = RigCluster::init()?;
-        rig.set_device(0)?;
-        let stream = rig.create_stream()?;
         const M: usize = 16;
         const TOP_K: usize = 2;
         const HIDDEN: usize = 512;
         const INTER: usize = 256;
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
         let format = DsGgufType::IQ1_S;
         let mut cold_matrices = Vec::new();
         let mut resident_matrices = Vec::new();
@@ -4828,19 +4838,19 @@ mod tests {
 
     #[test]
     fn gguf_grouped_moe_matches_direct_with_device_and_mapped_experts() -> Result<()> {
-        let rig = RigCluster::init()?;
-        rig.set_device(0)?;
-        let stream = rig.create_stream()?;
         const HIDDEN: usize = 5120;
         const INTER: usize = 2304;
         const TOP_K: usize = 6;
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
         let format = DsGgufType::IQ1_S;
         let weight_bytes = format.matrix_bytes(INTER, HIDDEN).unwrap();
         let mut all_device = Vec::new();
         for i in 0..TOP_K * 3 {
             // Valid IQ1_S blocks, with a different scale and grid pattern per matrix.
             let mut bytes = vec![u8::try_from(22 + i).unwrap(); weight_bytes];
-            for block in bytes.chunks_exact_mut(50) {
+            for block in bytes.as_chunks_mut::<50>().0.iter_mut() {
                 block[..2].copy_from_slice(&(0x2000 + u16::try_from(i).unwrap() * 48).to_le_bytes());
             }
             all_device.push(DeviceBuf::from_slice(&bytes, &stream)?);
@@ -5022,16 +5032,16 @@ mod tests {
 
     #[test]
     fn gguf_q8_activation_kernels_match_scalar() -> Result<()> {
-        let rig = RigCluster::init()?;
-        rig.set_device(0)?;
-        let stream = rig.create_stream()?;
         const M: usize = 1024;
         const N: usize = 35;
         const K: usize = 512;
+        let rig = RigCluster::init()?;
+        rig.set_device(0)?;
+        let stream = rig.create_stream()?;
         let mut input = gguf_test_input(M * K);
         input[..32].fill(0);
         let quantized: Vec<_> = input
-            .chunks_exact(32)
+            .as_chunks::<32>().0.iter()
             .flat_map(|block| {
                 let peak = block
                     .iter()
@@ -5087,10 +5097,10 @@ mod tests {
                 let mut actual = vec![0.0; rows * N];
                 output.copy_prefix_to_host(&mut actual, &stream)?;
                 let expected: Vec<_> = quantized[..rows * K]
-                    .chunks_exact(K)
+                    .as_chunks::<K>().0.iter()
                     .flat_map(|x| {
                         weights
-                            .chunks_exact(K)
+                            .as_chunks::<K>().0.iter()
                             .map(move |w| x.iter().zip(w).map(|(a, b)| a * b).sum::<f32>())
                     })
                     .collect();
@@ -5125,11 +5135,11 @@ mod tests {
 
     #[test]
     fn gguf_native_formats_dequant_and_gemv_match_scalar() {
-        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
-        let stream = rig.create_stream().expect("create CUDA stream");
         const M: usize = 17;
         const N: usize = 5;
         const K: usize = 512;
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = rig.create_stream().expect("create CUDA stream");
         let input = gguf_test_input(M * K);
         let input_dev = DeviceBuf::from_slice(&input, &stream).unwrap();
         let mut dequant = DeviceBuf::alloc(N * K).unwrap();
@@ -5170,10 +5180,10 @@ mod tests {
             out_f32.copy_to_host(&mut got_f32, &stream).unwrap();
             let expected_dequant: Vec<_> = weights.iter().copied().map(gguf_test_bf16).collect();
             let expected_f32: Vec<_> = input
-                .chunks_exact(K)
+                .as_chunks::<K>().0.iter()
                 .flat_map(|token| {
                     weights
-                        .chunks_exact(K)
+                        .as_chunks::<K>().0.iter()
                         .map(move |row| gguf_cpu_dot(token, row))
                 })
                 .collect();
@@ -5234,11 +5244,11 @@ mod tests {
 
     #[test]
     fn gguf_batched_gemv_keeps_fp32_dot_products_with_bf16_inputs() -> Result<()> {
+        const N: usize = 8;
+        const K: usize = 1280;
         let rig = RigCluster::init()?;
         rig.set_device(0)?;
         let stream = rig.create_stream()?;
-        const N: usize = 8;
-        const K: usize = 1280;
         let input = gguf_test_input(6 * K);
         for format in GGUF_TEST_FORMATS {
             let (packed, weight_values) = gguf_test_matrix(format, N, K, 3);
@@ -5259,10 +5269,10 @@ mod tests {
                 let mut actual = vec![0.0; rows * N];
                 result.copy_to_host(&mut actual, &stream)?;
                 let expected: Vec<_> = input[..rows * K]
-                    .chunks_exact(K)
+                    .as_chunks::<K>().0.iter()
                     .flat_map(|x| {
                         weight_values
-                            .chunks_exact(K)
+                            .as_chunks::<K>().0.iter()
                             .map(move |w| gguf_cpu_dot(x, w))
                     })
                     .collect();
@@ -5275,10 +5285,10 @@ mod tests {
 
     #[test]
     fn gguf_embeddings_expand_hyperconnections() {
-        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
-        let stream = rig.create_stream().expect("create CUDA stream");
         const DIM: usize = 5120;
         const HC: usize = 4;
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = rig.create_stream().expect("create CUDA stream");
         let ids = [2u32, 0, 2, u32::MAX, 1];
         let ids_dev = DeviceBuf::from_slice(&ids, &stream).unwrap();
         let mut output = DeviceBuf::alloc(ids.len() * HC * DIM).unwrap();
@@ -5289,14 +5299,14 @@ mod tests {
                 .unwrap();
             let mut got = vec![0; output.len()];
             output.copy_to_host(&mut got, &stream).unwrap();
-            let zero = [0.0; DIM];
-            for (token, &id) in got.chunks_exact(HC * DIM).zip(&ids) {
+            let zero = vec![0.0; DIM];
+            for (token, &id) in got.as_chunks::<{ HC * DIM }>().0.iter().zip(&ids) {
                 let expected = if id < 3 {
                     &weights[usize::try_from(id).unwrap() * DIM..][..DIM]
                 } else {
-                    &zero
+                    &zero[..]
                 };
-                for copy in token.chunks_exact(DIM) {
+                for copy in token.as_chunks::<DIM>().0 {
                     assert!(
                         copy.iter()
                             .zip(expected)
@@ -5310,11 +5320,11 @@ mod tests {
 
     #[test]
     fn gguf_grouped_wo_a_keeps_groups_and_tokens_independent() {
-        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
-        let stream = rig.create_stream().expect("create CUDA stream");
         const GROUPS: usize = 8;
         const K: usize = 4096;
         const RANK: usize = 5;
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = rig.create_stream().expect("create CUDA stream");
         for m in [1, 2, 3, 17] {
             let input = gguf_test_input(m * GROUPS * K);
             let input_dev = DeviceBuf::from_slice(&input, &stream).unwrap();
@@ -5342,16 +5352,16 @@ mod tests {
                 let mut got = vec![0; output.len()];
                 output.copy_to_host(&mut got, &stream).unwrap();
                 for (job, (x, actual)) in input
-                    .chunks_exact(K)
-                    .zip(got.chunks_exact(RANK))
+                    .as_chunks::<K>().0.iter()
+                    .zip(got.as_chunks::<RANK>().0.iter())
                     .enumerate()
                 {
                     let weights = &matrices[job % GROUPS].1;
                     let expected: Vec<_> = weights
-                        .chunks_exact(K)
+                        .as_chunks::<K>().0.iter()
                         .map(|row| gguf_test_bf16(gguf_cpu_dot(x, row)))
                         .collect();
-                    assert_eq!(actual, expected, "{format:?} job {job}");
+                    assert_eq!(actual[..], expected, "{format:?} job {job}");
                 }
                 println!("{format:?} grouped wo_a: max abs error vs BF16 oracle = 0");
             }
@@ -5386,14 +5396,14 @@ mod tests {
 
     #[test]
     fn gguf_moe_mixed_dtypes_and_mapped_experts_are_deterministic() {
-        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
-        let stream = rig.create_stream().expect("create CUDA stream");
         const M: usize = 3;
         const TOP_K: usize = 3;
         const HIDDEN: usize = 512;
         const INTER: usize = 256;
         const LIMIT: f32 = 0.25;
         const ROUTING_SCALE: f32 = 1.25;
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = rig.create_stream().expect("create CUDA stream");
         let formats = [
             [DsGgufType::IQ1_S, DsGgufType::IQ2_XXS, DsGgufType::IQ1_M],
             [DsGgufType::IQ3_XXS, DsGgufType::MXFP4, DsGgufType::IQ3_S],
@@ -5449,7 +5459,7 @@ mod tests {
                 let g = gate.min(LIMIT);
                 *scratch = gguf_test_bf16((g / (1.0 + (-g).exp())) * up.clamp(-LIMIT, LIMIT));
             }
-            for (row, w2) in matrix[1].1.chunks_exact(INTER).enumerate() {
+            for (row, w2) in matrix[1].1.as_chunks::<INTER>().0.iter().enumerate() {
                 cpu_parts[route * HIDDEN + row] = gguf_cpu_dot(act, w2);
             }
         }
@@ -5512,19 +5522,8 @@ mod tests {
 
     #[test]
     fn gguf_gemv_reads_native_blocks_for_each_decode_batch() {
-        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
-        let stream = rig.create_stream().expect("create CUDA stream");
         const K: usize = 256;
         const N: usize = 2;
-        let columns = [0, 1, 7, 31, 32, 85, 160, 255];
-
-        // Each input row isolates one weight. The second output row uses double
-        // the scale to expose errors in the packed row stride or output layout.
-        let unit = bf16::from_f32(1.0).to_bits();
-        let mut input_values = vec![0; columns.len() * K];
-        for (token, col) in columns.into_iter().enumerate() {
-            input_values[token * K + col] = unit;
-        }
         type Kernel = fn(
             &DeviceBuf<u16>,
             &DeviceBuf<u8>,
@@ -5534,6 +5533,17 @@ mod tests {
             usize,
             &CudaStream,
         ) -> Result<()>;
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        let stream = rig.create_stream().expect("create CUDA stream");
+        let columns = [0, 1, 7, 31, 32, 85, 160, 255];
+
+        // Each input row isolates one weight. The second output row uses double
+        // the scale to expose errors in the packed row stride or output layout.
+        let unit = bf16::from_f32(1.0).to_bits();
+        let mut input_values = vec![0; columns.len() * K];
+        for (token, col) in columns.into_iter().enumerate() {
+            input_values[token * K + col] = unit;
+        }
         let check = |kernel: Kernel, packed: Vec<u8>, expected: [f32; 8]| {
             let weights = DeviceBuf::from_slice(&packed, &stream).expect("copy packed weights");
             for m in 1..=columns.len() {
@@ -6081,43 +6091,43 @@ mod tests {
             (0x22, 113, 1.0),  // +tiny
         ];
         let mut w1_bufs = Vec::with_capacity(topk);
-        let mut w1s_bufs = Vec::with_capacity(topk);
+        let mut w1_scale_bufs = Vec::with_capacity(topk);
         let mut w2_bufs = Vec::with_capacity(topk);
-        let mut w2s_bufs = Vec::with_capacity(topk);
+        let mut w2_scale_bufs = Vec::with_capacity(topk);
         let mut w3_bufs = Vec::with_capacity(topk);
-        let mut w3s_bufs = Vec::with_capacity(topk);
+        let mut w3_scale_bufs = Vec::with_capacity(topk);
         let mut ptrs_host = Vec::with_capacity(topk);
         let mut wts_host = Vec::with_capacity(topk);
         for &(w2_byte, w2_sc, rw) in &w2_specs {
             let w1_h = vec![0x22u8; inter * (hidden / 2)];
-            let w1s_h = vec![115u8; inter * (hidden / 32)];
+            let w1_scale_h = vec![115u8; inter * (hidden / 32)];
             let w2_h = vec![w2_byte; hidden * (inter / 2)];
-            let w2s_h = vec![w2_sc; hidden * (inter / 32)];
+            let w2_scale_h = vec![w2_sc; hidden * (inter / 32)];
             let w3_h = vec![0x22u8; inter * (hidden / 2)];
-            let w3s_h = vec![115u8; inter * (hidden / 32)];
+            let w3_scale_h = vec![115u8; inter * (hidden / 32)];
             let w1 = DeviceBuf::from_slice(&w1_h, &stream).unwrap();
-            let w1s = DeviceBuf::from_slice(&w1s_h, &stream).unwrap();
+            let w1_scale = DeviceBuf::from_slice(&w1_scale_h, &stream).unwrap();
             let w2 = DeviceBuf::from_slice(&w2_h, &stream).unwrap();
-            let w2s = DeviceBuf::from_slice(&w2s_h, &stream).unwrap();
+            let w2_scale = DeviceBuf::from_slice(&w2_scale_h, &stream).unwrap();
             let w3 = DeviceBuf::from_slice(&w3_h, &stream).unwrap();
-            let w3s = DeviceBuf::from_slice(&w3s_h, &stream).unwrap();
+            let w3_scale = DeviceBuf::from_slice(&w3_scale_h, &stream).unwrap();
             stream.sync().unwrap();
             ptrs_host.push(ffi::DsMxfp4ExpertPtrs {
                 w1: w1.as_ptr(),
-                w1_scale: w1s.as_ptr(),
+                w1_scale: w1_scale.as_ptr(),
                 w2: w2.as_ptr(),
-                w2_scale: w2s.as_ptr(),
+                w2_scale: w2_scale.as_ptr(),
                 w3: w3.as_ptr(),
-                w3_scale: w3s.as_ptr(),
+                w3_scale: w3_scale.as_ptr(),
                 is_hbm: 1,
             });
             wts_host.push(rw);
             w1_bufs.push(w1);
-            w1s_bufs.push(w1s);
+            w1_scale_bufs.push(w1_scale);
             w2_bufs.push(w2);
-            w2s_bufs.push(w2s);
+            w2_scale_bufs.push(w2_scale);
             w3_bufs.push(w3);
-            w3s_bufs.push(w3s);
+            w3_scale_bufs.push(w3_scale);
         }
         let ptrs_dev = DeviceBuf::from_slice(&ptrs_host, &stream).unwrap();
         let idx_dev = DeviceBuf::from_slice(&[0i32, 1, 2, 3, 4, 5], &stream).unwrap();
@@ -6125,7 +6135,7 @@ mod tests {
         let mut act_dev = DeviceBuf::<u16>::alloc(topk * inter).unwrap();
         let mut out_f32_dev = DeviceBuf::<f32>::alloc(hidden).unwrap();
         let mut partial_dev = DeviceBuf::<f32>::alloc(topk * hidden).unwrap();
-        let mut ws_dev = DeviceBuf::<i32>::alloc(4096).unwrap();
+        let mut group_ws_dev = DeviceBuf::<i32>::alloc(4096).unwrap();
 
         // Null partial buffer must fail cleanly with cudaErrorInvalidValue for M=1.
         // SAFETY: The buffers above are sized for one token routed to `topk` experts. The null
@@ -6140,7 +6150,7 @@ mod tests {
                 act_dev.as_mut_ptr(),
                 out_f32_dev.as_mut_ptr(),
                 std::ptr::null_mut(),
-                ws_dev.as_mut_ptr(),
+                group_ws_dev.as_mut_ptr(),
                 std::ptr::null_mut(),
                 1,
                 i32_of(topk),
@@ -6163,7 +6173,7 @@ mod tests {
             out_f32_dev.zero_async(&stream).unwrap();
             check_cuda(
                 // SAFETY: The buffers above are sized for one token routed to `topk` experts with
-                // `hidden` and `inter` widths, and `ws_dev` is the 4096-entry grouping workspace.
+                // `hidden` and `inter` widths, and `group_ws_dev` is the 4096-entry grouping workspace.
                 unsafe {
                     ffi::ds_moe_grouped_mxfp4_forward(
                         a_dev.as_ptr(),
@@ -6173,7 +6183,7 @@ mod tests {
                         act_dev.as_mut_ptr(),
                         out_f32_dev.as_mut_ptr(),
                         partial_dev.as_mut_ptr(),
-                        ws_dev.as_mut_ptr(),
+                        group_ws_dev.as_mut_ptr(),
                         std::ptr::null_mut(),
                         1,
                         i32_of(topk),
@@ -6368,11 +6378,11 @@ mod tests {
 
         // Case (d): cutoff tie splitting (len=600: 500 > 0.5, 50 == 0.5, 50 < 0.5)
         let mut tie_k = vec![0.25f32; 600];
-        for t in 0..500 {
-            tie_k[t] = 1.0 + size_f32(t) * 0.01;
+        for (t, k) in tie_k.iter_mut().enumerate().take(500) {
+            *k = 1.0 + size_f32(t) * 0.01;
         }
-        for t in 500..550 {
-            tie_k[t] = 0.5;
+        for k in &mut tie_k[500..550] {
+            *k = 0.5;
         }
         run_and_verify_indexer("cutoff_tie_split", &tie_k, 599);
 
@@ -6389,9 +6399,9 @@ mod tests {
         let rank = 256usize;
 
         let mut h_embed = vec![0u16; 4 * rank];
-        for i in 0..h_embed.len() {
+        for (i, e) in h_embed.iter_mut().enumerate() {
             let v = (size_f32((i * 37 + 11) % 200) - 100.0) * 0.015;
-            h_embed[i] = bf16::from_f32(v).to_bits();
+            *e = bf16::from_f32(v).to_bits();
         }
         let mut h_head = vec![0u16; vocab * rank];
         let mut h_head_norm = vec![0.0f32; vocab];
@@ -6811,9 +6821,9 @@ mod tests {
         w24[0] = 64.0;
 
         let d_q20 = DeviceBuf::from_slice(&q20, &stream).unwrap();
-        let d_w20 = DeviceBuf::from_slice(&w20, &stream).unwrap();
+        let d_weights20 = DeviceBuf::from_slice(&w20, &stream).unwrap();
         let d_q24 = DeviceBuf::from_slice(&q24, &stream).unwrap();
-        let d_w24 = DeviceBuf::from_slice(&w24, &stream).unwrap();
+        let d_weights24 = DeviceBuf::from_slice(&w24, &stream).unwrap();
         let d_pos = DeviceBuf::from_slice(&[i32_of(n_comp - 1)], &stream).unwrap();
         let d_slot = DeviceBuf::from_slice(&[i32_of(slot)], &stream).unwrap();
         let d_scores = DeviceBuf::<f32>::alloc(max_comp_len).unwrap();
@@ -6832,7 +6842,7 @@ mod tests {
                 unsafe {
                     ffi::ds_indexer_score_topk_candidates_ring_bf16(
                         d_q20.as_ptr(),
-                        d_w20.as_ptr(),
+                        d_weights20.as_ptr(),
                         mapped_index_k.as_ptr(),
                         d_pos.as_ptr(),
                         d_slot.as_ptr(),
@@ -6865,7 +6875,7 @@ mod tests {
                 unsafe {
                     ffi::ds_indexer_score_topk_candidates_ring_bf16(
                         d_q24.as_ptr(),
-                        d_w24.as_ptr(),
+                        d_weights24.as_ptr(),
                         mapped_index_k.as_ptr(),
                         d_pos.as_ptr(),
                         d_slot.as_ptr(),
@@ -6939,8 +6949,8 @@ mod tests {
         for &b in &exp_cands {
             let s = usize::try_from(b).unwrap() * 8;
             let e = (s + 8).min(n_comp);
-            for t in s..e {
-                l24_pairs.push((k_dim1[t], i32_of(t)));
+            for (t, &k) in k_dim1.iter().enumerate().take(e).skip(s) {
+                l24_pairs.push((k, i32_of(t)));
             }
         }
         l24_pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -7054,7 +7064,7 @@ mod tests {
 
     #[test]
     fn test_dspark_reject_sample_f32_preserves_target_distribution() {
-        let _guard = REJECT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = REJECT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Verify exact Leviathan/Chen rejection sampling over a 3-token support where
         // target p = [0.60, 0.30, 0.10] and skewed draft q = [0.20, 0.50, 0.30].
         // Regardless of q's mismatch, the emitted token at position 0 MUST match target p!
@@ -7098,9 +7108,9 @@ mod tests {
         for _ in 0..n_trials {
             // Sample draft[0..5] from q_true
             let ids = d_ids.as_mut_slice();
-            for k in 0..5 {
+            for id in ids.iter_mut().take(5) {
                 let u = f64::from(next_u(&mut rng));
-                ids[k] = if u < q_true[0] {
+                *id = if u < q_true[0] {
                     0
                 } else if u < q_true[0] + q_true[1] {
                     1
@@ -7154,7 +7164,7 @@ mod tests {
 
     #[test]
     fn test_dspark_reject_sample_k_deterministic_one_hot_preserves_target_distribution() {
-        let _guard = REJECT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = REJECT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Verify exact one-hot rejection sampling (draft_logits == nullptr) for BOTH the
         // single-block small-vocab path (vocab < 4096) and the multi-block large-vocab path
         // (vocab = 129280), including out-of-nucleus proposals (u_acc == 0.0), deterministic
@@ -7297,7 +7307,7 @@ mod tests {
             p[0] = 1.0;
             p[1] = 0.95;
             for k in 0..5 {
-                p[2 + k] = 0.999999;
+                p[2 + k] = 0.999_999;
             }
             p[7] = 0.5;
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
@@ -7329,7 +7339,7 @@ mod tests {
 
     #[test]
     fn test_dspark_reject_one_f32_preserves_target_distribution_both_modes() {
-        let _guard = REJECT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = REJECT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dev = RigCluster::init().expect("initialize RTX 3090 rig");
         let stream = dev.create_stream().expect("stream");
         let mut rng: u64 = 0xABCD_EF01_2345_6789u64;
@@ -7429,10 +7439,6 @@ mod tests {
 
     #[test]
     fn test_gguf_mxfp4_dspark_moe_matches_cpu_reference() {
-        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
-        rig.set_device(0).unwrap();
-        let stream = rig.create_stream().unwrap();
-
         const M: usize = 5;
         const TOP_K: usize = 3;
         const HIDDEN: usize = 512;
@@ -7440,6 +7446,9 @@ mod tests {
         const N_EXP: usize = 8;
         const LIMIT: f32 = 7.0;
         const SCALE: f32 = 2.5;
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        rig.set_device(0).unwrap();
+        let stream = rig.create_stream().unwrap();
 
         let specs = [(INTER, HIDDEN), (HIDDEN, INTER), (INTER, HIDDEN)];
         let matrices: Vec<[_; 3]> = (0..N_EXP)
@@ -7546,13 +7555,6 @@ mod tests {
 
     #[test]
     fn gguf_iq3_decode_ring_reuses_staged_experts_bit_exactly() {
-        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
-        rig.set_device(0).unwrap();
-        let stream = rig.create_stream().unwrap();
-        let stage_stream = rig.create_stream().unwrap();
-        let ev_start = CudaEvent::new().unwrap();
-        let ev_done = CudaEvent::new().unwrap();
-
         const HIDDEN: usize = 5120;
         const INTER: usize = 2304;
         const TOP_K: usize = 6;
@@ -7564,6 +7566,12 @@ mod tests {
         const DOWN_BYTES: usize = BLOCKS * 110; // IQ3_S
         const EXP_BYTES: usize = 2 * GATE_BYTES + DOWN_BYTES;
         const RING_SLOTS: i32 = 2;
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        rig.set_device(0).unwrap();
+        let stream = rig.create_stream().unwrap();
+        let stage_stream = rig.create_stream().unwrap();
+        let ev_start = CudaEvent::new().unwrap();
+        let ev_done = CudaEvent::new().unwrap();
 
         // Distinct contents per expert so a wrong slot mapping changes the output.
         let expert_bytes = |seed: usize| -> Vec<u8> {
@@ -7636,12 +7644,12 @@ mod tests {
         // SAFETY: This query only uses the scalar slot count.
         let ring_bytes = unsafe { ffi::ds_gguf_decode_ring_layer_bytes(RING_SLOTS) };
         assert!(ring_bytes >= usize::try_from(RING_SLOTS).unwrap() * EXP_BYTES);
-        let ring = DeviceBuf::<u8>::alloc(ring_bytes).unwrap();
-        // SAFETY: `ring` holds `ring_bytes`, the size `ds_gguf_decode_ring_layer_bytes` reported
+        let ring_buf = DeviceBuf::<u8>::alloc(ring_bytes).unwrap();
+        // SAFETY: `ring_buf` holds `ring_bytes`, the size `ds_gguf_decode_ring_layer_bytes` reported
         // for one layer of `RING_SLOTS` slots.
         unsafe {
             check_cuda(
-                ffi::ds_gguf_decode_ring_init(ring.as_ptr().cast_mut().cast(), 1, RING_SLOTS, stream.raw()),
+                ffi::ds_gguf_decode_ring_init(ring_buf.as_ptr().cast_mut().cast(), 1, RING_SLOTS, stream.raw()),
                 "init ring",
             )
             .unwrap();
@@ -7680,16 +7688,16 @@ mod tests {
         };
         // Steps cover a miss, a hit, eviction of the least recently used slot,
         // a re-miss after eviction, and M=6 overflow from the ring into the buffer.
-        let c = |i: usize| i32_of(N_VRAM + i);
+        let cold = |i: usize| i32_of(N_VRAM + i);
         let steps: Vec<Vec<i32>> = vec![
-            vec![0, 1, 2, c(0), 4, 5],
-            vec![0, c(0), 2, 3, 4, 5],
-            vec![c(1), 1, c(0), 3, 4, 5],
-            vec![0, 1, 2, c(2), 4, 5],
-            vec![c(1), 1, 2, 3, 4, 5],
-            vec![0, c(0), 2, 3, 4, 5],
-            (0..36).map(|r| if r % 5 == 0 { c(3 + (r / 5) % 8) } else { i32_of(r % N_VRAM) }).collect(),
-            vec![0, c(0), c(1), c(3), 4, 5, 6, 7, c(4), 9, 10, 11],
+            vec![0, 1, 2, cold(0), 4, 5],
+            vec![0, cold(0), 2, 3, 4, 5],
+            vec![cold(1), 1, cold(0), 3, 4, 5],
+            vec![0, 1, 2, cold(2), 4, 5],
+            vec![cold(1), 1, 2, 3, 4, 5],
+            vec![0, cold(0), 2, 3, 4, 5],
+            (0..36).map(|r| if r % 5 == 0 { cold(3 + (r / 5) % 8) } else { i32_of(r % N_VRAM) }).collect(),
+            vec![0, cold(0), cold(1), cold(3), 4, 5, 6, 7, cold(4), 9, 10, 11],
         ];
         for (step, ids) in steps.iter().enumerate() {
             let m = ids.len() / TOP_K;
@@ -7699,7 +7707,7 @@ mod tests {
             run(&ids_dev, &w_dev, m, &mut out_ref, &mut scratch, &mut plan, &mut partials,
                 std::ptr::null_mut(), 0);
             run(&ids_dev, &w_dev, m, &mut out_ring, &mut scratch, &mut plan, &mut partials,
-                ring.as_ptr().cast_mut().cast(), RING_SLOTS);
+                ring_buf.as_ptr().cast_mut().cast(), RING_SLOTS);
             stream.sync().unwrap();
             let mut a = vec![0.0f32; 8 * HIDDEN];
             let mut b = vec![0.0f32; 8 * HIDDEN];
@@ -7714,7 +7722,7 @@ mod tests {
         }
 
         // Repeated single-row cold expert: every call after the first is a ring hit.
-        let ids = vec![0, 1, c(5), 3, 4, 5];
+        let ids = vec![0, 1, cold(5), 3, 4, 5];
         let weights: Vec<f32> = (0..TOP_K).map(|r| 0.15 + 0.02 * size_f32(r)).collect();
         let ids_dev = DeviceBuf::from_slice(&ids, &stream).unwrap();
         let w_dev = DeviceBuf::from_slice(&weights, &stream).unwrap();
@@ -7729,19 +7737,12 @@ mod tests {
             t.elapsed().as_secs_f64() * 1e6 / 20.0
         };
         let no_ring_us = time(std::ptr::null_mut(), 0);
-        let ring_us = time(ring.as_ptr().cast_mut().cast(), RING_SLOTS);
+        let ring_us = time(ring_buf.as_ptr().cast_mut().cast(), RING_SLOTS);
         eprintln!("MAYA_S_RING M=1 repeated cold=1: no_ring={no_ring_us:.1}us ring_hit={ring_us:.1}us speedup={:.2}x", no_ring_us / ring_us);
     }
 
     #[test]
     fn gguf_iq3_decode_overlapped_matches_sequential_and_measures_speedup() {
-        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
-        rig.set_device(0).unwrap();
-        let stream = rig.create_stream().unwrap();
-        let stage_stream = rig.create_stream().unwrap();
-        let ev_start = CudaEvent::new().unwrap();
-        let ev_done = CudaEvent::new().unwrap();
-
         const HIDDEN: usize = 5120;
         const INTER: usize = 2304;
         const TOP_K: usize = 6;
@@ -7752,6 +7753,12 @@ mod tests {
         const GATE_BYTES: usize = BLOCKS * 82; // IQ2_S
         const DOWN_BYTES: usize = BLOCKS * 110; // IQ3_S
         const LIMIT: f32 = 7.0;
+        let rig = RigCluster::init().expect("initialize RTX 3090 rig");
+        rig.set_device(0).unwrap();
+        let stream = rig.create_stream().unwrap();
+        let stage_stream = rig.create_stream().unwrap();
+        let ev_start = CudaEvent::new().unwrap();
+        let ev_done = CudaEvent::new().unwrap();
 
         // Deterministic valid IQ2_S / IQ3_S raw bytes (small fp16 scales).
         let make_block_bytes = |n_blocks: usize, block_sz: usize, seed: u8| -> Vec<u8> {
@@ -7913,7 +7920,7 @@ mod tests {
                         ids_dev.as_ptr(), i32_of(routes), table_dev.as_ptr(),
                         staging.as_ptr().cast_mut().cast(), staging_bytes,
                         i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
-                        &mut sel, stream.raw(),
+                        &raw mut sel, stream.raw(),
                     )
                 },
                 "seq stage",
