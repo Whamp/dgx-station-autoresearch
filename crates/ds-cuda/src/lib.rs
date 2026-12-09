@@ -76,9 +76,9 @@ pub mod ffi {
         pub is_hbm: i32,
     }
 
-    // SAFETY: `DsMxfp4ExpertPtrs` only carries addresses for CUDA kernels. Rust code copies the value but
-    // never dereferences its pointers, so sending or sharing it across threads cannot race in
-    // Rust; the device reads the pointed-to memory in CUDA stream order.
+    // SAFETY: `DsMxfp4ExpertPtrs` only carries addresses for CUDA kernels. Rust code copies the
+    // value but never dereferences its pointers, so sending or sharing it across threads cannot
+    // race in Rust; the device reads the pointed-to memory in CUDA stream order.
     unsafe impl Send for DsMxfp4ExpertPtrs {}
     // SAFETY: as for `Send` above; shared references only allow copying the addresses.
     unsafe impl Sync for DsMxfp4ExpertPtrs {}
@@ -93,9 +93,9 @@ pub mod ffi {
         pub val: DsMxfp4ExpertPtrs,
     }
 
-    // SAFETY: `DsExpertPtrPatch` only carries addresses for CUDA kernels. Rust code copies the value but
-    // never dereferences its pointers, so sending or sharing it across threads cannot race in
-    // Rust; the device reads the pointed-to memory in CUDA stream order.
+    // SAFETY: `DsExpertPtrPatch` only carries addresses for CUDA kernels. Rust code copies the
+    // value but never dereferences its pointers, so sending or sharing it across threads cannot
+    // race in Rust; the device reads the pointed-to memory in CUDA stream order.
     unsafe impl Send for DsExpertPtrPatch {}
     // SAFETY: as for `Send` above; shared references only allow copying the addresses.
     unsafe impl Sync for DsExpertPtrPatch {}
@@ -130,8 +130,8 @@ pub mod ffi {
     }
 
     unsafe extern "C" {
-        /// Queue a single-block kernel that writes `n_ptr` expert pointer patches and `n_mask` 384-bit
-        /// residency mask patches into their device tables.
+        /// Queue a single-block kernel that writes `n_ptr` expert pointer patches and `n_mask`
+        /// 384-bit residency mask patches into their device tables.
         pub fn ds_patch_expert_tables(
             ptr_patches: *const DsExpertPtrPatch,
             n_ptr: i32,
@@ -657,8 +657,8 @@ pub mod ffi {
         ) -> i32;
         /// Create a non-blocking stream on the current device.
         pub fn ds_cuda_stream_create(out_stream: *mut DsStream) -> i32;
-        /// Create a non-blocking stream with the device's greatest priority when `high_priority != 0`,
-        /// or its least priority otherwise.
+        /// Create a non-blocking stream with the device's greatest priority when `high_priority !=
+        /// 0`, or its least priority otherwise.
         pub fn ds_cuda_stream_create_priority(out_stream: *mut DsStream, high_priority: i32)
         -> i32;
         /// Destroy a stream.
@@ -697,7 +697,8 @@ pub mod ffi {
         pub fn ds_cuda_graph_launch(exec: DsGraphExec, stream: DsStream) -> i32;
         /// Destroy an instantiated graph.
         pub fn ds_cuda_graph_destroy(exec: DsGraphExec) -> i32;
-        /// Fused Hyper-Connection pre-mix and RMS norm that also writes an F16 copy for the expert input.
+        /// Fused Hyper-Connection pre-mix and RMS norm that also writes an F16 copy for the expert
+        /// input.
         pub fn ds_hc_pre_rmsnorm_bf16_and_moe_f16(
             x_hc: *const u16,
             pre_mix: *const f32,
@@ -709,8 +710,8 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
-        /// Fused Hyper-Connection pre-mix and RMS norm that writes MXFP8 activations to the cuBLASLt
-        /// scratch.
+        /// Fused Hyper-Connection pre-mix and RMS norm that writes MXFP8 activations to the
+        /// cuBLASLt scratch.
         pub fn ds_hc_pre_rmsnorm_mxfp8_bf16(
             x_hc: *const u16,
             pre_mix: *const f32,
@@ -794,8 +795,8 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
-        /// Apply the Hyper-Connection post and combine mixes to the BF16 sublayer output (which may be
-        /// null) plus the FP32 sublayer output in `sub_out_f32`.
+        /// Apply the Hyper-Connection post and combine mixes to the BF16 sublayer output (which may
+        /// be null) plus the FP32 sublayer output in `sub_out_f32`.
         pub fn ds_hc_post_add_f32_bf16(
             sub_out: *const u16,
             sub_out_f32: *mut f32,
@@ -820,7 +821,8 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
-        /// Apply the Hyper-Connection post and combine mixes after adding `topk` expert partial sums.
+        /// Apply the Hyper-Connection post and combine mixes after adding `topk` expert partial
+        /// sums.
         pub fn ds_hc_post_add_moe_partials_bf16(
             sub_out: *const u16,
             moe_w2_partial_f32: *const f32,
@@ -854,8 +856,8 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
-        /// Fused Hyper-Connection post mix for one layer and pre-mix plus RMS norm for the next, for
-        /// `dim = 5120`.
+        /// Fused Hyper-Connection post mix for one layer and pre-mix plus RMS norm for the next,
+        /// for `dim = 5120`.
         pub fn ds_hc_post_pre_rmsnorm_5120_bf16(
             sub_out: *const u16,
             sub_out_f32: *mut f32,
@@ -1033,7 +1035,8 @@ pub mod ffi {
             index_head_dim: i32,
             stream: DsStream,
         ) -> i32;
-        /// Two-level Lightning Indexer with candidate block pre-filtering and strided score scratch.
+        /// Two-level Lightning Indexer with candidate block pre-filtering and strided score
+        /// scratch.
         pub fn ds_indexer_score_topk_candidates_ring_strided_bf16(
             q_idx_bf16: *const u16,
             w_idx_f32: *const f32,
@@ -1096,7 +1099,8 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
-        /// Write `DSpark` draft attention indices: the window ring slots plus the causal draft block.
+        /// Write `DSpark` draft attention indices: the window ring slots plus the causal draft
+        /// block.
         pub fn ds_build_dspark_topk_idxs(
             start_pos_ptr: *const i32,
             topk_idxs: *mut i32,
@@ -1105,8 +1109,8 @@ pub mod ffi {
             block_size: i32,
             stream: DsStream,
         ) -> i32;
-        /// Add the `DSpark` Markov bigram logits for the previous token to `logits_row`, then write its
-        /// argmax token to `out_tok_ptr`.
+        /// Add the `DSpark` Markov bigram logits for the previous token to `logits_row`, then write
+        /// its argmax token to `out_tok_ptr`.
         pub fn ds_dspark_markov_add_argmax_f32(
             logits_row: *mut f32,
             m_embed: *const u16,
@@ -1187,7 +1191,8 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
-        /// Multiply BF16 activations by BF16 weights into FP32 output with one block per output column.
+        /// Multiply BF16 activations by BF16 weights into FP32 output with one block per output
+        /// column.
         pub fn ds_bf16_gate_coop_f32(
             a_bf16: *const u16,
             b_bf16: *const u16,
@@ -1219,7 +1224,8 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
-        /// Apply the grouped FP8 `wo_a` output projection, one weight group per attention output group.
+        /// Apply the grouped FP8 `wo_a` output projection, one weight group per attention output
+        /// group.
         pub fn ds_grouped_wo_a_fp8_bf16(
             o_bf16: *const u16,
             wo_a_fp8: *const u8,
@@ -1231,8 +1237,8 @@ pub mod ffi {
             group_in_dim: i32,
             stream: DsStream,
         ) -> i32;
-        /// Sparse MLA attention with inverse `RoPE` over the selected KV rows; the output goes to the
-        /// MXFP8 activation scratch.
+        /// Sparse MLA attention with inverse `RoPE` over the selected KV rows; the output goes to
+        /// the MXFP8 activation scratch.
         pub fn ds_sparse_mla_attn_rope_mxfp8(
             q_bf16: *const u16,
             kv_bf16: *const u16,
@@ -1249,7 +1255,8 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
-        /// Gather up to eight window plus compressed decode or verification rows into a packed buffer.
+        /// Gather up to eight window plus compressed decode or verification rows into a packed
+        /// buffer.
         pub fn ds_gather_decode_compressed_rows(
             source: *const u16,
             slot: *const i32,
@@ -1261,8 +1268,8 @@ pub mod ffi {
             rows: i32,
             stream: DsStream,
         ) -> i32;
-        /// Sparse MLA attention with inverse `RoPE` that reads the window ring and the compressed KV
-        /// cache per sequence slot, with BF16 output.
+        /// Sparse MLA attention with inverse `RoPE` that reads the window ring and the compressed
+        /// KV cache per sequence slot, with BF16 output.
         pub fn ds_sparse_mla_attn_rope_dual_bf16(
             q_bf16: *const u16,
             win_kv_base: *const u16,
@@ -1283,8 +1290,8 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
-        /// Sparse MLA attention with inverse `RoPE` that reads the window ring and the compressed KV
-        /// cache per sequence slot; the output goes to the MXFP8 activation scratch.
+        /// Sparse MLA attention with inverse `RoPE` that reads the window ring and the compressed
+        /// KV cache per sequence slot; the output goes to the MXFP8 activation scratch.
         pub fn ds_sparse_mla_attn_rope_dual_mxfp8(
             q_bf16: *const u16,
             win_kv_base: *const u16,
@@ -1336,7 +1343,8 @@ pub mod ffi {
             softmax_scale: f32,
             stream: DsStream,
         ) -> i32;
-        /// Native 384-expert, top-six router that also writes the chosen expert IDs to `mapped_ids`.
+        /// Native 384-expert, top-six router that also writes the chosen expert IDs to
+        /// `mapped_ids`.
         pub fn ds_moe_gate_topk_live(
             logits: *const f32,
             bias: *const f32,
@@ -1347,7 +1355,8 @@ pub mod ffi {
             scale: f32,
             stream: DsStream,
         ) -> i32;
-        /// Select the top-k experts per row from router logits plus bias, with scaled routing weights.
+        /// Select the top-k experts per row from router logits plus bias, with scaled routing
+        /// weights.
         pub fn ds_moe_gate_topk(
             logits_f32: *const f32,
             bias_f32: *const f32,
@@ -1359,8 +1368,8 @@ pub mod ffi {
             route_scale: f32,
             stream: DsStream,
         ) -> i32;
-        /// Select the top-k experts per row, count routes to experts outside HBM, and build the grouped
-        /// expert work list.
+        /// Select the top-k experts per row, count routes to experts outside HBM, and build the
+        /// grouped expert work list.
         pub fn ds_moe_gate_topk_and_group(
             logits_f32: *const f32,
             bias_f32: *const f32,
@@ -1377,8 +1386,8 @@ pub mod ffi {
             route_scale: f32,
             stream: DsStream,
         ) -> i32;
-        /// Fused FFN router and Hyper-Connection mix kernel: router GEMV, top-k selection, residency
-        /// accounting, and the next Sinkhorn mixes.
+        /// Fused FFN router and Hyper-Connection mix kernel: router GEMV, top-k selection,
+        /// residency accounting, and the next Sinkhorn mixes.
         pub fn ds_ffn_router_hc_megakernel(
             h_norm_bf16: *const u16,
             gate_w_bf16: *const u16,
@@ -1420,8 +1429,8 @@ pub mod ffi {
             route_scale: f32,
             stream: DsStream,
         ) -> i32;
-        /// Compute the Hyper-Connection pre, post and combine mixes with Sinkhorn normalization in one
-        /// fused kernel.
+        /// Compute the Hyper-Connection pre, post and combine mixes with Sinkhorn normalization in
+        /// one fused kernel.
         pub fn ds_hc_mixes_sinkhorn_fused_bf16(
             x_hc: *const u16,
             hc_fn: *const f32,
@@ -1529,8 +1538,9 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
-        /// Split expert prefill, stage 1: partition device and cold tiles, write cold routing metadata to
-        /// mapped host memory, record `routes_ready_ev`, and accumulate the device-resident experts.
+        /// Split expert prefill, stage 1: partition device and cold tiles, write cold routing
+        /// metadata to mapped host memory, record `routes_ready_ev`, and accumulate the
+        /// device-resident experts.
         pub fn ds_moe_prefill_mxfp4_prepare_and_hbm(
             a_bf16: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
@@ -1552,8 +1562,8 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
-        /// Split expert prefill, stage 2: accumulate the cold tile range `tile_start..tile_end`, reading
-        /// weights from the staging bank or, when it is null, the original expert pointers.
+        /// Split expert prefill, stage 2: accumulate the cold tile range `tile_start..tile_end`,
+        /// reading weights from the staging bank or, when it is null, the original expert pointers.
         pub fn ds_moe_prefill_mxfp4_cold_range(
             a_bf16_ws: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
@@ -1648,7 +1658,8 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
-        /// Sample one token per logits row with per-row temperature, top-p and uniform random input.
+        /// Sample one token per logits row with per-row temperature, top-p and uniform random
+        /// input.
         pub fn ds_sample_top_p_f32(
             logits: *const f32,
             temps: *const f32,
@@ -1689,8 +1700,8 @@ pub mod ffi {
             rank: i32,
             stream: DsStream,
         ) -> i32;
-        /// Speculative rejection sampling over `k_drafts` draft tokens; writes the accepted tokens and
-        /// their count.
+        /// Speculative rejection sampling over `k_drafts` draft tokens; writes the accepted tokens
+        /// and their count.
         pub fn ds_dspark_reject_sample_k_f32(
             target_logits: *const f32,
             draft_logits: *const f32,
@@ -1702,7 +1713,8 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
-        /// Rejection-sample one draft position, reusing the saved draft metadata in `draft_meta_slot`.
+        /// Rejection-sample one draft position, reusing the saved draft metadata in
+        /// `draft_meta_slot`.
         pub fn ds_dspark_reject_one_f32(
             target_row: *const f32,
             draft_row: *const f32,
@@ -1812,8 +1824,8 @@ pub mod ffi {
             inter: i32,
             stream: DsStream,
         ) -> i32;
-        /// Fuse the draft embedding with the target hidden state and expand it into Hyper-Connection
-        /// copies for the `dfly2` draft model.
+        /// Fuse the draft embedding with the target hidden state and expand it into
+        /// Hyper-Connection copies for the `dfly2` draft model.
         pub fn ds_dfly2_fuse_expand(
             embed: *const u16,
             fusion: *const u16,
@@ -1937,8 +1949,8 @@ pub mod ffi {
             r: i32,
             stream: DsStream,
         ) -> i32;
-        /// Write projected image tokens and image marker embeddings into the Hyper-Connection hidden
-        /// state.
+        /// Write projected image tokens and image marker embeddings into the Hyper-Connection
+        /// hidden state.
         pub fn ds_vision_inject_hc_bf16(
             h_hc: *mut u16,
             aligner: *const u16,
@@ -4137,8 +4149,9 @@ mod tests {
         let weights = [1.001_f32, -1.0, 0.0, 0.0];
         let folded = DeviceBuf::from_slice(&weights, &stream)?;
         let eps = 1e-6;
-        // SAFETY: The inputs and weights contain one complete four-element row.
         check_cuda(
+            // SAFETY: The inputs and weights contain one complete four-element row on the stream's
+            // GPU.
             unsafe {
                 ffi::ds_engram_gate_folded_f32(
                     hidden.as_mut_ptr(),
@@ -4197,10 +4210,12 @@ mod tests {
             let mut bf16_out = DeviceBuf::alloc(M * N)?;
             let mut f32_out = DeviceBuf::alloc(M * N)?;
             let mut half_out = DeviceBuf::alloc(M * N)?;
-            // SAFETY: All allocations and the stream belong to the selected GPU.
-            unsafe {
-                check_cuda(ffi::ds_cublaslt_init(), "cuBLASLt initialize selected GPU")?;
-                check_cuda(
+            // SAFETY: This call takes no pointers; it initializes cuBLASLt on the selected GPU.
+            check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cuBLASLt initialize selected GPU")?;
+            check_cuda(
+                // SAFETY: `input` holds `M * K` elements, `weights` `N * K` and `bf16_out` `M * N`,
+                // all on the selected GPU with `stream`.
+                unsafe {
                     ffi::ds_cublaslt_bf16_gemm_bf16(
                         input.as_ptr(),
                         weights.as_ptr(),
@@ -4209,10 +4224,14 @@ mod tests {
                         i32_of(N),
                         i32_of(K),
                         stream.raw(),
-                    ),
-                    "cuBLASLt BF16 output on selected GPU",
-                )?;
-                check_cuda(
+                    )
+                },
+                "cuBLASLt BF16 output on selected GPU",
+            )?;
+            check_cuda(
+                // SAFETY: `input` holds `M * K` elements, `weights` `N * K` and `f32_out` `M * N`,
+                // all on the selected GPU with `stream`.
+                unsafe {
                     ffi::ds_cublaslt_bf16_gemm_f32(
                         input.as_ptr(),
                         weights.as_ptr(),
@@ -4221,10 +4240,14 @@ mod tests {
                         i32_of(N),
                         i32_of(K),
                         stream.raw(),
-                    ),
-                    "cuBLASLt FP32 output on selected GPU",
-                )?;
-                check_cuda(
+                    )
+                },
+                "cuBLASLt FP32 output on selected GPU",
+            )?;
+            check_cuda(
+                // SAFETY: `half_input` holds `M * K` elements, `half_weights` `N * K` and
+                // `half_out` `M * N`, all on the selected GPU with `stream`.
+                unsafe {
                     ffi::ds_cublaslt_f16_gemm_f32(
                         half_input.as_ptr(),
                         half_weights.as_ptr(),
@@ -4233,10 +4256,10 @@ mod tests {
                         i32_of(N),
                         i32_of(K),
                         stream.raw(),
-                    ),
-                    "cuBLASLt FP16 input on selected GPU",
-                )?;
-            }
+                    )
+                },
+                "cuBLASLt FP16 input on selected GPU",
+            )?;
             let mut bf16_result = vec![0; M * N];
             let mut f32_result = vec![0.0; M * N];
             bf16_out.copy_to_host(&mut bf16_result, &stream)?;
@@ -4549,15 +4572,16 @@ mod tests {
             let full_input = DeviceBuf::from_slice(&activations, &stream)?;
             let independent = DeviceBuf::<f32>::alloc(MAX_ROWS * n)?;
             for row in 0..MAX_ROWS {
-                // SAFETY: Each launch uses one full input row and writes a
-                // distinct output row. The full allocations outlive stream sync.
                 check_cuda(
+                    // SAFETY: Each launch reads one full input row and writes a distinct output
+                    // row; `row < MAX_ROWS` keeps both offsets inside the `MAX_ROWS`-row
+                    // allocations, which outlive the stream sync.
                     unsafe {
                         ffi::ds_gguf_gemv_f32(
                             format.abi_code(),
-                            full_input.as_ptr().add(row * k),
+                            full_input.as_ptr().wrapping_add(row * k),
                             weights.as_ptr(),
-                            independent.as_ptr().cast_mut().add(row * n),
+                            independent.as_ptr().cast_mut().wrapping_add(row * n),
                             1,
                             i32_of(n),
                             i32_of(k),
@@ -4762,8 +4786,9 @@ mod tests {
                 assert!(peak > 0.0 && error / peak < 0.012, "{error} / {peak}");
                 // This route table drives both resident and mapped experts and
                 // contains jobs on both sides of the q8 tensor threshold.
-                // SAFETY: Buffers cover all token and route rows.
                 check_cuda(
+                    // SAFETY: The buffers cover all token and route rows, and the workspace and
+                    // staging buffers belong to this table and stream.
                     unsafe {
                         ffi::ds_gguf_q8_moe(
                             input.as_ptr(),
@@ -4865,54 +4890,61 @@ mod tests {
                 } else {
                     None
                 };
-                // SAFETY: The workspace is exclusive until stream sync. All shapes and types match.
-                let mut run = |native_mode: bool, device_ids: &DeviceBuf<i32>, zero_out: bool| unsafe {
+                let mut run = |native_mode: bool, device_ids: &DeviceBuf<i32>, zero_out: bool| {
                     let zero_out = i32::from(zero_out);
                     let status = if native_mode {
-                        ffi::ds_gguf_moe_routed_forward_checked(
-                            input.as_ptr(),
-                            device_ids.as_ptr(),
-                            device_weights.as_ptr(),
-                            table.entries.as_ptr(),
-                            native_scratch.as_mut_ptr(),
-                            native.as_mut_ptr(),
-                            i32_of(m),
-                            i32_of(TOP_K),
-                            i32_of(HIDDEN),
-                            i32_of(INTER),
-                            7.0,
-                            1.75,
-                            zero_out,
-                            i32_of(TOP_K),
-                            stream.raw(),
-                        )
+                        // SAFETY: Every buffer matches the `m`-token, `TOP_K`-route shapes passed
+                        // here, and `table` describes all routed experts.
+                        unsafe {
+                            ffi::ds_gguf_moe_routed_forward_checked(
+                                input.as_ptr(),
+                                device_ids.as_ptr(),
+                                device_weights.as_ptr(),
+                                table.entries.as_ptr(),
+                                native_scratch.as_mut_ptr(),
+                                native.as_mut_ptr(),
+                                i32_of(m),
+                                i32_of(TOP_K),
+                                i32_of(HIDDEN),
+                                i32_of(INTER),
+                                7.0,
+                                1.75,
+                                zero_out,
+                                i32_of(TOP_K),
+                                stream.raw(),
+                            )
+                        }
                     } else {
                         let (plan, partials) = workspace
                             .as_mut()
                             .map_or((std::ptr::null_mut(), std::ptr::null_mut()), |w| {
                                 (w.routes.as_mut_ptr(), w.partials.as_mut_ptr())
                             });
-                        ffi::ds_gguf_moe_routed_forward_typed(
-                            input.as_ptr(),
-                            device_ids.as_ptr(),
-                            device_weights.as_ptr(),
-                            table.entries.as_ptr(),
-                            typed_scratch.as_mut_ptr(),
-                            typed.as_mut_ptr(),
-                            i32_of(m),
-                            i32_of(TOP_K),
-                            i32_of(HIDDEN),
-                            i32_of(INTER),
-                            7.0,
-                            1.75,
-                            zero_out,
-                            i32_of(TOP_K),
-                            format.abi_code(),
-                            format.abi_code(),
-                            plan,
-                            partials,
-                            stream.raw(),
-                        )
+                        // SAFETY: The workspace is exclusive until stream sync, and every buffer
+                        // matches the `m`-token, `TOP_K`-route shapes passed here.
+                        unsafe {
+                            ffi::ds_gguf_moe_routed_forward_typed(
+                                input.as_ptr(),
+                                device_ids.as_ptr(),
+                                device_weights.as_ptr(),
+                                table.entries.as_ptr(),
+                                typed_scratch.as_mut_ptr(),
+                                typed.as_mut_ptr(),
+                                i32_of(m),
+                                i32_of(TOP_K),
+                                i32_of(HIDDEN),
+                                i32_of(INTER),
+                                7.0,
+                                1.75,
+                                zero_out,
+                                i32_of(TOP_K),
+                                format.abi_code(),
+                                format.abi_code(),
+                                plan,
+                                partials,
+                                stream.raw(),
+                            )
+                        }
                     };
                     check_cuda(status, "GGUF direct or expert-grouped test pass")
                 };
@@ -5625,6 +5657,8 @@ mod tests {
         let w_dev = DeviceBuf::from_slice(&w_host, &stream).unwrap();
         let mut y_dev = DeviceBuf::<u16>::alloc(dim).unwrap();
         check_cuda(
+            // SAFETY: `x_dev`, `w_dev` and `y_dev` each hold `dim` BF16 values for this one-row
+            // call.
             unsafe {
                 ffi::ds_rmsnorm_bf16(
                     x_dev.as_ptr(),
@@ -5674,6 +5708,9 @@ mod tests {
         let mut post_dev = DeviceBuf::<f32>::alloc(hc_mult).unwrap();
         let mut comb_dev = DeviceBuf::<f32>::alloc(hc_mult * hc_mult).unwrap();
         check_cuda(
+            // SAFETY: `x_hc_dev` holds one `hc_mult * dim` row, `fn_dev` `mix_hc * hc_dim` weights,
+            // `sc_dev` three scales and `base_dev` `mix_hc` biases; the outputs hold `hc_mult`,
+            // `hc_mult` and `hc_mult * hc_mult` values.
             unsafe {
                 ffi::ds_hc_mixes_sinkhorn_bf16(
                     x_hc_dev.as_ptr(),
@@ -5721,6 +5758,8 @@ mod tests {
         let s_uva = PinnedHostBuf::from_slice(&s_host).unwrap();
         let mut c_dev = DeviceBuf::<u16>::alloc(n).unwrap();
         check_cuda(
+            // SAFETY: `a_uva` holds `k` BF16 values, `b_uva` `n * k / 2` packed bytes and `s_uva`
+            // `n * k / 32` scales, all in GPU-mapped host memory; `c_dev` holds `n` outputs.
             unsafe {
                 ffi::ds_mxfp4_gemm_bf16(
                     a_uva.as_ptr(), // mapped-host UVA activation!
@@ -5756,6 +5795,8 @@ mod tests {
         let idxs_dev = DeviceBuf::from_slice(&[0i32, 1, 2, -1], &stream).unwrap();
         let mut o_dev = DeviceBuf::<u16>::alloc(heads * hd).unwrap();
         check_cuda(
+            // SAFETY: `q_dev` and `o_dev` hold `heads * hd` values, `kv_dev` four rows of `hd`,
+            // `sink_dev` `heads` sinks and `idxs_dev` four indices that are below four or -1.
             unsafe {
                 ffi::ds_sparse_mla_attn_bf16(
                     q_dev.as_ptr(),
@@ -5806,6 +5847,9 @@ mod tests {
             let idxs_tc_dev = DeviceBuf::from_slice(&idxs_tc, &stream).unwrap();
             let mut o_tc_dev = DeviceBuf::<u16>::alloc(h64 * d512).unwrap();
             check_cuda(
+                // SAFETY: `q_tc_dev` and `o_tc_dev` hold `h64 * d512` values, `kv_tc_dev` `kv_len`
+                // rows of `d512`, `sink_tc_dev` `h64` sinks and `idxs_tc_dev` `topk640` indices
+                // below `kv_len` or -1.
                 unsafe {
                     ffi::ds_sparse_mla_attn_bf16(
                         q_tc_dev.as_ptr(),
@@ -5888,6 +5932,8 @@ mod tests {
             DeviceBuf::from_slice(&vec![127u8; (n_inter / 32) * (k_dim / 32)], &stream).unwrap();
         let mut c_fp8_dev = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
         check_cuda(
+            // SAFETY: `a_m8_dev` holds `m8 * k_dim` BF16 values, `b_fp8_dev` `n_inter * k_dim` FP8
+            // bytes, `s_fp8_dev` one scale per 32x32 block and `c_fp8_dev` `m8 * n_inter` outputs.
             unsafe {
                 ffi::ds_fp8_block32_gemm_bf16(
                     a_m8_dev.as_ptr(),
@@ -5924,6 +5970,9 @@ mod tests {
             DeviceBuf::from_slice(&vec![127u8; n_inter * (k_dim / 32)], &stream).unwrap();
         let mut c_fp4_dev = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
         check_cuda(
+            // SAFETY: `a_m8_dev` holds `m8 * k_dim` BF16 values, `b_fp4_dev` `n_inter * k_dim / 2`
+            // packed bytes, `s_fp4_dev` one scale per 32 weights and `c_fp4_dev` `m8 * n_inter`
+            // outputs.
             unsafe {
                 ffi::ds_mxfp4_gemm_bf16(
                     a_m8_dev.as_ptr(),
@@ -5962,6 +6011,8 @@ mod tests {
         let mut c_lt_bf16 = DeviceBuf::<u16>::alloc(m8 * n_inter).unwrap();
         let mut c_lt_f32 = DeviceBuf::<f32>::alloc(m8 * n_inter).unwrap();
         check_cuda(
+            // SAFETY: `a_m8_dev` holds `m8 * k_dim` and `all_ones` `n_inter * k_dim` BF16 values;
+            // `c_lt_bf16` holds `m8 * n_inter` outputs.
             unsafe {
                 ffi::ds_cublaslt_bf16_gemm_bf16(
                     a_m8_dev.as_ptr(),
@@ -5977,6 +6028,8 @@ mod tests {
         )
         .unwrap();
         check_cuda(
+            // SAFETY: `a_m8_dev` holds `m8 * k_dim` and `all_ones` `n_inter * k_dim` BF16 values;
+            // `c_lt_f32` holds `m8 * n_inter` outputs.
             unsafe {
                 ffi::ds_cublaslt_bf16_gemm_f32(
                     a_m8_dev.as_ptr(),
@@ -6075,6 +6128,9 @@ mod tests {
         let mut ws_dev = DeviceBuf::<i32>::alloc(4096).unwrap();
 
         // Null partial buffer must fail cleanly with cudaErrorInvalidValue for M=1.
+        // SAFETY: The buffers above are sized for one token routed to `topk` experts. The null
+        // partial buffer is the invalid argument under test, which the launcher must reject
+        // (asserted below).
         let null_rc = unsafe {
             ffi::ds_moe_grouped_mxfp4_forward(
                 a_dev.as_ptr(),
@@ -6106,6 +6162,8 @@ mod tests {
         for rep in 0..8 {
             out_f32_dev.zero_async(&stream).unwrap();
             check_cuda(
+                // SAFETY: The buffers above are sized for one token routed to `topk` experts with
+                // `hidden` and `inter` widths, and `ws_dev` is the 4096-entry grouping workspace.
                 unsafe {
                     ffi::ds_moe_grouped_mxfp4_forward(
                         a_dev.as_ptr(),
@@ -6222,6 +6280,9 @@ mod tests {
             let mut gpu_scores = vec![0.0f32; max_comp];
             for rep in 0..4 {
                 check_cuda(
+                    // SAFETY: The query, weight, key, position and slot buffers describe one token
+                    // with `max_comp` compressed positions; `score_dev` holds `max_comp` scores and
+                    // `topk_dev` `win + index_topk` indices.
                     unsafe {
                         ffi::ds_indexer_score_topk_bf16(
                             q_dev.as_ptr(),
@@ -6378,6 +6439,7 @@ mod tests {
         for (name, logits) in cases {
             let d_logits = DeviceBuf::from_slice(&logits, &stream).unwrap();
             check_cuda(
+                // SAFETY: `d_logits` holds one `vocab` row and `d_base` one output token.
                 unsafe {
                     ffi::ds_argmax_f32(
                         d_logits.as_ptr(),
@@ -6391,6 +6453,8 @@ mod tests {
             )
             .unwrap();
             check_cuda(
+                // SAFETY: `d_logits` holds one `vocab` row, `d_embed` and `d_head` the
+                // `vocab * rank` Markov factors, and `d_prev` and `d_out_ref` one token each.
                 unsafe {
                     ffi::ds_dspark_markov_add_argmax_f32(
                         d_logits.as_ptr().cast_mut(),
@@ -6407,6 +6471,8 @@ mod tests {
             )
             .unwrap();
             check_cuda(
+                // SAFETY: As for the reference call, plus `d_head_norm` with `vocab` head row norms
+                // and `d_base` and `d_out_pruned` one token each.
                 unsafe {
                     ffi::ds_dspark_markov_pruned_argmax_f32(
                         d_logits.as_ptr(),
@@ -6460,6 +6526,7 @@ mod tests {
             logits[2 * vocab + 321] = -1.0e35f32;
             let d_logits = DeviceBuf::from_slice(&logits, &stream).unwrap();
             check_cuda(
+                // SAFETY: `d_logits` holds three `vocab` rows and `d_out` three output tokens.
                 unsafe {
                     ffi::ds_argmax_f32(
                         d_logits.as_ptr(),
@@ -6525,13 +6592,16 @@ mod tests {
 
         for i in 0..5 {
             check_cuda(
+                // SAFETY: `i < 5`, so the offsets stay inside `d_chain_logits` (five `vocab` rows)
+                // and `d_chain_ids` (six tokens): step `i` reads token `i` and writes token
+                // `i + 1`.
                 unsafe {
                     ffi::ds_dspark_markov_add_argmax_f32(
-                        d_chain_logits.as_ptr().cast_mut().add(i * vocab),
+                        d_chain_logits.as_ptr().cast_mut().wrapping_add(i * vocab),
                         d_embed.as_ptr(),
                         d_head.as_ptr(),
-                        d_chain_ids.as_ptr().add(i),
-                        d_chain_ids.as_ptr().cast_mut().add(i + 1),
+                        d_chain_ids.as_ptr().wrapping_add(i),
+                        d_chain_ids.as_ptr().cast_mut().wrapping_add(i + 1),
                         i32_of(vocab),
                         i32_of(rank),
                         stream.raw(),
@@ -6570,6 +6640,9 @@ mod tests {
         let d_good_tok = DeviceBuf::from_slice(&[2u32], &stream).unwrap();
         let d_pruned_out = DeviceBuf::<u32>::alloc(1).unwrap();
         check_cuda(
+            // SAFETY: `d_chain_logits` holds five `vocab` rows and the token buffers one token
+            // each. The invalid previous token is the input under test, which the kernel must
+            // handle without out-of-bounds reads.
             unsafe {
                 ffi::ds_dspark_markov_pruned_argmax_f32(
                     d_chain_logits.as_ptr(),
@@ -6598,6 +6671,8 @@ mod tests {
         let d_base = DeviceBuf::from_slice(&[1234u32], &stream).unwrap();
         let d_ref_out = DeviceBuf::<u32>::alloc(1).unwrap();
         check_cuda(
+            // SAFETY: `d_chain_logits` holds five `vocab` rows, `d_embed` and `d_head` the
+            // `vocab * rank` Markov factors, and the token buffers one token each.
             unsafe {
                 ffi::ds_dspark_markov_add_argmax_f32(
                     d_chain_logits.as_ptr().cast_mut(),
@@ -6614,6 +6689,8 @@ mod tests {
         )
         .unwrap();
         check_cuda(
+            // SAFETY: `d_chain_logits` holds five `vocab` rows, the Markov factors and
+            // `d_head_norm` match `vocab` and `rank`, and the token buffers hold one token each.
             unsafe {
                 ffi::ds_dspark_markov_pruned_argmax_f32(
                     d_chain_logits.as_ptr(),
@@ -6681,12 +6758,15 @@ mod tests {
         // Verify ds_cuda_memcpy_default between pinned host buffers
         let mut copy_dst = PinnedHostBuf::<u16>::alloc(d_idx).unwrap();
         check_cuda(
+            // SAFETY: `copy_dst` holds `d_idx` `u16` values (`d_idx * 2` bytes), and the source is
+            // row 1234 of slot `slot` in `mapped_index_k`, which holds `max_comp_len` rows of
+            // `d_idx` per slot.
             unsafe {
                 ffi::ds_cuda_memcpy_default(
                     copy_dst.as_mut_ptr().cast(),
                     mapped_index_k
                         .as_ptr()
-                        .add((slot * max_comp_len + 1234) * d_idx)
+                        .wrapping_add((slot * max_comp_len + 1234) * d_idx)
                         .cast(),
                     d_idx * 2,
                     stream.raw(),
@@ -6745,6 +6825,10 @@ mod tests {
         // Capture & replay BOTH Level-1 (Layer 20) and Level-2 (Layer 24) inside a CUDA graph over mapped host memory.
         let record_both = |st: &CudaStream| -> Result<()> {
             check_cuda(
+                // SAFETY: The query, weight, mapped key cache, position, slot, score, candidate and
+                // output buffers above are sized for one token with `max_comp_len` positions,
+                // `max_cand_blocks` candidate blocks and `window_size + index_topk` outputs, and
+                // stay alive while the captured graph runs.
                 unsafe {
                     ffi::ds_indexer_score_topk_candidates_ring_bf16(
                         d_q20.as_ptr(),
@@ -6774,6 +6858,10 @@ mod tests {
                 "indexer_l20",
             )?;
             check_cuda(
+                // SAFETY: The query, weight, mapped key cache, position, slot, score, candidate and
+                // output buffers above are sized for one token with `max_comp_len` positions,
+                // `max_cand_blocks` candidate blocks and `window_size + index_topk` outputs, and
+                // stay alive while the captured graph runs.
                 unsafe {
                     ffi::ds_indexer_score_topk_candidates_ring_bf16(
                         d_q24.as_ptr(),
@@ -6919,6 +7007,9 @@ mod tests {
             d_u.as_mut_slice().copy_from_slice(&[u, u, u, u]);
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             check_cuda(
+                // SAFETY: `d_logits` holds four `vocab` rows, and the mapped `d_temps`, `d_top_ps`,
+                // `d_u` and `d_out` hold four entries each. The host writes `d_u` before the launch
+                // (release fence) and reads `d_out` after synchronizing.
                 unsafe {
                     ffi::ds_sample_top_p_f32(
                         d_logits.as_ptr(),
@@ -7026,6 +7117,9 @@ mod tests {
             p[7] = next_u(&mut rng);
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             check_cuda(
+                // SAFETY: `d_target` and `d_draft` hold the target and draft `vocab` rows for five
+                // drafts, `d_ids` five draft tokens and `d_params` eight parameters; `d_out_toks`
+                // holds six tokens and `d_out_cnt` one count.
                 unsafe {
                     ffi::ds_dspark_reject_sample_f32(
                         d_target.as_ptr(),
@@ -7108,6 +7202,10 @@ mod tests {
                 p[7] = next_u();
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 check_cuda(
+                    // SAFETY: `d_target` holds the target `vocab` rows, `d_ids` the draft tokens
+                    // and `d_params` eight parameters; `d_out_toks` holds six tokens and
+                    // `d_out_cnt` one count. The mapped inputs are written before the launch
+                    // (release fence). Null draft logits select one-hot drafts.
                     unsafe {
                         ffi::ds_dspark_reject_sample_k_f32(
                             d_target.as_ptr(),
@@ -7161,6 +7259,10 @@ mod tests {
             p[7] = 0.25;
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             check_cuda(
+                // SAFETY: `d_target` holds the target `vocab` rows, `d_ids` the draft tokens and
+                // `d_params` eight parameters; `d_out_toks` holds six tokens and `d_out_cnt` one
+                // count. The mapped inputs are written before the launch (release fence). Null
+                // draft logits select one-hot drafts.
                 unsafe {
                     ffi::ds_dspark_reject_sample_k_f32(
                         d_target.as_ptr(),
@@ -7200,6 +7302,9 @@ mod tests {
             p[7] = 0.5;
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             check_cuda(
+                // SAFETY: `d_det` holds the target `vocab` rows, `d_ids` the draft tokens and
+                // `d_params` eight parameters; `d_out_toks` holds six tokens and `d_out_cnt` one
+                // count. Null draft logits select one-hot drafts.
                 unsafe {
                     ffi::ds_dspark_reject_sample_k_f32(
                         d_det.as_ptr(),
@@ -7277,6 +7382,10 @@ mod tests {
                     p[7] = next_u();
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                     check_cuda(
+                        // SAFETY: `d_target` holds one target `vocab` row and `d_draft` one draft
+                        // row (null selects a one-hot draft); `d_id`, `d_tok` and `d_acc` hold one
+                        // value each and `d_params` the sampling parameters. Slot -1 means no saved
+                        // draft metadata.
                         unsafe {
                             ffi::ds_dspark_reject_one_f32(
                                 d_target.as_ptr(),
@@ -7371,11 +7480,15 @@ mod tests {
         let routing_dev = DeviceBuf::from_slice(&routing, &stream).unwrap();
         let mut scratch = DeviceBuf::<u16>::alloc(M * TOP_K * INTER).unwrap();
         let mut output = DeviceBuf::<f32>::alloc(M * HIDDEN).unwrap();
+        // SAFETY: This query only uses scalar dimensions.
         let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(i32_of(M), i32_of(TOP_K), i32_of(N_EXP)) };
         assert!(plan_elems > 0);
         let mut plan = DeviceBuf::<i32>::alloc(plan_elems).unwrap();
         let mut partials = DeviceBuf::<f32>::alloc(M * TOP_K * HIDDEN).unwrap();
 
+        // SAFETY: The buffers above hold `M` input rows, `M * TOP_K` routes and weights, `M * TOP_K
+        // * INTER` scratch, `M * HIDDEN` outputs, a `plan_elems` route plan and `M * TOP_K *
+        // HIDDEN` partials; `table` describes `N_EXP` MXFP4 experts.
         let status = unsafe {
             ffi::ds_gguf_moe_routed_forward_typed(
                 x_dev.as_ptr(),
@@ -7478,10 +7591,13 @@ mod tests {
         let mut host_slab = PinnedHostBuf::<u8>::alloc(N_COLD * EXP_BYTES).unwrap();
         for e in 0..N_VRAM {
             let bytes = expert_bytes(e);
+            // SAFETY: `e < N_VRAM`, so the destination is expert `e`'s `EXP_BYTES` range in
+            // `vram_slab`; `bytes` holds `EXP_BYTES` pageable bytes, which CUDA stages before
+            // returning.
             unsafe {
                 check_cuda(
                     ffi::ds_cuda_memcpy_h2d(
-                        vram_slab.as_ptr().add(e * EXP_BYTES).cast_mut().cast(),
+                        vram_slab.as_ptr().wrapping_add(e * EXP_BYTES).cast_mut().cast(),
                         bytes.as_ptr().cast(),
                         EXP_BYTES,
                         stream.raw(),
@@ -7499,14 +7615,14 @@ mod tests {
         let table_host: Vec<_> = (0..N_EXP)
             .map(|e| {
                 let (base, is_vram) = if e < N_VRAM {
-                    (unsafe { vram_slab.as_ptr().add(e * EXP_BYTES) }, 1)
+                    (vram_slab.as_ptr().wrapping_add(e * EXP_BYTES), 1)
                 } else {
-                    (unsafe { host_slab.as_ptr().add((e - N_VRAM) * EXP_BYTES) }, 0)
+                    (host_slab.as_ptr().wrapping_add((e - N_VRAM) * EXP_BYTES), 0)
                 };
                 ffi::DsGgufExpertPtrs {
                     w1: base,
-                    w2: unsafe { base.add(GATE_BYTES) },
-                    w3: unsafe { base.add(GATE_BYTES + DOWN_BYTES) },
+                    w2: base.wrapping_add(GATE_BYTES),
+                    w3: base.wrapping_add(GATE_BYTES + DOWN_BYTES),
                     is_vram,
                     dtype_w1: DsGgufType::IQ2_S.abi_code(),
                     dtype_w2: DsGgufType::IQ3_S.abi_code(),
@@ -7517,9 +7633,12 @@ mod tests {
         let table_dev = DeviceBuf::from_slice(&table_host, &stream).unwrap();
         let staging_bytes = 64 * 1024 * 1024usize;
         let staging = DeviceBuf::<u8>::alloc(staging_bytes).unwrap();
+        // SAFETY: This query only uses the scalar slot count.
         let ring_bytes = unsafe { ffi::ds_gguf_decode_ring_layer_bytes(RING_SLOTS) };
         assert!(ring_bytes >= usize::try_from(RING_SLOTS).unwrap() * EXP_BYTES);
         let ring = DeviceBuf::<u8>::alloc(ring_bytes).unwrap();
+        // SAFETY: `ring` holds `ring_bytes`, the size `ds_gguf_decode_ring_layer_bytes` reported
+        // for one layer of `RING_SLOTS` slots.
         unsafe {
             check_cuda(
                 ffi::ds_gguf_decode_ring_init(ring.as_ptr().cast_mut().cast(), 1, RING_SLOTS, stream.raw()),
@@ -7530,6 +7649,7 @@ mod tests {
         let mut scratch = DeviceBuf::<u16>::alloc(8 * TOP_K * INTER).unwrap();
         let mut out_ref = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
         let mut out_ring = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
+        // SAFETY: This query only uses scalar dimensions.
         let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(8, i32_of(TOP_K), i32_of(N_EXP)) };
         let mut plan = DeviceBuf::<i32>::alloc(plan_elems).unwrap();
         let mut partials = DeviceBuf::<f32>::alloc(8 * TOP_K * HIDDEN).unwrap();
@@ -7537,18 +7657,23 @@ mod tests {
 
         let run = |ids_dev: &DeviceBuf<i32>, w_dev: &DeviceBuf<f32>, m: usize, out: &mut DeviceBuf<f32>,
                    scratch: &mut DeviceBuf<u16>, plan: &mut DeviceBuf<i32>, partials: &mut DeviceBuf<f32>,
-                   ring_ptr: *mut c_void, slots: i32| unsafe {
+                   ring_ptr: *mut c_void, slots: i32| {
             check_cuda(
-                ffi::ds_gguf_moe_routed_decode_overlapped(
-                    x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), table_dev.as_ptr(),
-                    scratch.as_mut_ptr(), out.as_mut_ptr(),
-                    i32_of(m), i32_of(TOP_K), i32_of(HIDDEN), i32_of(INTER), 7.0, 1.0, 1,
-                    i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
-                    plan.as_mut_ptr(), partials.as_mut_ptr(),
-                    staging.as_ptr().cast_mut().cast(), staging_bytes,
-                    ring_ptr, slots,
-                    stream.raw(), stage_stream.raw(), ev_start.raw(), ev_done.raw(),
-                ),
+                // SAFETY: Callers pass ids, weights, outputs, scratch, plan and partials sized for
+                // `m` tokens; `staging` holds `staging_bytes`, `ring_ptr` is null or a ring
+                // initialized for `slots` slots, and both streams and events are live.
+                unsafe {
+                    ffi::ds_gguf_moe_routed_decode_overlapped(
+                        x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), table_dev.as_ptr(),
+                        scratch.as_mut_ptr(), out.as_mut_ptr(),
+                        i32_of(m), i32_of(TOP_K), i32_of(HIDDEN), i32_of(INTER), 7.0, 1.0, 1,
+                        i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
+                        plan.as_mut_ptr(), partials.as_mut_ptr(),
+                        staging.as_ptr().cast_mut().cast(), staging_bytes,
+                        ring_ptr, slots,
+                        stream.raw(), stage_stream.raw(), ev_start.raw(), ev_done.raw(),
+                    )
+                },
                 "overlapped decode",
             )
             .unwrap();
@@ -7652,20 +7777,51 @@ mod tests {
         let mut host_slab = PinnedHostBuf::<u8>::alloc(N_COLD * exp_bytes).unwrap();
         for e in 0..N_VRAM {
             let base = e * exp_bytes;
-            unsafe {
-                check_cuda(
-                    ffi::ds_cuda_memcpy_h2d(vram_slab.as_ptr().add(base).cast_mut().cast(), gate_proto.as_ptr().cast(), GATE_BYTES, stream.raw()),
-                    "copy vram w1",
-                ).unwrap();
-                check_cuda(
-                    ffi::ds_cuda_memcpy_h2d(vram_slab.as_ptr().add(base + GATE_BYTES).cast_mut().cast(), down_proto.as_ptr().cast(), DOWN_BYTES, stream.raw()),
-                    "copy vram w2",
-                ).unwrap();
-                check_cuda(
-                    ffi::ds_cuda_memcpy_h2d(vram_slab.as_ptr().add(base + GATE_BYTES + DOWN_BYTES).cast_mut().cast(), up_proto.as_ptr().cast(), GATE_BYTES, stream.raw()),
-                    "copy vram w3",
-                ).unwrap();
-            }
+            check_cuda(
+                // SAFETY: The destination is the `GATE_BYTES` gate range of expert `e` inside
+                // `vram_slab` (`e < N_VRAM`), and `gate_proto` holds `GATE_BYTES` pageable bytes,
+                // which CUDA stages before returning.
+                unsafe {
+                    ffi::ds_cuda_memcpy_h2d(
+                        vram_slab.as_ptr().wrapping_add(base).cast_mut().cast(),
+                        gate_proto.as_ptr().cast(),
+                        GATE_BYTES,
+                        stream.raw(),
+                    )
+                },
+                "copy vram w1",
+            )
+            .unwrap();
+            check_cuda(
+                // SAFETY: The destination is the `DOWN_BYTES` down range of expert `e` inside
+                // `vram_slab` (`e < N_VRAM`), and `down_proto` holds `DOWN_BYTES` pageable bytes,
+                // which CUDA stages before returning.
+                unsafe {
+                    ffi::ds_cuda_memcpy_h2d(
+                        vram_slab.as_ptr().wrapping_add(base + GATE_BYTES).cast_mut().cast(),
+                        down_proto.as_ptr().cast(),
+                        DOWN_BYTES,
+                        stream.raw(),
+                    )
+                },
+                "copy vram w2",
+            )
+            .unwrap();
+            check_cuda(
+                // SAFETY: The destination is the `GATE_BYTES` up range of expert `e` inside
+                // `vram_slab` (`e < N_VRAM`), and `up_proto` holds `GATE_BYTES` pageable bytes,
+                // which CUDA stages before returning.
+                unsafe {
+                    ffi::ds_cuda_memcpy_h2d(
+                        vram_slab.as_ptr().wrapping_add(base + GATE_BYTES + DOWN_BYTES).cast_mut().cast(),
+                        up_proto.as_ptr().cast(),
+                        GATE_BYTES,
+                        stream.raw(),
+                    )
+                },
+                "copy vram w3",
+            )
+            .unwrap();
         }
         stream.sync().unwrap();
         for e in 0..N_COLD {
@@ -7677,11 +7833,11 @@ mod tests {
 
         let mut table_host = Vec::with_capacity(N_EXP);
         for e in 0..N_VRAM {
-            let base = unsafe { vram_slab.as_ptr().add(e * exp_bytes) };
+            let base = vram_slab.as_ptr().wrapping_add(e * exp_bytes);
             table_host.push(ffi::DsGgufExpertPtrs {
                 w1: base,
-                w2: unsafe { base.add(GATE_BYTES) },
-                w3: unsafe { base.add(GATE_BYTES + DOWN_BYTES) },
+                w2: base.wrapping_add(GATE_BYTES),
+                w3: base.wrapping_add(GATE_BYTES + DOWN_BYTES),
                 is_vram: 1,
                 dtype_w1: DsGgufType::IQ2_S.abi_code(),
                 dtype_w2: DsGgufType::IQ3_S.abi_code(),
@@ -7689,11 +7845,11 @@ mod tests {
             });
         }
         for e in 0..N_COLD {
-            let base = unsafe { host_slab.as_ptr().add(e * exp_bytes) };
+            let base = host_slab.as_ptr().wrapping_add(e * exp_bytes);
             table_host.push(ffi::DsGgufExpertPtrs {
                 w1: base,
-                w2: unsafe { base.add(GATE_BYTES) },
-                w3: unsafe { base.add(GATE_BYTES + DOWN_BYTES) },
+                w2: base.wrapping_add(GATE_BYTES),
+                w3: base.wrapping_add(GATE_BYTES + DOWN_BYTES),
                 is_vram: 0,
                 dtype_w1: DsGgufType::IQ2_S.abi_code(),
                 dtype_w2: DsGgufType::IQ3_S.abi_code(),
@@ -7706,6 +7862,7 @@ mod tests {
         let mut scratch = DeviceBuf::<u16>::alloc(8 * TOP_K * INTER).unwrap();
         let mut out_seq = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
         let mut out_ovl = DeviceBuf::<f32>::alloc(8 * HIDDEN).unwrap();
+        // SAFETY: This query only uses scalar dimensions.
         let plan_elems = unsafe { ffi::ds_gguf_moe_route_plan_elems(8, i32_of(TOP_K), i32_of(N_EXP)) };
         let mut plan = DeviceBuf::<i32>::alloc(plan_elems).unwrap();
         let mut partials = DeviceBuf::<f32>::alloc(8 * TOP_K * HIDDEN).unwrap();
@@ -7748,28 +7905,39 @@ mod tests {
 
             // 1. Sequential reference
             let mut sel = table_dev.as_ptr();
-            unsafe {
-                check_cuda(
+            check_cuda(
+                // SAFETY: The routes, table and staging buffers above match `routes` and `N_EXP`;
+                // `sel` is a live local that receives the selected table pointer.
+                unsafe {
                     ffi::ds_gguf_iq3_decode_table_rows(
                         ids_dev.as_ptr(), i32_of(routes), table_dev.as_ptr(),
                         staging.as_ptr().cast_mut().cast(), staging_bytes,
                         i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
                         &mut sel, stream.raw(),
-                    ),
-                    "seq stage",
-                ).unwrap();
-                check_cuda(
+                    )
+                },
+                "seq stage",
+            ).unwrap();
+            check_cuda(
+                // SAFETY: The buffers above match `m` tokens and `TOP_K` routes, and `sel` points
+                // at a table of `N_EXP` experts staged by the previous call.
+                unsafe {
                     ffi::ds_gguf_moe_routed_forward_typed(
                         x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), sel,
                         scratch.as_mut_ptr(), out_seq.as_mut_ptr(),
                         i32_of(m), i32_of(TOP_K), i32_of(HIDDEN), i32_of(INTER), LIMIT, 1.0, 1,
                         i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
                         plan.as_mut_ptr(), partials.as_mut_ptr(), stream.raw(),
-                    ),
-                    "seq fwd",
-                ).unwrap();
-                // 2. Overlapped candidate
-                check_cuda(
+                    )
+                },
+                "seq fwd",
+            ).unwrap();
+            // 2. Overlapped candidate
+            check_cuda(
+                // SAFETY: The buffers above match `m` tokens and `TOP_K` routes, `staging` holds
+                // `staging_bytes`, the ring is disabled with a null pointer, and both streams and
+                // events are live.
+                unsafe {
                     ffi::ds_gguf_moe_routed_decode_overlapped(
                         x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), table_dev.as_ptr(),
                         scratch.as_mut_ptr(), out_ovl.as_mut_ptr(),
@@ -7779,10 +7947,10 @@ mod tests {
                         staging.as_ptr().cast_mut().cast(), staging_bytes,
                         std::ptr::null_mut(), 0,
                         stream.raw(), stage_stream.raw(), ev_start.raw(), ev_done.raw(),
-                    ),
-                    "ovl fwd",
-                ).unwrap();
-            }
+                    )
+                },
+                "ovl fwd",
+            ).unwrap();
             stream.sync().unwrap();
             let mut seq_h = vec![0.0f32; 8 * HIDDEN];
             let mut ovl_h = vec![0.0f32; 8 * HIDDEN];
@@ -7801,13 +7969,19 @@ mod tests {
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
                 let mut sptr = table_dev.as_ptr();
+                // SAFETY: The routes, table and staging buffers above match `routes` and `N_EXP`;
+                // `sptr` is a live local that receives the selected table pointer.
                 unsafe {
                     ffi::ds_gguf_iq3_decode_table_rows(
                         ids_dev.as_ptr(), i32_of(routes), table_dev.as_ptr(),
                         staging.as_ptr().cast_mut().cast(), staging_bytes,
                         i32_of(N_EXP), DsGgufType::IQ2_S.abi_code(), DsGgufType::IQ3_S.abi_code(),
-                        &mut sptr, stream.raw(),
+                        &raw mut sptr, stream.raw(),
                     );
+                }
+                // SAFETY: The buffers above match `m` tokens and `TOP_K` routes, and `sptr` points
+                // at a table of `N_EXP` experts staged by the previous call.
+                unsafe {
                     ffi::ds_gguf_moe_routed_forward_typed(
                         x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), sptr,
                         scratch.as_mut_ptr(), out_seq.as_mut_ptr(),
@@ -7822,6 +7996,9 @@ mod tests {
 
             let t1 = std::time::Instant::now();
             for _ in 0..iters {
+                // SAFETY: The buffers above match `m` tokens and `TOP_K` routes, `staging` holds
+                // `staging_bytes`, the ring is disabled with a null pointer, and both streams and
+                // events are live.
                 unsafe {
                     ffi::ds_gguf_moe_routed_decode_overlapped(
                         x_dev.as_ptr(), ids_dev.as_ptr(), w_dev.as_ptr(), table_dev.as_ptr(),
