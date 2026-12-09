@@ -2,6 +2,59 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-09: context sweep, C=1/2/4/6/8 at 256K/512K/1M, DSpark on and off (`5a3c978`)
+
+Receipt: [`runs/2026-12-09-maya-s-context-sweep.json`](runs/2026-12-09-maya-s-context-sweep.json); driver: [`runs/2026-12-09-maya-s-context-sweep.py`](runs/2026-12-09-maya-s-context-sweep.py).
+
+Each configuration ran on a fresh `ds serve --engine rig` with no other clients. DSpark on is the default; off is `DS_DRAFTER=none`. 256K and 512K used 8 slots. 1M used 4 slots, because 8 slots at 1M needs about 25 GiB of pinned KV and the host is about 4 GiB short with no swap. Sampling was temperature 1.0, top_p 0.95, unseeded. Each phase ran inside `./scripts/run_test_cycle.sh` (300 s cap). The method follows Neon's Cycle 21 regimen: matched prompts, medians, and aggregate decode over the shared decode span. "Drafted share" is the part of the output that came from DSpark verify steps; near 0 means the engine did plain decode.
+
+**Agent turns** (Pi coding-agent transcript cuts, about 22K tokens, 13 tools, reasoning high, 384 output tokens per stream; C=1 has 3 runs, C≥2 has 2 waves). Aggregate decode tok/s, per-stream median in brackets, then median TTFT.
+
+| Context | C | DSpark on: tok/s (per stream) · TTFT | DSpark off | Drafted share (on) |
+|---|---|---|---|---|
+| 256k | 1 | 49.1 (49.1) · 0.12 s | 31.7 (31.7) · 0.11 s | 1.00 |
+| 256k | 2 | 58.2 (29.6) · 0.26 s | 58.0 (29.2) · 0.25 s | 0.50 |
+| 256k | 4 | 92.1 (23.6) · 0.44 s | 99.8 (25.5) · 0.42 s | 0.00 |
+| 256k | 6 | 101.2 (17.4) · 0.57 s | 106.3 (18.2) · 0.56 s | 0.00 |
+| 256k | 8 | 120.8 (15.6) · 0.75 s | 130.0 (16.7) · 0.76 s | 0.00 |
+| 512k | 1 | 44.5 (44.5) · 27.9 s | 31.8 (31.8) · 0.11 s | 1.00 |
+| 512k | 2 | 17.2 (18.4) · 47.4 s | 53.5 (26.9) · 0.25 s | 1.00 |
+| 512k | 4 | 13.5 (6.4) · 79.3 s | 93.9 (24.0) · 0.43 s | 0.02 |
+| 512k | 6 | not finished (cycle cap; no prefix cache) | 95.5 (16.3) · 0.54 s | — |
+| 512k | 8 | not finished (cycle cap; no prefix cache) | 118.6 (15.3) · 0.84 s | — |
+| 1m | 1 | 49.5 (49.5) · 29.1 s | 31.9 (31.9) · 0.11 s | 1.00 |
+| 1m | 2 | 17.1 (19.3) · 46.7 s | 53.3 (26.9) · 0.17 s | 1.00 |
+| 1m | 4 | 13.2 (6.3) · 81.9 s | 92.0 (23.4) · 0.32 s | 0.02 |
+| 1m | 6 | not possible (host RAM) | not possible (host RAM) | — |
+| 1m | 8 | not possible (host RAM) | not possible (host RAM) | — |
+
+**Short prompts** (all cold; C=1 fib is a ~42-token prompt with 96 output tokens, 3 runs; reasoning is 63 tokens in and 256 reasoning tokens out; C=2..8 are ~43-token counting prompts with 96 output tokens each).
+
+| Context | C=1 fib (96 out) | C=1 reasoning (256 out) | C=2 | C=4 | C=6 | C=8 |
+|---|---|---|---|---|---|---|
+| 256k on | 61.5 (61.5) | 49.4 (49.4) | 76.2 (50.0) | 66.5 (22.0) | 71.1 (16.5) | 74.2 (13.3) |
+| 256k off | 34.9 (34.9) | 32.9 (32.9) | 57.0 (33.1) | 70.3 (22.8) | 75.7 (17.2) | 78.2 (13.6) |
+| 512k on | 58.0 (58.0) | 49.5 (49.5) | 75.3 (48.9) | 66.3 (22.1) | 70.2 (16.4) | 73.1 (13.2) |
+| 512k off | 30.4 (30.4) | 31.3 (31.3) | 56.3 (32.6) | 69.4 (22.6) | 73.7 (16.8) | 77.0 (13.5) |
+| 1m on | 54.9 (54.9) | 5.8 (5.8) | 74.1 (48.6) | 65.4 (21.9) | n/a | n/a |
+| 1m off | 29.6 (29.6) | 30.9 (30.9) | 55.2 (32.1) | 68.6 (22.4) | n/a | n/a |
+
+**Cold long prompts** (C=1, 128 output tokens). All six 131K runs answered 47, the right answer.
+
+| Context | 16K cold: TTFT · decode on / off | 131K cold: TTFT · decode on / off |
+|---|---|---|
+| 256k | 10.0 s · 38.8 / 29.0 | 71.9 s · 41.1 / 29.1 |
+| 512k | 10.0 s · 43.9 / 27.2 | 72.3 s · 41.4 / 27.8 |
+| 1m | 10.0 s · 47.5 / 27.4 | 72.4 s · 40.5 / 32.2 |
+
+Findings:
+
+- DSpark makes one stream 1.5–1.8× faster at every context length.
+- At C=2 DSpark still drafts on short prompts (+32%). On agent prompts it drafts about half the time and the result is a tie.
+- At C≥4 the engine does not draft. The server with DSpark loaded is 4–8% slower there than the plain server.
+- At 512K and 1M, loading DSpark leaves 4.3–5.4 GiB of host RAM. That is below the 6 GiB `PREFIX_HOST_HEADROOM` in `crates/ds-engine/src/model/prefix_budget.rs`, so the prefix cache stores nothing. Every agent turn then pays a ~28 s cold prefill, and concurrent turns queue behind each other (C=4 TTFT up to 126 s). The 512K DSpark C=6 and C=8 agent waves did not finish inside the cycle cap. The plain server keeps 6–16 GiB free and caches normally.
+- One 1M DSpark reasoning run ran at 5.8 tok/s with 4.9 GiB host RAM free. Every other 1M DSpark C=1 run ran at 47–55 tok/s. It is a single sample; the cause is not established.
+
 ## 2026-12-09: Maya-S Wave 3 wrap-up — prefill layer-skip study (negative), strict lint sweep, decode-ring TLA+ spec (`f608ad8`)
 
 Same host and settings as the Wave 3 entry below: `gargantua` (4× RTX 3090), `--max-context 256k --max-num-seqs 8`, 22K real-Pi `cron_next` cut, greedy, DSpark-5 on. Every run went through `./scripts/run_test_cycle.sh` (300 s cap) and the shared GPU `flock`.
