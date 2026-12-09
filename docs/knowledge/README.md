@@ -15,6 +15,7 @@ and [setup and baseline](../../README.md).
 | [External log-probability reference](external-logprob-reference.md) | Hosted providers that return top-20 log probabilities for V4.1-Flash-1017, request settings, and the measured EAR@10 noise floor |
 | [Measuring quantization quality loss](quant-quality-measurement.md) | Design for a per-build broken-build guard and a powered quality-loss measurement against the original model |
 | [Retired GGUF experiments](retired-experiments.md) | Measured results, recovery revisions and the runtime controls used for current comparisons |
+| [Autoresearch gains by commit](../autoresearch-gains/README.md) | Charts of Mix-128G decode, prefill, concurrency, and agent-suite gains on the 4× RTX 3090 rig, from `669b896` to `66ac478` |
 | [DGX Station autoresearch history](archive/dgx-station/autoresearch-history.md) | Archived upstream GB300 experiments. Different hardware and checkpoint; numbers do not apply here |
 
 Tie measurements to a receipt, revision, checkpoint, and workload. Label

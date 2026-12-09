@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autoresearch gains by commit: Mix-128G (abliterated) on 4× RTX 3090</title>
+<style>
+:root { color-scheme: light dark; }
+.viz { --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --ink:var(--foreground,#191919); --ink2:var(--muted-foreground,#666666); --grid:#e7e7e7; --axis:#c2c2c2; --surf:var(--background,#ffffff); --neutral:#b4b4b4; --bandfill:rgba(25,25,25,0.06); --hair:var(--border, rgba(11,11,11,0.10));
+  font-family:var(--font-sans, system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, "Liberation Sans", sans-serif); color:var(--ink); max-width:760px; margin:0 auto; }
+@media (prefers-color-scheme: dark) { .viz { --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; --ink:var(--foreground,#efefef); --ink2:var(--muted-foreground,#9c9c9c); --grid:#303030; --axis:#474747; --surf:var(--background,#191919); --neutral:#5c5c5c; --bandfill:rgba(255,255,255,0.07); --hair:var(--border, rgba(255,255,255,0.14)); } }
+:root[data-theme="dark"] .viz, :root.dark .viz { --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; --grid:#303030; --axis:#474747; --neutral:#5c5c5c; --bandfill:rgba(255,255,255,0.07); }
+.viz h2 { font-size:18px; font-weight:600; margin:4px 0 4px; }
+.viz .lede { color:var(--ink2); font-size:13px; margin:0 0 14px; line-height:1.45; }
+.tiles { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px; margin-bottom:18px; }
+.tile { border:1px solid var(--hair); border-radius:var(--radius, 8px); padding:12px; }
+.tile .lab { font-size:12px; color:var(--ink2); line-height:1.3; min-height:31px; }
+.tile .v { font-size:26px; font-weight:600; margin-top:4px; }
+.tile .v small { font-size:12px; font-weight:400; color:var(--ink2); margin-left:3px; }
+.tile .d { font-size:12px; color:var(--ink2); margin-top:2px; }
+.tile .d b { color:var(--ink); font-weight:600; }
+@media (max-width:560px) { .tiles { grid-template-columns:repeat(2, minmax(0,1fr)); } }
+.chart { margin:0 0 26px; padding-top:14px; border-top:1px solid var(--hair); }
+.chart h3 { font-size:15px; font-weight:600; margin:0 0 3px; }
+.chart .sub { font-size:12.5px; color:var(--ink2); margin:0 0 8px; line-height:1.4; }
+.legend { display:flex; flex-wrap:wrap; gap:4px 16px; font-size:12px; color:var(--ink2); margin-bottom:4px; }
+.legend .key { display:inline-flex; align-items:center; gap:6px; }
+.sw { display:inline-block; width:14px; height:3px; border-radius:2px; vertical-align:middle; margin-right:5px; }
+.legend .sw { margin-right:0; }
+.sw.ref { height:8px; background:var(--bandfill); border-top:1px solid var(--axis); border-radius:1px; }
+.plot { position:relative; }
+.plot svg { width:100%; height:auto; display:block; overflow:visible; }
+.plot svg:focus { outline:2px solid var(--ring, #257de0); outline-offset:2px; border-radius:4px; }
+.grid { stroke:var(--grid); stroke-width:1; } .axis { stroke:var(--axis); stroke-width:1; }
+.tick { fill:var(--ink2); font-size:10.5px; font-variant-numeric:tabular-nums; }
+.mono { font-family:var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace); }
+.line { fill:none; stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
+.dot { stroke:var(--surf); stroke-width:2; }
+.band { fill:var(--bandfill); }
+.refline { stroke:var(--ink2); stroke-width:1; opacity:0.55; }
+.reflabel { fill:var(--ink2); font-size:10.5px; }
+.endlabel { fill:var(--ink2); font-size:11px; } .endval { fill:var(--ink); font-weight:600; }
+.bar { fill:var(--s1); } .bar.neutral { fill:var(--neutral); }
+.val { fill:var(--ink); font-size:11px; font-weight:600; }
+.arrow { stroke:var(--ink2); stroke-width:1.25; } .arrow.big { stroke:var(--ink); stroke-width:1.5; }
+.arrowhead { fill:var(--ink2); } .arrowhead.big { fill:var(--ink); }
+.callout { font-size:11px; fill:var(--ink2); } .callout .cl1 { fill:var(--ink); font-weight:600; } .callout.big .cl1 { font-weight:700; }
+.cross { stroke:var(--axis); stroke-width:1; opacity:0; pointer-events:none; }
+.hit { fill:transparent; }
+.tip { position:absolute; display:none; width:260px; pointer-events:none; background:var(--popover, #ffffff); color:var(--popover-foreground, var(--ink)); border:1px solid var(--hair); border-radius:var(--radius, 8px); box-shadow:0 4px 16px rgba(0,0,0,0.12); padding:8px 10px; font-size:12px; line-height:1.35; z-index:2; }
+.tip .tsub { color:var(--ink2); font-size:11px; margin:2px 0 6px; }
+.tip .trow { display:flex; justify-content:space-between; gap:8px; font-variant-numeric:tabular-nums; }
+.note { font-size:11.5px; color:var(--ink2); margin:6px 0 4px; line-height:1.45; }
+details { font-size:12px; } summary { cursor:pointer; color:var(--ink2); }
+table { border-collapse:collapse; width:100%; margin-top:6px; font-size:11.5px; }
+th, td { text-align:left; padding:3px 6px; border-bottom:1px solid var(--grid); vertical-align:top; }
+td.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+</style></head>
+<body><div class="viz">
+<h2>Autoresearch gains by commit</h2>
+<p class="lede">DeepSeek-V4.1-Flash-1017 abliterated <b>Mix-128G</b> GGUF on Gargantua (4× RTX 3090), Dec 2–8, 2026. Values come from the per-cycle <code>results/latest.md</code> receipts and <code>evals/agent_coding/results.md</code>. Arrows mark the largest single wins; hover or focus a chart (then use ← →) for each commit.</p>
+<div class="tiles"><div class="tile"><div class="lab">C=1 decode with DSpark, short coding prompt</div><div class="v">79.5<small>tok/s</small></div><div class="d">from 36.5 · <b>2.2×</b></div></div><div class="tile"><div class="lab">Cold 16K-token prefill</div><div class="v">2,197<small>tok/s</small></div><div class="d">from 136 · <b>16×</b></div></div><div class="tile"><div class="lab">C=8 aggregate, 22K agent prompts</div><div class="v">230.6<small>tok/s</small></div><div class="d">from 162.8 · <b>+42%</b> · Maya 65.7</div></div><div class="tile"><div class="lab">9-task agent suite, wall time</div><div class="v">37.1<small>min</small></div><div class="d">from 143.0 · <b>3.9× faster</b> · Maya 150.7</div></div></div>
+<div id="charts"></div>
+</div>
+<script>
+var DATA = {"decode":{"id":"decode","title":"Single-user (C=1) decode speed, short coding prompt","sub":"Greedy decode tokens/s after the first token, median of repeated requests. Higher is better.","unit":"tok/s","yMax":90,"yStep":15,"dec":1,"series":[{"key":"d","name":"With DSpark drafting","slot":1},{"key":"p","name":"Plain (no drafting)","slot":2}],"band":{"lo":77.23,"hi":83.03,"label":"Project Maya with DSpark, 77.2–83.0"},"rows":[["669b896","Cycle 9B",36.53,36.09,"Dec 02 · feat(server60): port DeepSeek-V4.1-Flash GGUF inference to 4x RTX 3090 sm_86 (Cycles 1-9B)"],["3df1dee","Cycle 10",39.17,36.2,"Dec 02 · perf(cuda): coalesced warp-staged exact BF16 MMA for prefill and verify (Cycle 10)"],["1defe15","Cycle 11",42.01,36.21,"Dec 03 · perf(server60): rebalance [10,10,10,10] for 4x PCIe Gen4 x16 (Cycle 11)"],["b6c965c","Cycle 14",43.14,37.74,"Dec 03 · Cycle 14: 1,046 tok/s lossless 16K prefill (64-head MLA, 32-route MoE, Engram device copy and chunk prefetch) "],["7c1b93c","Cycle 15",44.95,38.91,"Dec 03 · Cycle 15: beat Maya C=1 AR=1 (38.91 tok/s, EAR@10=1.0) and full Nsight (nsys+ncu) hardware audit"],["05b9822","Cycle 16",45.52,38.7,"Dec 03 · Cycle 16: 1,274 tok/s lossless 16K prefill (11.9x faster sparse MLA via device hot-KV mirror, EAR@10=1.0) and "],["c45906d","Cycle 17",45.75,38.79,"Dec 03 · Cycle 17: 1,309 tok/s lossless 16K prefill (8-warp Q5_K/Q4_K, opt-in GPU cold staging, EAR@10=1.0) and 45.75 t"],["4d18929","Cycle 18",45.82,38.95,"Dec 03 · Cycle 18: 1,905 tok/s 16K prefill (+45.5%, BF16 cuBLASLt dense + hot experts, fixed-router EAR@10=0.9996 / fre"],["82e4851","Cycle 19",45.94,38.96,"Dec 03 · Cycle 19: 2,394 tok/s at 131K (+31.4% vs Maya 1,821, 29x faster indexer via device key mirror and 80% DRAM BF1"],["9341b54","Cycle 20",48.86,41.55,"Dec 03 · Cycle 20: beat all Project Maya targets with bit-exact Q5_K/Q6_K warp GEMVs, DSpark weight dedup, and per-GPU "],["0b77c47","Cycle 21",52.43,42.65,"Dec 04 · Speed up GGUF verification and serve four clients at the 1M context boundary"],["86f11fa","Cycle 22",72.03,42.56,"Dec 04 · Pipeline DSpark verification for one and two requests on four 3090s"],["9b96c85","Cycle 23",73.81,null,"Dec 04 · Interleave six IQ1_S experts to improve single-request decode on four 3090s"],["c07c860","Cycle 25",78.12,47.71,"Dec 04 · Record four-GPU live expert placement benchmarks and qualification"],["0afea89","Cycle 31",null,51.65,"Dec 04 · Share IQ1_S block fields across C=1 decode shuffles"],["c440fe2","Cycle 32",78.17,50.09,"Dec 04 · Reuse exact short-prompt logits and keep native attention index keys on GPU"],["139e6b5","Release",79.9,50.81,"Dec 05 · Verify four-way decoding at one million tokens and record matched Maya results"],["73e2a9b","Release baseline",79.83,null,"Dec 05 · Record the matched four-GPU release baseline before model cleanup"],["42f4af8","Cleanup",79.54,null,"Dec 05 · Split model execution and retire qualified GGUF experiment overrides"]],"callouts":[{"at":"86f11fa","key":"d","dx":14,"dy":18,"anchor":"start","lines":["Pipelined DSpark verification","52.4 → 72.0 tok/s (+37%)"],"big":true},{"at":"c07c860","key":"p","dx":10,"dy":40,"anchor":"start","lines":["Live GGUF expert placement","plain +12%, drafted +6%"]},{"at":"9341b54","key":"p","dx":-16,"dy":58,"anchor":"middle","lines":["Bit-exact warp GEMVs +","per-GPU expert knapsack (+6–7%)"]},{"at":"1defe15","key":"d","dx":-30,"dy":-44,"anchor":"start","lines":["BF16 MMA verify +","10/10/10/10 GPU split (+15%)"]}],"note":"Cycles 9B–20 used a 96-token Fibonacci prompt with reasoning off. From Cycle 21 the matched short-code prompt was used; the previous engine measured 48.05 on it against 48.86 on the old prompt, so the series is continuous within about 2%. Cycles 9B–20 used K=4 or K=5 drafts (the faster is shown). Missing points were not measured on this prompt."},"prefill":{"id":"prefill","title":"Cold prefill throughput","sub":"Input tokens/s for a cold prompt with no cached prefix, plain server. Higher is better.","unit":"tok/s","yMax":2600,"yStep":500,"dec":0,"series":[{"key":"a","name":"16K-token prompt","slot":1},{"key":"b","name":"131K-token prompt","slot":2}],"refs":[{"y":1829,"label":"Project Maya 16K: 1,829","slot":1},{"y":2290,"label":"Project Maya 131K: 2,290","slot":2}],"rows":[["669b896","Cycle 9B",135.85,null,"Dec 02 · feat(server60): port DeepSeek-V4.1-Flash GGUF inference to 4x RTX 3090 sm_86 (Cycles 1-9B)"],["3df1dee","Cycle 10",404.55,null,"Dec 02 · perf(cuda): coalesced warp-staged exact BF16 MMA for prefill and verify (Cycle 10)"],["1defe15","Cycle 11",501.46,null,"Dec 03 · perf(server60): rebalance [10,10,10,10] for 4x PCIe Gen4 x16 (Cycle 11)"],["9c3c390","Cycle 12",532.21,null,"Dec 03 · fix(engine): downstream-to-upstream prefill P2P handoff and 16-chunk pipeline (Cycle 12)"],["c7d19a7","Cycle 13",677.19,null,"Dec 03 · Cycle 13: rolling 1,152-row BF16 prefill default, opt-in q8_1 kernels, and EAR@10 harness"],["b6c965c","Cycle 14",1045.94,744.5,"Dec 03 · Cycle 14: 1,046 tok/s lossless 16K prefill (64-head MLA, 32-route MoE, Engram device copy and chunk prefetch) "],["7c1b93c","Cycle 15",1039.55,744.9,"Dec 03 · Cycle 15: beat Maya C=1 AR=1 (38.91 tok/s, EAR@10=1.0) and full Nsight (nsys+ncu) hardware audit"],["05b9822","Cycle 16",1274.26,859.56,"Dec 03 · Cycle 16: 1,274 tok/s lossless 16K prefill (11.9x faster sparse MLA via device hot-KV mirror, EAR@10=1.0) and "],["c45906d","Cycle 17",1308.95,870.64,"Dec 03 · Cycle 17: 1,309 tok/s lossless 16K prefill (8-warp Q5_K/Q4_K, opt-in GPU cold staging, EAR@10=1.0) and 45.75 t"],["4d18929","Cycle 18",1897.25,1060.44,"Dec 03 · Cycle 18: 1,905 tok/s 16K prefill (+45.5%, BF16 cuBLASLt dense + hot experts, fixed-router EAR@10=0.9996 / fre"],["82e4851","Cycle 19",2166.74,2182.46,"Dec 03 · Cycle 19: 2,394 tok/s at 131K (+31.4% vs Maya 1,821, 29x faster indexer via device key mirror and 80% DRAM BF1"],["9341b54","Cycle 20",2196.9,2225.11,"Dec 03 · Cycle 20: beat all Project Maya targets with bit-exact Q5_K/Q6_K warp GEMVs, DSpark weight dedup, and per-GPU "],["0b77c47","Cycle 21",2172,2512,"Dec 04 · Speed up GGUF verification and serve four clients at the 1M context boundary"],["c440fe2","Cycle 32",2129,2456,"Dec 04 · Reuse exact short-prompt logits and keep native attention index keys on GPU"]],"callouts":[{"at":"3df1dee","key":"a","dx":8,"dy":-70,"anchor":"start","lines":["Warp-staged exact BF16 MMA prefill","136 → 405 tok/s (3.0×)"],"big":true},{"at":"b6c965c","key":"a","dx":14,"dy":58,"anchor":"start","lines":["64-head MLA, 32-route MoE,","Engram on GPU (+54%)"]},{"at":"4d18929","key":"a","dx":-12,"dy":-34,"anchor":"end","lines":["BF16 cuBLASLt dense +","hot experts (+45%)"]},{"at":"82e4851","key":"b","dx":8,"dy":46,"anchor":"start","lines":["GPU index-key mirror,","29× faster indexer:","131K 1,060 → 2,182 (2.1×)"],"big":true}],"note":"Cycles 9B–20 timed the prefill in the cycle harness; Cycles 21 and 32 are matched serving runs. Project Maya values are its plain (undrafted) server on the same rig, measured in Cycle 32. With DSpark loaded, this engine prefills about 4% slower because fewer experts fit in VRAM. 131K was not measured before Cycle 14."},"agentic":{"id":"agentic","title":"Real agent prompts (22K-token Pi sessions), 1 to 8 users","sub":"Warm prefix cache, 384 output tokens, temperature 1.0. C=1 is decode tok/s; C=4, 6 and 8 are aggregate tok/s across all users. Higher is better.","unit":"tok/s","yMax":260,"yStep":50,"dec":1,"series":[{"key":"c8","name":"C=8 aggregate","slot":1},{"key":"c6","name":"C=6 aggregate","slot":2},{"key":"c4","name":"C=4 aggregate","slot":3},{"key":"c1","name":"C=1 decode","slot":4}],"rows":[["1dc7ddc","Baseline",162.82,143.18,130.04,71.66,"Dec 07 · Add bundle9 harness support and record 9305661 C=4 vs C=6 9-task eval receipts"],["cb76b1c","GPU 3 mirror",189.79,157.11,141.88,75.84,"Dec 07 · Keep lm_head projection local on GPU 3 when peer stages are active"],["942cb1e","Diag4 MMA",217.29,182.37,154.5,86.66,"Dec 07 · Add 4-row diagonal BF16 Tensor Core MMA kernel for Q4_K/Q5_K M=1..2 GEMV"],["441bdf0","IQ 2-row",225.7,191.13,157.32,null,"Dec 08 · Optimize IQ1_S/IQ1_M/IQ2_XXS routed MoE decode with bit-exact 2-row streaming kernels"],["b68aa06","Q6_K head",232.38,192.03,159.96,85.71,"Dec 08 · Optimize Q6_K lm_head GEMV (92% DRAM) and 1024-thread register-cached candidate TopK"],["e78d6a3","Cold IQ1",234,201.51,164.28,88.84,"Dec 08 · Use 2-row software-pipelined IQ1 w13 path for PCIe-mapped cold experts"],["66ac478","Head-to-head",230.61,200.56,164.71,90.12,"Dec 08 · Prune stale ds-serve PID files and drop pid_guard before shutdown teardown"]],"callouts":[{"at":"942cb1e","key":"c1","dx":10,"dy":40,"anchor":"start","lines":["Diagonal BF16 Tensor Core MMA","for Q4_K/Q5_K: C=1 +14%, C=8 +14%"],"big":true},{"at":"cb76b1c","key":"c8","dx":-6,"dy":-40,"anchor":"start","lines":["GPU 3 local index-key mirror","+ local lm_head: C=8 +17%"]},{"at":"e78d6a3","key":"c6","dx":-14,"dy":62,"anchor":"end","lines":["2-row streaming IQ1/IQ2 MoE","+ fast Q6_K head: C=6 +10%"]}],"note":"Source: evals/agent_coding/results.md (controlled 22K sweep) and the 66ac478 head-to-head receipt. The baseline column is the 9305661 build recorded in 1dc7ddc. On the same cuts, Project Maya 1.1.85 measured 70.3 tok/s at C=1 and 48.6 / 65.5 / 65.7 aggregate at C=4 / 6 / 8."},"suite":{"id":"suite","title":"Agent coding suite: 9 tasks, 215 hidden tests","sub":"Wall-clock minutes for Pi agents to finish all 9 tasks (thinking high). Lower is better. Every native run passed 215/215.","unit":"min","yMax":160,"yStep":40,"dec":1,"bars":true,"rows":[["Maya 1.1.85","C=2",150.7,"Project Maya 1.1.85 at C=2 (213/215 tests)"],["931686b","C=2",143,"Dec 06 · Encode control-token text in request data as plain text"],["00f7408","C=2",93.8,"Dec 07 · perf(speculation): exact one-hot non-greedy prompt and decoded lookup"],["9305661","C=4",50,"Dec 07 · Enable VRAM KV mirror for =1024 prefill chunks and pipeline mixed prefill up to 8192 rows"],["9305661 ","C=6",44,"Dec 07 · Enable VRAM KV mirror for =1024 prefill chunks and pipeline mixed prefill up to 8192 rows"],["942cb1e","C=8",36.8,"Dec 07 · Add 4-row diagonal BF16 Tensor Core MMA kernel for Q4_K/Q5_K M=1..2 GEMV"],["e78d6a3","C=8",37.1,"Dec 08 · Use 2-row software-pipelined IQ1 w13 path for PCIe-mapped cold experts"]],"callouts":[{"at":"00f7408","dx":14,"dy":-50,"anchor":"start","lines":["Post-decode KV prefix cache","(cache hits 92% → 98%): −34%"],"big":true},{"at":"9305661","dx":14,"dy":-40,"anchor":"start","lines":["VRAM KV mirror + 8K pipelined","mixed prefill unlock C=4: −47%"],"big":true}],"note":"Concurrency (C) rose as the engine allowed it, so later runs also had more agents working at once. Project Maya was measured at C=2 only. 931686b active wall time excludes a provider rate-limit pause."}};
+(function render(D) {
+  var NS = 'http://www.w3.org/2000/svg';
+  function el(tag, attrs, parent, text) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; if (parent) parent.appendChild(e); return e; }
+  function h(tag, cls, parent, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; if (parent) parent.appendChild(e); return e; }
+  function fmt(v, d) { return v == null ? '—' : v.toLocaleString('en-US', {minimumFractionDigits: d, maximumFractionDigits: d}); }
+  var root = document.getElementById('charts');
+  ['decode', 'prefill', 'agentic', 'suite'].forEach(function (id) {
+    var C = D[id];
+    var sec = h('section', 'chart', root);
+    h('h3', null, sec, C.title);
+    h('p', 'sub', sec, C.sub);
+    if (C.series && C.series.length > 1) {
+      var lg = h('div', 'legend', sec);
+      C.series.forEach(function (s) { var it = h('span', 'key', lg); var sw = h('i', 'sw', it); sw.style.background = 'var(--s' + s.slot + ')'; it.appendChild(document.createTextNode(s.name)); });
+      if (C.band || C.refs) { var it2 = h('span', 'key', lg); h('i', 'sw ref', it2); it2.appendChild(document.createTextNode('Project Maya reference')); }
+    }
+    var wrap = h('div', 'plot', sec);
+    var W = 700, H = C.bars ? 300 : 330, m = C.bars ? {l: 44, r: 16, t: 14, b: 44} : {l: 48, r: 124, t: 14, b: 62};
+    var pw = W - m.l - m.r, ph = H - m.t - m.b, n = C.rows.length, bw = pw / n;
+    var svg = el('svg', {viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': C.title, tabindex: '0'}, wrap);
+    var X = function (i) { return m.l + (i + 0.5) * bw; };
+    var Y = function (v) { return m.t + ph - v / C.yMax * ph; };
+    for (var g = 0; g <= C.yMax; g += C.yStep) {
+      el('line', {x1: m.l, x2: m.l + pw, y1: Y(g), y2: Y(g), class: g === 0 ? 'axis' : 'grid'}, svg);
+      el('text', {x: m.l - 6, y: Y(g) + 4, class: 'tick', 'text-anchor': 'end'}, svg, g.toLocaleString('en-US'));
+    }
+    el('text', {x: m.l - 6, y: m.t - 2, class: 'tick', 'text-anchor': 'end'}, svg, '');
+    var gx = el('g', {}, svg);
+    C.rows.forEach(function (r, i) {
+      if (C.bars) {
+        el('text', {x: X(i), y: m.t + ph + 16, class: 'tick mono', 'text-anchor': 'middle'}, gx, r[0].trim().replace('Maya 1.1.85', 'Maya'));
+        el('text', {x: X(i), y: m.t + ph + 31, class: 'tick', 'text-anchor': 'middle'}, gx, r[1]);
+      } else {
+        el('text', {x: 0, y: 0, class: 'tick mono', 'text-anchor': 'end', transform: 'translate(' + (X(i) + 4) + ',' + (m.t + ph + 12) + ') rotate(-45)'}, gx, r[0]);
+      }
+    });
+    if (C.band) {
+      el('rect', {x: m.l, width: pw, y: Y(C.band.hi), height: Y(C.band.lo) - Y(C.band.hi), class: 'band'}, svg);
+      el('text', {x: m.l + 6, y: Y(C.band.hi) - 5, class: 'reflabel'}, svg, C.band.label);
+    }
+    (C.refs || []).forEach(function (rf) {
+      el('line', {x1: m.l, x2: m.l + pw, y1: Y(rf.y), y2: Y(rf.y), class: 'refline'}, svg);
+      el('text', {x: m.l + 6, y: Y(rf.y) - 5, class: 'reflabel'}, svg, rf.label);
+    });
+    var pos = {};
+    if (C.bars) {
+      C.rows.forEach(function (r, i) {
+        var v = r[2], x0 = X(i) - 12, y0 = Y(v), yb = Y(0), rr = 4;
+        el('path', {d: 'M' + x0 + ',' + yb + 'V' + (y0 + rr) + 'Q' + x0 + ',' + y0 + ' ' + (x0 + rr) + ',' + y0 + 'H' + (x0 + 24 - rr) + 'Q' + (x0 + 24) + ',' + y0 + ' ' + (x0 + 24) + ',' + (y0 + rr) + 'V' + yb + 'Z', class: i === 0 ? 'bar neutral' : 'bar'}, svg);
+        el('text', {x: X(i), y: y0 - 6, class: 'val', 'text-anchor': 'middle'}, svg, fmt(v, C.dec));
+        pos[r[0].trim() + '|'] = pos[r[0].trim() + '|'] || [X(i), y0 - 17];
+      });
+    } else {
+      C.series.forEach(function (s, si) {
+        var pts = [];
+        C.rows.forEach(function (r, i) { var v = r[2 + si]; if (v != null) pts.push([X(i), Y(v), v, i]); });
+        el('path', {d: pts.map(function (p, j) { return (j ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1); }).join(''), class: 'line', stroke: 'var(--s' + s.slot + ')'}, svg);
+        pts.forEach(function (p) { el('circle', {cx: p[0], cy: p[1], r: 4, fill: 'var(--s' + s.slot + ')', class: 'dot'}, svg); pos[C.rows[p[3]][0] + '|' + s.key] = [p[0], p[1]]; });
+        var last = pts[pts.length - 1];
+        var t = el('text', {x: last[0] + 9, y: last[1] + 4, class: 'endlabel'}, svg);
+        el('tspan', {class: 'endval'}, t, fmt(last[2], C.dec));
+        el('tspan', {dx: 4}, t, s.name.replace('With DSpark drafting', 'DSpark').replace('Plain (no drafting)', 'Plain').replace(' aggregate', '').replace(' decode', '').replace('-token prompt', ''));
+      });
+    }
+    (C.callouts || []).forEach(function (co) {
+      var p = pos[co.at + '|' + (co.key || '')]; if (!p) return;
+      var sx = p[0] + co.dx, sy = p[1] + co.dy, ang = Math.atan2(p[1] - sy, p[0] - sx), len = Math.hypot(p[0] - sx, p[1] - sy) - 8;
+      var ex = sx + Math.cos(ang) * len, ey = sy + Math.sin(ang) * len;
+      el('line', {x1: sx, y1: sy, x2: ex, y2: ey, class: 'arrow' + (co.big ? ' big' : '')}, svg);
+      var a1 = ang + Math.PI * 0.85, a2 = ang - Math.PI * 0.85, L = 7;
+      el('path', {d: 'M' + ex + ',' + ey + 'L' + (ex + Math.cos(a1) * L) + ',' + (ey + Math.sin(a1) * L) + 'L' + (ex + Math.cos(a2) * L) + ',' + (ey + Math.sin(a2) * L) + 'Z', class: 'arrowhead' + (co.big ? ' big' : '')}, svg);
+      var lh = 13, top = co.dy < 0 ? sy - 5 - (co.lines.length - 1) * lh : sy + 15;
+      var tx = co.anchor === 'end' ? sx + 2 : co.anchor === 'start' ? sx - 2 : sx;
+      var tt = el('text', {x: tx, y: top, 'text-anchor': co.anchor, class: 'callout' + (co.big ? ' big' : '')}, svg);
+      co.lines.forEach(function (ln, k) { el('tspan', {x: tx, dy: k ? lh : 0, class: k ? 'cl2' : 'cl1'}, tt, ln); });
+    });
+    var tip = h('div', 'tip', wrap); var cross = el('line', {y1: m.t, y2: m.t + ph, class: 'cross'}, svg);
+    function show(i) {
+      var r = C.rows[i]; cross.setAttribute('x1', X(i)); cross.setAttribute('x2', X(i)); cross.style.opacity = C.bars ? 0 : 1;
+      var html = '<b class="mono">' + r[0].trim() + '</b> · ' + r[1] + '<div class="tsub">' + (C.bars ? r[3] : r[2 + C.series.length]) + '</div>';
+      if (C.bars) html += '<div class="trow"><span>Wall time</span><b>' + fmt(r[2], 1) + ' min</b></div>';
+      else C.series.forEach(function (s, si) { html += '<div class="trow"><span><i class="sw" style="background:var(--s' + s.slot + ')"></i>' + s.name + '</span><b>' + fmt(r[2 + si], C.dec) + '</b></div>'; });
+      tip.innerHTML = html; tip.style.display = 'block';
+      var rect = svg.getBoundingClientRect(), sc = rect.width / W, left = X(i) * sc + 12;
+      if (left + 260 > rect.width) left = X(i) * sc - 272;
+      tip.style.left = Math.max(0, left) + 'px'; tip.style.top = '8px';
+    }
+    function hide() { tip.style.display = 'none'; cross.style.opacity = 0; }
+    C.rows.forEach(function (r, i) { var hr = el('rect', {x: m.l + i * bw, y: m.t, width: bw, height: ph + 8, class: 'hit'}, svg); hr.addEventListener('mouseenter', function () { show(i); }); });
+    svg.addEventListener('mouseleave', hide);
+    var ki = -1; svg.addEventListener('keydown', function (e) { if (e.key === 'ArrowRight') ki = Math.min(n - 1, ki + 1); else if (e.key === 'ArrowLeft') ki = Math.max(0, ki - 1); else return; e.preventDefault(); show(ki); });
+    svg.addEventListener('blur', hide);
+    h('p', 'note', sec, C.note);
+    var det = h('details', null, sec); h('summary', null, det, 'Table view');
+    var tb = h('table', null, det), hr = h('tr', null, h('thead', null, tb));
+    var cols = C.bars ? ['Commit', 'Concurrency', 'Wall time (min)', 'Commit subject'] : ['Commit', 'Step'].concat(C.series.map(function (s) { return s.name + ' (' + C.unit + ')'; })).concat(['Date · commit subject']);
+    cols.forEach(function (c) { h('th', null, hr, c); });
+    var bd = h('tbody', null, tb);
+    C.rows.forEach(function (r) { var tr = h('tr', null, bd); r.forEach(function (v, j) { var td = h('td', typeof v === 'number' ? 'num' : (j === 0 ? 'mono' : null), tr, typeof v === 'number' ? fmt(v, C.dec) : (v == null ? 'not measured' : String(v).trim())); }); });
+  });
+})(DATA);
+</script></body></html>
