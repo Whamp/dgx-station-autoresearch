@@ -2,6 +2,41 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-09: lookup drafting at C=4 and C=8 — simulated on recorded agent traffic, not built (`3f2dfd6`)
+
+Receipt: [`runs/2026-12-09-lookup-sim-c4-c8.json`](runs/2026-12-09-lookup-sim-c4-c8.json). Tools: `crates/ds-bench/src/bin/lookup_sim.rs`, `evals/agent_coding/replay/lookup_sim_export.py`, `evals/agent_coding/replay/lookup_sim_gain.py`.
+
+**Question.** At C≥4 the engine does plain decode. Would prompt and decoded-output lookup drafts (no draft model) raise C=4 and C=8 agent throughput by at least about 10%? **No, so the C≥4 path was not built.**
+
+**Method.** The simulator replays 638 recorded assistant turns (45 Pi sessions: nine tasks, seven runs, `thinking=high`, temperature 1.0, sampled on Mix-128G). It renders each request with the engine's template and tokenizer: its 1,778,813 output tokens match the server-reported count to 0.02%. It then applies the scheduler's own lookup rule (`ds_engine::prompt_lookup`, eight-token anchor, own output searched first, then the last 32K prompt tokens). Because outputs are real samples, the common prefix of a draft and the recorded output estimates what exact one-hot rejection sampling accepts. Cross-check: the 2026-12-07 C=2 run measured 2.68 accepted tokens per firing; the simulator predicts 2.66.
+
+**Where lookup helps**, five-token drafts (per-region rows for 8, 12 and 16 tokens are in the receipt):
+
+| Output region | Share of tokens | Firings per 1K tokens | Accepted per firing | Decode steps saved |
+|---|---:|---:|---:|---:|
+| Reasoning | 84.4% | 24 | 1.89 | 4.6% |
+| `write` arguments | 6.6% | 91 | 3.02 | 27.3% |
+| `bash` arguments | 6.1% | 124 | 4.06 | 50.2% |
+| `edit` arguments | 1.7% | 106 | 3.65 | 38.6% |
+| Visible text | 0.6% | 21 | 3.98 | 8.4% |
+| `read` arguments | 0.4% | 151 | 3.90 | 57.6% |
+| **All** | 100% | 37 | 2.66 | **9.7%** |
+
+Longer drafts barely help: decode steps saved are 9.7%, 10.2%, 10.5% and 10.6% for 5, 8, 12 and 16 tokens, while verify rows per firing grow with the draft.
+
+**C=4 and C=8 estimate.** Measured Maya-S 256K plain agent steps take 40.1 ms at C=4 and 61.5 ms at C=8. An extra verify row costs 1.7 ms at the very least: that is the measured C=1 six-row verify cost (6.81 ms per extra row) spread over the four pipelined GPUs. A plain decode row costs 5.36 ms (C=4 → C=8). Decode-only gain, which bounds end-to-end gain from above:
+
+| Draft | C | Free rows | 1.7 ms/row | 5.36 ms/row | Row cost for +10% |
+|---|---:|---:|---:|---:|---:|
+| 5 | 4 | +10.7% | +7.0% | −0.1% | 0.33 ms |
+| 5 | 8 | +10.7% | +6.0% | −3.0% | 0.25 ms |
+| 16 | 4 | +11.8% | +3.6% | −10.6% | 0.35 ms |
+| 16 | 8 | +11.8% | +1.3% | −15.7% | 0.27 ms |
+
+Drafting only inside tool-call arguments cuts the extra rows but caps the gain at +6.1% to +6.9%. A workload without reasoning would gain far more: +35% to +40% at 1.7 ms per row, and +10.6% at C=4 with five-token drafts even at the plain-row cost. Agents that run with thinking off are therefore the case where C≥4 lookup could pay.
+
+**Not measured:** the real cost of mixed lookup verify rows inside a C=4 or C=8 batch (no verify path exists beyond C=2), acceptance on Maya-S samples, and end-to-end throughput with lookup at C≥4.
+
 ## 2026-12-09: NVMe tier for prefix snapshots fixes 512K and 1M with DSpark (`1a2f927`)
 
 Receipt: [`runs/2026-12-09-maya-s-nvme-prefix-tier.json`](runs/2026-12-09-maya-s-nvme-prefix-tier.json). Baseline: the context sweep below.
