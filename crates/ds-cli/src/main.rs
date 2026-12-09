@@ -625,7 +625,7 @@ fn boot_local_server(
     });
     // Release preflight probe socket and bind Monoio `SO_REUSEPORT` `io_uring` listeners.
     drop(preflight_listener);
-    let server = match spawn_monoio_server(bound_addr, state, monoio_workers) {
+    let server = match spawn_monoio_server(bound_addr, &state, monoio_workers) {
         Ok(s) => s,
         Err(e) => {
             startup.fail(&e.to_string());
