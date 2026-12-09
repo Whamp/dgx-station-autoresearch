@@ -52,7 +52,7 @@ mod tests {
     #[test]
     fn only_equal_chunks_survive_branch_extension_and_parent_eviction() {
         let n = WORDS_PER_CHUNK;
-        let original: Vec<_> = (0..3 * n + 5).map(|i| (i % 65521) as u16).collect();
+        let original: Vec<_> = (0..3 * n + 5).map(|i| u16::try_from(i % 65521).expect("65521 fits in u16")).collect();
         let mut shared = 0;
         let parent = PrefixWords::save(&original, None, &mut shared);
         let mut branch = original.clone();

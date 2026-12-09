@@ -1,9 +1,14 @@
 //! Exact output-row splits of the Mix-128G attention projections for single-stream decode.
-use super::*;
+use super::{
+    CudaEvent, CudaStream, DType, DeviceBuf, DsGgufType, GgufWeightStore, ProjectionWeight,
+    Result, RigCluster, check_cuda, ds41, ensure, ffi, info, tensor_meta, upload,
+};
+use crate::nums::{count_i32, gguf_abi_id, idx_usize};
 
 const OUTPUT_INPUT: usize = ds41::O_GROUPS * ds41::O_LORA_RANK;
 const HALF_QUERY_ROWS: usize = ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / 2;
 
+#[derive(Clone, Copy)]
 pub(super) enum AttentionProjection {
     Query,
     Output,
@@ -98,11 +103,14 @@ impl PeerRows {
         let half_rows = local.n / 2;
         self.ready.record(stage)?;
         check_cuda(
+            // SAFETY: The caller supplies one complete input row and a complete output row for
+            // this projection; the first half of the output rows is written on `stage`.
             unsafe { local.project_rows(input, output, 1, 0, half_rows, stage.raw()) },
             "local attention projection rows",
         )?;
         check_cuda(
-            unsafe { ffi::ds_cuda_set_device(self.peer as i32) },
+            // SAFETY: Both ordinals were validated when the rig loaded this lane.
+            unsafe { ffi::ds_cuda_set_device(count_i32(self.peer)) },
             "select attention projection peer",
         )?;
         let queued = (|| -> Result<()> {
@@ -110,20 +118,26 @@ impl PeerRows {
             // Both devices enable peer access before loading. Each row copy is
             // contiguous and captured with its producing kernel in the graph.
             check_cuda(
+                // SAFETY: The peer input buffer holds the larger of both projection input widths,
+                // and the caller's input row holds `local.k` values. The copy waits on `ready`,
+                // which the owner recorded after the producer of `input`.
                 unsafe {
                     ffi::ds_cuda_memcpy_default(
                         self.input.as_ptr().cast_mut().cast(),
                         input.cast(),
-                        local.k as usize * size_of::<u16>(),
+                        idx_usize(local.k) * size_of::<u16>(),
                         self.stream.raw(),
                     )
                 },
                 "copy attention projection input to peer",
             )?;
             check_cuda(
+                // SAFETY: `load` uploaded the second half of this layer's Q4_K rows for both
+                // projections, and the peer buffers hold one input row and `half_rows` outputs.
+                // The kernel runs on the peer stream after the input copy above.
                 unsafe {
                     ffi::ds_gguf_gemv_bf16(
-                        DsGgufType::Q4_K as i32,
+                        gguf_abi_id(DsGgufType::Q4_K),
                         self.input.as_ptr(),
                         weights[layer - self.first_layer].as_ptr(),
                         self.output.as_ptr().cast_mut(),
@@ -135,12 +149,16 @@ impl PeerRows {
                 },
                 "peer attention projection rows",
             )?;
+            let peer_half = output.wrapping_add(idx_usize(half_rows));
             check_cuda(
+                // SAFETY: The caller's output row holds `2 * half_rows` values, so the second half
+                // starts at `half_rows`. The copy follows the peer kernel on the peer stream, and
+                // the owner waits on `done` before reading the output.
                 unsafe {
                     ffi::ds_cuda_memcpy_default(
-                        output.add(half_rows as usize).cast(),
+                        peer_half.cast(),
                         self.output.as_ptr().cast(),
-                        half_rows as usize * size_of::<u16>(),
+                        idx_usize(half_rows) * size_of::<u16>(),
                         self.stream.raw(),
                     )
                 },
@@ -149,7 +167,8 @@ impl PeerRows {
             self.done.record(&self.stream)
         })();
         check_cuda(
-            unsafe { ffi::ds_cuda_set_device(self.owner as i32) },
+            // SAFETY: Restores the validated owner ordinal on both success and failure.
+            unsafe { ffi::ds_cuda_set_device(count_i32(self.owner)) },
             "select attention projection owner",
         )?;
         queued?;

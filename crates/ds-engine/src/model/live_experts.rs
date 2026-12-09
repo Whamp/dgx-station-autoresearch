@@ -121,7 +121,7 @@ impl LiveExperts {
         let total: f64 = profile.iter().map(|&v| f64::from(v)).sum();
         let heat = profile
             .iter()
-            .map(|&v| (512.0 * f64::from(v) / total.max(1.0)) as f32)
+            .map(|&v| crate::nums::round_to_f32(512.0 * f64::from(v) / total.max(1.0)))
             .collect();
         let table = DeviceBuf::from_slice(&descriptors, stream)?;
         stream.sync()?;
@@ -213,6 +213,10 @@ impl LiveExperts {
     }
 
     /// Returns (routes, VRAM hits, committed promotions, queued upload bytes).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the pipeline stage in pipeline.rs passes this flag; an enum would change that caller"
+    )]
     pub(super) fn observe(
         &self,
         rows: usize,
@@ -247,7 +251,7 @@ impl LiveExperts {
                 *heat *= 0.9;
             }
         }
-        let mut stats = [ids.len() as u64, hits, 0, 0];
+        let mut stats = [crate::nums::count_u64(ids.len()), hits, 0, 0];
         if p.pending.is_some() && self.ready.is_complete()? {
             let swap = p.pending.context("missing GGUF promotion")?;
             let spare = p.spare;
@@ -284,7 +288,7 @@ impl LiveExperts {
                 incoming,
                 victim_slot,
             });
-            stats[3] = self.widths.iter().sum::<usize>() as u64;
+            stats[3] = crate::nums::count_u64(self.widths.iter().sum::<usize>());
         }
         Ok(stats)
     }
@@ -355,7 +359,10 @@ mod tests {
         // The cold expert can be promoted later, so it must fit the same layout.
         entries[19][2].format = DsGgufType::IQ1_M;
         let mut hot = original.clone();
-        assert!(LiveExperts::reserve(&entries, &mut hot, &profile, 4).is_empty());
+        assert_eq!(
+            LiveExperts::reserve(&entries, &mut hot, &profile, 4),
+            Vec::<usize>::new()
+        );
         assert_eq!(hot, original);
     }
 
@@ -413,7 +420,10 @@ mod tests {
             record(&state, 2, true, victim)?;
             record(&state, 2, true, 2)?;
             state.publish(incoming, victim);
-            assert_eq!(state.owners[1 - victim], Some(incoming));
+            ensure!(
+                state.owners[1 - victim] == Some(incoming),
+                "promotion did not publish the incoming expert"
+            );
             record(&state, 2, false, 2)?;
         }
         drop(trace);

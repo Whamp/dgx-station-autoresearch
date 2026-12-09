@@ -50,6 +50,20 @@ impl RigModelRunner {
     /// Capture one contiguous 128-token block of the sliding-window ring buffer in DDR4
     /// right when prefill crosses `end_pos = 128 * m`, using the pre-allocated 2-bank pinned bounce
     /// pool (ZERO per-block `cudaHostAlloc`, ZERO `self.stream.sync()` GPU pipeline drain!).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when draining the previous bank, selecting a GPU or queueing a copy
+    /// fails.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic in practice: the `expect` calls re-borrow `win_bounce` after this method
+    /// has checked that it is present, and `&mut self` keeps it present.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "scheduler.rs and prefill.rs pass this flag; an enum would change those callers"
+    )]
     pub fn capture_prefill_window_block(
         &mut self,
         seq_slot: usize,
@@ -96,11 +110,17 @@ impl RigModelRunner {
             let local_lid = Self::local_window_layer(self.gguf_pipeline.is_some(), lid);
             let src_off = (local_lid * max_b + seq_slot) * ring_elems + ring_block_off;
             let dst_off = lid * blk_elems;
+            let dst = win_dst.wrapping_add(dst_off);
+            let src = scratch.window_kv.as_ptr().wrapping_add(src_off);
             check_cuda(
+                // SAFETY: Bounce slot 0 of the bank holds one block for every layer, so
+                // `dst_off` is in bounds, and `src_off` selects one whole block of this slot's
+                // window ring on the layer's GPU. `drain_bank` waited for the bank's previous DMA
+                // and copied its data out, and the bank's `ready_ev` orders the next host read.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
-                        win_dst.add(dst_off).cast(),
-                        scratch.window_kv.as_ptr().add(src_off).cast(),
+                        dst.cast(),
+                        src.cast(),
                         blk_elems * 2,
                         layer_stream,
                     )
@@ -152,12 +172,15 @@ impl RigModelRunner {
                 &self.stream,
                 dspark_layer_gpu(index),
             )?;
-            // SAFETY: The caller reserves one pinned block across all draft layers.
+            let dst = target.wrapping_add(index * block_elems);
+            let source = layer.window_kv.as_ptr().wrapping_add(src);
             check_cuda(
+                // SAFETY: The caller reserves one pinned block across all draft layers, and
+                // `src` selects one whole block of this slot's draft window ring.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
-                        target.add(index * block_elems).cast(),
-                        layer.window_kv.as_ptr().add(src).cast(),
+                        dst.cast(),
+                        source.cast(),
                         block_elems * size_of::<u16>(),
                         stream,
                     )
@@ -234,6 +257,10 @@ impl RigModelRunner {
     ///
     /// # Errors
     /// Returns an error if copying window blocks from GPU memory fails.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "scheduler.rs passes this flag; an enum would change that caller"
+    )]
     pub fn capture_decode_window_blocks(
         &mut self,
         seq_slot: usize,
@@ -261,6 +288,16 @@ impl RigModelRunner {
         Ok(())
     }
 
+    /// Save an exact KV, `DSpark` and Engram snapshot of `prefix_tokens` from `seq_slot` into
+    /// the host prefix cache. `save_mtp` also saves the draft model's window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if draining pending transfers or copying GPU KV state fails.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "scheduler.rs passes this flag; an enum would change that caller"
+    )]
     pub fn save_prefix_snapshot(
         &mut self,
         seq_slot: usize,
@@ -283,6 +320,10 @@ impl RigModelRunner {
     ///
     /// # Errors
     /// Returns an error if draining pending transfers or copying GPU KV state fails.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "scheduler.rs passes this flag; an enum would change that caller"
+    )]
     pub fn save_post_decode_snapshot(
         &mut self,
         seq_slot: usize,
@@ -365,6 +406,14 @@ impl RigModelRunner {
         Ok(Some((sampled?[0], hist)))
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "forwards the save_mtp flag of the public save_*_snapshot methods, whose callers are in scheduler.rs"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered sequence of device copies, a join and host packing; splitting it would separate the copies from the buffer layout they share"
+    )]
     fn save_snapshot(
         &mut self,
         seq_slot: usize,
@@ -429,11 +478,17 @@ impl RigModelRunner {
             let local_lid = Self::local_window_layer(self.gguf_pipeline.is_some(), lid);
             let src_off = (local_lid * max_b + seq_slot) * win_elems;
             let dst_off = lid * saved_win_elems;
+            let dst = bounce_ptr.wrapping_add(dst_off);
+            let src = scratch.window_kv.as_ptr().wrapping_add(src_off);
             check_cuda(
+                // SAFETY: The bounce buffer holds every layer's saved window first, so `dst_off`
+                // plus `saved_win_elems` stays inside it; `src_off` starts this slot's ring,
+                // which holds at least `saved_win_elems` values. `finish_prefix_transfers` joins
+                // the copy before the host reads the bounce buffer.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
-                        bounce_ptr.add(dst_off).cast(),
-                        scratch.window_kv.as_ptr().add(src_off).cast(),
+                        dst.cast(),
+                        src.cast(),
                         saved_win_elems * 2,
                         layer_stream,
                     )
@@ -443,7 +498,7 @@ impl RigModelRunner {
         }
         let has_mtp = save_mtp && self.dspark.is_some();
         if has_mtp {
-            let dsp = self.dspark.as_ref().unwrap();
+            let dsp = self.dspark.as_ref().expect("has_mtp checked DSpark");
             for (m_lid, layer) in dsp.layers.iter().enumerate() {
                 let (_, draft_stream) = Self::cache_gpu(
                     self.gguf_pipeline.as_ref(),
@@ -454,11 +509,16 @@ impl RigModelRunner {
                 )?;
                 let src_off = seq_slot * mtp_win_elems;
                 let dst_off = win_total + m_lid * saved_mtp_elems;
+                let dst = bounce_ptr.wrapping_add(dst_off);
+                let src = layer.window_kv.as_ptr().wrapping_add(src_off);
                 check_cuda(
+                    // SAFETY: The draft windows follow the backbone windows in the bounce buffer,
+                    // and `src_off` starts this slot's draft ring of `WINDOW_RING_CAP` rows. The
+                    // copy is joined with the others before the host reads it.
                     unsafe {
                         ffi::ds_cuda_memcpy_d2h(
-                            bounce_ptr.add(dst_off).cast(),
-                            layer.window_kv.as_ptr().add(src_off).cast(),
+                            dst.cast(),
+                            src.cast(),
                             saved_mtp_elems * 2,
                             draft_stream,
                         )
@@ -473,26 +533,21 @@ impl RigModelRunner {
                 self.gguf_pipeline.as_ref(), &self.device, &self.scratch, &self.stream, compressor_gpu(src),
             )?;
             let st_off = seq_slot * st_elems;
+            // The bounce buffer reserves six FP32 state rings after the windows, and `st_off`
+            // starts this slot's `COMP_STATE_RING` rows on the compressor's GPU. Both copies are
+            // joined with the others before the host reads them.
+            let kv_dst = bounce_ptr.wrapping_add(st_base_u16 + (2 * src) * st_u16_elems);
+            let kv_src = scratch.comp_kv_state[src].as_ptr().wrapping_add(st_off);
             check_cuda(
-                unsafe {
-                    ffi::ds_cuda_memcpy_d2h(
-                        bounce_ptr.add(st_base_u16 + (2 * src) * st_u16_elems).cast(),
-                        scratch.comp_kv_state[src].as_ptr().add(st_off).cast(),
-                        st_elems * 4,
-                        comp_stream,
-                    )
-                },
+                // SAFETY: See the comment above.
+                unsafe { ffi::ds_cuda_memcpy_d2h(kv_dst.cast(), kv_src.cast(), st_elems * 4, comp_stream) },
                 "prefix_save_comp_kv_st",
             )?;
+            let sc_dst = bounce_ptr.wrapping_add(st_base_u16 + (2 * src + 1) * st_u16_elems);
+            let sc_src = scratch.comp_sc_state[src].as_ptr().wrapping_add(st_off);
             check_cuda(
-                unsafe {
-                    ffi::ds_cuda_memcpy_d2h(
-                        bounce_ptr.add(st_base_u16 + (2 * src + 1) * st_u16_elems).cast(),
-                        scratch.comp_sc_state[src].as_ptr().add(st_off).cast(),
-                        st_elems * 4,
-                        comp_stream,
-                    )
-                },
+                // SAFETY: See the comment above.
+                unsafe { ffi::ds_cuda_memcpy_d2h(sc_dst.cast(), sc_src.cast(), st_elems * 4, comp_stream) },
                 "prefix_save_comp_sc_st",
             )?;
         }
@@ -505,15 +560,18 @@ impl RigModelRunner {
                 &self.stream,
                 compressor_gpu(source),
             )?;
-            // The pinned snapshot staging is read only after all owner streams join below.
+            let src = keys.as_ptr().wrapping_add(range.start);
             check_cuda(
+                // SAFETY: The pinned snapshot staging holds one slot's index keys and `range`
+                // covers at most one slot of the device keys. The staging is read only after all
+                // owner streams join below.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
                         self.scratch.index_k[source]
                             .as_ptr()
                             .cast_mut()
                             .cast(),
-                        keys.as_ptr().add(range.start).cast(),
+                        src.cast(),
                         range.len() * size_of::<u16>(),
                         stream,
                     )
@@ -525,7 +583,11 @@ impl RigModelRunner {
         self.finish_prefix_transfers()?;
         let dma_done = started.elapsed();
 
-        let bounce_sl = self.prefix_bounce_u16.as_ref().unwrap().as_slice();
+        let bounce_sl = self
+            .prefix_bounce_u16
+            .as_ref()
+            .expect("prefix_bounce_u16 allocated for full runner")
+            .as_slice();
         let window_kv = bounce_sl[..win_total].to_vec();
         let mtp_window_kv = has_mtp.then(|| bounce_sl[win_total..win_total + mtp_total].to_vec());
         let mut comp_kv_state = Vec::with_capacity(3);
@@ -537,9 +599,23 @@ impl RigModelRunner {
                 ..st_base_u16 + (2 * src + 2) * st_u16_elems];
             let mut kvs = vec![0.0f32; st_elems];
             let mut scs = vec![0.0f32; st_elems];
+            // SAFETY: Each source slice holds `2 * st_elems` u16 values, the same
+            // `st_elems * 4` bytes as the fresh destination vector. A byte copy needs no
+            // alignment, and the host slices cannot overlap the new vectors.
             unsafe {
-                std::ptr::copy_nonoverlapping(kv_u16.as_ptr().cast::<f32>(), kvs.as_mut_ptr(), st_elems);
-                std::ptr::copy_nonoverlapping(sc_u16.as_ptr().cast::<f32>(), scs.as_mut_ptr(), st_elems);
+                std::ptr::copy_nonoverlapping(
+                    kv_u16.as_ptr().cast::<u8>(),
+                    kvs.as_mut_ptr().cast::<u8>(),
+                    st_elems * 4,
+                );
+            }
+            // SAFETY: As above, for the score state.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    sc_u16.as_ptr().cast::<u8>(),
+                    scs.as_mut_ptr().cast::<u8>(),
+                    st_elems * 4,
+                );
             }
             comp_kv_state.push(kvs);
             comp_sc_state.push(scs);
@@ -617,9 +693,9 @@ impl RigModelRunner {
             prefix_tokens = len,
             snapshot_bytes = approx_bytes,
             shared_bytes,
-            window_drain_us = window_drain.as_micros() as u64,
-            dma_us = dma_done.saturating_sub(window_drain).as_micros() as u64,
-            host_copy_us = started.elapsed().saturating_sub(dma_done).as_micros() as u64,
+            window_drain_us = crate::nums::total_u64(window_drain.as_micros()),
+            dma_us = crate::nums::total_u64(dma_done.saturating_sub(window_drain).as_micros()),
+            host_copy_us = crate::nums::total_u64(started.elapsed().saturating_sub(dma_done).as_micros()),
             "Saved native prefix snapshot"
         );
         Ok(())
@@ -635,6 +711,13 @@ impl RigModelRunner {
     ///   `compress_kv[0..cand_len/ratio]` and `index_k[0..cand_len/ratio]`, and recompute `engram_hist`
     ///   from `prefix_tokens[cand_len-3..cand_len]`. At even `cand_len`, ratio-2 `comp_{kv,sc}_state`
     ///   has zero live state (the next token at even `pos = cand_len` writes fresh before any odd read).
+    ///
+    /// Returns the restored length, the Engram history at that length and whether the draft
+    /// model's window was restored, or `None` when no snapshot matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if draining pending transfers or copying KV state to the GPUs fails.
     pub fn restore_prefix_snapshot(
         &mut self,
         seq_slot: usize,
@@ -643,6 +726,14 @@ impl RigModelRunner {
         self.restore_snapshot(seq_slot, prompt_tokens, false)
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "selects complete-prompt matching; the two callers in this file pass a literal"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered match, stage and copy sequence that shares the bounce buffer layout with save_snapshot"
+    )]
     fn restore_snapshot(
         &mut self,
         seq_slot: usize,
@@ -790,21 +881,34 @@ impl RigModelRunner {
         if best_exact {
             let b_ptr = bounce_sl.as_mut_ptr();
             for src in 0..3 {
+                // Exact snapshots saved three `st_elems`-float state rings of each kind, and the
+                // bounce buffer reserves six `st_u16_elems` rings after the windows. The host
+                // vectors cannot overlap the pinned bounce buffer.
+                let kv_dst = b_ptr.wrapping_add(st_base_u16 + (2 * src) * st_u16_elems);
+                // SAFETY: See the comment above.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         snap.comp_kv_state[src].as_ptr().cast::<u16>(),
-                        b_ptr.add(st_base_u16 + (2 * src) * st_u16_elems),
+                        kv_dst,
                         st_u16_elems,
                     );
+                }
+                let sc_dst = b_ptr.wrapping_add(st_base_u16 + (2 * src + 1) * st_u16_elems);
+                // SAFETY: See the comment above.
+                unsafe {
                     std::ptr::copy_nonoverlapping(
                         snap.comp_sc_state[src].as_ptr().cast::<u16>(),
-                        b_ptr.add(st_base_u16 + (2 * src + 1) * st_u16_elems),
+                        sc_dst,
                         st_u16_elems,
                     );
                 }
             }
         }
-        let bounce_ptr = self.prefix_bounce_u16.as_ref().unwrap().as_ptr();
+        let bounce_ptr = self
+            .prefix_bounce_u16
+            .as_ref()
+            .expect("prefix_bounce_u16 allocated for full runner")
+            .as_ptr();
 
         if use_tail_ring {
             for lid in 0..n_layers {
@@ -815,11 +919,17 @@ impl RigModelRunner {
                 let local_lid = Self::local_window_layer(self.gguf_pipeline.is_some(), lid);
                 let dst_off = (local_lid * max_b + seq_slot) * win_elems;
                 let src_off = lid * saved_win_elems;
+                let dst = scratch.window_kv.as_ptr().cast_mut().wrapping_add(dst_off);
+                let src = bounce_ptr.wrapping_add(src_off);
                 check_cuda(
+                    // SAFETY: `dst_off` starts this slot's ring, which holds at least
+                    // `saved_win_elems` values, and the staged windows fill the start of the
+                    // bounce buffer. `finish_prefix_transfers` joins the copy before the bounce
+                    // buffer is reused.
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
-                            scratch.window_kv.as_ptr().cast_mut().add(dst_off).cast(),
-                            bounce_ptr.add(src_off).cast(),
+                            dst.cast(),
+                            src.cast(),
                             saved_win_elems * 2,
                             layer_stream,
                         )
@@ -838,11 +948,16 @@ impl RigModelRunner {
                     )?;
                     let dst_off = seq_slot * mtp_win_elems;
                     let src_off = win_total + m_lid * saved_mtp_elems;
+                    let dst = layer.window_kv.as_ptr().cast_mut().wrapping_add(dst_off);
+                    let src = bounce_ptr.wrapping_add(src_off);
                     check_cuda(
+                        // SAFETY: `dst_off` starts this slot's draft ring of `WINDOW_RING_CAP`
+                        // rows, and the staged draft windows follow the backbone windows in the
+                        // bounce buffer. The copy is joined before the buffer is reused.
                         unsafe {
                             ffi::ds_cuda_memcpy_h2d(
-                                layer.window_kv.as_ptr().cast_mut().add(dst_off).cast(),
-                                bounce_ptr.add(src_off).cast(),
+                                dst.cast(),
+                                src.cast(),
                                 saved_mtp_elems * 2,
                                 draft_stream,
                             )
@@ -874,11 +989,16 @@ impl RigModelRunner {
                     let dst_off = (local_lid * max_b + seq_slot) * win_elems
                         + dst_ring_off * ds41::HEAD_DIM;
                     let src_off = lid * blk_elems + src_tok_off * ds41::HEAD_DIM;
+                    let dst = scratch.window_kv.as_ptr().cast_mut().wrapping_add(dst_off);
+                    let src = blk.window_kv.as_ptr().wrapping_add(src_off);
                     check_cuda(
+                        // SAFETY: The `n_tok` rows stay inside one block and inside one ring
+                        // segment of this slot. The block is kept alive by `snap` until the
+                        // transfers are joined below.
                         unsafe {
                             ffi::ds_cuda_memcpy_h2d(
-                                scratch.window_kv.as_ptr().cast_mut().add(dst_off).cast(),
-                                blk.window_kv.as_ptr().add(src_off).cast(),
+                                dst.cast(),
+                                src.cast(),
                                 copy_bytes,
                                 layer_stream,
                             )
@@ -898,11 +1018,14 @@ impl RigModelRunner {
                         let dst_off =
                             seq_slot * mtp_win_elems + (cur_p % WINDOW_RING_CAP) * ds41::HEAD_DIM;
                         let src_off = m_lid * blk_elems + src_tok_off * ds41::HEAD_DIM;
+                        let dst = layer.window_kv.as_ptr().cast_mut().wrapping_add(dst_off);
+                        let src = mtp_buf.as_ptr().wrapping_add(src_off);
                         check_cuda(
+                            // SAFETY: As above, for the draft layer's block and ring.
                             unsafe {
                                 ffi::ds_cuda_memcpy_h2d(
-                                    layer.window_kv.as_ptr().cast_mut().add(dst_off).cast(),
-                                    mtp_buf.as_ptr().add(src_off).cast(),
+                                    dst.cast(),
+                                    src.cast(),
                                     copy_bytes,
                                     draft_stream,
                                 )
@@ -923,26 +1046,21 @@ impl RigModelRunner {
                     self.gguf_pipeline.as_ref(), &self.device, &self.scratch, &self.stream, compressor_gpu(src),
                 )?;
                 let st_off = seq_slot * st_elems;
+                // `st_off` starts this slot's state rings on the compressor's GPU, and the
+                // bounce buffer holds the six staged rings after the windows. The copies are
+                // joined before the bounce buffer is reused.
+                let kv_dst = scratch.comp_kv_state[src].as_ptr().cast_mut().wrapping_add(st_off);
+                let kv_src = bounce_ptr.wrapping_add(st_base_u16 + (2 * src) * st_u16_elems);
                 check_cuda(
-                    unsafe {
-                        ffi::ds_cuda_memcpy_h2d(
-                            scratch.comp_kv_state[src].as_ptr().cast_mut().add(st_off).cast(),
-                            bounce_ptr.add(st_base_u16 + (2 * src) * st_u16_elems).cast(),
-                            st_elems * 4,
-                            comp_stream,
-                        )
-                    },
+                    // SAFETY: See the comment above.
+                    unsafe { ffi::ds_cuda_memcpy_h2d(kv_dst.cast(), kv_src.cast(), st_elems * 4, comp_stream) },
                     "prefix_restore_comp_kv_st",
                 )?;
+                let sc_dst = scratch.comp_sc_state[src].as_ptr().cast_mut().wrapping_add(st_off);
+                let sc_src = bounce_ptr.wrapping_add(st_base_u16 + (2 * src + 1) * st_u16_elems);
                 check_cuda(
-                    unsafe {
-                        ffi::ds_cuda_memcpy_h2d(
-                            scratch.comp_sc_state[src].as_ptr().cast_mut().add(st_off).cast(),
-                            bounce_ptr.add(st_base_u16 + (2 * src + 1) * st_u16_elems).cast(),
-                            st_elems * 4,
-                            comp_stream,
-                        )
-                    },
+                    // SAFETY: See the comment above.
+                    unsafe { ffi::ds_cuda_memcpy_h2d(sc_dst.cast(), sc_src.cast(), st_elems * 4, comp_stream) },
                     "prefix_restore_comp_sc_st",
                 )?;
             }
@@ -966,10 +1084,14 @@ impl RigModelRunner {
                     &self.stream,
                     compressor_gpu(src),
                 )?;
+                let dst = keys.as_ptr().cast_mut().wrapping_add(index_start);
                 check_cuda(
+                    // SAFETY: `index_start` and `i_elems` describe this slot's populated index
+                    // rows on the device, and the pinned staging was just restored with the same
+                    // rows. The copy is joined before the staging is reused.
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
-                            keys.as_ptr().cast_mut().add(index_start).cast(),
+                            dst.cast(),
                             self.scratch.index_k[src].as_ptr().cast(),
                             i_elems * size_of::<u16>(),
                             stream,
@@ -991,10 +1113,12 @@ impl RigModelRunner {
                     &self.stream,
                     *mirror_gpu,
                 )?;
+                let dst = mirror_keys.as_ptr().cast_mut().wrapping_add(index_start);
                 check_cuda(
+                    // SAFETY: As above, for the full replica on the mirror GPU.
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
-                            mirror_keys.as_ptr().cast_mut().add(index_start).cast(),
+                            dst.cast(),
                             self.scratch.index_k[src].as_ptr().cast(),
                             i_elems * size_of::<u16>(),
                             stream,
@@ -1022,8 +1146,9 @@ impl RigModelRunner {
                 .context("missing native GGUF head")?;
             let head = &pipeline.gpus[GGUF_HEAD_GPU];
             self.device.set_device(GGUF_HEAD_GPU)?;
-            // The snapshot owns the source row through the stream join below.
             check_cuda(
+                // SAFETY: The head's logits buffer holds at least one vocabulary row, the size of
+                // a saved row. The snapshot owns the source row through the stream join below.
                 unsafe {
                     ffi::ds_cuda_memcpy_h2d(
                         head.scratch.logits.as_ptr().cast_mut().cast(),
