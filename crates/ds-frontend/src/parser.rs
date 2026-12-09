@@ -12,16 +12,37 @@ const DSML_INVOKE_END: &str = "</｜DSML｜ invoke>";
 const DSML_PARAM_START: &str = "<｜DSML｜ parameter";
 const DSML_PARAM_END: &str = "</｜DSML｜ parameter>";
 
+/// One event produced by [`DeepSeekV41OutputParser`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of parser outputs; ds-server and ds-cli match it exhaustively"
+)]
 pub enum ParsedEvent {
+    /// Reasoning text from inside `<think>...</think>`.
     ReasoningDelta(String),
+    /// The reasoning section ended (`</think>` seen, or end of stream while thinking).
     ReasoningDone,
+    /// Visible answer text.
     TextDelta(String),
+    /// One complete DSML tool call.
     ToolCall {
+        /// Generated id: `call_<sequence>_<8 hex chars>`.
         call_id: String,
+        /// Tool (function) name.
         name: String,
+        /// Arguments as a JSON object string.
         arguments: String,
     },
+}
+
+/// Whether more output may still arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    /// More chunks may follow, so a partial marker at the end of the buffer is held back.
+    Open,
+    /// The stream has ended; flush whatever is buffered.
+    Ended,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +54,7 @@ enum Mode {
 }
 
 /// Incremental streaming parser for DeepSeek-V4.1 assistant generation.
+#[derive(Debug)]
 pub struct DeepSeekV41OutputParser {
     mode: Mode,
     buf: String,
@@ -40,6 +62,12 @@ pub struct DeepSeekV41OutputParser {
 }
 
 impl DeepSeekV41OutputParser {
+    /// Create a parser that starts in reasoning mode when `thinking_enabled` is set, and in
+    /// visible-text mode otherwise.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "public constructor called with a bool from ds-server and ds-cli"
+    )]
     pub fn new(thinking_enabled: bool) -> Self {
         Self {
             mode: if thinking_enabled {
@@ -52,19 +80,24 @@ impl DeepSeekV41OutputParser {
         }
     }
 
+    /// Feed one decoded chunk and append any events it completes to `out`.
+    ///
+    /// Text that might be the start of a marker is held back until the next chunk.
     pub fn push(&mut self, chunk: &str, out: &mut Vec<ParsedEvent>) {
         if chunk.is_empty() || self.mode == Mode::Done {
             return;
         }
         self.buf.push_str(chunk);
-        self.drain(false, out);
+        self.drain(Stream::Open, out);
     }
 
+    /// End the stream and append the remaining events to `out`.
     pub fn finish(&mut self, out: &mut Vec<ParsedEvent>) {
-        self.drain(true, out);
+        self.drain(Stream::Ended, out);
     }
 
-    fn drain(&mut self, eof: bool, out: &mut Vec<ParsedEvent>) {
+    fn drain(&mut self, stream: Stream, out: &mut Vec<ParsedEvent>) {
+        let eof = stream == Stream::Ended;
         loop {
             match self.mode {
                 Mode::Thinking => {
@@ -130,7 +163,7 @@ impl DeepSeekV41OutputParser {
                         self.mode = Mode::Done;
                         return;
                     }
-                    if let Some(inv_end) = find_structural_invoke_end(&self.buf, eof) {
+                    if let Some(inv_end) = find_structural_invoke_end(&self.buf, stream) {
                         let block = self.buf[..inv_end].to_string();
                         self.buf.drain(..inv_end + DSML_INVOKE_END.len());
                         if let Some((name, arguments)) = parse_dsml_invoke(&block) {
@@ -175,7 +208,8 @@ fn longest_suffix_prefix(haystack: &str, needle: &str) -> usize {
 /// Structural `</｜DSML｜ invoke>` matcher (per J-M-Recipes 08650ec / `TensorFold` 0052):
 /// accepts an invoke closer only when followed by whitespace + `<｜DSML｜ invoke`,
 /// `</｜DSML｜ calls>`, or EOF. Literal closers inside tool arguments are preserved verbatim!
-fn find_structural_invoke_end(buf: &str, eof: bool) -> Option<usize> {
+fn find_structural_invoke_end(buf: &str, stream: Stream) -> Option<usize> {
+    let eof = stream == Stream::Ended;
     let mut search_from = 0usize;
     while let Some(rel) = buf[search_from..].find(DSML_INVOKE_END) {
         let pos = search_from + rel;
@@ -355,15 +389,139 @@ mod tests {
         assert_eq!(parsed["content"], doc);
     }
 
-    #[test]
-    fn everystate_conform_dsml_parser_trace() {
+    /// Abstract parser state mirrored step by step into the `DsmlParser.tla` trace.
+    struct ConformTrace {
+        thinking_enabled: bool,
+        mode: &'static str,
+        reasoning_deltas: usize,
+        reasoning_closed: bool,
+        text_deltas: usize,
+        tool_calls: usize,
+        pending_invoke: bool,
+        lines: Vec<Value>,
+    }
+
+    impl ConformTrace {
+        /// Start a trace for a freshly created `parser`.
+        fn for_parser(parser: &DeepSeekV41OutputParser) -> Self {
+            let thinking_enabled = parser.mode == Mode::Thinking;
+            let mut trace = Self {
+                thinking_enabled,
+                mode: if thinking_enabled { "thinking" } else { "text" },
+                reasoning_deltas: 0,
+                reasoning_closed: false,
+                text_deltas: 0,
+                tool_calls: 0,
+                pending_invoke: false,
+                lines: Vec::new(),
+            };
+            let state = trace.state();
+            trace.lines.push(serde_json::json!({ "state": state }));
+            trace
+        }
+
+        fn state(&self) -> Value {
+            serde_json::json!({
+                "thinkingEnabled": self.thinking_enabled,
+                "mode": self.mode,
+                "reasoningDeltas": self.reasoning_deltas,
+                "reasoningClosed": self.reasoning_closed,
+                "textDeltas": self.text_deltas,
+                "toolCalls": self.tool_calls,
+                "pendingInvoke": self.pending_invoke,
+                "droppedInvoke": false,
+                "violation": "none",
+            })
+        }
+
+        fn record(&mut self, action: &str) {
+            let state = self.state();
+            self.lines
+                .push(serde_json::json!({ "action": action, "state": state }));
+        }
+
+        fn observe(&mut self, ev: &ParsedEvent) {
+            match ev {
+                ParsedEvent::ReasoningDelta(_) => {
+                    if self.reasoning_deltas < 2 {
+                        self.reasoning_deltas += 1;
+                        self.record("PushReasoning");
+                    }
+                }
+                ParsedEvent::ReasoningDone => {
+                    self.mode = "text";
+                    self.reasoning_closed = true;
+                    self.record("CloseThink");
+                }
+                ParsedEvent::TextDelta(_) => {
+                    if self.text_deltas < 2 {
+                        self.text_deltas += 1;
+                        self.record("PushText");
+                    }
+                }
+                ParsedEvent::ToolCall { .. } => {
+                    if self.mode == "text" {
+                        self.mode = "tool_block";
+                        self.record("OpenToolBlock");
+                    }
+                    self.pending_invoke = true;
+                    self.record("BufferInvoke");
+                    self.tool_calls += 1;
+                    self.pending_invoke = false;
+                    self.record("EmitInvoke");
+                }
+            }
+        }
+    }
+
+    /// Check `trace` against `specs/DsmlParser.tla` when the spec and `everystate` exist.
+    fn check_dsml_conformance(trace: &ConformTrace) {
         use std::io::Write as _;
 
+        let thinking_enabled = trace.thinking_enabled;
         let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../specs/DsmlParser.tla");
         let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../specs/DsmlParser.cfg");
+        if !(spec_path.exists()
+            && cfg_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok())
+        {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "ds-dsml-parser-conform-{}-{}.jsonl",
+            thinking_enabled,
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            for line in &trace.lines {
+                writeln!(f, "{line}").unwrap();
+            }
+        }
+        let out = std::process::Command::new("everystate")
+            .args(["conform", "-config"])
+            .arg(&cfg_path)
+            .arg("-trace")
+            .arg(&tmp)
+            .arg(&spec_path)
+            .output()
+            .expect("run everystate conform");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "everystate conform failed (thinking={thinking_enabled}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
+    #[test]
+    fn everystate_conform_dsml_parser_trace() {
         // Exercise BOTH thinking mode (with EOF final-invoke preservation, no closing `</｜DSML｜ calls>`)
         // AND chat mode (no thinking, 2 structural invokes + closing `</｜DSML｜ calls>`).
         for (thinking_enabled, stream_chunks) in [
@@ -384,100 +542,20 @@ mod tests {
             ),
         ] {
             let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
-            let mut mode = if thinking_enabled { "thinking" } else { "text" };
-            let mut reasoning_deltas = 0usize;
-            let mut reasoning_closed = false;
-            let mut text_deltas = 0usize;
-            let mut tool_calls = 0usize;
-            let mut pending_invoke = false;
-            let mut trace = Vec::new();
-            let snap = |mode: &str,
-                        reasoning_deltas: usize,
-                        reasoning_closed: bool,
-                        text_deltas: usize,
-                        tool_calls: usize,
-                        pending_invoke: bool| {
-                serde_json::json!({
-                    "thinkingEnabled": thinking_enabled,
-                    "mode": mode,
-                    "reasoningDeltas": reasoning_deltas,
-                    "reasoningClosed": reasoning_closed,
-                    "textDeltas": text_deltas,
-                    "toolCalls": tool_calls,
-                    "pendingInvoke": pending_invoke,
-                    "droppedInvoke": false,
-                    "violation": "none",
-                })
-            };
-            trace.push(serde_json::json!({
-                "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-            }));
+            let mut trace = ConformTrace::for_parser(&parser);
 
             let mut evs = Vec::new();
             for chunk in &stream_chunks {
                 evs.clear();
                 parser.push(chunk, &mut evs);
                 for ev in &evs {
-                    match ev {
-                        ParsedEvent::ReasoningDelta(_) => {
-                            if reasoning_deltas < 2 {
-                                reasoning_deltas += 1;
-                                trace.push(serde_json::json!({
-                                    "action": "PushReasoning",
-                                    "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-                                }));
-                            }
-                        }
-                        ParsedEvent::ReasoningDone => {
-                            mode = "text";
-                            reasoning_closed = true;
-                            trace.push(serde_json::json!({
-                                "action": "CloseThink",
-                                "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-                            }));
-                        }
-                        ParsedEvent::TextDelta(_) => {
-                            if text_deltas < 2 {
-                                text_deltas += 1;
-                                trace.push(serde_json::json!({
-                                    "action": "PushText",
-                                    "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-                                }));
-                            }
-                        }
-                        ParsedEvent::ToolCall { .. } => {
-                            if mode == "text" {
-                                mode = "tool_block";
-                                trace.push(serde_json::json!({
-                                    "action": "OpenToolBlock",
-                                    "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-                                }));
-                            }
-                            pending_invoke = true;
-                            trace.push(serde_json::json!({
-                                "action": "BufferInvoke",
-                                "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-                            }));
-                            tool_calls += 1;
-                            pending_invoke = false;
-                            trace.push(serde_json::json!({
-                                "action": "EmitInvoke",
-                                "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-                            }));
-                        }
-                    }
+                    trace.observe(ev);
                 }
-                if parser.mode == Mode::ToolBlock && mode == "text" {
-                    mode = "tool_block";
-                    trace.push(serde_json::json!({
-                        "action": "OpenToolBlock",
-                        "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-                    }));
-                    pending_invoke = true;
-                    trace.push(serde_json::json!({
-                        "action": "BufferInvoke",
-                        "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-                    }));
+                if parser.mode == Mode::ToolBlock && trace.mode == "text" {
+                    trace.mode = "tool_block";
+                    trace.record("OpenToolBlock");
+                    trace.pending_invoke = true;
+                    trace.record("BufferInvoke");
                 }
             }
             evs.clear();
@@ -487,57 +565,18 @@ mod tests {
                 .filter(|e| matches!(e, ParsedEvent::ToolCall { .. }))
                 .count();
             if eof_tool_calls > 0 {
-                assert!(pending_invoke, "EOF preserved buffered invoke");
-                tool_calls += eof_tool_calls;
-                pending_invoke = false;
-                mode = "done";
-                trace.push(serde_json::json!({
-                    "action": "FinishEof",
-                    "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-                }));
-            } else if mode == "tool_block" {
-                mode = "done";
-                trace.push(serde_json::json!({
-                    "action": "CloseToolBlock",
-                    "state": snap(mode, reasoning_deltas, reasoning_closed, text_deltas, tool_calls, pending_invoke)
-                }));
+                assert!(trace.pending_invoke, "EOF preserved buffered invoke");
+                trace.tool_calls += eof_tool_calls;
+                trace.pending_invoke = false;
+                trace.mode = "done";
+                trace.record("FinishEof");
+            } else if trace.mode == "tool_block" {
+                trace.mode = "done";
+                trace.record("CloseToolBlock");
             }
-            assert_eq!(tool_calls, if thinking_enabled { 1 } else { 2 });
+            assert_eq!(trace.tool_calls, if thinking_enabled { 1 } else { 2 });
 
-            if spec_path.exists()
-                && cfg_path.exists()
-                && std::process::Command::new("everystate")
-                    .arg("--version")
-                    .output()
-                    .is_ok()
-            {
-                let tmp = std::env::temp_dir().join(format!(
-                    "ds-dsml-parser-conform-{}-{}.jsonl",
-                    thinking_enabled,
-                    std::process::id()
-                ));
-                {
-                    let mut f = std::fs::File::create(&tmp).unwrap();
-                    for line in &trace {
-                        writeln!(f, "{line}").unwrap();
-                    }
-                }
-                let out = std::process::Command::new("everystate")
-                    .args(["conform", "-config"])
-                    .arg(&cfg_path)
-                    .arg("-trace")
-                    .arg(&tmp)
-                    .arg(&spec_path)
-                    .output()
-                    .expect("run everystate conform");
-                let _ = std::fs::remove_file(&tmp);
-                assert!(
-                    out.status.success(),
-                    "everystate conform failed (thinking={thinking_enabled}):\nstdout: {}\nstderr: {}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
+            check_dsml_conformance(&trace);
         }
     }
 }
