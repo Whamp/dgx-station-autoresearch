@@ -10,6 +10,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cache::CacheUsage;
+use crate::nums::{count_f64, count_u16, count_u64, u64_f64};
+pub(crate) use printer_fsm::ReasoningDisplay;
 use crossterm::style::{Attribute, Color as CtColor, ResetColor, SetAttribute, SetForegroundColor};
 use ds_engine::{EngineMetrics, RequestStats};
 use parking_lot::Mutex;
@@ -118,7 +120,7 @@ impl StartupSequence {
                 let area = terminal.get_frame().area();
                 let rendered_rows = {
                     let guard = st.lock();
-                    startup_tree(&guard, tick, Instant::now()).len() as u16
+                    count_u16(startup_tree(&guard, tick, Instant::now()).len())
                 };
                 let next_row = area
                     .y
@@ -213,18 +215,13 @@ fn draw_startup(
     Ok(())
 }
 
-fn render_startup(frame: &mut ratatui::Frame, st: &StartupState, tick: usize) {
+fn render_startup(frame: &mut ratatui::Frame<'_>, st: &StartupState, tick: usize) {
     let lines = startup_tree(st, tick, Instant::now());
     let mut area = frame.area();
-    area.height = area.height.min(lines.len().min(u16::MAX as usize) as u16);
-    area.width = area.width.min(
-        lines
-            .iter()
-            .map(Line::width)
-            .max()
-            .unwrap_or(0)
-            .min(u16::MAX as usize) as u16,
-    );
+    area.height = area.height.min(count_u16(lines.len()));
+    area.width = area
+        .width
+        .min(count_u16(lines.iter().map(Line::width).max().unwrap_or(0)));
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -296,6 +293,10 @@ fn phase_chip(label: &str) -> Option<&'static str> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds the whole startup tree in display order; splitting would scatter it"
+)]
 fn startup_tree(st: &StartupState, tick: usize, now: Instant) -> Vec<Line<'static>> {
     const BRANCH_NAMES: [&str; 4] = ["Init", "Weights", "Memory", "Warmup"];
     let mut elapsed = [Duration::ZERO; 4];
@@ -416,14 +417,14 @@ fn startup_tree(st: &StartupState, tick: usize, now: Instant) -> Vec<Line<'stati
 }
 
 /// Render content-sized metadata rows for `ds chat` or `ds serve` (stays in scrollback).
-pub(crate) fn print_inline_banner(title: &str, lines_in: Vec<(String, String)>, accent: Color) {
+pub(crate) fn print_inline_banner(title: &str, lines_in: &[(String, String)], accent: Color) {
     if !io::stderr().is_terminal() || std::env::var_os("RUST_LOG").is_some() {
-        for line in metadata_lines(title, &lines_in, accent) {
+        for line in metadata_lines(title, lines_in, accent) {
             let _ = writeln!(io::stderr(), "{line}");
         }
         return;
     }
-    let h = (lines_in.len() + 3).min(u16::MAX as usize) as u16;
+    let h = count_u16(lines_in.len() + 3);
     let backend = CrosstermBackend::new(io::stderr());
     if let Ok(mut terminal) = Terminal::with_options(
         backend,
@@ -432,16 +433,11 @@ pub(crate) fn print_inline_banner(title: &str, lines_in: Vec<(String, String)>, 
         },
     ) {
         let _ = terminal.draw(|frame| {
-            let text_lines = metadata_lines(title, &lines_in, accent);
+            let text_lines = metadata_lines(title, lines_in, accent);
             let mut area = frame.area();
-            area.width = area.width.min(
-                text_lines
-                    .iter()
-                    .map(Line::width)
-                    .max()
-                    .unwrap_or(0)
-                    .min(u16::MAX as usize) as u16,
-            );
+            area.width = area
+                .width
+                .min(count_u16(text_lines.iter().map(Line::width).max().unwrap_or(0)));
             frame.render_widget(Paragraph::new(text_lines), area);
         });
         let last_row = terminal.get_frame().area().bottom().saturating_sub(1);
@@ -577,7 +573,7 @@ impl ServeStatsPanel {
     fn advance_buckets(&mut self, now_sec: u64, live_conc: usize) {
         if let Some(back) = self.sec_buckets.back() {
             if now_sec > back.epoch_sec {
-                let delta = (now_sec - back.epoch_sec).min(Self::SPARK_SECS as u64);
+                let delta = (now_sec - back.epoch_sec).min(count_u64(Self::SPARK_SECS));
                 let start = now_sec.saturating_sub(delta) + 1;
                 for s in start..=now_sec {
                     if self.sec_buckets.len() == Self::SPARK_SECS {
@@ -585,12 +581,12 @@ impl ServeStatsPanel {
                     }
                     self.sec_buckets.push_back(SecBucket {
                         epoch_sec: s,
-                        concurrency: live_conc as u64,
+                        concurrency: count_u64(live_conc),
                         ..Default::default()
                     });
                 }
             } else if let Some(cur) = self.sec_buckets.back_mut() {
-                cur.concurrency = live_conc as u64;
+                cur.concurrency = count_u64(live_conc);
             }
         }
         let cutoff = Instant::now()
@@ -621,7 +617,7 @@ impl ServeStatsPanel {
     }
 
     /// Record a completed request and redraw immediately.
-    pub(crate) fn record(&mut self, stats: RequestStats) {
+    pub(crate) fn record(&mut self, stats: &RequestStats) {
         let now = Instant::now();
         let now_sec = self.current_sec();
         let running = self.metrics.requests_running.load(Ordering::Relaxed);
@@ -637,23 +633,23 @@ impl ServeStatsPanel {
 
         // Distinguish sessions by cached-prefix bucket / request stream signature
         let session_key = if stats.cached_tokens > 0 {
-            (stats.cached_tokens as u64) << 1 | 1
+            count_u64(stats.cached_tokens) << 1 | 1
         } else {
-            let mut h: u64 = 0xcbf29ce484222325;
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for b in stats.request_id.as_bytes() {
                 h ^= u64::from(*b);
-                h = h.wrapping_mul(0x100000001b3);
+                h = h.wrapping_mul(0x0100_0000_01b3);
             }
             h & !1
         };
 
         self.all_reqs += 1;
-        self.all_in_tokens += stats.prompt_tokens as u64;
-        self.all_out_tokens += stats.output_tokens as u64;
-        self.all_cached_tokens += stats.cached_tokens.min(stats.prompt_tokens) as u64;
+        self.all_in_tokens += count_u64(stats.prompt_tokens);
+        self.all_out_tokens += count_u64(stats.output_tokens);
+        self.all_cached_tokens += count_u64(stats.cached_tokens.min(stats.prompt_tokens));
         self.all_elapsed_ms_sum += stats.elapsed_ms;
-        self.all_dspark_steps += stats.dspark_steps as u64;
-        self.all_dspark_accepted += stats.dspark_accepted as u64;
+        self.all_dspark_steps += count_u64(stats.dspark_steps);
+        self.all_dspark_accepted += count_u64(stats.dspark_accepted);
         self.all_sessions.insert(session_key);
 
         self.events.push_back(ReqEvent {
@@ -664,27 +660,27 @@ impl ServeStatsPanel {
             elapsed_ms: stats.elapsed_ms,
             conc_at_finish: conc_now,
             session_key,
-            dspark_steps: stats.dspark_steps as u64,
-            dspark_accepted: stats.dspark_accepted as u64,
+            dspark_steps: count_u64(stats.dspark_steps),
+            dspark_accepted: count_u64(stats.dspark_accepted),
         });
 
         if let Some(cur) = self.sec_buckets.back_mut() {
             cur.reqs += 1;
-            cur.output_tokens += stats.output_tokens as u64;
-            cur.prompt_tokens += stats.prompt_tokens as u64;
-            cur.cached_tokens += stats.cached_tokens.min(stats.prompt_tokens) as u64;
-            cur.concurrency = live_conc as u64;
+            cur.output_tokens += count_u64(stats.output_tokens);
+            cur.prompt_tokens += count_u64(stats.prompt_tokens);
+            cur.cached_tokens += count_u64(stats.cached_tokens.min(stats.prompt_tokens));
+            cur.concurrency = count_u64(live_conc);
         }
 
         if !self.is_tty {
             if !self.rust_log_set {
                 let hit_pct = if stats.prompt_tokens > 0 {
-                    100.0 * stats.cached_tokens as f64 / stats.prompt_tokens as f64
+                    100.0 * count_f64(stats.cached_tokens) / count_f64(stats.prompt_tokens)
                 } else {
                     0.0
                 };
                 let tps = if stats.elapsed_ms > 0.0 {
-                    stats.output_tokens as f64 / (stats.elapsed_ms / 1000.0)
+                    count_f64(stats.output_tokens) / (stats.elapsed_ms / 1000.0)
                 } else {
                     0.0
                 };
@@ -705,6 +701,10 @@ impl ServeStatsPanel {
         self.redraw();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table row: window totals, derived rates, then styled spans"
+    )]
     fn window_row(&self, label: &str, dur: Option<Duration>) -> Line<'static> {
         let now = Instant::now();
         let (
@@ -733,9 +733,9 @@ impl ServeStatsPanel {
                 for e in &self.events {
                     if e.at >= cutoff {
                         reqs += 1;
-                        in_tok += e.prompt_tokens as u64;
-                        out_tok += e.output_tokens as u64;
-                        cached_tok += e.cached_tokens as u64;
+                        in_tok += count_u64(e.prompt_tokens);
+                        out_tok += count_u64(e.output_tokens);
+                        cached_tok += count_u64(e.cached_tokens);
                         lat_sum += e.elapsed_ms;
                         peak_c = peak_c.max(e.conc_at_finish);
                         sess.insert(e.session_key);
@@ -776,13 +776,13 @@ impl ServeStatsPanel {
             ),
         };
 
-        let out_tps = out_tok as f64 / span_s;
+        let out_tps = u64_f64(out_tok) / span_s;
         let hit_pct = if in_tok > 0 {
-            100.0 * cached_tok as f64 / in_tok as f64
+            100.0 * u64_f64(cached_tok) / u64_f64(in_tok)
         } else {
             0.0
         };
-        let avg_lat_ms = if reqs > 0 { lat_sum / reqs as f64 } else { 0.0 };
+        let avg_lat_ms = if reqs > 0 { lat_sum / u64_f64(reqs) } else { 0.0 };
         let hit_color = if in_tok == 0 {
             Color::DarkGray
         } else if hit_pct >= 60.0 {
@@ -793,7 +793,7 @@ impl ServeStatsPanel {
             Color::Yellow
         };
         let (spec_str, spec_color) = if dspark_steps > 0 {
-            let avg_acc = dspark_accepted as f64 / dspark_steps as f64;
+            let avg_acc = u64_f64(dspark_accepted) / u64_f64(dspark_steps);
             let color = if avg_acc >= 2.5 {
                 Color::LightGreen
             } else if avg_acc >= 1.5 {
@@ -838,6 +838,10 @@ impl ServeStatsPanel {
         ])
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "lays out the whole stats panel in one pass"
+    )]
     fn redraw(&mut self) {
         if self.terminal.is_none() {
             return;
@@ -847,7 +851,7 @@ impl ServeStatsPanel {
         let kv_used = self.metrics.kv_blocks_used.load(Ordering::Relaxed);
         let kv_total = self.metrics.kv_blocks_total.load(Ordering::Relaxed);
         let kv_pct = if kv_total > 0 {
-            100.0 * kv_used as f64 / kv_total as f64
+            100.0 * count_f64(kv_used) / count_f64(kv_total)
         } else {
             0.0
         };
@@ -855,9 +859,9 @@ impl ServeStatsPanel {
         let diag_line = engine_diagnostics_line(&self.metrics);
         let uptime_s = self.started_at.elapsed().as_secs();
 
-        let row_1m = self.window_row("1m", Some(Duration::from_secs(60)));
-        let row_5m = self.window_row("5m", Some(Duration::from_mins(5)));
-        let row_15m = self.window_row("15m", Some(Duration::from_mins(15)));
+        let row_one_min = self.window_row("1m", Some(Duration::from_secs(60)));
+        let row_five_min = self.window_row("5m", Some(Duration::from_mins(5)));
+        let row_fifteen_min = self.window_row("15m", Some(Duration::from_mins(15)));
         let row_all = self.window_row("all", None);
 
         let req_series: Vec<u64> = self.sec_buckets.iter().map(|b| b.reqs).collect();
@@ -866,11 +870,9 @@ impl ServeStatsPanel {
             .sec_buckets
             .iter()
             .map(|b| {
-                if b.prompt_tokens > 0 {
-                    ((b.cached_tokens * 100) / b.prompt_tokens).min(100)
-                } else {
-                    0
-                }
+                (b.cached_tokens * 100)
+                    .checked_div(b.prompt_tokens)
+                    .map_or(0, |pct| pct.min(100))
             })
             .collect();
         let conc_series: Vec<u64> = self.sec_buckets.iter().map(|b| b.concurrency).collect();
@@ -966,7 +968,7 @@ impl ServeStatsPanel {
             )]);
             frame.render_widget(Paragraph::new(hdr), rows[2]);
             frame.render_widget(
-                Paragraph::new(vec![row_1m, row_5m, row_15m, row_all]),
+                Paragraph::new(vec![row_one_min, row_five_min, row_fifteen_min, row_all]),
                 rows[3],
             );
 
@@ -1034,7 +1036,7 @@ impl Drop for ServeStatsPanel {
     }
 }
 
-/// Live prefill rate, TTFT, DSpark coverage, aggregate free VRAM, and available host RAM.
+/// Live prefill rate, TTFT, `DSpark` coverage, aggregate free VRAM, and available host RAM.
 fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
     let prompt_tot = metrics.prompt_tokens_total.load(Ordering::Relaxed);
     let cache_hits = metrics.prefix_cache_hits_total.load(Ordering::Relaxed);
@@ -1042,7 +1044,7 @@ fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
     let (ttft_sum_s, ttft_cnt) = metrics.ttft_seconds.sum_and_count();
 
     let (pf_str, pf_color) = if ttft_sum_s > 1e-4 && uncached_prompt > 0 {
-        let pf_tps = uncached_prompt as f64 / ttft_sum_s;
+        let pf_tps = u64_f64(uncached_prompt) / ttft_sum_s;
         let c = if pf_tps >= 8_000.0 {
             Color::LightGreen
         } else if pf_tps >= 3_000.0 {
@@ -1061,7 +1063,7 @@ fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
     };
 
     let (ttft_str, ttft_color) = if ttft_cnt > 0 {
-        let avg_ms = (ttft_sum_s / ttft_cnt as f64) * 1000.0;
+        let avg_ms = (ttft_sum_s / u64_f64(ttft_cnt)) * 1000.0;
         let c = if avg_ms <= 300.0 {
             Color::LightGreen
         } else if avg_ms <= 1000.0 {
@@ -1079,7 +1081,7 @@ fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
     let dspark_acc = metrics.spec_decode_num_accepted_tokens_total.load(Ordering::Relaxed);
     let (dspark_str, dspark_color) = if gen_tot > 0 {
         let dspark_toks = dspark_steps.saturating_add(dspark_acc).min(gen_tot);
-        let pct = 100.0 * dspark_toks as f64 / gen_tot as f64;
+        let pct = 100.0 * u64_f64(dspark_toks) / u64_f64(gen_tot);
         let c = if pct >= 80.0 {
             Color::LightGreen
         } else if pct >= 40.0 {
@@ -1096,7 +1098,7 @@ fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
     let format_gib = |bytes: Option<u64>| {
         bytes.map_or_else(
             || "—".into(),
-            |bytes| format!("{:.1} GiB", bytes as f64 / 1024_f64.powi(3)),
+            |bytes| format!("{:.1} GiB", u64_f64(bytes) / 1024_f64.powi(3)),
         )
     };
 
@@ -1124,7 +1126,7 @@ fn engine_diagnostics_line(metrics: &EngineMetrics) -> Line<'static> {
 }
 
 fn render_labeled_sparkline(
-    frame: &mut ratatui::Frame,
+    frame: &mut ratatui::Frame<'_>,
     area: ratatui::layout::Rect,
     label: &str,
     data: &[u64],
@@ -1140,7 +1142,7 @@ fn render_labeled_sparkline(
         chunks[0],
     );
     // Right-align the most recent `width` seconds so the sparkline always fits any terminal width
-    let w = chunks[1].width as usize;
+    let w = usize::from(chunks[1].width);
     let slice = if data.len() > w {
         &data[data.len() - w..]
     } else {
@@ -1155,9 +1157,9 @@ fn render_labeled_sparkline(
 
 fn fmt_compact(n: u64) -> String {
     if n >= 1_000_000 {
-        format!("{:.2}M", n as f64 / 1_000_000.0)
+        format!("{:.2}M", u64_f64(n) / 1_000_000.0)
     } else if n >= 10_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
+        format!("{:.1}k", u64_f64(n) / 1_000.0)
     } else {
         n.to_string()
     }
@@ -1202,6 +1204,15 @@ fn short_req_id(id: &str) -> String {
 /// against `specs/StreamPrinter.tla` via `everystate` (`NoFormatViolation`,
 /// `NoRailOpenDuringAnswerOrFinish`, `HiddenThinkingNeverOpensRail`).
 pub(crate) mod printer_fsm {
+    /// Whether streamed reasoning text is printed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ReasoningDisplay {
+        /// Print reasoning text on the thinking rail.
+        Shown,
+        /// Drop reasoning text.
+        Hidden,
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum PrinterPhase {
         Idle,
@@ -1212,7 +1223,7 @@ pub(crate) mod printer_fsm {
 
     impl PrinterPhase {
         #[cfg(test)]
-        pub fn as_tla_str(self) -> &'static str {
+        pub(crate) fn as_tla_str(self) -> &'static str {
             match self {
                 Self::Idle => "idle",
                 Self::Thinking => "thinking",
@@ -1228,11 +1239,11 @@ pub(crate) mod printer_fsm {
         pub rail_open: bool,
         pub ever_opened_rail: bool,
         pub at_line_start: bool,
-        pub show_thinking: bool,
+        pub show_thinking: ReasoningDisplay,
     }
 
     impl PrinterState {
-        pub(crate) fn new(show_thinking: bool) -> Self {
+        pub(crate) fn new(show_thinking: ReasoningDisplay) -> Self {
             Self {
                 phase: PrinterPhase::Idle,
                 rail_open: false,
@@ -1268,7 +1279,7 @@ pub(crate) mod printer_fsm {
         }
         match event {
             PrinterEvent::PushReasoning(delta) => {
-                if delta.is_empty() || !state.show_thinking {
+                if delta.is_empty() || state.show_thinking == ReasoningDisplay::Hidden {
                     return (state, effects);
                 }
                 if !state.rail_open {
@@ -1338,7 +1349,7 @@ pub(crate) struct StreamPrinter {
 }
 
 impl StreamPrinter {
-    pub(crate) fn new(show_thinking: bool) -> Self {
+    pub(crate) fn new(show_thinking: printer_fsm::ReasoningDisplay) -> Self {
         Self {
             fsm: printer_fsm::PrinterState::new(show_thinking),
             started_at: Instant::now(),
@@ -1347,7 +1358,7 @@ impl StreamPrinter {
         }
     }
 
-    pub(crate) fn print_header(&self, subtitle: &str) {
+    pub(crate) fn print_header(subtitle: &str) {
         let mut out = io::stdout();
         let _ = writeln!(
             out,
@@ -1362,7 +1373,7 @@ impl StreamPrinter {
         let _ = out.flush();
     }
 
-    fn perform_effects(&self, effects: Vec<printer_fsm::PrinterEffect>) {
+    fn perform_effects(effects: Vec<printer_fsm::PrinterEffect>) {
         if effects.is_empty() {
             return;
         }
@@ -1439,14 +1450,14 @@ impl StreamPrinter {
         let (next, effects) =
             printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::PushReasoning(delta));
         self.fsm = next;
-        self.perform_effects(effects);
+        Self::perform_effects(effects);
     }
 
     pub(crate) fn finish_reasoning(&mut self) {
         let (next, effects) =
             printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::FinishReasoning);
         self.fsm = next;
-        self.perform_effects(effects);
+        Self::perform_effects(effects);
     }
 
     pub(crate) fn push_text(&mut self, delta: &str) {
@@ -1459,7 +1470,7 @@ impl StreamPrinter {
         let (next, effects) =
             printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::PushText(delta));
         self.fsm = next;
-        self.perform_effects(effects);
+        Self::perform_effects(effects);
     }
 
     pub(crate) fn finish(
@@ -1470,7 +1481,7 @@ impl StreamPrinter {
     ) {
         let (next, effects) = printer_fsm::step(self.fsm, printer_fsm::PrinterEvent::Finish);
         self.fsm = next;
-        self.perform_effects(effects);
+        Self::perform_effects(effects);
         let total_s = self.started_at.elapsed().as_secs_f64();
         let ttft_ms = self
             .first_token_at
@@ -1481,9 +1492,9 @@ impl StreamPrinter {
             .max(1e-4);
         let out_toks = output_tokens.max(self.output_tokens);
         let tps = if out_toks > 1 {
-            (out_toks - 1) as f64 / decode_s
+            count_f64(out_toks - 1) / decode_s
         } else {
-            out_toks as f64 / total_s.max(1e-4)
+            count_f64(out_toks) / total_s.max(1e-4)
         };
 
         let mut out = io::stdout();
@@ -1691,7 +1702,7 @@ mod stats_panel_tests {
     #[test]
     fn completed_request_does_not_create_a_phantom_live_stream() {
         let mut panel = panel();
-        panel.record(RequestStats {
+        panel.record(&RequestStats {
             request_id: "test".into(), prompt_tokens: 4, cached_tokens: 0,
             output_tokens: 1, finish_reason: "stop", elapsed_ms: 1.0,
             dspark_steps: 0, dspark_accepted: 0, avg_tok_per_step: 1.0,
@@ -1710,7 +1721,7 @@ mod stats_panel_tests {
         assert!(empty_1m.contains("—"), "row={empty_1m}");
 
         // Record a request with 10 DSpark steps and 32 accepted draft tokens (avg 3.20)
-        panel.record(RequestStats {
+        panel.record(&RequestStats {
             request_id: "r1".into(),
             prompt_tokens: 100,
             cached_tokens: 80,
@@ -1730,7 +1741,7 @@ mod stats_panel_tests {
         assert!(row_all.contains("3.20"), "row_all={row_all}");
 
         // Record a second request with 10 steps and 20 accepted -> combined avg 2.60
-        panel.record(RequestStats {
+        panel.record(&RequestStats {
             request_id: "r2".into(),
             prompt_tokens: 50,
             cached_tokens: 0,
@@ -1772,7 +1783,7 @@ mod printer_fsm_tests {
 
     #[test]
     fn reopens_second_thinking_rail_cleanly_and_closes_idempotently() {
-        let s0 = PrinterState::new(true);
+        let s0 = PrinterState::new(ReasoningDisplay::Shown);
         let (s1, e1) = step(s0, PrinterEvent::PushReasoning("first"));
         assert!(s1.rail_open);
         assert!(matches!(e1[0], PrinterEffect::OpenThinkingRail));
@@ -1786,7 +1797,7 @@ mod printer_fsm_tests {
 
         // Second finish_reasoning is a strict no-op (no duplicate `└─`).
         let (s2b, e2b) = step(s2, PrinterEvent::FinishReasoning);
-        assert!(e2b.is_empty());
+        assert_eq!(e2b, Vec::new());
 
         // Second thinking block MUST reopen the rail (fixes legacy `think_started` bug).
         let (s3, e3) = step(s2b, PrinterEvent::PushReasoning("second\n"));
@@ -1805,7 +1816,7 @@ mod printer_fsm_tests {
 
     #[test]
     fn everystate_conform_stream_printer_trace() {
-        let mut s = PrinterState::new(true);
+        let mut s = PrinterState::new(ReasoningDisplay::Shown);
         let mut trace = Vec::new();
         let snap = |st: PrinterState| {
             serde_json::json!({
@@ -1813,7 +1824,7 @@ mod printer_fsm_tests {
                 "railOpen": st.rail_open,
                 "everOpenedRail": st.ever_opened_rail,
                 "atLineStart": st.at_line_start,
-                "showThinking": st.show_thinking,
+                "showThinking": st.show_thinking == ReasoningDisplay::Shown,
                 "violation": "none",
             })
         };

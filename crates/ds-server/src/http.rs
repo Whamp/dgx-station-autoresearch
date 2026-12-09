@@ -29,12 +29,18 @@ pub const DEFAULT_MONOIO_WORKERS: usize = 4;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
+/// One parsed HTTP/1.x request.
 #[derive(Debug)]
 pub struct HttpRequest {
+    /// Request method, such as `GET` or `POST`.
     pub method: String,
+    /// Request target path.
     pub path: String,
+    /// Headers as `(name, value)` pairs; names are lowercased.
     pub headers: Vec<(String, String)>,
+    /// Request body bytes.
     pub body: Vec<u8>,
+    /// Whether the connection stays open after the response.
     pub keep_alive: bool,
 }
 
@@ -49,15 +55,21 @@ impl HttpRequest {
     }
 }
 
+/// A complete, non-streaming HTTP response.
 #[derive(Debug)]
 pub struct HttpResponse {
+    /// HTTP status code.
     pub status: u16,
+    /// Value of the `Content-Type` header.
     pub content_type: &'static str,
+    /// Extra headers written after the standard ones.
     pub extra_headers: Vec<(&'static str, &'static str)>,
+    /// Response body bytes.
     pub body: Vec<u8>,
 }
 
 impl HttpResponse {
+    /// Builds a JSON response; the body is `{}` if serialization fails.
     pub fn json<T: Serialize>(status: u16, value: &T) -> Self {
         let body = sonic_rs::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
         Self {
@@ -68,6 +80,7 @@ impl HttpResponse {
         }
     }
 
+    /// Builds a response with the given status, content type and body.
     pub fn text(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status,
@@ -77,19 +90,22 @@ impl HttpResponse {
         }
     }
 
+    /// Builds a `200 OK` HTML response.
     pub fn html(body: &'static str) -> Self {
         Self::text(200, "text/html; charset=utf-8", body.as_bytes())
     }
 
+    /// Adds one extra header to the response.
+    #[must_use]
     pub fn with_header(mut self, k: &'static str, v: &'static str) -> Self {
         self.extra_headers.push((k, v));
         self
     }
 }
 
+/// Returns the reason phrase for a status code; unknown codes get `OK`.
 pub fn status_reason(code: u16) -> &'static str {
     match code {
-        200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
@@ -103,6 +119,7 @@ pub fn status_reason(code: u16) -> &'static str {
 
 /// Direct `io_uring` chunked SSE writer with zero-allocation reusable frame/peer buffers
 /// and live TCP-EOF disconnect detection during idle prefill.
+#[derive(Debug)]
 pub struct SseWriter {
     read_half: OwnedReadHalf<TcpStream>,
     write_half: OwnedWriteHalf<TcpStream>,
@@ -115,9 +132,18 @@ pub struct SseWriter {
     disconnected: bool,
 }
 
+/// What happened while waiting for the next engine event on an SSE stream.
+#[derive(Debug)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of wait outcomes, matched exhaustively by the SSE loops"
+)]
 pub enum SseNext {
+    /// The engine sent an event.
     Event(StreamEvent),
+    /// The engine closed the event channel.
     StreamClosed,
+    /// The client closed the connection.
     ClientDisconnected,
 }
 
@@ -151,12 +177,12 @@ Access-Control-Allow-Headers: *\r\n\
     }
 
     async fn write_chunk_from_sse_buf(&mut self) -> bool {
+        use std::io::Write as _;
         if self.disconnected || self.sse_buf.is_empty() {
             return !self.disconnected;
         }
         let mut frame = std::mem::take(&mut self.frame_buf);
         frame.clear();
-        use std::io::Write as _;
         let _ = write!(&mut frame, "{:x}\r\n", self.sse_buf.len());
         frame.extend_from_slice(&self.sse_buf);
         frame.extend_from_slice(b"\r\n");
@@ -271,6 +297,10 @@ Access-Control-Allow-Headers: *\r\n\
 
 /// Pre-bind a standard TCP listener before loading 475 GiB of model weights so port conflicts
 /// fail in <1 ms instead of after boot. Drop right before calling `spawn_monoio_server`.
+///
+/// # Errors
+///
+/// Returns an error if the address cannot be bound or its local address cannot be read.
 pub fn preflight_bind_addr(addr: SocketAddr) -> Result<(std::net::TcpListener, SocketAddr)> {
     let std_listener =
         std::net::TcpListener::bind(addr).with_context(|| format!("failed to bind {addr}"))?;
@@ -279,6 +309,7 @@ pub fn preflight_bind_addr(addr: SocketAddr) -> Result<(std::net::TcpListener, S
 }
 
 /// Handle to a running multi-worker Monoio `io_uring` HTTP/1.1 server.
+#[derive(Debug)]
 pub struct MonoioServerHandle {
     addr: SocketAddr,
     workers: usize,
@@ -289,16 +320,19 @@ pub struct MonoioServerHandle {
 }
 
 impl MonoioServerHandle {
+    /// Returns the address the server is bound to.
     #[inline]
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
+    /// Returns the number of worker threads.
     #[inline]
     pub fn workers(&self) -> usize {
         self.workers
     }
 
+    /// Returns the number of connections currently being served.
     #[inline]
     pub fn in_flight_connections(&self) -> usize {
         self.in_flight.load(Ordering::Relaxed)
@@ -326,9 +360,13 @@ impl Drop for MonoioServerHandle {
 }
 
 /// Start `workers` thread-per-core Monoio (`io_uring`) HTTP/1.1 workers bound with `SO_REUSEPORT`.
+///
+/// # Errors
+///
+/// Returns an error if a worker thread cannot be spawned or a worker fails to bind.
 pub fn spawn_monoio_server(
     addr: SocketAddr,
-    state: Arc<AppState>,
+    state: &Arc<AppState>,
     workers: usize,
 ) -> Result<MonoioServerHandle> {
     let workers = workers.max(1);
@@ -340,7 +378,7 @@ pub fn spawn_monoio_server(
     // Worker 0 binds first so port 0 resolves to a concrete port for workers 1..N.
     let (addr_tx, addr_rx) = std_mpsc::sync_channel::<Result<SocketAddr>>(1);
     {
-        let state = Arc::clone(&state);
+        let state = Arc::clone(state);
         let shutdown = Arc::clone(&shutdown);
         let shutdown_rx = shutdown_rx.clone();
         let in_flight = Arc::clone(&in_flight);
@@ -361,7 +399,7 @@ pub fn spawn_monoio_server(
     for wid in 1..workers {
         let (tx, rx) = std_mpsc::sync_channel::<Result<SocketAddr>>(1);
         ready_rxs.push(rx);
-        let state = Arc::clone(&state);
+        let state = Arc::clone(state);
         let shutdown = Arc::clone(&shutdown);
         let shutdown_rx = shutdown_rx.clone();
         let in_flight = Arc::clone(&in_flight);
@@ -518,6 +556,10 @@ enum ReadOutcome {
     Error(u16, &'static str),
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear HTTP/1.x parse: headers, request line, then body"
+)]
 async fn read_http_request(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
@@ -550,9 +592,8 @@ async fn read_http_request(
         };
         *io_chunk = returned;
         match res {
-            Ok(0) => return ReadOutcome::Eof,
+            Ok(0) | Err(_) => return ReadOutcome::Eof,
             Ok(n) => buf.extend_from_slice(&io_chunk[..n]),
-            Err(_) => return ReadOutcome::Eof,
         }
     };
 
@@ -722,12 +763,11 @@ async fn write_http_response(
     stream: &mut TcpStream,
     wire_buf: &mut Vec<u8>,
     resp: &HttpResponse,
-    keep_alive: bool,
+    conn_hdr: &'static str,
 ) -> bool {
     use std::io::Write as _;
     let mut wire = std::mem::take(wire_buf);
     wire.clear();
-    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let _ = write!(
         &mut wire,
         "HTTP/1.1 {} {}\r\n\
@@ -753,9 +793,18 @@ Access-Control-Allow-Headers: *\r\n",
     res.is_ok()
 }
 
+/// How a dispatched request is answered.
+#[derive(Debug)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of response kinds, matched exhaustively by the connection loop"
+)]
 pub enum DispatchResult {
+    /// A complete response written at once.
     Response(HttpResponse),
+    /// A streamed `/v1/responses` SSE response.
     StreamResponses(crate::ResponsesSseJob),
+    /// A streamed `/v1/chat/completions` SSE response.
     StreamChat(crate::chat::ChatSseJob),
 }
 
@@ -779,7 +828,7 @@ async fn handle_connection(
                 ReadOutcome::Error(code, msg) => {
                     let err =
                         crate::error_response(code, msg, "invalid_request_error", None, "bad_request");
-                    let _ = write_http_response(&mut stream, &mut wire_buf, &err, false).await;
+                    let _ = write_http_response(&mut stream, &mut wire_buf, &err, "close").await;
                     return;
                 }
             };
@@ -794,7 +843,13 @@ async fn handle_connection(
         match crate::dispatch_request(Arc::clone(&state), req).await {
             DispatchResult::Response(resp) => {
                 state.engine.metrics().record_http(&metric_handler, resp.status);
-                if !write_http_response(&mut stream, &mut wire_buf, &resp, keep_alive).await
+                if !write_http_response(
+                    &mut stream,
+                    &mut wire_buf,
+                    &resp,
+                    if keep_alive { "keep-alive" } else { "close" },
+                )
+                .await
                     || !keep_alive
                 {
                     return;

@@ -6,6 +6,7 @@
 mod bootstrap;
 mod chat;
 pub mod http;
+mod nums;
 pub mod sse_fsm;
 
 use std::sync::Arc;
@@ -27,28 +28,66 @@ pub use http::{
 };
 use http::{DispatchResult, HttpRequest, HttpResponse, SseNext, SseWriter};
 
+/// Shared state of the HTTP server, cloned into every worker.
 #[derive(Clone)]
 pub struct AppState {
+    /// Handle to the inference engine.
     pub engine: EngineHandle,
+    /// Tokenizer used to render prompts and decode output.
     pub tokenizer: DeepSeekTokenizer,
+    /// Pool of reusable arenas for request formatting.
     pub arenas: ArenaPool,
+    /// Model IDs listed by `GET /v1/models` and accepted in requests.
     pub served_models: Vec<String>,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("served_models", &self.served_models)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Maximum HTTP request body size (64 MiB) so full 1,048,576-token prompts and large
 /// multi-turn tool-call histories are never rejected with HTTP 413.
 pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Everything needed to stream one `POST /v1/responses` reply as SSE.
 pub struct ResponsesSseJob {
+    /// Response ID sent to the client.
     pub response_id: String,
+    /// Creation time in Unix seconds.
     pub created_at: u64,
+    /// Model ID echoed in the response.
     pub model: String,
+    /// Reasoning settings echoed in the response.
     pub reasoning_cfg: Option<ds_frontend::ResponsesReasoning>,
+    /// Prompt token count to report if the engine does not report one.
     pub fallback_prompt_tokens: usize,
+    /// Whether thinking mode is on, so the output parser starts in reasoning mode.
     pub thinking_enabled: bool,
+    /// Stop sequences that end the output text.
     pub stop_sequences: Vec<String>,
+    /// Tokenizer used to decode generated tokens.
     pub tokenizer: DeepSeekTokenizer,
+    /// Receiver of engine events for this request.
     pub rx: flume::Receiver<StreamEvent>,
+}
+
+impl std::fmt::Debug for ResponsesSseJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponsesSseJob")
+            .field("response_id", &self.response_id)
+            .field("created_at", &self.created_at)
+            .field("model", &self.model)
+            .field("reasoning_cfg", &self.reasoning_cfg)
+            .field("fallback_prompt_tokens", &self.fallback_prompt_tokens)
+            .field("thinking_enabled", &self.thinking_enabled)
+            .field("stop_sequences", &self.stop_sequences)
+            .field("rx", &self.rx)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) async fn dispatch_request(state: Arc<AppState>, req: HttpRequest) -> DispatchResult {
@@ -109,6 +148,10 @@ pub(crate) fn error_response(
 
 /// Shared request validation, arena prompt formatting, admission bounds check, and engine
 /// submission used by both `POST /v1/responses` and `POST /v1/chat/completions`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear list of request checks; splitting would scatter the validation order"
+)]
 pub(crate) fn prepare_generation(
     state: &AppState,
     req: &ResponsesRequest,
@@ -297,8 +340,8 @@ fn health(state: &AppState) -> HttpResponse {
                 "inflight_ms": flight.inflight_ms,
                 "running": flight.running,
                 "waiting": flight.waiting,
-                "rig_vram_free_mib": flight.rig_vram_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0),
-                "host_ram_available_gib": flight.host_ram_available_bytes.map(|b| (b as f64 / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
+                "rig_vram_free_mib": flight.rig_vram_free_bytes.map(|b| (nums::bytes_f64(b) / (1024.0 * 1024.0) * 10.0).round() / 10.0),
+                "host_ram_available_gib": flight.host_ram_available_bytes.map(|b| (nums::bytes_f64(b) / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
             },
             "load": {
                 "max_slots": load.max_slots,
@@ -512,7 +555,13 @@ async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchR
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_lines,
+    reason = "mirrors the ResponsesSseJob fields; thinking_enabled feeds \
+              DeepSeekV41OutputParser::new(bool) from ds-frontend"
+)]
 async fn collect_non_streaming_response(
     response_id: String,
     created_at: u64,
@@ -739,39 +788,11 @@ async fn perform_sse_effects(writer: &mut SseWriter, effects: Vec<SseEffect>) ->
     true
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one streaming loop over engine events; splitting would scatter its shared state"
+)]
 pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: ResponsesSseJob) {
-    let ResponsesSseJob {
-        response_id,
-        created_at,
-        model,
-        reasoning_cfg,
-        fallback_prompt_tokens,
-        thinking_enabled,
-        stop_sequences,
-        tokenizer,
-        rx,
-    } = job;
-
-    let mut fsm = SseMachine::new(response_id, created_at, model, reasoning_cfg);
-    if !perform_sse_effects(&mut writer, fsm.step(SseInput::EmitCreated)).await {
-        return;
-    }
-    if !perform_sse_effects(&mut writer, fsm.step(SseInput::EmitInProgress)).await {
-        return;
-    }
-
-    let mut dec = tokenizer.incremental_decoder();
-    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
-    let mut stopper = chat::StopSequenceMatcher::new(stop_sequences);
-    let mut parsed_events = Vec::new();
-    let mut final_usage: Option<ResponseUsage> = None;
-    let mut final_status = TerminalStatus::Completed;
-    let mut final_incomplete: Option<IncompleteDetails> = None;
-    let mut output_tokens_seen = 0usize;
-    let mut reasoning_tokens = 0usize;
-    let mut known_prompt_tokens = fallback_prompt_tokens;
-    let mut known_cached_tokens = 0usize;
-
     async fn dispatch_parsed(
         events: &mut Vec<ParsedEvent>,
         fsm: &mut SseMachine,
@@ -831,6 +852,38 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
         }
         (true, false)
     }
+
+    let ResponsesSseJob {
+        response_id,
+        created_at,
+        model,
+        reasoning_cfg,
+        fallback_prompt_tokens,
+        thinking_enabled,
+        stop_sequences,
+        tokenizer,
+        rx,
+    } = job;
+
+    let mut fsm = SseMachine::new(response_id, created_at, model, reasoning_cfg);
+    if !perform_sse_effects(&mut writer, fsm.step(SseInput::EmitCreated)).await {
+        return;
+    }
+    if !perform_sse_effects(&mut writer, fsm.step(SseInput::EmitInProgress)).await {
+        return;
+    }
+
+    let mut dec = tokenizer.incremental_decoder();
+    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+    let mut stopper = chat::StopSequenceMatcher::new(stop_sequences);
+    let mut parsed_events = Vec::new();
+    let mut final_usage: Option<ResponseUsage> = None;
+    let mut final_status = TerminalStatus::Completed;
+    let mut final_incomplete: Option<IncompleteDetails> = None;
+    let mut output_tokens_seen = 0usize;
+    let mut reasoning_tokens = 0usize;
+    let mut known_prompt_tokens = fallback_prompt_tokens;
+    let mut known_cached_tokens = 0usize;
 
     loop {
         let ev = match writer.next_event(&rx).await {
@@ -1012,7 +1065,7 @@ mod tests {
             ],
         });
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let srv = spawn_monoio_server(addr, state, 2).expect("spawn monoio server");
+        let srv = spawn_monoio_server(addr, &state, 2).expect("spawn monoio server");
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(10))
             .build();
@@ -1071,11 +1124,11 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(
             models[0]["contextWindow"].as_u64().unwrap(),
-            RIG_ACTUAL_MAX_CONTEXT_TOKENS as u64
+            u64::try_from(RIG_ACTUAL_MAX_CONTEXT_TOKENS).unwrap()
         );
         assert_eq!(
             models[0]["maxTokens"].as_u64().unwrap(),
-            RIG_ACTUAL_MAX_CONTEXT_TOKENS as u64
+            u64::try_from(RIG_ACTUAL_MAX_CONTEXT_TOKENS).unwrap()
         );
 
         let status: Value = agent
@@ -1087,7 +1140,7 @@ mod tests {
         assert_eq!(status["is_real_model"], true);
         assert_eq!(
             status["supported_context"].as_u64().unwrap(),
-            RIG_ACTUAL_MAX_CONTEXT_TOKENS as u64
+            u64::try_from(RIG_ACTUAL_MAX_CONTEXT_TOKENS).unwrap()
         );
 
         srv.shutdown_and_join();
@@ -1202,7 +1255,7 @@ mod tests {
             .unwrap_err();
         match err {
             ureq::Error::Status(code, _) => assert_eq!(code, 400),
-            other => panic!("expected 400, got {other:?}"),
+            other @ ureq::Error::Transport(_) => panic!("expected 400, got {other:?}"),
         }
 
         srv.shutdown_and_join();
@@ -1269,7 +1322,7 @@ mod tests {
             .unwrap_err();
         match err {
             ureq::Error::Status(code, _) => assert_eq!(code, 400),
-            other => panic!("expected 400, got {other:?}"),
+            other @ ureq::Error::Transport(_) => panic!("expected 400, got {other:?}"),
         }
 
         srv.shutdown_and_join();
@@ -1364,6 +1417,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one end-to-end trace test that checks every step in order"
+    )]
     fn everystate_conform_chat_completions_sse_trace() {
         let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
         let addr = srv.local_addr();

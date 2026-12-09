@@ -16,18 +16,31 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Lifecycle phase of one streamed response, mirroring `lifecycle` in `specs/ResponsesSse.tla`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed state set mirrored one-to-one in specs/ResponsesSse.tla"
+)]
 pub enum Lifecycle {
+    /// No event has been emitted yet.
     Init,
+    /// `response.created` has been emitted.
     Created,
+    /// `response.in_progress` has been emitted; deltas and items may follow.
     InProgress,
+    /// `response.completed` has been emitted.
     Completed,
+    /// `response.incomplete` has been emitted.
     Incomplete,
+    /// `response.failed` has been emitted.
     Failed,
+    /// The final `[DONE]` frame has been emitted.
     Done,
 }
 
 impl Lifecycle {
+    /// Returns the state name used for this phase in `specs/ResponsesSse.tla`.
     pub fn as_tla_str(self) -> &'static str {
         match self {
             Self::Init => "init",
@@ -41,14 +54,23 @@ impl Lifecycle {
     }
 }
 
+/// Final status of a response, chosen when the stream finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of the three Responses API terminal statuses"
+)]
 pub enum TerminalStatus {
+    /// Generation finished normally.
     Completed,
+    /// Generation stopped early (for example at the output token limit).
     Incomplete,
+    /// Generation failed with an error.
     Failed,
 }
 
 impl TerminalStatus {
+    /// Returns the `status` string written into the response object.
     pub fn response_status(self) -> &'static str {
         match self {
             Self::Completed => "completed",
@@ -57,6 +79,7 @@ impl TerminalStatus {
         }
     }
 
+    /// Returns the SSE event type of the terminal event for this status.
     pub fn sse_event_type(self) -> &'static str {
         match self {
             Self::Completed => "response.completed",
@@ -74,64 +97,115 @@ impl TerminalStatus {
     }
 }
 
+/// The output item that is currently open; at most one can be open at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set: the spec allows no open item, one reasoning item, or one message item"
+)]
 pub enum OpenItem {
+    /// No output item is open.
     None,
+    /// A reasoning item is open and receiving reasoning text deltas.
     Reasoning {
+        /// Position of the item in the response `output` array.
         output_index: u32,
+        /// Item ID sent in the SSE events.
         item_id: String,
+        /// Reasoning text accumulated so far.
         text: String,
     },
+    /// An assistant message item is open and receiving output text deltas.
     Message {
+        /// Position of the item in the response `output` array.
         output_index: u32,
+        /// Item ID sent in the SSE events.
         item_id: String,
+        /// Output text accumulated so far.
         text: String,
     },
 }
 
 /// Pure input events driving `SseMachine`.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed input alphabet mirrored in specs/ResponsesSse.tla"
+)]
 pub enum SseInput {
+    /// Emit `response.created`.
     EmitCreated,
+    /// Emit `response.in_progress`.
     EmitInProgress,
+    /// Append reasoning text, opening a reasoning item if needed.
     ReasoningDelta(String),
+    /// Close the open reasoning item, if any.
     ReasoningDone,
+    /// Append output text, opening a message item if needed.
     TextDelta(String),
+    /// Emit a complete function call item.
     ToolCall {
+        /// Function call ID.
         call_id: String,
+        /// Function name.
         name: String,
+        /// Function arguments as a JSON string.
         arguments: String,
     },
+    /// Close any open item and emit the terminal response event.
     Finish {
+        /// Terminal status of the response.
         status: TerminalStatus,
+        /// Token usage to report, if known.
         usage: Option<ResponseUsage>,
+        /// Reason the response is incomplete, if it is.
         incomplete_details: Option<IncompleteDetails>,
+        /// Error object for a failed response, if any.
         error: Option<Value>,
     },
+    /// Emit the final `[DONE]` frame.
     EmitDone,
 }
 
 /// Pure output effects produced by `SseMachine::step`.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed output alphabet: an SSE event or the final [DONE] frame"
+)]
 pub enum SseEffect {
+    /// One SSE event to send.
     Event {
+        /// SSE event type, such as `response.output_text.delta`.
         event_type: &'static str,
+        /// Sequence number of the event within the response.
         sequence_number: u64,
+        /// Event fields other than `type` and `sequence_number`.
         body: Value,
     },
+    /// The final `data: [DONE]` frame.
     DoneFrame,
 }
 
-#[derive(Serialize)]
+/// SSE event data as serialized: `type` and `sequence_number` followed by the body fields.
+#[derive(Debug, Serialize)]
 pub struct SequencedSsePayload<'a> {
+    /// SSE event type, serialized as `type`.
     #[serde(rename = "type")]
     pub event_type: &'static str,
+    /// Sequence number of the event within the response.
     pub sequence_number: u64,
+    /// Event fields, flattened into the same JSON object.
     #[serde(flatten)]
     pub body: &'a Value,
 }
 
 impl SseEffect {
+    /// Serializes one event's `data:` JSON with `sonic_rs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `sonic_rs` error if the payload cannot be serialized.
     pub fn serialize_event_data(
         event_type: &'static str,
         sequence_number: u64,
@@ -145,6 +219,8 @@ impl SseEffect {
     }
 }
 
+/// State machine that turns generation events into ordered Responses API SSE events.
+#[derive(Debug)]
 pub struct SseMachine {
     response_id: String,
     created_at: u64,
@@ -160,6 +236,7 @@ pub struct SseMachine {
 }
 
 impl SseMachine {
+    /// Creates a machine in the `Init` phase for one response.
     pub fn new(
         response_id: String,
         created_at: u64,
@@ -181,26 +258,32 @@ impl SseMachine {
         }
     }
 
+    /// Returns the current lifecycle phase.
     pub fn lifecycle(&self) -> Lifecycle {
         self.lifecycle
     }
 
+    /// Returns the currently open output item.
     pub fn open_item(&self) -> &OpenItem {
         &self.open_item
     }
 
+    /// Returns the `output_index` the next new item will get.
     pub fn next_output_index(&self) -> u32 {
         self.next_output_index
     }
 
+    /// Returns how many output items have been closed.
     pub fn closed_count(&self) -> u32 {
         self.closed_count
     }
 
+    /// Returns the sequence number the next event will get.
     pub fn seq_num(&self) -> u64 {
         self.seq_num
     }
 
+    /// Returns all output text received through `TextDelta` so far.
     pub fn final_text(&self) -> &str {
         &self.final_text
     }
@@ -332,6 +415,10 @@ impl SseMachine {
     }
 
     /// Pure deterministic transition: mutates internal state and returns ordered `SseEffect`s.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match arm per spec action; splitting would scatter the verified transition"
+    )]
     pub fn step(&mut self, input: SseInput) -> Vec<SseEffect> {
         let mut out = Vec::new();
         match input {

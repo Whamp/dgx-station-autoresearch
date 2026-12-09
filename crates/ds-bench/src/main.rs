@@ -1,7 +1,7 @@
 //! 5-minute-capped benchmark and verification harness for server60.
 //!
 //! Measures:
-//! 1. Ampere SM86 native GGUF GEMV and PCIe Gen4 transfers, plus a DeepSeek-V4.1 layer-0 probe.
+//! 1. Ampere SM86 native GGUF GEMV and `PCIe` Gen4 transfers, plus a DeepSeek-V4.1 layer-0 probe.
 //! 2. `OpenAI` Responses API (`/v1/responses`) single-stream & concurrent agentic coding throughput
 //!    (default C=1, 2, 4 with shared long system+repo prefix + DSML tool calls + `<think>`),
 //!    separating TTFT, ITL, decode TPS, and end-to-end TPS without fabricating absent values.
@@ -25,6 +25,7 @@ use serde_json::json;
 
 mod ear;
 mod ear_external;
+mod nums;
 mod rig_bench;
 
 use rig_bench::{KernelBenchResult, bench_sm86_kernels};
@@ -50,7 +51,7 @@ struct Args {
     max_seconds: u64,
     #[arg(long, value_enum, default_value_t = ModeArg::Mock)]
     mode: ModeArg,
-    /// Compare teacher-forced logits using native BF16/FP32 and q8_1 activations.
+    /// Compare teacher-forced logits using native BF16/FP32 and `q8_1` activations.
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "prefill")]
     ear10: Option<ear::Scope>,
     /// Evaluate one calibration domain to split long runs (rust, python, math, technical, needle).
@@ -336,13 +337,13 @@ impl SseStreamTracker {
                 self.saw_terminal_ok = true;
                 if let Some(u) = resp_obj.get("usage") {
                     if let Some(ot) = u.get("output_tokens").and_then(serde_json::Value::as_u64) {
-                        self.output_tokens = Some(ot as usize);
+                        self.output_tokens = Some(nums::len_usize(ot));
                     }
                     if let Some(ct) = u
                         .pointer("/input_tokens_details/cached_tokens")
                         .and_then(serde_json::Value::as_u64)
                     {
-                        self.cached_tokens = Some(ct as usize);
+                        self.cached_tokens = Some(nums::len_usize(ct));
                     }
                 }
             }
@@ -511,7 +512,10 @@ fn parse_concurrencies(raw: &str) -> Result<Vec<usize>> {
 /// - `itl_ms` & `decode_tps`: `None` unless `output_tokens` is `Some(n > 1)`, first and last
 ///   delta chunk timestamps were observed across distinct chunks, and `last - first > 0.0`.
 /// - `e2e_tps`: `None` unless `output_tokens` is `Some(n > 0)` and `total_s > 0.0`.
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one input per measured field of a request; callers pass them positionally"
+)]
 fn compute_request_metrics(
     first_token_s: Option<f64>,
     last_token_s: Option<f64>,
@@ -532,7 +536,7 @@ fn compute_request_metrics(
         (Some(t_first), Some(t_last), Some(ot)) if ot > 1 => {
             let decode_s = t_last - t_first;
             if decode_s.is_finite() && decode_s > 0.0 {
-                let intervals = (ot - 1) as f64;
+                let intervals = nums::count_f64(ot - 1);
                 let wall_win = match (first_decode_wall_s, last_decode_wall_s) {
                     (Some(w0), Some(w1)) if w0.is_finite() && w1.is_finite() && w1 > w0 => {
                         (Some(w0), Some(w1))
@@ -552,7 +556,7 @@ fn compute_request_metrics(
     };
 
     let e2e_tps = match output_tokens {
-        Some(ot) if ot > 0 && total_s.is_finite() && total_s > 0.0 => Some(ot as f64 / total_s),
+        Some(ot) if ot > 0 && total_s.is_finite() && total_s > 0.0 => Some(nums::count_f64(ot) / total_s),
         _ => None,
     };
 
@@ -574,7 +578,7 @@ fn mean_opt(vals: &[f64]) -> Option<f64> {
     if vals.is_empty() {
         None
     } else {
-        Some(vals.iter().sum::<f64>() / vals.len() as f64)
+        Some(vals.iter().sum::<f64>() / nums::count_f64(vals.len()))
     }
 }
 
@@ -644,7 +648,7 @@ fn aggregate_concurrency_result(
         let common_span_s = max_end - min_start;
         if all_have_wall && total_intervals > 0 && common_span_s.is_finite() && common_span_s > 0.0
         {
-            Some(total_intervals as f64 / common_span_s)
+            Some(nums::count_f64(total_intervals) / common_span_s)
         } else {
             None
         }
@@ -654,7 +658,7 @@ fn aggregate_concurrency_result(
 
     let aggregate_e2e_tps = match total_output_tokens {
         Some(tot) if requests_ok > 0 && tot > 0 && wall_s.is_finite() && wall_s > 0.0 => {
-            Some(tot as f64 / wall_s)
+            Some(nums::count_f64(tot) / wall_s)
         }
         _ => None,
     };
@@ -775,9 +779,9 @@ fn parse_rig_vram(output: &str) -> HardwareState {
             let total = fields.next()?.parse::<u64>().ok()?;
             fields.next().is_none().then_some(GpuVram {
                 uuid,
-                free_gib: free as f64 / 1024.0,
-                used_gib: used as f64 / 1024.0,
-                total_gib: total as f64 / 1024.0,
+                free_gib: nums::u64_f64(free) / 1024.0,
+                used_gib: nums::u64_f64(used) / 1024.0,
+                total_gib: nums::u64_f64(total) / 1024.0,
             })
         })
         .collect();
@@ -1004,10 +1008,10 @@ fn gol_step_100x100(grid: &[Vec<u8>]) -> Vec<Vec<u8>> {
                     if dr == 0 && dc == 0 {
                         continue;
                     }
-                    let nr = r as isize + dr;
-                    let nc = c as isize + dc;
+                    let nr = r.cast_signed() + dr;
+                    let nc = c.cast_signed() + dc;
                     if (0..100).contains(&nr) && (0..100).contains(&nc) {
-                        neighbors += grid[nr as usize][nc as usize];
+                        neighbors += grid[nr.cast_unsigned()][nc.cast_unsigned()];
                     }
                 }
             }
@@ -1044,7 +1048,7 @@ fn verify_ruby_gol_json(stdout: &str) -> Result<[usize; 3]> {
 
     let alive = |g: &[Vec<u8>]| -> usize {
         g.iter()
-            .map(|row| row.iter().map(|&v| v as usize).sum::<usize>())
+            .map(|row| row.iter().map(|&v| usize::from(v)).sum::<usize>())
             .sum()
     };
     let a0 = alive(&g0);
@@ -1098,7 +1102,7 @@ fn run_ruby_gol_longform_check(
     let output_tokens = resp
         .pointer("/usage/output_tokens")
         .and_then(serde_json::Value::as_u64)
-        .map(|n| n as usize);
+        .map(nums::len_usize);
     let has_reasoning = resp
         .get("output")
         .and_then(|v| v.as_array())
@@ -1189,26 +1193,26 @@ fn bench_real_layer0_probe(deadline: Instant) -> Result<Vec<LayerProbeResult>> {
     let mut runner = RigModelRunner::load_single_layer_probe(&store, max_batch)?;
     let mut results = Vec::new();
     for batch_size in DEFAULT_CONCURRENCIES {
+        const ITERS: usize = 30;
         ensure!(Instant::now() < deadline, "Layer-0 probe deadline exceeded");
         let token_ids = vec![100; batch_size];
         let positions = vec![0; batch_size];
         for _ in 0..3 {
             runner.forward_step(&token_ids, &positions)?;
         }
-        const ITERS: usize = 30;
         let start = Instant::now();
         for _ in 0..ITERS {
             runner.forward_step(&token_ids, &positions)?;
         }
-        let layer0_ms = start.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
-        let projected_40_layer_ms = layer0_ms * ds41::NUM_HIDDEN_LAYERS as f64;
+        let layer0_ms = start.elapsed().as_secs_f64() * 1e3 / nums::count_f64(ITERS);
+        let projected_40_layer_ms = layer0_ms * nums::count_f64(ds41::NUM_HIDDEN_LAYERS);
         let projected_tps_per_stream = 1000.0 / projected_40_layer_ms;
         results.push(LayerProbeResult {
             batch_size,
             layer0_ms,
             projected_40_layer_ms,
             projected_tps_per_stream,
-            projected_aggregate_tps: projected_tps_per_stream * batch_size as f64,
+            projected_aggregate_tps: projected_tps_per_stream * nums::count_f64(batch_size),
         });
     }
     Ok(results)
@@ -1219,7 +1223,7 @@ fn run_responses_concurrency(
     concurrency: usize,
     max_output_tokens: usize,
     deadline: Instant,
-) -> Result<(ConcurrencyResult, Vec<String>)> {
+) -> (ConcurrencyResult, Vec<String>) {
     use std::io::{BufRead, BufReader};
     let shared_repo_ctx = "You are an expert Rust + CUDA systems coding agent working on `deepseek-scratch` on server60 (4× RTX 3090).\n\
 Repository summary:\n\
@@ -1304,7 +1308,7 @@ Repository summary:\n\
     }
 
     let wall_s = t_wall.elapsed().as_secs_f64();
-    Ok((aggregate_concurrency_result(concurrency, &samples, wall_s), errors))
+    (aggregate_concurrency_result(concurrency, &samples, wall_s), errors)
 }
 
 fn fmt_opt_f64(v: Option<f64>, decimals: usize) -> String {
@@ -1321,11 +1325,17 @@ fn fmt_opt_usize(v: Option<usize>) -> String {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "writes the receipt sections in document order"
+)]
 fn render_markdown(report: &CycleReport) -> String {
+    use std::fmt::Write as _;
     let mut md = String::new();
     md.push_str("# server60-autoresearch Test & Benchmark Cycle Results\n\n");
-    md.push_str(&format!(
-        "- **Mode**: `{}` (`engine_mode={}`, `is_real_model={}`) | **Elapsed**: `{:.2}s` (bench `{:.2}s`) / `{}s` cap (timed_out=`{}`, exit=`{}`)\n",
+    let _ = writeln!(
+        md,
+        "- **Mode**: `{}` (`engine_mode={}`, `is_real_model={}`) | **Elapsed**: `{:.2}s` (bench `{:.2}s`) / `{}s` cap (timed_out=`{}`, exit=`{}`)",
         report.mode,
         report.engine_mode,
         report.is_real_model,
@@ -1334,32 +1344,36 @@ fn render_markdown(report: &CycleReport) -> String {
         report.deadline_seconds,
         report.timed_out,
         report.exit_code
-    ));
-    md.push_str(&format!(
-        "- **RTX 3090 VRAM** ({})\n",
+    );
+    let _ = writeln!(
+        md,
+        "- **RTX 3090 VRAM** ({})",
         report.hardware.gpu_state_source
-    ));
+    );
     if let Some(aggregate) = &report.hardware.aggregate_vram_gib {
-        md.push_str(&format!(
-            "  - Aggregate GiB: {:.2} free / {:.2} used / {:.2} total\n",
+        let _ = writeln!(
+            md,
+            "  - Aggregate GiB: {:.2} free / {:.2} used / {:.2} total",
             aggregate.free, aggregate.used, aggregate.total
-        ));
+        );
     } else {
         md.push_str("  - Aggregate GiB: unavailable\n");
     }
     for gpu in &report.hardware.gpus {
-        md.push_str(&format!(
-            "  - {}: {:.2} free / {:.2} used / {:.2} total GiB\n",
+        let _ = writeln!(
+            md,
+            "  - {}: {:.2} free / {:.2} used / {:.2} total GiB",
             gpu.uuid, gpu.free_gib, gpu.used_gib, gpu.total_gib
-        ));
+        );
     }
     let dirty_str = match report.revision.git_dirty {
         Some(true) => "true",
         Some(false) => "false",
         None => "unknown",
     };
-    md.push_str(&format!(
-        "- **Revision**: `{}` (dirty=`{}`, model_snapshot=`{}`)\n",
+    let _ = writeln!(
+        md,
+        "- **Revision**: `{}` (dirty=`{}`, model_snapshot=`{}`)",
         report.revision.git_short_sha.as_deref().unwrap_or("unknown"),
         dirty_str,
         report
@@ -1367,79 +1381,88 @@ fn render_markdown(report: &CycleReport) -> String {
             .model_snapshot
             .as_deref()
             .unwrap_or("not resolved")
-    ));
-    md.push_str(&format!(
-        "- **Stages**: build=`{}`, unit_tests=`{}`, cuda_kernels=`{}`, benchmark=`{}`\n",
+    );
+    let _ = writeln!(
+        md,
+        "- **Stages**: build=`{}`, unit_tests=`{}`, cuda_kernels=`{}`, benchmark=`{}`",
         report.stages.build.status,
         report.stages.unit_tests.status,
         report.stages.cuda_kernels.status,
         report.stages.benchmark.status
-    ));
+    );
     let maya_processes = match report.service_state.project_maya_processes.as_deref() {
         None => "unknown".into(),
         Some([]) => "none observed".into(),
         Some(names) => names.join(", "),
     };
-    md.push_str(&format!(
-        "- **Project Maya processes**: {maya_processes} (modified=`{}`)\n",
+    let _ = writeln!(
+        md,
+        "- **Project Maya processes**: {maya_processes} (modified=`{}`)",
         report.service_state.live_services_modified
-    ));
+    );
     if let Some(ref note) = report.verification {
-        md.push_str(&format!("- **Notice**: {}\n", note.note));
+        let _ = writeln!(md, "- **Notice**: {}", note.note);
     }
     if let Some(ref fail) = report.failure {
-        md.push_str(&format!("- **Failure**: `{fail}`\n"));
+        let _ = writeln!(md, "- **Failure**: `{fail}`");
     }
     md.push('\n');
 
     if let Some(ref coh) = report.coherence {
-        md.push_str(&format!(
-            "- **Output Coherence Check (Python AST + Exec)**: `{}` (lines={}, reasoning={}, stdout=`{}`)\n",
+        let _ = writeln!(
+            md,
+            "- **Output Coherence Check (Python AST + Exec)**: `{}` (lines={}, reasoning={}, stdout=`{}`)",
             if coh.passed { "PASS" } else { "FAIL" },
             coh.extracted_python_lines,
             coh.has_reasoning,
             coh.python_stdout
-        ));
+        );
     }
     if let Some(ref gol) = report.longform_ruby_gol {
-        md.push_str(&format!(
-            "- **Longform Output Check (Ruby 100x100 Game of Life, 2 steps verified)**: `{}` (lines={}, output_tokens={:?}, reasoning={}, alive={:?}, err={:?})\n",
+        let _ = writeln!(
+            md,
+            "- **Longform Output Check (Ruby 100x100 Game of Life, 2 steps verified)**: `{}` (lines={}, output_tokens={:?}, reasoning={}, alive={:?}, err={:?})",
             if gol.passed { "PASS" } else { "FAIL" },
             gol.extracted_ruby_lines,
             gol.output_tokens,
             gol.has_reasoning,
             gol.alive_counts,
             gol.error
-        ));
+        );
     }
     if report.coherence.is_some() || report.longform_ruby_gol.is_some() {
         md.push('\n');
     }
 
     md.push_str("## Validation, Precision, Context & KV Capacity\n\n");
-    md.push_str(&format!(
-        "- **Native Precision**: `{}` — {}\n",
+    let _ = writeln!(
+        md,
+        "- **Native Precision**: `{}` — {}",
         report.validation.native_precision, report.validation.native_precision_detail
-    ));
+    );
     let native_ctx_str = report
         .validation
         .native_context_length.map_or_else(|| "unknown".into(), |n| n.to_string());
-    md.push_str(&format!(
-        "- **Full Context**: `{}` (checkpoint native_context_length=`{}`, tested=`{:?}`)\n",
+    let _ = writeln!(
+        md,
+        "- **Full Context**: `{}` (checkpoint native_context_length=`{}`, tested=`{:?}`)",
         report.validation.full_context, native_ctx_str, report.validation.tested_context_lengths
-    ));
-    md.push_str(&format!(
-        "- **Output Quality**: `{}` — {}\n",
+    );
+    let _ = writeln!(
+        md,
+        "- **Output Quality**: `{}` — {}",
         report.validation.quality, report.validation.quality_detail
-    ));
-    md.push_str(&format!(
-        "- **KV Capacity**: `{}` — {}\n",
+    );
+    let _ = writeln!(
+        md,
+        "- **KV Capacity**: `{}` — {}",
         report.validation.kv_capacity.status, report.validation.kv_capacity.note
-    ));
-    md.push_str(&format!(
+    );
+    let _ = write!(
+        md,
         "- **Kernel Profiling**: `{}` — {}\n\n",
         report.validation.kernel_profiling.status, report.validation.kernel_profiling.note
-    ));
+    );
 
     md.push_str(concat!(
         "## Project Maya baselines and server60 targets\n\n",
@@ -1458,10 +1481,11 @@ fn render_markdown(report: &CycleReport) -> String {
         md.push_str("| Kernel | Tier | Avg Latency (us) | Effective BW (GB/s) |\n");
         md.push_str("|--------|------|-----------------:|--------------------:|\n");
         for k in &report.kernels {
-            md.push_str(&format!(
-                "| `{}` | {} | {:.1} | {:.1} |\n",
+            let _ = writeln!(
+                md,
+                "| `{}` | {} | {:.1} | {:.1} |",
                 k.name, k.tier, k.avg_us, k.effective_gb_s
-            ));
+            );
         }
         md.push('\n');
     }
@@ -1471,14 +1495,15 @@ fn render_markdown(report: &CycleReport) -> String {
         md.push_str("| Batch | Layer-0 (ms) | Projected 40L (ms) | Proj TPS/stream | Proj Agg TPS |\n");
         md.push_str("|------:|-------------:|-------------------:|----------------:|-------------:|\n");
         for p in &report.layer0_probe {
-            md.push_str(&format!(
-                "| {} | {:.3} | {:.2} | {:.1} | {:.1} |\n",
+            let _ = writeln!(
+                md,
+                "| {} | {:.3} | {:.2} | {:.1} | {:.1} |",
                 p.batch_size,
                 p.layer0_ms,
                 p.projected_40_layer_ms,
                 p.projected_tps_per_stream,
                 p.projected_aggregate_tps
-            ));
+            );
         }
         md.push('\n');
     }
@@ -1493,8 +1518,9 @@ fn render_markdown(report: &CycleReport) -> String {
         md.push_str("| Concurrency | OK | Output Toks | Cached Toks | Mean TTFT (ms) | P95 TTFT (ms) | Mean ITL (ms) | Mean Decode TPS | Agg Decode TPS | Per-Stream E2E TPS | Agg E2E TPS | Tools | Reasoning |\n");
         md.push_str("|------------:|---:|------------:|------------:|---------------:|--------------:|--------------:|----------------:|---------------:|-------------------:|------------:|------:|----------:|\n");
         for c in &report.responses_api {
-            md.push_str(&format!(
-                "| C={} | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            let _ = writeln!(
+                md,
+                "| C={} | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 c.concurrency,
                 c.requests_ok,
                 c.requests_attempted,
@@ -1509,7 +1535,7 @@ fn render_markdown(report: &CycleReport) -> String {
                 fmt_opt_f64(c.aggregate_e2e_tps, 1),
                 c.tool_calls_parsed,
                 c.reasoning_items_parsed,
-            ));
+            );
         }
         md.push('\n');
     }
@@ -1540,6 +1566,10 @@ fn write_receipt(results_dir: &Path, report: &CycleReport) -> Result<(PathBuf, P
     Ok((json_path, md_path, md))
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "the error line is part of the benchmark's output contract"
+)]
 fn main() -> std::process::ExitCode {
     match run_main() {
         Ok(code) => std::process::ExitCode::from(code),
@@ -1550,6 +1580,15 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "COHERENCE_CHECK, METRIC and receipt lines are parsed by the cycle scripts"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the cycle runs its stages in order and records each outcome in one report"
+)]
 fn run_main() -> Result<u8> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1648,17 +1687,17 @@ fn run_main() -> Result<u8> {
     }
     let run_gpu_benchmarks = !is_mock && !is_external && !args.coherence_only;
     let kernels = if run_gpu_benchmarks {
+        const REQUIRED_FREE_MIB: usize = ds_config::hw::VRAM_SAFETY_RESERVE_MIB + 64;
         ensure!(
             service_state.project_maya_processes.as_deref() == Some(&[]),
             "SM86 benchmarks require an operator-approved GPU window with Project Maya idle"
         );
-        const REQUIRED_FREE_MIB: usize = ds_config::hw::VRAM_SAFETY_RESERVE_MIB + 64;
         ensure!(
             hardware.aggregate_vram_gib.is_some()
                 && hardware
                     .gpus
                     .iter()
-                    .all(|gpu| gpu.free_gib * 1024.0 >= REQUIRED_FREE_MIB as f64),
+                    .all(|gpu| gpu.free_gib * 1024.0 >= nums::count_f64(REQUIRED_FREE_MIB)),
             "SM86 benchmarks require at least {REQUIRED_FREE_MIB} MiB free per RTX 3090"
         );
         bench_sm86_kernels(deadline)?
@@ -1711,7 +1750,7 @@ fn run_main() -> Result<u8> {
                 ],
             });
             let addr: std::net::SocketAddr = "127.0.0.1:0".parse()?;
-            let srv = spawn_monoio_server(addr, state, DEFAULT_MONOIO_WORKERS)?;
+            let srv = spawn_monoio_server(addr, &state, DEFAULT_MONOIO_WORKERS)?;
             let local_url = format!("http://{}/v1/responses", srv.local_addr());
             target_url = Some(sanitize_url_for_receipt(&local_url));
             (local_url, Some(srv))
@@ -1787,31 +1826,22 @@ fn run_main() -> Result<u8> {
                     timed_out = true;
                     break;
                 }
-                match run_responses_concurrency(&url, c, args.max_output_tokens, deadline) {
-                    Ok((res, errs)) => {
-                        let expired_during_row = Instant::now() >= deadline;
-                        if res.requests_failed > 0 {
-                            let sample_err = errs
-                                .first()
-                                .map_or_default(|s| format!(" ({s})"));
-                            row_failures.push(format!(
-                                "C={c}: {}/{} ok{sample_err}",
-                                res.requests_ok, res.requests_attempted
-                            ));
-                        }
-                        responses_api.push(res);
-                        if expired_during_row {
-                            timed_out = true;
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        if Instant::now() >= deadline {
-                            timed_out = true;
-                        }
-                        row_failures.push(format!("C={c}: {e}"));
-                        break;
-                    }
+                let (res, errs) =
+                    run_responses_concurrency(&url, c, args.max_output_tokens, deadline);
+                let expired_during_row = Instant::now() >= deadline;
+                if res.requests_failed > 0 {
+                    let sample_err = errs
+                        .first()
+                        .map_or_default(|s| format!(" ({s})"));
+                    row_failures.push(format!(
+                        "C={c}: {}/{} ok{sample_err}",
+                        res.requests_ok, res.requests_attempted
+                    ));
+                }
+                responses_api.push(res);
+                if expired_during_row {
+                    timed_out = true;
+                    break;
                 }
             }
             if !row_failures.is_empty() {
@@ -1845,7 +1875,7 @@ fn run_main() -> Result<u8> {
         .duration_since(UNIX_EPOCH)
         .map_or(ts_unix, |d| d.as_secs());
     let whole_cycle_elapsed = match args.cycle_start_unix {
-        Some(s) if now_unix >= s => (now_unix - s) as f64,
+        Some(s) if now_unix >= s => nums::u64_f64(now_unix - s),
         _ => bench_elapsed,
     };
 
@@ -2004,7 +2034,7 @@ fn run_main() -> Result<u8> {
         if let Some(err) = failure {
             eprintln!("ERROR: {err}");
         }
-        return Ok(exit_code as u8);
+        return Ok(u8::try_from(exit_code).unwrap_or(u8::MAX));
     }
     Ok(0)
 }
@@ -2289,8 +2319,8 @@ mod tests {
         let mut s = 0x1234_5678_9ABC_DEF0u64;
         for row in &mut g0 {
             for cell in row.iter_mut() {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-                *cell = ((s >> 63) & 1) as u8;
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                *cell = u8::from(s >> 63 == 1);
             }
         }
         let g1 = gol_step_100x100(&g0);

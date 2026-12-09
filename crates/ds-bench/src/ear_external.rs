@@ -19,6 +19,8 @@ use ds_frontend::{
 use ds_weights::GgufWeightStore;
 use serde::{Deserialize, Serialize};
 
+use crate::nums::{count_f64, id_usize, whole_index};
+
 use crate::ear::{Scope, top_tokens};
 
 const SCORED_TOKENS: usize = 128;
@@ -136,7 +138,7 @@ fn log_sum_exp(values: impl Iterator<Item = f64> + Clone) -> f64 {
 /// Same EAR@10 as `ear::compare`: both sides renormalized over the reference's top ten.
 fn score(reference: &[(u32, f64)], candidate: &[f32]) -> (f64, bool, f64) {
     let top = &reference[..TOP];
-    let logit = |id: u32| f64::from(candidate[id as usize]);
+    let logit = |id: u32| f64::from(candidate[id_usize(id)]);
     let reference_z = log_sum_exp(top.iter().map(|&(_, lp)| lp));
     let candidate_z = log_sum_exp(top.iter().map(|&(id, _)| logit(id)));
     let ear10 = top
@@ -145,23 +147,24 @@ fn score(reference: &[(u32, f64)], candidate: &[f32]) -> (f64, bool, f64) {
         .sum::<f64>()
         .min(1.0);
     let candidate_top = top_tokens(candidate);
-    let top5 = top[..5]
-        .iter()
-        .filter(|&&(id, _)| candidate_top[..5].contains(&(id as usize)))
-        .count() as f64
-        / 5.0;
-    (ear10, candidate_top[0] == top[0].0 as usize, top5)
+    let top5 = count_f64(
+        top[..5]
+            .iter()
+            .filter(|&&(id, _)| candidate_top[..5].contains(&id_usize(id)))
+            .count(),
+    ) / 5.0;
+    (ear10, candidate_top[0] == id_usize(top[0].0), top5)
 }
 
 fn summarize<'a>(positions: impl Iterator<Item = &'a Scored<'a>>) -> Summary {
     let positions: Vec<_> = positions.collect();
     let mut ear10: Vec<_> = positions.iter().map(|p| p.ear10).collect();
     ear10.sort_by(f64::total_cmp);
-    let n = ear10.len() as f64;
+    let n = count_f64(ear10.len());
     let quantile = |fraction: f64| {
-        let index = fraction * (ear10.len() - 1) as f64;
-        let lower = index.floor() as usize;
-        ear10[lower] * (1.0 - index.fract()) + ear10[index.ceil() as usize] * index.fract()
+        let index = fraction * count_f64(ear10.len() - 1);
+        let lower = whole_index(index.floor());
+        ear10[lower] * (1.0 - index.fract()) + ear10[whole_index(index.ceil())] * index.fract()
     };
     Summary {
         positions: ear10.len(),
@@ -169,11 +172,20 @@ fn summarize<'a>(positions: impl Iterator<Item = &'a Scored<'a>>) -> Summary {
         ear10_median: quantile(0.5),
         ear10_p5: quantile(0.05),
         ear10_min: ear10[0],
-        top1_agreement: positions.iter().filter(|p| p.top1_agreement).count() as f64 / n,
+        top1_agreement: count_f64(positions.iter().filter(|p| p.top1_agreement).count()) / n,
         top5_agreement: positions.iter().map(|p| p.top5_overlap).sum::<f64>() / n,
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "progress and result lines are part of the benchmark's output contract"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "loads the reference, scores every sample in order, then writes one report"
+)]
 pub(crate) fn run(
     scope: Scope,
     reference_path: &Path,
@@ -355,12 +367,14 @@ mod tests {
     #[test]
     fn identical_distributions_score_one_and_disjoint_mass_scores_low() {
         let mut logits = vec![-30.0_f32; 32];
-        let reference: Vec<_> = (0..20_u32).map(|id| (id, -(id as f64) * 0.5)).collect();
-        for &(id, lp) in &reference {
-            logits[id as usize] = lp as f32;
+        let reference: Vec<_> = (0..20_u16)
+            .map(|id| (u32::from(id), -f64::from(id) * 0.5))
+            .collect();
+        for id in 0..20_u16 {
+            logits[usize::from(id)] = -f32::from(id) * 0.5;
         }
         let (ear10, top1, top5) = score(&reference, &logits);
-        assert!((ear10 - 1.0).abs() < 1e-6 && top1 && top5 == 1.0);
+        assert!((ear10 - 1.0).abs() < 1e-6 && top1 && (top5 - 1.0).abs() < f64::EPSILON);
         logits[0] = -20.0;
         let (ear10, top1, _) = score(&reference, &logits);
         assert!(ear10 < 0.8 && !top1);

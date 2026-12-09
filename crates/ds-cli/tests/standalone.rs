@@ -14,16 +14,17 @@ impl ModelFixture {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&path).unwrap();
-        std::fs::create_dir(path.join("models")).unwrap();
+        std::fs::create_dir(&path).expect("create fixture dir");
+        std::fs::create_dir(path.join("models")).expect("create fixture models dir");
         // Exercise the production fixed path with no model-path override.
-        std::os::unix::fs::symlink("..", path.join(ds_config::DEFAULT_MODEL_DIR)).unwrap();
+        std::os::unix::fs::symlink("..", path.join(ds_config::DEFAULT_MODEL_DIR))
+            .expect("create fixture model symlink");
         // Mock generation uses text overrides; a tiny tokenizer suffices for prompts.
         std::fs::write(
             path.join("tokenizer.json"),
             r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#,
         )
-        .unwrap();
+        .expect("write fixture tokenizer");
         Self(path)
     }
 
@@ -49,8 +50,8 @@ impl Drop for ModelFixture {
 }
 
 fn successful_output(output: Output) -> (String, String) {
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
     assert!(
         output.status.success(),
         "stdout: {stdout}\nstderr: {stderr}"
@@ -407,20 +408,27 @@ impl MockServer {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
-        let mut reader = BufReader::new(child.stderr.take().unwrap());
+            .expect("spawn ds serve");
+        let mut reader = BufReader::new(child.stderr.take().expect("piped stderr"));
         let mut line = String::new();
         let port = loop {
             assert_ne!(
-                reader.read_line(&mut line).unwrap(),
+                reader.read_line(&mut line).expect("read server stderr"),
                 0,
                 "server exited: {line}"
             );
             if let Some((label, endpoint)) = line.trim().split_once(" · ")
                 && label.trim() == "Endpoint"
             {
-                let url = endpoint.strip_prefix("http://127.0.0.1:").unwrap();
-                break url.split('/').next().unwrap().parse().unwrap();
+                let url = endpoint
+                    .strip_prefix("http://127.0.0.1:")
+                    .expect("endpoint on 127.0.0.1");
+                break url
+                    .split('/')
+                    .next()
+                    .expect("split yields at least one part")
+                    .parse()
+                    .expect("endpoint port is a number");
             }
             line.clear();
         };
@@ -502,28 +510,42 @@ fn query_and_chat_fall_back_to_in_process_without_a_server() {
 fn fake_pi(model: &ModelFixture) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = model.0.join("fake-pi.mjs");
-    std::fs::write(&path, include_str!("fake_pi.mjs")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&path, include_str!("fake_pi.mjs")).expect("write fake Pi");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake Pi executable");
     path
 }
 
-fn assert_pi_report(model: &ModelFixture, local: bool) {
-    let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(model.0.join("pi-report.json")).unwrap()).unwrap();
-    let extension = report["extensionPath"].as_str().unwrap();
+/// Which backend the fake Pi was expected to talk to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PiBackend {
+    /// A private in-process bridge that must be gone after Pi exits.
+    PrivateBridge,
+    /// An already running server.
+    Remote,
+}
+
+fn assert_pi_report(model: &ModelFixture, backend: PiBackend) {
+    let report: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(model.0.join("pi-report.json")).expect("read Pi report"),
+    )
+    .expect("Pi report is JSON");
+    let extension = report["extensionPath"]
+        .as_str()
+        .expect("report has extensionPath");
     assert!(
         !std::path::Path::new(extension).exists(),
         "extension was not cleaned up"
     );
-    if local {
+    if backend == PiBackend::PrivateBridge {
         let authority = report["baseUrl"]
             .as_str()
-            .unwrap()
+            .expect("report has baseUrl")
             .strip_prefix("http://")
-            .unwrap()
+            .expect("baseUrl is http")
             .strip_suffix("/v1")
-            .unwrap();
-        let address = authority.parse().unwrap();
+            .expect("baseUrl ends in /v1");
+        let address = authority.parse().expect("baseUrl authority is a socket address");
         assert!(
             std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1))
                 .is_err(),
@@ -554,7 +576,7 @@ fn pi_local_owns_an_engine_and_cleans_up_on_success_and_failure() {
             "{stderr}"
         );
         assert!(stderr.contains("private, session-only"), "{stderr}");
-        assert_pi_report(&model, true);
+        assert_pi_report(&model, PiBackend::PrivateBridge);
         // The separately running server was not stopped by ds pi --local.
         assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok());
     }
@@ -583,7 +605,7 @@ fn pi_reuses_remote_and_does_not_load_a_local_model() {
         "{stderr}"
     );
     assert!(!stderr.contains("Loading DeepSeek"), "{stderr}");
-    assert_pi_report(&model, false);
+    assert_pi_report(&model, PiBackend::Remote);
     assert!(std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok());
 }
 
@@ -605,7 +627,7 @@ fn pi_falls_back_to_its_own_engine_when_no_server_is_available() {
         stderr.contains("no healthy remote server; loading in-process"),
         "{stderr}"
     );
-    assert_pi_report(&model, true);
+    assert_pi_report(&model, PiBackend::PrivateBridge);
 }
 
 #[test]

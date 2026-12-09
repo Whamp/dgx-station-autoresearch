@@ -99,6 +99,7 @@ impl StopSequenceMatcher {
     }
 }
 
+/// Everything needed to stream one `POST /v1/chat/completions` reply as SSE.
 pub struct ChatSseJob {
     pub completion_id: String,
     pub created: u64,
@@ -109,6 +110,21 @@ pub struct ChatSseJob {
     pub stop_sequences: Vec<String>,
     pub tokenizer: DeepSeekTokenizer,
     pub rx: flume::Receiver<StreamEvent>,
+}
+
+impl std::fmt::Debug for ChatSseJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatSseJob")
+            .field("completion_id", &self.completion_id)
+            .field("created", &self.created)
+            .field("model", &self.model)
+            .field("fallback_prompt_tokens", &self.fallback_prompt_tokens)
+            .field("thinking_enabled", &self.thinking_enabled)
+            .field("include_usage", &self.include_usage)
+            .field("stop_sequences", &self.stop_sequences)
+            .field("rx", &self.rx)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) async fn create_chat_completion_route(
@@ -196,7 +212,13 @@ pub(crate) async fn create_chat_completion_route(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_lines,
+    reason = "mirrors the ChatSseJob fields; thinking_enabled feeds \
+              DeepSeekV41OutputParser::new(bool) from ds-frontend"
+)]
 async fn collect_non_streaming_chat_completion(
     completion_id: String,
     created: u64,
@@ -408,53 +430,16 @@ async fn write_chat_chunk(
     writer.send_json_event(None, &chunk).await
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one streaming loop over engine events; splitting would scatter its shared state"
+)]
 pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) {
-    let ChatSseJob {
-        completion_id,
-        created,
-        model,
-        fallback_prompt_tokens,
-        thinking_enabled,
-        include_usage,
-        stop_sequences,
-        tokenizer,
-        rx,
-    } = job;
-
-    // Initial assistant role delta chunk (standard OpenAI Chat Completions SSE contract)
-    if !write_chat_chunk(
-        &mut writer,
-        &completion_id,
-        created,
-        &model,
-        vec![ChatCompletionChunkChoice {
-            index: 0,
-            delta: ChatCompletionDelta {
-                role: Some("assistant"),
-                ..Default::default()
-            },
-            logprobs: None,
-            finish_reason: None,
-        }],
-        None,
-    )
-    .await
-    {
-        return;
-    }
-
-    let mut dec = tokenizer.incremental_decoder();
-    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
-    let mut stopper = StopSequenceMatcher::new(stop_sequences);
-    let mut parsed_events = Vec::new();
-
-    let mut prompt_tokens = fallback_prompt_tokens;
-    let mut cached_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut reasoning_tokens = 0usize;
-    let mut tool_call_index = 0u32;
-    let mut finish_reason: &'static str = "stop";
-
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "helper of the streaming loop that borrows its separate pieces of state"
+    )]
     async fn dispatch_parsed(
         events: &mut Vec<ParsedEvent>,
         writer: &mut SseWriter,
@@ -580,6 +565,52 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
         }
         (true, false)
     }
+
+    let ChatSseJob {
+        completion_id,
+        created,
+        model,
+        fallback_prompt_tokens,
+        thinking_enabled,
+        include_usage,
+        stop_sequences,
+        tokenizer,
+        rx,
+    } = job;
+
+    // Initial assistant role delta chunk (standard OpenAI Chat Completions SSE contract)
+    if !write_chat_chunk(
+        &mut writer,
+        &completion_id,
+        created,
+        &model,
+        vec![ChatCompletionChunkChoice {
+            index: 0,
+            delta: ChatCompletionDelta {
+                role: Some("assistant"),
+                ..Default::default()
+            },
+            logprobs: None,
+            finish_reason: None,
+        }],
+        None,
+    )
+    .await
+    {
+        return;
+    }
+
+    let mut dec = tokenizer.incremental_decoder();
+    let mut parser = DeepSeekV41OutputParser::new(thinking_enabled);
+    let mut stopper = StopSequenceMatcher::new(stop_sequences);
+    let mut parsed_events = Vec::new();
+
+    let mut prompt_tokens = fallback_prompt_tokens;
+    let mut cached_tokens = 0usize;
+    let mut completion_tokens = 0usize;
+    let mut reasoning_tokens = 0usize;
+    let mut tool_call_index = 0u32;
+    let mut finish_reason: &'static str = "stop";
 
     loop {
         let ev = match writer.next_event(&rx).await {

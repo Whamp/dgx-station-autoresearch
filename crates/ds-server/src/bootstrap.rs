@@ -102,7 +102,8 @@ pub(crate) fn installer(state: &Arc<AppState>, req: &HttpRequest) -> HttpRespons
         Ok(o) => o,
         Err((code, msg)) => return HttpResponse::text(code, "text/plain; charset=utf-8", msg),
     };
-    let models = serde_json::to_string_pretty(&configuration(state, &origin)).unwrap();
+    let models = serde_json::to_string_pretty(&configuration(state, &origin))
+        .expect("serializing a JSON value to a string cannot fail");
     let context = state.engine.actual_max_context_tokens().unwrap_or(1_048_576);
     let compaction: serde_json::Map<String, Value> = state
         .served_models
@@ -126,7 +127,8 @@ pub(crate) fn installer(state: &Arc<AppState>, req: &HttpRequest) -> HttpRespons
         .replace("@@MODELS_JSON@@", &models)
         .replace(
             "@@SETTINGS_JSON@@",
-            &serde_json::to_string_pretty(&settings).unwrap(),
+            &serde_json::to_string_pretty(&settings)
+                .expect("serializing a JSON value to a string cannot fail"),
         );
     HttpResponse::text(200, "text/x-shellscript; charset=utf-8", script)
         .with_header("Cache-Control", "no-store")
