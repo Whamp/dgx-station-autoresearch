@@ -910,6 +910,15 @@ pub mod ffi {
             inverse: i32,
             stream: DsStream,
         ) -> i32;
+        /// Round indexer queries in place to the reference FP4 format (E2M1 with a power-of-two
+        /// scale per 32 values).
+        pub fn ds_indexer_round_queries_fp4_bf16(
+            q: *mut u16,
+            n_tokens: i32,
+            n_heads: i32,
+            head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
         /// RMS-normalize and rotate new KV rows, then write them to the current KV buffer and the
         /// window ring.
         pub fn ds_kv_norm_rope_write_strided_bf16(
@@ -924,6 +933,7 @@ pub mod ffi {
             head_dim: i32,
             rope_dim: i32,
             eps: f32,
+            reference_round: i32,
             stream: DsStream,
         ) -> i32;
         /// RMS-normalize and rotate new KV rows, then scatter them into each sequence slot's window
@@ -941,6 +951,7 @@ pub mod ffi {
             head_dim: i32,
             rope_dim: i32,
             eps: f32,
+            reference_round: i32,
             stream: DsStream,
         ) -> i32;
         /// Pool KV rows through the compressor state and write the normalized compressed latent.
@@ -978,6 +989,7 @@ pub mod ffi {
             index_head_dim: i32,
             rope_dim: i32,
             eps: f32,
+            reference_round: i32,
             stream: DsStream,
         ) -> i32;
         /// Append indexer keys and rotated compressed latents to the caches.
@@ -997,6 +1009,7 @@ pub mod ffi {
             index_head_dim: i32,
             rope_dim: i32,
             eps: f32,
+            reference_round: i32,
             stream: DsStream,
         ) -> i32;
         /// Write the sliding-window attention indices for each token.
@@ -3808,6 +3821,14 @@ pub fn precompute_yarn_cos_sin(
     }
     table
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "tests assert inside Result-returning test functions; a failed assertion is the test \
+              failure"
+)]
+mod kv_rounding_tests;
 
 #[cfg(test)]
 #[expect(

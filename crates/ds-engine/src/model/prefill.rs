@@ -201,6 +201,7 @@ impl RigModelRunner {
                     count_i32(ds41::HEAD_DIM),
                     count_i32(ds41::QK_ROPE_HEAD_DIM),
                     ds41::RMS_NORM_EPS,
+                    self.scratch.kv_format.kernel_flag(),
                     s,
                 )
             },
@@ -1235,6 +1236,7 @@ impl RigModelRunner {
                                     count_i32(ds41::HEAD_DIM),
                                     count_i32(ds41::QK_ROPE_HEAD_DIM),
                                     ds41::RMS_NORM_EPS,
+                                    self.scratch.kv_format.kernel_flag(),
                                     s,
                                 )
                             },
@@ -1392,6 +1394,7 @@ impl RigModelRunner {
                                 count_i32(ds41::HEAD_DIM),
                                 count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
+                                self.scratch.kv_format.kernel_flag(),
                                 s,
                             )
                         },
@@ -1506,6 +1509,7 @@ impl RigModelRunner {
                                         count_i32(ds41::INDEX_HEAD_DIM),
                                         count_i32(ds41::QK_ROPE_HEAD_DIM),
                                         ds41::RMS_NORM_EPS,
+                                        self.scratch.kv_format.kernel_flag(),
                                         s,
                                     )
                                 },
@@ -1582,6 +1586,22 @@ impl RigModelRunner {
                             },
                             "prefill_indexer_rope_q",
                         )?;
+                        if self.scratch.kv_format.rounds() {
+                            check_cuda(
+                                // SAFETY: Rounds the `sub_m` `idx_q_bf16` rows rotated above, in
+                                // place and on the same stream.
+                                unsafe {
+                                    ffi::ds_indexer_round_queries_fp4_bf16(
+                                        prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::INDEX_N_HEADS),
+                                        count_i32(ds41::INDEX_HEAD_DIM),
+                                        s,
+                                    )
+                                },
+                                "prefill_indexer_round_q",
+                            )?;
+                        }
                         let cand_mode = match lid.cmp(&ds41::CANDIDATE_SOURCE_LAYER_ID) {
                             std::cmp::Ordering::Equal => 1,
                             std::cmp::Ordering::Greater => 2,
@@ -2374,6 +2394,7 @@ impl RigModelRunner {
                                 count_i32(ds41::HEAD_DIM),
                                 count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
+                                self.scratch.kv_format.kernel_flag(),
                                 s,
                             )
                         },

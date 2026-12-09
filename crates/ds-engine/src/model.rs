@@ -11,6 +11,7 @@
 mod decode;
 mod dfly2;
 mod head_shards;
+mod kv_format;
 mod layer;
 mod live_experts;
 mod load;
@@ -36,6 +37,7 @@ use crate::nums::{
     count_i32, count_u32, exact_f32_u24, gguf_abi_id, id_usize, idx_usize, size_f32, size_f64,
 };
 pub use crate::router_audit::GgufRouterAudit;
+pub use kv_format::{KV_FORMAT_ENV, KvFormat};
 use anyhow::{Context, Result, bail, ensure};
 use ds_config::{ds41, hw::DSPARK_STAGE_GPUS};
 use ds_cuda::{
@@ -568,6 +570,8 @@ impl std::fmt::Debug for LayerWeights {
 /// Reusable GPU activation scratch buffers (allocated once at startup -> zero runtime `cudaMalloc`!).
 pub struct ScratchBuffers {
     window_ring_cap: usize,
+    /// Precision and storage of compressed KV, index keys and the window rings.
+    pub kv_format: KvFormat,
     /// Maximum rows (sequences or tokens) per step these buffers hold.
     pub max_batch: usize,
     /// Hyper-connection hidden state, `[B, 4, 5120]` BF16.
@@ -2274,6 +2278,7 @@ impl ScratchBuffers {
         Ok(Self {
             max_batch,
             window_ring_cap,
+            kv_format: KvFormat::from_env()?,
             h_hc: DeviceBuf::alloc(device_rows * hc * d)?,
             h_hc_alt: DeviceBuf::alloc(device_rows * hc * d)?,
             h_flat: DeviceBuf::alloc(device_rows * d)?,

@@ -440,6 +440,14 @@ int ds_rope_bf16(
     int inverse,
     ds_stream_t stream);
 
+// Round indexer queries in place to the reference FP4 format (E2M1, power-of-two scale per 32).
+int ds_indexer_round_queries_fp4_bf16(
+    uint16_t* q,               // [N, n_heads, head_dim] BF16
+    int n_tokens,
+    int n_heads,
+    int head_dim,
+    ds_stream_t stream);
+
 int ds_kv_norm_rope_write_strided_bf16(
     const uint16_t* src_kv,    // [N, in_stride] starting at kv offset
     int in_stride,
@@ -452,6 +460,7 @@ int ds_kv_norm_rope_write_strided_bf16(
     int head_dim,
     int rope_dim,
     float eps,
+    int reference_round,        // 1: round to the reference FP8 window format
     ds_stream_t stream);
 
 int ds_kv_norm_rope_scatter_strided_bf16(
@@ -467,6 +476,7 @@ int ds_kv_norm_rope_scatter_strided_bf16(
     int head_dim,
     int rope_dim,
     float eps,
+    int reference_round,        // 1: round to the reference FP8 window format
     ds_stream_t stream);
 
 int ds_compressor_pool_norm_bf16(
@@ -501,6 +511,7 @@ int ds_indexer_append_k_and_rope_latent_mirrored_bf16(
     int index_head_dim,
     int rope_dim,
     float eps,
+    int reference_round,            // 1: round keys and latents to the reference FP4 formats
     ds_stream_t stream);
 
 int ds_indexer_append_k_and_rope_latent_bf16(
@@ -519,6 +530,7 @@ int ds_indexer_append_k_and_rope_latent_bf16(
     int index_head_dim,
     int rope_dim,
     float eps,
+    int reference_round,            // 1: round keys and latents to the reference FP4 formats
     ds_stream_t stream);
 
 int ds_build_window_topk_idxs(

@@ -151,6 +151,110 @@ __device__ __forceinline__ float warp_reduce_max(float val) {
     return val;
 }
 
+// DeepSeek-V4.1 reference rounding of attention state (inference/kernel.py in the
+// Hugging Face release). model.py rounds three things before attention reads them:
+//   compressed KV rows: fp4_act_quant(x, 16, scale_dtype=e4m3): E2M1 with an E4M3 scale per 16;
+//   index keys and queries: fp4_act_quant(x, 32): E2M1 with a power-of-two (E8M0) scale per 32;
+//   sliding-window KV: act_quant(x, 32, "ue8m0"): E4M3 with a power-of-two scale per 32.
+// Each lane holds two consecutive values, and the lanes of one scale group are consecutive in
+// the warp, so a butterfly over the group's lanes reduces its absolute maximum. Every lane of
+// the warp must call these together. The archive builds with --use_fast_math, so divisions
+// use __fdiv_rn to keep IEEE rounding; scales that are powers of two divide exactly anyway.
+
+template <int GROUP_LANES>
+__device__ __forceinline__ float ds_group_absmax(float2 v) {
+    float m = fmaxf(fabsf(v.x), fabsf(v.y));
+#pragma unroll
+    for (int offset = 1; offset < GROUP_LANES; offset <<= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+    }
+    return m;
+}
+
+// 2^ceil(log2(x)) for a positive normal x, computed from the bits as kernel.py's
+// fast_round_scale does.
+__device__ __forceinline__ float ds_pow2_ceil(float x) {
+    const uint32_t bits = __float_as_uint(x);
+    const uint32_t biased = ((bits >> 23) & 0xffu) + ((bits & 0x7fffffu) != 0u ? 1u : 0u);
+    return __uint_as_float(biased << 23);
+}
+
+// E4M3 round-to-nearest-even with saturation, returned as a float.
+__device__ __forceinline__ float ds_e4m3_round(float v) {
+    const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(q, __NV_E4M3)));
+}
+
+// E2M1 code of v with round-to-nearest-even and saturation at +-6. Bit 3 is the sign; bits
+// 0..2 index the magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6 (the PyTorch float4_e2m1fn encoding).
+__device__ __forceinline__ uint32_t ds_e2m1_code(float v) {
+    const float a = fminf(fabsf(v), 6.0f);
+    uint32_t m;
+    if (a < 2.0f) {
+        m = static_cast<uint32_t>(rintf(a * 2.0f));        // steps of 0.5; rintf ties to even
+    } else if (a < 4.0f) {
+        m = static_cast<uint32_t>(rintf(a)) + 2u;          // 2, 3, 4
+    } else {
+        m = static_cast<uint32_t>(rintf(a * 0.5f)) + 4u;   // 4, 6
+    }
+    return m | (signbit(v) ? 8u : 0u);
+}
+
+__device__ __forceinline__ float ds_e2m1_value(uint32_t code) {
+    const uint32_t m = code & 7u;
+    // 0, 0.5, 1, 1.5 below code 4; then 2, 3, 4, 6.
+    const float mag = m < 4u ? 0.5f * static_cast<float>(m)
+                             : static_cast<float>(2u << ((m - 4u) >> 1)) * ((m & 1u) ? 1.5f : 1.0f);
+    return (code & 8u) ? -mag : mag;
+}
+
+// Compressed KV: E2M1 with an E4M3 scale per 16 values (8 lanes). Training keeps even an
+// all-zero group's scale nonzero, hence the 6 * 2^-9 floor.
+__device__ __forceinline__ float ds_fp4_e4m3_scale_16(float2 v) {
+    const float amax = fmaxf(ds_group_absmax<8>(v), 6.0f * 0x1p-9f);
+    return ds_e4m3_round(__fdiv_rn(amax, 6.0f));
+}
+
+// Index keys and queries: E2M1 with a power-of-two scale per 32 values (16 lanes).
+__device__ __forceinline__ float ds_fp4_e8m0_scale_32(float2 v) {
+    const float amax = fmaxf(ds_group_absmax<16>(v), 6.0f * 0x1p-126f);
+    return ds_pow2_ceil(__fmul_rn(amax, 1.0f / 6.0f));
+}
+
+// Sliding-window KV: E4M3 with a power-of-two scale per 32 values (16 lanes).
+__device__ __forceinline__ float ds_fp8_e8m0_scale_32(float2 v) {
+    const float amax = fmaxf(ds_group_absmax<16>(v), 1e-4f);
+    return ds_pow2_ceil(__fmul_rn(amax, 1.0f / 448.0f));
+}
+
+__device__ __forceinline__ float2 ds_round_fp4_pair(float2 v, float scale) {
+    return make_float2(
+        __fmul_rn(ds_e2m1_value(ds_e2m1_code(__fdiv_rn(v.x, scale))), scale),
+        __fmul_rn(ds_e2m1_value(ds_e2m1_code(__fdiv_rn(v.y, scale))), scale));
+}
+
+__device__ __forceinline__ float2 ds_round_fp8_pair(float2 v, float scale) {
+    const float lo = fminf(fmaxf(__fdiv_rn(v.x, scale), -448.0f), 448.0f);
+    const float hi = fminf(fmaxf(__fdiv_rn(v.y, scale), -448.0f), 448.0f);
+    return make_float2(__fmul_rn(ds_e4m3_round(lo), scale), __fmul_rn(ds_e4m3_round(hi), scale));
+}
+
+// The rounded values below are exact in BF16, so the BF16 store after them adds no rounding.
+__device__ __forceinline__ __nv_bfloat162 ds_reference_round_compressed_kv(__nv_bfloat162 v) {
+    const float2 f = __bfloat1622float2(v);
+    return __float22bfloat162_rn(ds_round_fp4_pair(f, ds_fp4_e4m3_scale_16(f)));
+}
+
+__device__ __forceinline__ __nv_bfloat162 ds_reference_round_index(__nv_bfloat162 v) {
+    const float2 f = __bfloat1622float2(v);
+    return __float22bfloat162_rn(ds_round_fp4_pair(f, ds_fp4_e8m0_scale_32(f)));
+}
+
+__device__ __forceinline__ __nv_bfloat162 ds_reference_round_window(__nv_bfloat162 v) {
+    const float2 f = __bfloat1622float2(v);
+    return __float22bfloat162_rn(ds_round_fp8_pair(f, ds_fp8_e8m0_scale_32(f)));
+}
+
 static constexpr uint32_t DS_INVALID_TOKEN_ID = 0xFFFFFFFFu;
 
 __device__ __forceinline__ bool ds_argmax_better(

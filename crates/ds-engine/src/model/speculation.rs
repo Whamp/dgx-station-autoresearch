@@ -813,6 +813,7 @@ impl RigModelRunner {
                         count_i32(ds41::HEAD_DIM),
                         count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
+                        self.scratch.kv_format.kernel_flag(),
                         stage_stream.raw(),
                     )
                 },
@@ -1115,6 +1116,7 @@ impl RigModelRunner {
                     count_i32(ds41::HEAD_DIM),
                     count_i32(ds41::QK_ROPE_HEAD_DIM),
                     ds41::RMS_NORM_EPS,
+                    self.scratch.kv_format.kernel_flag(),
                     stage.aux_stream.raw(),
                 )
             },

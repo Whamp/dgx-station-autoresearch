@@ -1750,7 +1750,8 @@ __global__ void kv_norm_rope_write_strided_bf16_kernel(
     uint16_t* __restrict__ window_kv_slot0,
     int head_dim,
     int rope_dim,
-    float eps) {
+    float eps,
+    int reference_round) {
     int tok = blockIdx.x;
     int tid = threadIdx.x;
     int dim2 = head_dim >> 1;
@@ -1790,6 +1791,8 @@ __global__ void kv_norm_rope_write_strided_bf16_kernel(
             float2 nf = __bfloat1622float2(normed);
             normed = __floats2bfloat162_rn(nf.x * c - nf.y * s, nf.x * s + nf.y * c);
         }
+        // Every lane takes this branch: the launcher requires head_dim == 2 * blockDim.x.
+        if (reference_round) normed = ds_reference_round_window(normed);
         d2[tid] = normed;
         if (tok == 0 && window_kv_slot0 != nullptr) {
             reinterpret_cast<__nv_bfloat162*>(window_kv_slot0)[tid] = normed;
@@ -1809,7 +1812,8 @@ __global__ void kv_norm_rope_scatter_strided_bf16_kernel(
     int window_size,
     int head_dim,
     int rope_dim,
-    float eps) {
+    float eps,
+    int reference_round) {
     int tok = blockIdx.x;
     int tid = threadIdx.x;
     int dim2 = head_dim >> 1;
@@ -1847,6 +1851,8 @@ __global__ void kv_norm_rope_scatter_strided_bf16_kernel(
             float2 nf = __bfloat1622float2(normed);
             normed = __floats2bfloat162_rn(nf.x * c - nf.y * s, nf.x * s + nf.y * c);
         }
+        // Every lane takes this branch: the launcher requires head_dim == 2 * blockDim.x.
+        if (reference_round) normed = ds_reference_round_window(normed);
         int seq_slot = seq_slots[tok];
         int ring_slot = pos % window_size;
         __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(
@@ -1968,7 +1974,8 @@ __global__ void indexer_append_k_and_rope_latent_bf16_kernel(
     int head_dim,
     int index_head_dim,
     int rope_dim,
-    float eps) {
+    float eps,
+    int reference_round) {
     int tok = blockIdx.x;
     int tid = threadIdx.x; // 0..255
     int pos = pos_ids[tok];
@@ -2006,6 +2013,8 @@ __global__ void indexer_append_k_and_rope_latent_bf16_kernel(
             float2 nf = __bfloat1622float2(kn);
             kn = __floats2bfloat162_rn(nf.x * c - nf.y * s, nf.x * s + nf.y * c);
         }
+        // Warps 0 and 1 take this branch whole: the launcher requires index_head_dim == 128.
+        if (reference_round) kn = ds_reference_round_index(kn);
         size_t k_off = (static_cast<size_t>(seq_slot) * max_comp_len + comp_slot) * index_head_dim;
         __nv_bfloat162* kdst = reinterpret_cast<__nv_bfloat162*>(index_k_cache + k_off);
         kdst[tid] = kn;
@@ -2026,6 +2035,8 @@ __global__ void indexer_append_k_and_rope_latent_bf16_kernel(
             float2 lf = __bfloat1622float2(lv);
             lv = __floats2bfloat162_rn(lf.x * c - lf.y * s, lf.x * s + lf.y * c);
         }
+        // Every lane takes this branch: the launcher requires head_dim == 2 * blockDim.x.
+        if (reference_round) lv = ds_reference_round_compressed_kv(lv);
         __nv_bfloat162* cdst = reinterpret_cast<__nv_bfloat162*>(
             compress_kv_cache + (static_cast<size_t>(seq_slot) * max_comp_len + comp_slot) * head_dim);
         cdst[tid] = lv;
@@ -4831,6 +4842,23 @@ int ds_rope_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+// Indexer queries get the same FP4 rounding as index keys before scoring (model.py Indexer).
+__global__ void __launch_bounds__(256) indexer_round_queries_fp4_bf16_kernel(uint16_t* __restrict__ q) {
+    const size_t pair = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(q) + pair;
+    *p = ds_reference_round_index(*p);
+}
+
+int ds_indexer_round_queries_fp4_bf16(uint16_t* q, int n_tokens, int n_heads, int head_dim, ds_stream_t stream) {
+    if (n_tokens <= 0) return 0;
+    // Whole blocks keep every lane of each 16-lane scale group active.
+    const size_t pairs = static_cast<size_t>(n_tokens) * n_heads * head_dim / 2;
+    if (head_dim % 32 != 0 || pairs % 256 != 0) return static_cast<int>(cudaErrorInvalidValue);
+    indexer_round_queries_fp4_bf16_kernel<<<static_cast<unsigned>(pairs / 256), 256, 0,
+                                            static_cast<cudaStream_t>(stream)>>>(q);
+    return static_cast<int>(cudaGetLastError());
+}
+
 int ds_kv_norm_rope_write_strided_bf16(
     const uint16_t* src_kv,
     int in_stride,
@@ -4843,10 +4871,13 @@ int ds_kv_norm_rope_write_strided_bf16(
     int head_dim,
     int rope_dim,
     float eps,
+    int reference_round,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
+    if (head_dim != 512) return static_cast<int>(cudaErrorInvalidValue);
     kv_norm_rope_write_strided_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, dst_kv_cur, window_kv_slot0, head_dim, rope_dim, eps);
+        src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, dst_kv_cur, window_kv_slot0, head_dim, rope_dim, eps,
+        reference_round);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4863,11 +4894,13 @@ int ds_kv_norm_rope_scatter_strided_bf16(
     int head_dim,
     int rope_dim,
     float eps,
+    int reference_round,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
+    if (head_dim != 512) return static_cast<int>(cudaErrorInvalidValue);
     kv_norm_rope_scatter_strided_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, seq_slots, window_kv_layer,
-        window_size, head_dim, rope_dim, eps);
+        window_size, head_dim, rope_dim, eps, reference_round);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4964,12 +4997,14 @@ int ds_indexer_append_k_and_rope_latent_mirrored_bf16(
     int index_head_dim,
     int rope_dim,
     float eps,
+    int reference_round,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
+    if (head_dim != 512 || index_head_dim != 128) return static_cast<int>(cudaErrorInvalidValue);
     indexer_append_k_and_rope_latent_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_k_raw_f32, idx_k_norm_w, comp_latent, cos_sin, pos_ids, seq_slots,
         index_k_cache, index_k_mirror, compress_kv_cache, max_comp_len, compress_ratio,
-        head_dim, index_head_dim, rope_dim, eps);
+        head_dim, index_head_dim, rope_dim, eps, reference_round);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4989,11 +5024,12 @@ int ds_indexer_append_k_and_rope_latent_bf16(
     int index_head_dim,
     int rope_dim,
     float eps,
+    int reference_round,
     ds_stream_t stream) {
     return ds_indexer_append_k_and_rope_latent_mirrored_bf16(
         idx_k_raw_f32, idx_k_norm_w, comp_latent, cos_sin, pos_ids, seq_slots,
         index_k_cache, nullptr, compress_kv_cache, max_comp_len, n_tokens, compress_ratio,
-        head_dim, index_head_dim, rope_dim, eps, stream);
+        head_dim, index_head_dim, rope_dim, eps, reference_round, stream);
 }
 
 int ds_build_window_topk_idxs_ring(
