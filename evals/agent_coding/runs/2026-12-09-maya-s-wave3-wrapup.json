@@ -1,0 +1,110 @@
+{
+ "model": "Maya-S (DeepSeek-V4.1-Flash-1017-GGUF, 166 GiB)",
+ "host": "gargantua 4x RTX 3090",
+ "config": "--max-context 256k --max-num-seqs 8, DSpark-5 on, greedy, 22K real-Pi cron_next cut",
+ "prefill_stage_ms_per_segment_steady": {
+  "gpu0": 977.4,
+  "gpu1": 827.9,
+  "gpu2": 713.2,
+  "gpu3": 792.2
+ },
+ "prefill_stage_ms_first_segment": {
+  "gpu0": 1162.2,
+  "gpu1": 867.4,
+  "gpu2": 770.4,
+  "gpu3": 891.4
+ },
+ "prefill_gpu0_hot_layers_ms": {
+  "layer0_steady": 100.5,
+  "layer0_first": 275.3,
+  "layer1_engram": 166.4
+ },
+ "cold_ttft_s": {
+  "lint": 28.12,
+  "pre_lint": 28.14
+ },
+ "layer_skip_decision": "not built: GPU0 (layers 0-9) bounds the pipeline; skippable layers 21-39 are on GPUs 2-3",
+ "lint": {
+  "clippy_warnings_before": 5655,
+  "clippy_warnings_after": 0,
+  "files_changed_approx": 60
+ },
+ "c1_decode_tps": {
+  "lint": [
+   57.14,
+   57.12,
+   55.43
+  ],
+  "pre_lint": [
+   56.84,
+   56.99,
+   55.31
+  ]
+ },
+ "c1_ttft_ms": {
+  "lint": [
+   121.2,
+   115,
+   113.7
+  ],
+  "pre_lint": [
+   115.3,
+   109.2,
+   115.7
+  ]
+ },
+ "c4": {
+  "lint": {
+   "agg_tps": 96.65,
+   "per_stream": [
+    25.03,
+    24.97,
+    25.04,
+    24.95
+   ]
+  },
+  "pre_lint": {
+   "agg_tps": 75.91,
+   "per_stream": [
+    19.51,
+    24.81,
+    24.86,
+    24.77
+   ]
+  }
+ },
+ "ear10": {
+  "needle": [
+   0.997123,
+   0.970732
+  ],
+  "rust": [
+   0.998954,
+   0.990899
+  ],
+  "rust_fixed_alt_seen": 0.99887,
+  "order": "[fixed, free]"
+ },
+ "tests": {
+  "ds_cuda": "25 passed, 2 ignored",
+  "cpu": "pass except pre-existing mix_128g_maps_real_pack_and_fits_weight_budget (needs Mix-128G)",
+  "specs": "26 configs + 41 mutations",
+  "clippy": "-D warnings exit 0"
+ },
+ "ring_spec": {
+  "module": "specs/GgufDecodeRing.tla",
+  "distinct_states": 370157,
+  "mutations": [
+   "BrokenStart",
+   "BrokenDone",
+   "BrokenUsed"
+  ],
+  "conform_trace": "none (plan logic is in CUDA)"
+ },
+ "bug_fixed": "/v1/responses unknown message role looped forever; now HTTP 400",
+ "not_measured": [
+  "C8 for lint vs pre-lint (boot 184-187 s exceeded the wave budget)",
+  "GPU0 rebalance experiment"
+ ],
+ "raw_dir": "/home/will/tmp/maya-s-w3/results (lint_q1, pre_q1, lint_conc2, pre_conc2, pp_base1)"
+}
