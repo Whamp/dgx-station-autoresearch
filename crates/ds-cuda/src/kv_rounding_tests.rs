@@ -1,6 +1,7 @@
 //! GPU checks that the attention-state writers round exactly as DeepSeek-V4.1's reference
-//! `inference/kernel.py` does. The CPU model below follows kernel.py's definitions with
-//! table searches, independent of the CUDA helpers' arithmetic.
+//! `inference/kernel.py` does, and that packed FP4 rows decode to the same values everywhere
+//! they are read. The CPU model below follows kernel.py's definitions with table searches,
+//! independent of the CUDA helpers' arithmetic.
 
 use super::*;
 use half::bf16;
@@ -243,5 +244,268 @@ fn kv_writers_round_window_and_compressed_rows_like_the_reference() -> Result<()
     let compressed = reference_compressed_kv(&plain[3], &table);
     assert!(changed(&compressed, &plain[3]) > 500);
     assert_matches("compressed KV", &rounded[3], &compressed);
+    Ok(())
+}
+
+const PACKED_KV_BYTES: usize = 288;
+const PACKED_INDEX_BYTES: usize = 68;
+
+fn e2m1_code_value(nibble: u8) -> f32 {
+    let magnitude = E2M1_MAGNITUDES[usize::from(nibble & 7)];
+    if nibble & 8 == 0 { magnitude } else { -magnitude }
+}
+
+/// Decodes packed rows: `codes` bytes of two E2M1 values each (low nibble first), then one
+/// scale byte per `group` values. The products are exact in BF16.
+fn decode_packed(bytes: &[u8], values: usize, group: usize, scale: impl Fn(u8) -> f32) -> Vec<u16> {
+    let row_bytes = values / 2 + values / group;
+    bytes
+        .chunks(row_bytes)
+        .flat_map(|row| {
+            let (codes, scales) = row.split_at(values / 2);
+            let scale = &scale;
+            (0..values).map(move |i| {
+                let code = codes[i / 2] >> (4 * (i % 2));
+                bf16::from_f32(e2m1_code_value(code & 15) * scale(scales[i / group])).to_bits()
+            })
+        })
+        .collect()
+}
+
+fn decode_packed_kv(bytes: &[u8], table: &[f32]) -> Vec<u16> {
+    decode_packed(bytes, 512, 16, |b| {
+        let magnitude = table[usize::from(b & 0x7f)];
+        if b & 0x80 == 0 { magnitude } else { -magnitude }
+    })
+}
+
+fn decode_packed_index(bytes: &[u8]) -> Vec<u16> {
+    decode_packed(bytes, 128, 32, |b| f32::from_bits(u32::from(b) << 23))
+}
+
+fn as_bytes(words: &[u16]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn as_words(bytes: &[u8]) -> Vec<u16> {
+    bytes.chunks(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()
+}
+
+/// Deterministic bytes; `scale_range` bounds every row's trailing scale bytes.
+fn packed_rows(rows: usize, row_bytes: usize, codes: usize, scale_range: (u8, u8), seed: u32) -> Vec<u8> {
+    let mut state = seed;
+    let mut next = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        u8::try_from(state >> 24).unwrap_or(0)
+    };
+    (0..rows * row_bytes)
+        .map(|i| {
+            let byte = next();
+            if i % row_bytes < codes {
+                byte
+            } else {
+                scale_range.0 + byte % (scale_range.1 - scale_range.0)
+            }
+        })
+        .collect()
+}
+
+/// BF16 values in [-1, 1).
+fn unit_bf16(count: usize, seed: u32) -> Vec<u16> {
+    let mut state = seed;
+    (0..count)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = f32::from(u16::try_from(state >> 16).unwrap_or(0)) / 32768.0 - 1.0;
+            bf16::from_f32(unit).to_bits()
+        })
+        .collect()
+}
+
+#[test]
+fn packed_writer_rows_decode_to_the_rounded_rows() -> Result<()> {
+    const TOKENS: usize = 2;
+    let table = e4m3_table();
+    let rig = RigCluster::init()?;
+    let stream = rig.create_stream()?;
+    let index_norm = DeviceBuf::from_slice(&pseudo_random_bf16(128, 5), &stream)?;
+    let cos_sin: Vec<f32> = (0..TOKENS * 64).map(|i| if i % 2 == 0 { 0.6 } else { 0.8 }).collect();
+    let cos_sin = DeviceBuf::from_slice(&cos_sin, &stream)?;
+    let positions = DeviceBuf::from_slice(&[0_i32, 1], &stream)?;
+    let slots = DeviceBuf::from_slice(&[0_i32, 0], &stream)?;
+    let latent = DeviceBuf::from_slice(&pseudo_random_bf16(TOKENS * 512, 13), &stream)?;
+    let raw_keys = DeviceBuf::from_slice(&floats(&pseudo_random_bf16(TOKENS * 128, 17)), &stream)?;
+    let mut written = Vec::new();
+    for (format, key_words, row_words) in [(1, 128, 512), (2, PACKED_INDEX_BYTES / 2, PACKED_KV_BYTES / 2)] {
+        let mut keys = DeviceBuf::<u16>::alloc(TOKENS * key_words)?;
+        let mut compressed = DeviceBuf::<u16>::alloc(TOKENS * row_words)?;
+        check_cuda(
+            // SAFETY: Ratio 1 appends both tokens to slot 0, whose caches hold two rows of this
+            // format's width; the inputs hold two rows of 128 keys and 512 latent values.
+            unsafe {
+                ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                    raw_keys.as_ptr(), index_norm.as_ptr(), latent.as_ptr(), cos_sin.as_ptr(),
+                    positions.as_ptr(), slots.as_ptr(), keys.as_mut_ptr(), compressed.as_mut_ptr(),
+                    2, 2, 1, 512, 128, 64, 1e-6, format, stream.raw(),
+                )
+            },
+            "compressed KV and index key writer",
+        )?;
+        let mut host = [vec![0_u16; TOKENS * key_words], vec![0; TOKENS * row_words]];
+        keys.copy_to_host(&mut host[0], &stream)?;
+        compressed.copy_to_host(&mut host[1], &stream)?;
+        written.push(host);
+    }
+    let [rounded, packed] = [&written[0], &written[1]];
+    assert_eq!(decode_packed_index(&as_bytes(&packed[0])), rounded[0], "index keys");
+    assert_eq!(decode_packed_kv(&as_bytes(&packed[1]), &table), rounded[1], "compressed KV");
+
+    // The decode-row gather expands packed rows to the same BF16 values on the GPU.
+    let source = DeviceBuf::from_slice(&packed[1], &stream)?;
+    let slot = DeviceBuf::from_slice(&[0_i32], &stream)?;
+    let mut ids = vec![0_i32; 640];
+    ids[128] = 129; // compressed row 1, then row 0
+    ids[129] = 128;
+    let ids = DeviceBuf::from_slice(&ids, &stream)?;
+    let mut gathered = DeviceBuf::<u16>::alloc(512 * 512)?;
+    let mut local = DeviceBuf::<i32>::alloc(640)?;
+    check_cuda(
+        // SAFETY: One decode row: 640 ids, a 512-row BF16 output and two packed source rows.
+        unsafe {
+            ffi::ds_gather_decode_compressed_rows(
+                source.as_ptr(), slot.as_ptr(), ids.as_ptr(), gathered.as_mut_ptr(),
+                local.as_mut_ptr(), 128, 2, 1, 1, stream.raw(),
+            )
+        },
+        "gather packed rows",
+    )?;
+    let mut host = vec![0_u16; 2 * 512];
+    gathered.copy_to_host(&mut host, &stream)?;
+    assert_eq!(host[..512], rounded[1][512..], "gathered row 1");
+    assert_eq!(host[512..], rounded[1][..512], "gathered row 0");
+    Ok(())
+}
+
+#[test]
+fn attention_reads_packed_rows_as_their_bf16_values() -> Result<()> {
+    const SLOTS: usize = 2;
+    const RING: usize = 128;
+    const COMP: usize = 600;
+    const TOPK: usize = RING + 512;
+    let table = e4m3_table();
+    let rig = RigCluster::init()?;
+    let stream = rig.create_stream()?;
+    let packed = packed_rows(SLOTS * COMP, PACKED_KV_BYTES, 256, (0x28, 0x40), 21);
+    let packed_dev = DeviceBuf::from_slice(&as_words(&packed), &stream)?;
+    let bf16_dev = DeviceBuf::from_slice(&decode_packed_kv(&packed, &table), &stream)?;
+    let window = DeviceBuf::from_slice(&unit_bf16(SLOTS * RING * 512, 23), &stream)?;
+    let cos_sin: Vec<f32> = (0_u16..64 * 64).map(|i| (f32::from(i) * 0.37).sin()).collect();
+    let cos_sin = DeviceBuf::from_slice(&cos_sin, &stream)?;
+    // m = 1 takes the split-KV kernel, 32 the one-warpgroup fused kernel, 64 the shared-head
+    // fused kernel, and 8 heads the per-warp kernel that loads rows with __ldg.
+    for (m, heads) in [(1, 64), (3, 16), (32, 64), (64, 64), (4, 8)] {
+        let q = DeviceBuf::from_slice(&unit_bf16(m * heads * 512, 29), &stream)?;
+        let sink = DeviceBuf::from_slice(&vec![0.25_f32; heads], &stream)?;
+        let slots: Vec<i32> = (0..m).map(|r| i32::try_from(r % SLOTS).unwrap_or(0)).collect();
+        let positions: Vec<i32> = (0..m).map(|r| i32::try_from(r % 64).unwrap_or(0)).collect();
+        let ids: Vec<i32> = (0..m * TOPK)
+            .map(|i| {
+                let (row, k) = (i / TOPK, i % TOPK);
+                if k % 97 == 5 {
+                    -1
+                } else if k < RING {
+                    i32::try_from(k).unwrap_or(0)
+                } else {
+                    i32::try_from(RING + (row * 37 + k * 13) % COMP).unwrap_or(0)
+                }
+            })
+            .collect();
+        let (slots, positions, ids) = (
+            DeviceBuf::from_slice(&slots, &stream)?,
+            DeviceBuf::from_slice(&positions, &stream)?,
+            DeviceBuf::from_slice(&ids, &stream)?,
+        );
+        let mut outputs = Vec::new();
+        for (rows, comp_packed) in [(&bf16_dev, 0), (&packed_dev, 1)] {
+            let mut out = DeviceBuf::<u16>::alloc(m * heads * 512)?;
+            check_cuda(
+                // SAFETY: `q` and `out` hold `m` rows of `heads` 512-wide heads, the window
+                // holds `RING` rows per slot, `rows` holds `COMP` rows per slot in the format
+                // `comp_packed` names, and every id is -1, a window row or RING + a row below COMP.
+                unsafe {
+                    ffi::ds_sparse_mla_attn_rope_dual_bf16(
+                        q.as_ptr(), window.as_ptr(), rows.as_ptr(), slots.as_ptr(), sink.as_ptr(),
+                        ids.as_ptr(), cos_sin.as_ptr(), positions.as_ptr(), out.as_mut_ptr(),
+                        i32::try_from(m)?, i32::try_from(heads)?, 512, 64, i32::try_from(RING)?,
+                        i32::try_from(COMP)?, comp_packed, i32::try_from(TOPK)?, 0.044_194_173,
+                        stream.raw(),
+                    )
+                },
+                "dual attention",
+            )?;
+            let mut host = vec![0_u16; m * heads * 512];
+            out.copy_to_host(&mut host, &stream)?;
+            outputs.push(host);
+        }
+        assert!(outputs[0].iter().any(|&bits| bits != 0), "m={m}: attention wrote nothing");
+        assert_eq!(outputs[0], outputs[1], "m={m} heads={heads}");
+    }
+    Ok(())
+}
+
+#[test]
+fn indexer_scores_packed_keys_as_their_bf16_values() -> Result<()> {
+    const MAX_COMP: usize = 4096;
+    const CAND_TOPK: usize = 128;
+    const MAX_CAND: usize = MAX_COMP / 8;
+    const ROW: usize = 128 + 512;
+    let rig = RigCluster::init()?;
+    let stream = rig.create_stream()?;
+    let packed = packed_rows(2 * MAX_COMP, PACKED_INDEX_BYTES, 64, (118, 132), 31);
+    let packed_dev = DeviceBuf::from_slice(&as_words(&packed), &stream)?;
+    let bf16_dev = DeviceBuf::from_slice(&decode_packed_index(&packed), &stream)?;
+    // One token takes the per-token kernels, 4 the query-tiled kernel (shared keys for one
+    // slot, per-warp keys for two), 16 the 16-query tile. Mode 1 scores every key and picks
+    // candidate blocks; mode 2 scores only those blocks.
+    for (n, two_slots) in [(1, false), (4, false), (4, true), (16, true)] {
+        let q = DeviceBuf::from_slice(&unit_bf16(n * 32 * 128, 37), &stream)?;
+        let weights: Vec<f32> = floats(&unit_bf16(n * 32, 41));
+        let weights = DeviceBuf::from_slice(&weights, &stream)?;
+        let positions: Vec<i32> = (0..n).map(|t| i32::try_from(3000 + 7 * t).unwrap_or(0)).collect();
+        let slots: Vec<i32> = (0..n).map(|t| i32::from(two_slots && t % 2 == 1)).collect();
+        let (positions, slots) = (DeviceBuf::from_slice(&positions, &stream)?, DeviceBuf::from_slice(&slots, &stream)?);
+        let mut results = Vec::new();
+        for (keys, keys_packed) in [(&bf16_dev, 0), (&packed_dev, 1)] {
+            let mut scores = DeviceBuf::<f32>::alloc(n * MAX_COMP)?;
+            let mut block_scores = DeviceBuf::<f32>::alloc(n * MAX_CAND)?;
+            let mut blocks = DeviceBuf::<i32>::alloc(n * CAND_TOPK)?;
+            let mut chosen = Vec::new();
+            for mode in [1, 2] {
+                let mut ids = DeviceBuf::<i32>::alloc(n * ROW)?;
+                check_cuda(
+                    // SAFETY: Every buffer holds `n` rows of the width passed beside it, and
+                    // `keys` holds MAX_COMP rows per slot for slots 0 and 1 in the format
+                    // `keys_packed` names.
+                    unsafe {
+                        ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                            q.as_ptr(), weights.as_ptr(), keys.as_ptr(), positions.as_ptr(),
+                            slots.as_ptr(), scores.as_mut_ptr(), block_scores.as_mut_ptr(),
+                            blocks.as_mut_ptr(), ids.as_mut_ptr(), i32::try_from(n)?, 128, 128, 512,
+                            1, i32::try_from(MAX_COMP)?, i32::try_from(MAX_COMP)?,
+                            i32::try_from(MAX_CAND)?, i32::try_from(MAX_CAND)?,
+                            i32::try_from(CAND_TOPK)?, 8, mode, 32, 128, keys_packed, stream.raw(),
+                        )
+                    },
+                    "indexer scoring",
+                )?;
+                let mut host = vec![0_i32; n * ROW];
+                ids.copy_to_host(&mut host, &stream)?;
+                chosen.push(host);
+            }
+            results.push(chosen);
+        }
+        assert!(results[0][0].iter().any(|&id| id > 128), "n={n}: no compressed rows chosen");
+        assert_eq!(results[0], results[1], "n={n} two_slots={two_slots}");
+    }
     Ok(())
 }

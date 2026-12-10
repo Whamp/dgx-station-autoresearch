@@ -971,7 +971,8 @@ pub mod ffi {
             stream: DsStream,
         ) -> i32;
         /// Append indexer keys and rotated compressed latents to the caches, also writing the keys
-        /// to `index_k_mirror`.
+        /// to `index_k_mirror`. `kv_format` is 0 for BF16, 1 for reference-rounded BF16 and 2
+        /// for packed FP4 rows (288-byte compressed rows, 68-byte index key rows).
         pub fn ds_indexer_append_k_and_rope_latent_mirrored_bf16(
             idx_k_raw_f32: *const f32,
             idx_k_norm_w: *const u16,
@@ -989,7 +990,7 @@ pub mod ffi {
             index_head_dim: i32,
             rope_dim: i32,
             eps: f32,
-            reference_round: i32,
+            kv_format: i32,
             stream: DsStream,
         ) -> i32;
         /// Append indexer keys and rotated compressed latents to the caches.
@@ -1009,7 +1010,7 @@ pub mod ffi {
             index_head_dim: i32,
             rope_dim: i32,
             eps: f32,
-            reference_round: i32,
+            kv_format: i32,
             stream: DsStream,
         ) -> i32;
         /// Write the sliding-window attention indices for each token.
@@ -1074,6 +1075,7 @@ pub mod ffi {
             cand_mode: i32,
             index_n_heads: i32,
             index_head_dim: i32,
+            keys_packed: i32,
             stream: DsStream,
         ) -> i32;
         /// Two-level Lightning Indexer with candidate block pre-filtering.
@@ -1099,6 +1101,7 @@ pub mod ffi {
             cand_mode: i32,
             index_n_heads: i32,
             index_head_dim: i32,
+            keys_packed: i32,
             stream: DsStream,
         ) -> i32;
         /// Average the Hyper-Connection copies of each token into `out_main_hidden`.
@@ -1278,6 +1281,7 @@ pub mod ffi {
             local_ids: *mut i32,
             ring: i32,
             max_rows: i32,
+            source_packed: i32,
             rows: i32,
             stream: DsStream,
         ) -> i32;
@@ -1299,6 +1303,7 @@ pub mod ffi {
             rope_dim: i32,
             window_size: i32,
             max_comp_len: i32,
+            comp_packed: i32,
             topk: i32,
             softmax_scale: f32,
             stream: DsStream,
@@ -6883,6 +6888,7 @@ mod tests {
                         1, // cand_mode=1 (Layer 20 candidate source)
                         i32_of(n_heads),
                         i32_of(d_idx),
+                        0,
                         st.raw(),
                     )
                 },
@@ -6916,6 +6922,7 @@ mod tests {
                         2, // cand_mode=2 (Layer 24 candidate consumer)
                         i32_of(n_heads),
                         i32_of(d_idx),
+                        0,
                         st.raw(),
                     )
                 },

@@ -1,4 +1,4 @@
-//! Immutable host copies of populated native BF16 KV rows and index keys.
+//! Immutable host copies of populated native KV rows and index keys, in the storage format.
 use std::sync::Arc;
 
 use anyhow::{Context, Result};

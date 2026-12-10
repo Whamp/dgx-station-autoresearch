@@ -3,8 +3,8 @@
 //! The rig has no swap. When free RAM falls below the prefix reserve, the prefix
 //! cache writes snapshot parts to files on the repository's `NVMe` drive instead of
 //! skipping or dropping them, the way Project Maya parks conversations past its RAM
-//! cap. A restore reads back only the rows it needs. The files hold the same BF16
-//! words, so a restore from disk is exact. They last one server run: opening the
+//! cap. A restore reads back only the rows it needs. The files hold the same words
+//! as host memory (BF16 values or packed FP4 rows), so a restore from disk is exact. They last one server run: opening the
 //! tier empties the folder.
 
 use std::fs::{self, File, OpenOptions};

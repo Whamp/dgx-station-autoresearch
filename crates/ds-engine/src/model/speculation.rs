@@ -1168,7 +1168,8 @@ impl RigModelRunner {
                     count_i32(ds41::QK_ROPE_HEAD_DIM),
                     count_i32(WINDOW_RING_CAP),
                     0,
-                    // comp_kv_seq = dsp.self_kv directly!
+                    // comp_kv_seq = dsp.self_kv directly; its rows are BF16 in every format.
+                    0,
                     count_i32(ds41::SLIDING_WINDOW + b),
                     size_f32(ds41::HEAD_DIM).sqrt().recip(),
                     s,
@@ -2091,8 +2092,7 @@ impl RigModelRunner {
             .as_ref()
             .context("DFly2 requires the native GGUF pipeline")?;
         let capture = self.dfly2_capture.as_ref().context("DFly2 target capture missing")?;
-        let draft = self.dfly2.as_ref().context("DFly2 weights missing")?;
-        for (index, lid) in dfly2::LAYERS.into_iter().enumerate() {
+        let draft = self.dfly2.as_ref().context("DFly2 weights missing")?;        for (index, lid) in dfly2::LAYERS.into_iter().enumerate() {
             let layer = &self.layers[lid];
             let stage = &pipeline.gpus[ds_config::hw::layer_gpu_index(lid)].scratch;
             let source = layer.kv_src_idx.context("DFly2 target layer has no compressed KV source")?;

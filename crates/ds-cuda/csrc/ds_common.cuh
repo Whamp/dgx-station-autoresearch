@@ -255,6 +255,62 @@ __device__ __forceinline__ __nv_bfloat162 ds_reference_round_window(__nv_bfloat1
     return __float22bfloat162_rn(ds_round_fp8_pair(f, ds_fp8_e8m0_scale_32(f)));
 }
 
+// Packed reference rows (DS_GGUF_KV_FORMAT=packed). A compressed KV row is 256 code bytes then
+// 32 E4M3 scale bytes, one per 16 values (288 bytes, 16-byte aligned). An index key row is 64
+// code bytes then 4 E8M0 scale bytes, one per 32 values (68 bytes, 4-byte aligned). Code byte j
+// holds value 2j in its low nibble and value 2j + 1 in its high nibble. Decoding multiplies an
+// E2M1 value by its scale, which is exact in BF16, so a packed row decodes to the same BF16 bits
+// that the reference-bf16 format stores.
+static constexpr int DS_PACKED_KV_ROW_BYTES = 288;
+static constexpr int DS_PACKED_KV_ROW_WORDS = DS_PACKED_KV_ROW_BYTES / 2;
+static constexpr int DS_PACKED_KV_SCALES = 256;
+static constexpr int DS_PACKED_INDEX_ROW_BYTES = 68;
+static constexpr int DS_PACKED_INDEX_ROW_WORDS = DS_PACKED_INDEX_ROW_BYTES / 2;
+static constexpr int DS_PACKED_INDEX_SCALES = 64;
+
+__device__ __forceinline__ float ds_e4m3_byte_to_f32(uint8_t bits) {
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(bits, __NV_E4M3)));
+}
+
+__device__ __forceinline__ uint8_t ds_e4m3_byte(float exact_value) {
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(exact_value, __NV_SATFINITE, __NV_E4M3));
+}
+
+// Two E2M1 codes (one byte) times a scale, as a BF16 pair (low half = low nibble).
+__device__ __forceinline__ uint32_t ds_decode_fp4x2_bf16(uint32_t byte, float scale) {
+    const uint32_t bits = fp4x2_to_16bit_pair<true>(static_cast<uint8_t>(byte));
+    const float lo = __uint_as_float(bits << 16);
+    const float hi = __uint_as_float(bits & 0xffff0000u);
+    const __nv_bfloat162 v = __floats2bfloat162_rn(__fmul_rn(lo, scale), __fmul_rn(hi, scale));
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+// Eight E2M1 codes (four code bytes) times one scale, as eight BF16 values.
+__device__ __forceinline__ uint4 ds_decode_fp4x8_bf16(uint32_t codes, float scale) {
+    return make_uint4(
+        ds_decode_fp4x2_bf16(codes & 0xffu, scale),
+        ds_decode_fp4x2_bf16((codes >> 8) & 0xffu, scale),
+        ds_decode_fp4x2_bf16((codes >> 16) & 0xffu, scale),
+        ds_decode_fp4x2_bf16(codes >> 24, scale));
+}
+
+// BF16 values 8 * chunk .. 8 * chunk + 7 of a packed compressed KV row (chunk 0..63).
+__device__ __forceinline__ uint4 ds_packed_kv_chunk(const uint8_t* row, int chunk) {
+    const uint32_t codes = __ldg(reinterpret_cast<const uint32_t*>(row) + chunk);
+    return ds_decode_fp4x8_bf16(codes, ds_e4m3_byte_to_f32(__ldg(row + DS_PACKED_KV_SCALES + (chunk >> 1))));
+}
+
+// BF16 values 8 * chunk .. 8 * chunk + 7 of a packed index key row (chunk 0..15).
+__device__ __forceinline__ uint4 ds_packed_index_chunk(const uint8_t* row, int chunk) {
+    const uint32_t codes = __ldg(reinterpret_cast<const uint32_t*>(row) + chunk);
+    return ds_decode_fp4x8_bf16(codes, ue8m0_to_f32(__ldg(row + DS_PACKED_INDEX_SCALES + (chunk >> 2))));
+}
+
+// BF16 values 2 * pair and 2 * pair + 1 of a packed index key row (pair 0..63).
+__device__ __forceinline__ uint32_t ds_packed_index_pair(const uint8_t* row, int pair) {
+    return ds_decode_fp4x2_bf16(__ldg(row + pair), ue8m0_to_f32(__ldg(row + DS_PACKED_INDEX_SCALES + (pair >> 4))));
+}
+
 static constexpr uint32_t DS_INVALID_TOKEN_ID = 0xFFFFFFFFu;
 
 __device__ __forceinline__ bool ds_argmax_better(

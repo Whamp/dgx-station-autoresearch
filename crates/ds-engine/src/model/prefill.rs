@@ -1300,17 +1300,19 @@ impl RigModelRunner {
                 }
 
                 // STEP B: Causal <=512-token strips for Attention + Compressor/Indexer + MLA + wo + Shared Expert!
-                let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
+                let (comp_ptr, max_comp, topk, comp_packed) = if let Some(src) = layer.kv_src_idx {
                     let clen = self.scratch.compress_max_lens[src];
+                    let format = self.scratch.kv_format;
                     (
                         self.scratch.compress_kv[src]
                             .as_ptr()
-                            .wrapping_add(seq_slot_u * clen * ds41::HEAD_DIM),
+                            .wrapping_add(seq_slot_u * clen * format.compressed_row_words()),
                         count_i32(clen),
                         count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+                        format.packed_flag(),
                     )
                 } else {
-                    (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
+                    (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW), 0)
                 };
 
                 let mut aux_d2h_pending = false;
@@ -1509,7 +1511,7 @@ impl RigModelRunner {
                                         count_i32(ds41::INDEX_HEAD_DIM),
                                         count_i32(ds41::QK_ROPE_HEAD_DIM),
                                         ds41::RMS_NORM_EPS,
-                                        self.scratch.kv_format.kernel_flag(),
+                                        self.scratch.kv_format.compressed_writer_flag(),
                                         s,
                                     )
                                 },
@@ -1659,6 +1661,7 @@ impl RigModelRunner {
                                         cand_mode,
                                         count_i32(ds41::INDEX_N_HEADS),
                                         count_i32(ds41::INDEX_HEAD_DIM),
+                                        self.scratch.kv_format.packed_flag(),
                                         s,
                                     )
                                 },
@@ -1728,6 +1731,7 @@ impl RigModelRunner {
                                 count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 count_i32(PREFILL_WIN_RING),
                                 max_comp,
+                                comp_packed,
                                 topk,
                                 size_f32(ds41::HEAD_DIM).sqrt().recip(),
                                 s,
