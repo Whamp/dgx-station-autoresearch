@@ -393,15 +393,22 @@ Measured facts behind the rule:
   that cold and resident experts round differently (**inferred**). The
   canary therefore always runs its samples in one fixed order in a fresh
   process, and its frozen values come from canary runs, not from Layer 1.
-- At `0e7c2c9` (2026-12-10), the Mix-128G canary **fails**: the 128K sample
-  stops with `CUDA error in copy causal prefill KV view to device: code=1`,
+- At `0e7c2c9` (2026-12-10), the Mix-128G canary **failed**: the 128K sample
+  stopped with `CUDA error in copy causal prefill KV view to device: code=1`,
   with the packed and the BF16 KV format, 3 of 3 runs. The 8K and 32K
-  samples complete. The same sample passed on a `23de3f4` binary minutes
-  earlier. Reported to the session that merged the KV changes.
-- At `0e7c2c9`, the packed KV default costs Maya-S a little agreement with
-  DeepSeek: mean EAR@10 0.9372 packed against 0.9398 with
-  `DS_GGUF_KV_FORMAT=bf16`, lower on all three samples. Mix-128G packed
-  against BF16 is **not measured** because of the failure above.
+  samples completed. The cause was one `cudaMemcpy` that spanned two
+  32 MiB host registrations once the KV view passed about 120K tokens.
+  `b4388ab` fixes it, and the canary completes there. Serving long prompts
+  was probably affected too. This is the first real fault the canary caught.
+- The packed KV default lowers agreement with the hosted DeepSeek model a
+  little on both checkpoints. Maya-S at `0e7c2c9`, same build: mean EAR@10
+  0.9372 packed against 0.9398 with `DS_GGUF_KV_FORMAT=bf16`, lower on all
+  three samples. Mix-128G: 0.8802 packed at `b4388ab` against 0.8835 with
+  BF16 KV at `38c40db`, lower on five of six samples. The Mix-128G pair is
+  from two builds, so a same-build Mix-128G comparison is **not measured**.
+  Both drops are far inside the canary tolerance. AGENTS.md defines the
+  packed format as DeepSeek's reference KV precision; these numbers do not
+  show that the hosted model matches it more closely.
 - The Maya-S Wave 3 decode changes (`cccb17d`, `4e0deb4`) changed Maya-S
   teacher-forced scores: up to 0.14 at single positions and 6 of 384 top-1
   choices, with no change in the mean (+0.0004 drop). The canary reports
