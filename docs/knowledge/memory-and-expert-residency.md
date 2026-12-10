@@ -93,6 +93,8 @@ window is rounded to FP8 values and stored in BF16 in both formats.
 | 524,288 | 0.43 GiB | 1.74 GiB | 3.48 GiB | 6.25 GiB |
 | 1,048,576 | 0.87 GiB | 3.48 GiB | 6.95 GiB | 12.5 GiB |
 
+Measured on Maya-S, the four 1M slots reserve 3.74 GiB in total: 2.98 GiB of pinned row storage, 0.17 GiB of pinned index staging, and 0.93 GiB of GPU index keys including the mirror. The `bf16` toggle reserves 13.50 GiB for the same slots. Eight 1M slots reserve 7.48 GiB and now fit. [Receipt](../../evals/agent_coding/runs/2026-12-10-maya-s-reference-kv-format.json)
+
 Size scratch, window state, metadata, prefix cache, and runtime headroom
 in addition to this payload. With reference-counted sharing, exact matching
 prefix pages count once across streams. Verify reuse on different tails

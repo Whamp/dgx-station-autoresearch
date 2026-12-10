@@ -2,6 +2,34 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-10: reference KV precision stored as packed FP4, now the default (`658f335`, default in `fd7e078`)
+
+Receipt: [`runs/2026-12-10-maya-s-reference-kv-format.json`](runs/2026-12-10-maya-s-reference-kv-format.json). Same driver and prompts as the 2026-12-09 context sweep, each phase inside `./scripts/run_test_cycle.sh`, Maya-S, DSpark loaded. BF16 and packed ran on the same binary.
+
+The engine now rounds compressed KV rows and index keys as DeepSeek-V4.1's reference does and stores the FP4 codes and scales: 288 bytes per KV row and 68 bytes per index key. The window is rounded to FP8 values but still stored in BF16. `DS_GGUF_KV_FORMAT=bf16` keeps the old unrounded state.
+
+**Quality.** Fixed-router EAR@10 is 0.9926 (gate 0.99) and end-to-end EAR@10 is 0.9747 (gate 0.97) over 640 decode positions. On the exact path, packed and rounded-BF16 logits are identical. Both prefix-restore bit-exact tests pass (RAM and NVMe). The 131K ledger prompt at 1M × 4 answered 47 in both packed runs. A C=1 `bench_coding` turn made three valid tool calls and continued from their results.
+
+**Memory.** KV costs 890 bytes per token instead of 3,200. At 1M × 4 the measured reservation fell from 13.50 GiB to 3.74 GiB: 8.1 GiB less pinned host RAM and 2.6 GiB less GPU memory. The loader placed 762 more experts in GPU memory. Host RAM available at boot rose from 5.3 to 13.0 GB at 1M × 4 and from 10.8 to 16.4 GB at 256K × 8.
+
+| Configuration | BF16 | Packed |
+|---|---|---|
+| 256K × 8, C=1 agent turns (tok/s) | 51.0 / 49.2 / 57.2 | 50.3 / 50.9 / 55.0 |
+| 256K × 8, C=4 / C=8 agent aggregate (tok/s) | 94.6 / 117.9 | 96.5 / 118.7 |
+| 256K × 8, repeat: C=4 / C=8 agent aggregate | 93.7 / 121.4 | 94.6 / 116.5 |
+| 1M × 4, C=1 short code (tok/s) | 51.0 / 54.8 / 52.0 | 54.1 / 62.3 / 61.1 |
+| 1M × 4, C=4 short count (tok/s) | 15.6 | 67.0 |
+| 1M × 4, 131K retrieval | did not finish in 285 s | 47, TTFT 74 s |
+| 512K × 8, C=4 / C=8 agent aggregate | 86.7 / 101.4 (rev `1a2f927`) | 94.5 / 122.5 |
+| 1M × 8 | does not fit (~25 GiB pinned KV) | boots; C=8 agent 109.4 tok/s |
+
+Findings:
+
+- The packed format passes every gate, so it is the default. The 256K speeds match within run-to-run noise. At 1M it is faster because BF16 leaves too little host RAM.
+- 1M × 8 now fits.
+- After the 131K prompt at 1M × 4, a pre-existing NVMe-tier stall appears. The 5.5 GB 131K snapshot stays in RAM. When RAM later falls below the 6 GiB reserve, the next snapshot save moves it to NVMe inside the engine step at about 17 MB/s. One turn waited 173 s for its first token. BF16 at 1M is slow in the same phases for another reason: it writes every snapshot to disk. The row format does not cause this. The NVMe tier needs a follow-up.
+- Not measured: Mix-128G, FP8 storage of the window ring, DFly2 with packed rows (it requires `bf16`), a clean C=4 short-count repeat series, and prompts longer than 131K.
+
 ## 2026-12-09: lookup drafting at C=4 and C=8 — simulated on recorded agent traffic, not built (`3f2dfd6`)
 
 Receipt: [`runs/2026-12-09-lookup-sim-c4-c8.json`](runs/2026-12-09-lookup-sim-c4-c8.json). Tools: `crates/ds-bench/src/bin/lookup_sim.rs`, `evals/agent_coding/replay/lookup_sim_export.py`, `evals/agent_coding/replay/lookup_sim_gain.py`.
