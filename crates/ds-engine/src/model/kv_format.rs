@@ -16,15 +16,16 @@ pub const KV_FORMAT_ENV: &str = "DS_GGUF_KV_FORMAT";
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum KvFormat {
-    /// Unrounded BF16 values in BF16 storage: the engine's original path, kept for A/B checks.
-    #[default]
+    /// Unrounded BF16 values in BF16 storage: the engine's original path, kept for A/B checks
+    /// and for the `DFly2` drafter, which reads BF16 compressed rows.
     Bf16,
     /// Values rounded as the reference rounds them, still stored as BF16. Every rounded value
     /// is exact in BF16, so this isolates the numerics change from the storage change.
     ReferenceBf16,
     /// The reference rounding, with compressed KV rows and index keys stored as their FP4 codes
     /// and scales. Readers decode the same BF16 values `ReferenceBf16` stores. The window ring
-    /// stays in rounded BF16.
+    /// stays in rounded BF16. This is the default.
+    #[default]
     Packed,
 }
 
@@ -123,6 +124,11 @@ mod tests {
         for format in [KvFormat::Bf16, KvFormat::ReferenceBf16, KvFormat::Packed] {
             assert_eq!(KvFormat::parse(format.name()).ok(), Some(format));
         }
+    }
+
+    #[test]
+    fn defaults_to_the_packed_reference_format() {
+        assert_eq!(KvFormat::default(), KvFormat::Packed);
     }
 
     #[test]
