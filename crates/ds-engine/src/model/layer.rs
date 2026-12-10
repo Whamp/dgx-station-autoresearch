@@ -54,20 +54,29 @@ impl LayerExecution<'_> {
         if compressed_rows < min_compressed_rows || elems > device.len() {
             return Ok(None);
         }
-        check_cuda(
-            // SAFETY: `elems <= device.len()` was checked above. Slot and positions were validated
-            // before submitting the prefill. The producer's event (local KV join or upstream
-            // handoff) has been queued on this stream. Later writes target later rows.
-            unsafe {
-                ffi::ds_cuda_memcpy_default(
-                    device.as_ptr().cast_mut().cast(),
-                    source_base.wrapping_add(idx_usize(slot) * slot_elems).cast(),
-                    elems * size_of::<u16>(),
-                    stream.raw(),
-                )
-            },
-            "copy causal prefill KV view to device",
-        )?;
+        // On-demand host KV registers each slot with CUDA in `HOST_PIN_CHUNK_BYTES` pieces
+        // counted from the slot's start, and one copy may not span two registrations
+        // (`cudaErrorInvalidValue`). Copy one piece at a time.
+        let bytes = elems * size_of::<u16>();
+        let src = source_base.wrapping_add(idx_usize(slot) * slot_elems).cast::<u8>();
+        let dst = device.as_ptr().cast_mut().cast::<u8>();
+        for offset in (0..bytes).step_by(ds_cuda::HOST_PIN_CHUNK_BYTES) {
+            check_cuda(
+                // SAFETY: `offset + len <= elems * 2 <= device.len() * 2` (checked above), and the
+                // source slot holds at least `elems` pinned words. Slot and positions were
+                // validated before submitting the prefill. The producer's event (local KV join or
+                // upstream handoff) has been queued on this stream. Later writes target later rows.
+                unsafe {
+                    ffi::ds_cuda_memcpy_default(
+                        dst.wrapping_add(offset).cast(),
+                        src.wrapping_add(offset).cast(),
+                        (bytes - offset).min(ds_cuda::HOST_PIN_CHUNK_BYTES),
+                        stream.raw(),
+                    )
+                },
+                "copy causal prefill KV view to device",
+            )?;
+        }
         *staged_view = Some(view);
         Ok(Some(device.as_ptr()))
     }
