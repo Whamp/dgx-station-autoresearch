@@ -2,6 +2,30 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-10: write NVMe prefix spills with O_DIRECT; C=8 at the RAM reserve +13%
+
+Receipt: [`runs/2026-12-09-maya-s-decode-breakdown/receipt-phase2-odirect.json`](runs/2026-12-09-maya-s-decode-breakdown/receipt-phase2-odirect.json). Baseline: the decode breakdown below, which found prefix snapshot saves to be the largest end-to-end decode cost.
+
+**Cause.** When host RAM reaches the 6 GiB prefix reserve, the engine moves older snapshots and new window blocks to NVMe. Those writes were buffered. Every page a buffered write puts in the page cache must first be reclaimed, and on this host almost all memory is pinned. One 918 MB spill took 26.7 s (34 MB/s). During it, the engine thread used 27.4 s of kernel time and no user time, and the kernel's direct-reclaim counter rose about 300 per second. Every active stream waited. `malloc_trim` took only 4.6 ms.
+
+**Change.** `PrefixDisk::write` now opens each spill file a second time with `O_DIRECT` and copies the parts through a 4 MiB page-aligned staging buffer. It pads the last page and then cuts the file back to its exact length. If a file system refuses `O_DIRECT`, the old buffered write runs. Stored bytes and file layout are unchanged. A `dd` check showed that direct writes leave almost nothing in the page cache on both the btrfs model drive and the home drive.
+
+**Result.** The same 918 MB spill now takes 0.37 s. A 5.6 MB window-block file takes 2–4 ms instead of 70–220 ms. A back-to-back comparison ran both servers in one GPU window with the same waves (aggregate decode tok/s):
+
+| | Baseline (`703a77e`) | O_DIRECT |
+|---|---|---|
+| C=1 | 53.0, 55.5 | 53.0, 55.5 |
+| C=4 | 92.0, 96.0 | 93.8, 95.8 |
+| C=8, six waves | 118.0, 120.4, 87.6, 109.5, 108.6, 108.8 | 122.5, 115.4, 117.5, 115.1, 118.7, 116.1 |
+| C=8 waves 3–6 (cache at the reserve) | mean 103.6, slowest stream 11.2 | mean 116.8, slowest stream 15.0 |
+| Time in 66 snapshot saves | 16.7 s, longest 6.0 s | 5.8 s, longest 0.5 s |
+
+The baseline's stalls vary with memory state: earlier sessions saw single saves of 12–33 s, and one C=8 wave fell to 36 tok/s.
+
+**Gates.** The four-GPU NVMe parity test (`rig_post_decode_snapshot_from_nvme_matches_fresh_prefill_logits_bit_exact`) passes on the new build. The prefix unit tests pass, including a new one that crosses a staging flush and a padded last page. Clippy is clean. Workspace CPU tests pass except one Mix-128G checkpoint test, which needs the `models/` link on Mix-128G.
+
+**Still open.** A move of a 1 GB snapshot still blocks the engine for about 0.4 s on this drive, or about 1.8 s on the btrfs model drive. Moving spills to a background thread would remove that. Restores from disk still use buffered reads. A separate first-use stall also remains: the first plain one-row decode step of a server run took 19.1 s, mostly kernel time, with no reclaim and no spill. Its cause is not established. Not measured: Mix-128G, 512K and 1M, and DSpark off.
+
 ## 2026-12-09: where Maya-S decode time goes at C=1/4/8 (`703a77e`, measurement only)
 
 Receipt: [`runs/2026-12-09-maya-s-decode-breakdown/receipt-phase1.json`](runs/2026-12-09-maya-s-decode-breakdown/receipt-phase1.json). Scripts are in the same folder. Setup: Maya-S, `--max-context 256k --max-num-seqs 8`, DSpark on, the 22K Pi cuts from the context sweep, temperature 1.0, 384 output tokens, every wave inside `./scripts/run_test_cycle.sh`, port 18103, no other GPU users.

@@ -1,0 +1,111 @@
+{
+  "title": "O_DIRECT writes for the NVMe prefix tier (Phase 2)",
+  "date": "2026-12-10",
+  "revision": "836dbac plus this commit; baseline binary built from 703a77e",
+  "checkpoint": "Maya-S",
+  "server": "ds serve --engine rig --port 18103 --max-context 256k --max-num-seqs 8; DSpark on",
+  "workload": "Same as Phase 1: 22K Pi agent cuts, temperature 1.0, top_p 0.95, 384 output tokens; prime, C1 x2, C4 x2, C8 x6; each wave inside ./scripts/run_test_cycle.sh",
+  "hypothesis": "Post-decode prefix saves stall the engine thread because buffered writes to spill files must take page cache, and with host RAM at the 6 GiB prefix reserve the kernel reclaims each page synchronously. Writing with O_DIRECT through a 4 MiB page-aligned staging buffer takes no page cache and should remove the stall without changing any stored byte.",
+  "root_cause_evidence": {
+    "session": "/home/will/tmp/vramexp/s5 (baseline build plus timing logs)",
+    "buffered_spill": "bytes=917897216 write_us=26665841 (34 MB/s); 5.6 MB window-block files 70-220 ms each",
+    "engine_thread_cpu": "during the 26.7 s write: utime flat at 12331 ticks, stime rose 3697 -> 6442 ticks (27.4 s of kernel time); allocstall rose about 300/s",
+    "malloc_trim_us": 4594,
+    "drive_check": "dd 256 MiB with oflag=direct left 264 KiB (btrfs model drive) and 0 B (home drive) in page cache, against 256 MiB buffered; direct write speed 0.56-0.60 GB/s on btrfs and 2.0-2.4 GB/s on the home drive, flat across 4/16/64 MiB requests"
+  },
+  "after_session6": {
+    "spill_918MB_write_us": 374916,
+    "window_block_5_6MB_write_us": "2-4 ms (16 ms max)",
+    "moved_older_snapshot_spill_us": 435168
+  },
+  "ab_session7": {
+    "note": "Both servers ran back to back in one exclusive-lock window, same waves. The baseline binary has no spill-write logs, so its spill counts are not measured.",
+    "baseline": {
+      "saves": 66,
+      "save_s_total": 16.7,
+      "save_s_max": 6.04,
+      "saves_over_1s": 1,
+      "spill_writes": 0,
+      "moved_snapshots": 0,
+      "c8": [
+        118.04,
+        120.36,
+        87.55,
+        109.47,
+        108.55,
+        108.84
+      ],
+      "c8_mean": 108.8,
+      "c8_mean_waves3_6": 103.6,
+      "c8_min_stream": [
+        15.19,
+        15.42,
+        11.22,
+        14.16,
+        13.93,
+        14.11
+      ]
+    },
+    "direct": {
+      "saves": 66,
+      "save_s_total": 5.77,
+      "save_s_max": 0.5,
+      "saves_over_1s": 0,
+      "spill_writes": 494,
+      "moved_snapshots": 20,
+      "c8": [
+        122.5,
+        115.42,
+        117.49,
+        115.07,
+        118.72,
+        116.07
+      ],
+      "c8_mean": 117.5,
+      "c8_mean_waves3_6": 116.8,
+      "c8_min_stream": [
+        15.69,
+        14.85,
+        15.22,
+        14.98,
+        15.42,
+        15.09
+      ]
+    },
+    "c1": {
+      "baseline": [
+        52.96,
+        55.54
+      ],
+      "direct": [
+        53.02,
+        55.53
+      ]
+    },
+    "c4": {
+      "baseline": [
+        92,
+        96.03
+      ],
+      "direct": [
+        93.75,
+        95.84
+      ]
+    }
+  },
+  "gates": {
+    "unit_tests": "model::prefix_* and prefix_disk tests pass (15), including a new test that crosses a 4 MiB staging flush and a padded last page and checks exact read-back and exact file length",
+    "rig_parity": "rig_post_decode_snapshot_from_nvme_matches_fresh_prefill_logits_bit_exact passes on the new build (228.7 s, DS_GGUF_EXACT_REF=1, DS_GGUF_PREFILL_STAGE_ROWS=256)",
+    "clippy": "cargo clippy --release --workspace --all-targets -- -D warnings: clean",
+    "workspace_cpu_tests": "cargo test --release --workspace --exclude ds-cuda -- --skip rig_: all pass except ds-weights mix_128g_maps_real_pack_and_fits_weight_budget, which needs the models link on Mix-128G (this worktree links Maya-S)",
+    "numerics": "Stored bytes are unchanged; no kernel or arithmetic change"
+  },
+  "found_not_fixed": "A separate first-use stall: the first plain one-row decode step of a server run took 19.1 s (14 s of it kernel time, no reclaim, no spill) in session 6; session 5's baseline had a similar 30 s stall during priming. Normal plain steps take 25-36 ms. Cause not established.",
+  "not_measured": [
+    "Disk restores under memory pressure (reads are still buffered)",
+    "Mix-128G",
+    "512K and 1M contexts",
+    "DSpark off",
+    "Longer runs with many more spilled snapshots"
+  ]
+}

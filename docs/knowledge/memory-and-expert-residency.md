@@ -135,6 +135,7 @@ The engine now follows Project Maya's pattern and writes this state to the repos
 - A restore reads back only the rows it needs, so the restored bytes are the same as from RAM. A read failure turns the restore into a cold prefill.
 - A file is removed when its last owner drops. The engine empties the folder at startup.
 - The files may hold 128 GiB, and every write leaves 64 GiB free on the drive.
+- Writes use `O_DIRECT` through a 4 MiB page-aligned staging buffer. Buffered writes had to take page cache from a host that is almost all pinned memory, so the kernel reclaimed every page synchronously: one 918 MB spill took 26.7 s, against 0.37 s with `O_DIRECT`. [O_DIRECT receipt](../../evals/agent_coding/runs/2026-12-09-maya-s-decode-breakdown/receipt-phase2-odirect.json)
 
 Status: CPU unit tests cover byte-exact round trips, chunk sharing, block sharing and file lifetime. The four-GPU parity test with the disk tier forced on (`rig_post_decode_snapshot_from_nvme_matches_fresh_prefill_logits_bit_exact`) passes and gives the same logits as the RAM tier, bit for bit. A rerun of the 512K and 1M DSpark agent sweep shows every wave 93–100% cached: 512K C=4 rose from 13.5 to 86.7 tok/s with TTFT 0.74 s instead of 79 s, 512K C=6 and C=8 now finish, and 1M C=4 rose from 13.2 to 85.8 tok/s. [NVMe tier receipt](../../evals/agent_coding/runs/2026-12-09-maya-s-nvme-prefix-tier.json)
 

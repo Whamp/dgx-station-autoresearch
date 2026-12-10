@@ -295,9 +295,18 @@ impl RigModelRunner {
                     next_spill += 1;
                     let snap = &mut self.prefix_cache[index];
                     let before = snap.approx_bytes;
+                    let started = std::time::Instant::now();
                     if spill_logged(Some(disk), snap) {
                         moved += before.saturating_sub(snap.approx_bytes);
+                        let spilled = started.elapsed();
                         release_freed_heap();
+                        tracing::debug!(
+                            moved_bytes = before.saturating_sub(snap.approx_bytes),
+                            available,
+                            spill_us = crate::nums::total_u64(spilled.as_micros()),
+                            trim_us = crate::nums::total_u64(started.elapsed().saturating_sub(spilled).as_micros()),
+                            "Moved an older prefix snapshot to NVMe"
+                        );
                     }
                     continue;
                 }
