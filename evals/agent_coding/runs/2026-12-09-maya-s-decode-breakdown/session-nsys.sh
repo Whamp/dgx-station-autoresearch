@@ -18,11 +18,12 @@ free -g > "$OUT/free-before.txt"
 export CUDA_VISIBLE_DEVICES=GPU-b7d91730-fe96-db79-403e-14436f8d5a4e,GPU-6cf42ade-786c-ff00-0b29-9a57c8bea017,GPU-ba35e12d-1d29-2ad5-6c00-c08697b8639d,GPU-4ac7d064-93e5-eca1-73b7-1062935863e8
 export CUDA_HOME=/usr
 for kv in "$@"; do export "$kv"; done
-git rev-parse HEAD > "$OUT/revision.txt"
+{ git rev-parse HEAD; echo "binary=${DS_BIN:-./target/release/ds}"; } > "$OUT/revision.txt"
 env | grep -E '^DS_' > "$OUT/env.txt" || true
 LAUNCH=()
 if [ "${TRACE:-1}" = 1 ]; then LAUNCH=(nsys launch --session-new="$SESSION" --trace=cuda --cuda-graph-trace=node); fi
-"${LAUNCH[@]}" ./target/release/ds serve --engine rig --port $PORT --max-context 256k --max-num-seqs 8 \
+# DS_BIN selects another server binary, for example a saved baseline build.
+"${LAUNCH[@]}" "${DS_BIN:-./target/release/ds}" serve --engine rig --port $PORT --max-context 256k --max-num-seqs 8 \
   > "$OUT/server.log" 2>&1 &
 LPID=$!
 stop_server() {

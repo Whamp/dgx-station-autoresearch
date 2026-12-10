@@ -7700,6 +7700,7 @@ mod tests {
                         (DeviceBuf::from_slice(&ids, &stream).unwrap(), DeviceBuf::from_slice(&weights, &stream).unwrap())
                     })
                     .collect();
+                let (scratch_ptr, out_ptr) = (scratch.as_mut_ptr(), out.as_mut_ptr());
                 let mut run = |ids: &DeviceBuf<i32>, w: &DeviceBuf<f32>| {
                     check_cuda(
                         // SAFETY: ids, weights, outputs, scratch, plan and partials are sized for
@@ -7708,7 +7709,7 @@ mod tests {
                         unsafe {
                             ffi::ds_gguf_moe_routed_decode_overlapped(
                                 x_dev.as_ptr(), ids.as_ptr(), w.as_ptr(), table_dev.as_ptr(),
-                                scratch.as_mut_ptr(), out.as_mut_ptr(),
+                                scratch_ptr, out_ptr,
                                 i32_of(m), i32_of(TOP_K), i32_of(HIDDEN), i32_of(INTER), 7.0, 1.0, 1,
                                 i32_of(N_EXP), w13.abi_code(), w2.abi_code(),
                                 plan.as_mut_ptr(), partials.as_mut_ptr(),
@@ -7737,6 +7738,18 @@ mod tests {
                     m * TOP_K,
                     bytes / us / 1e3
                 );
+                // Fold the output bits of eight calls into one FNV-1a hash, so two builds can
+                // be compared bit for bit on the same inputs.
+                let mut host_out = vec![0.0f32; m * HIDDEN];
+                let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                for (ids, w) in calls.iter().take(8) {
+                    run(ids, w);
+                    out.copy_prefix_to_host(&mut host_out, &stream).unwrap();
+                    for value in &host_out {
+                        hash = (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+                eprintln!("VRAM_EXPERT_HASH w13={w13:?} w2={w2:?} m={m} hash={hash:016x}");
             }
         }
     }
