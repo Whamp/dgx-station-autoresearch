@@ -297,6 +297,59 @@ It is still sensitive to the large changes a broken build causes.
 synthetic extension (real sessions joined with repository files) or an
 honest "four transcripts" label on its interval.
 
+### Which tokens disagree (2026-12-10)
+
+`ds-bench --ear10-external` now also writes a detail file with the
+checkpoint's own token choices. All Layer 1 samples were re-scored at
+`23de3f4`. The numbers below use the 26 samples at 8K and 32K: 3,328 scored
+positions for each checkpoint.
+
+| DeepSeek's probability for its top token | Positions | Mix-128G top token differs | Maya-S top token differs |
+| --- | ---: | ---: | ---: |
+| Under 50% | 324 | 56.5% | 40.1% |
+| 50–80% | 737 | 30.0% | 13.8% |
+| 80–95% | 471 | 4.7% | 0.4% |
+| 95% or more | 1,796 | 0.7% | 0.0% |
+
+(Measured at `9767aec`.) Disagreements sit where DeepSeek itself is unsure:
+the first token of a reply, Markdown heading levels, and choices between
+common words. Numbers almost never differ (Mix-128G 0 of 149, Maya-S 1 of
+149).
+
+When a checkpoint's top token differs, it is one of DeepSeek's own
+alternatives:
+
+| The checkpoint's top token is DeepSeek's | Mix-128G (435 cases) | Maya-S (233 cases) |
+| --- | ---: | ---: |
+| 2nd choice | 69.9% | 80.7% |
+| 3rd to 5th choice | 26.9% | 17.6% |
+| 6th to 20th choice | 3.2% | 1.7% |
+| Outside the top 20 | 0 | 0 |
+
+Mix-128G gives 80% or more to a token that differs from DeepSeek's top token
+at 23 positions (0.7%). Maya-S never does.
+
+Two cheap output corrections were tested on this data and both fail:
+
+- **Temperature.** Rescaling the checkpoint's log probabilities changes
+  EAR@10 by at most 0.002 for Mix-128G (0.875 to 0.877 at T = 0.9) and by
+  nothing for Maya-S.
+- **A fixed offset per token.** Fitted on 12 sessions and scored on the
+  13th, for all 13 folds. Mix-128G moves from 0.8750 to 0.8793, which is 3%
+  of its lost overlap. Maya-S moves from 0.9418 to 0.9424, which is 1%. The
+  fit finds the expected habits (it raises `##` and `###` and lowers `The`
+  at the start of a reply), but they explain almost none of the loss.
+
+So the quantization error depends on the context. No fixed output
+adjustment recovers it. A trained correction that reads the hidden state
+could, but it would change the served distribution on purpose, so it needs
+the owner's approval. All 26 samples ask for the same kind of reply, which
+should favor a fixed correction; it still fails.
+
+The analysis scripts and detail files are in
+`/mnt/models-2tb/quant-quality-data/analysis/` and `detail-run/`, outside
+Git, because the detail files spell out reply text.
+
 ## Layer 2a: broken-build guard
 
 **Purpose.** Catch a broken build in minutes. A failure means "broken", not
@@ -340,6 +393,15 @@ Measured facts behind the rule:
   that cold and resident experts round differently (**inferred**). The
   canary therefore always runs its samples in one fixed order in a fresh
   process, and its frozen values come from canary runs, not from Layer 1.
+- At `0e7c2c9` (2026-12-10), the Mix-128G canary **fails**: the 128K sample
+  stops with `CUDA error in copy causal prefill KV view to device: code=1`,
+  with the packed and the BF16 KV format, 3 of 3 runs. The 8K and 32K
+  samples complete. The same sample passed on a `23de3f4` binary minutes
+  earlier. Reported to the session that merged the KV changes.
+- At `0e7c2c9`, the packed KV default costs Maya-S a little agreement with
+  DeepSeek: mean EAR@10 0.9372 packed against 0.9398 with
+  `DS_GGUF_KV_FORMAT=bf16`, lower on all three samples. Mix-128G packed
+  against BF16 is **not measured** because of the failure above.
 - The Maya-S Wave 3 decode changes (`cccb17d`, `4e0deb4`) changed Maya-S
   teacher-forced scores: up to 0.14 at single positions and 6 of 384 top-1
   choices, with no change in the mean (+0.0004 drop). The canary reports
