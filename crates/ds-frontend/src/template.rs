@@ -97,15 +97,16 @@ impl fmt::Write for PromptText<'_> {
     }
 }
 
-/// Resolve DeepSeek-V4.1 reasoning effort into `(thinking_enabled, numeric_budget_1_to_100)`,
-/// matching `models/deepseek-4.1-flash-1017/encoding/encoding.py`:
+/// Resolve DeepSeek-V4.1 reasoning effort into `(thinking_enabled, numeric_budget_1_to_100)`.
+///
+/// The reference `encoding.py` from `DeepSeek` defines only `low` (50), `high` (75) and `max` (100).
+/// The other names follow Project Maya's chat template (`maya-ds4/tokenizer/chat_template.jinja`
+/// in the checkpoint), so the same request gets the same `Reasoning Effort` line on both
+/// servers. Maya has no `minimal`; it takes the value of the `DeepSeek` API, 50.
 /// - `"none" | "off" | "disabled" | "0"` -> `(false, 0)` (chat mode: `<｜Assistant｜></think>`)
-/// - `"minimal"` -> `(true, 25)`
-/// - `"low"` -> `(true, 50)`
-/// - `"medium"` -> `(true, 65)`
-/// - `"high"` / default -> `(true, 75)`
-/// - `"xhigh"` -> `(true, 90)`
-/// - `"max"` -> `(true, 100)`
+/// - `"minimal"` | `"low"` -> `(true, 50)`
+/// - `"medium"` | `"high"` / default -> `(true, 75)`
+/// - `"xhigh"` | `"max"` -> `(true, 100)`
 /// - integer `"1".."100"` -> `(true, n.clamp(1, 100))`
 pub fn resolve_v41_reasoning_effort(effort: Option<&str>) -> (bool, u8) {
     let raw = effort.map(str::trim).filter(|s| !s.is_empty());
@@ -114,12 +115,9 @@ pub fn resolve_v41_reasoning_effort(effort: Option<&str>) -> (bool, u8) {
     };
     match val.to_ascii_lowercase().as_str() {
         "none" | "off" | "disabled" => (false, 0),
-        "minimal" => (true, 25),
-        "low" => (true, 50),
-        "medium" => (true, 65),
-        "high" => (true, 75),
-        "xhigh" => (true, 90),
-        "max" => (true, 100),
+        "minimal" | "low" => (true, 50),
+        "medium" | "high" => (true, 75),
+        "xhigh" | "max" => (true, 100),
         other => match other.parse::<i64>() {
             Ok(n) if n <= 0 => (false, 0),
             Ok(n) => (true, u8::try_from(n.clamp(1, 100)).unwrap_or(100)),
@@ -614,7 +612,9 @@ mod tests {
         // 1. Numeric & string effort mapping matches encoding.py (low=50, high=75, max=100, raw 1..100, none=off)
         assert_eq!(resolve_v41_reasoning_effort(None), (true, 75));
         assert_eq!(resolve_v41_reasoning_effort(Some("low")), (true, 50));
-        assert_eq!(resolve_v41_reasoning_effort(Some("medium")), (true, 65));
+        assert_eq!(resolve_v41_reasoning_effort(Some("minimal")), (true, 50));
+        assert_eq!(resolve_v41_reasoning_effort(Some("medium")), (true, 75));
+        assert_eq!(resolve_v41_reasoning_effort(Some("xhigh")), (true, 100));
         assert_eq!(resolve_v41_reasoning_effort(Some("high")), (true, 75));
         assert_eq!(resolve_v41_reasoning_effort(Some("max")), (true, 100));
         assert_eq!(resolve_v41_reasoning_effort(Some("42")), (true, 42));

@@ -107,9 +107,12 @@ be one — the model-specific tokens are `BOS 0`, `EOS 1`, `PAD 2`,
 `THINK_END 128,822`, `DSML 128,825`, `IMAGE 129,264`.
 
 Note that `resolve_v41_reasoning_effort` emits DeepSeek-V4.1's official numeric
-`Reasoning Effort: {1..100}` system directive (matching `encoding/encoding.py`:
-`minimal=25`, `low=50`, `medium=65`, `high/default=75`, `xhigh=90`, `max=100`,
-`none/off/0=chat`) with `<｜System｜>` at index 0. Text you see in a client's
+`Reasoning Effort: {1..100}` system directive. DeepSeek's `encoding.py` defines
+`low=50`, `high=75` and `max=100`; the other names follow Project Maya's chat
+template so both servers render the same line: `minimal=50`, `medium=75`,
+`high/default=75`, `xhigh=100`, `none/off/0=chat`. Before 2026-12-10 this engine
+used `minimal=25`, `medium=65` and `xhigh=90`, so Pi sessions at `medium`
+reasoned less here than on Maya. The line goes in `<｜System｜>` at index 0. Text you see in a client's
 system prompt may come from this file.
 
 The model sometimes writes a tool call as plain text instead of a `<｜DSML｜ calls>`
