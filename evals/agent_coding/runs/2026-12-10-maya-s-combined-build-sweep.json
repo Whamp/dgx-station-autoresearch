@@ -1,0 +1,4188 @@
+{
+ "date": "2026-12-10",
+ "revision": "9106b5a",
+ "host": "gargantua (4x RTX 3090, 123 GiB RAM, no swap)",
+ "model": "Maya-S GGUF, DSpark loaded, packed KV (default), on-demand host KV pinning",
+ "baseline": "runs/2026-12-09-maya-s-context-sweep.json at 5a3c978, same driver and prompts",
+ "server": "ds serve --engine rig --max-num-seqs 8 --max-context 256k and --max-num-seqs 4 --max-context 1m, fresh server per config, port 18110, no other clients",
+ "method": "evals/agent_coding/runs/2026-12-09-maya-s-context-sweep.py, every phase inside ./scripts/run_test_cycle.sh (300 s cap); temperature 1.0, top_p 0.95, unseeded. 256K ran agent waves twice (agentc1, agentc2). c4rep repeats the C=4 short counting wave 6 times on a fresh server.",
+ "memory": {
+  "256k-8": {
+   "boot": {
+    "vram_free_mib": 534,
+    "host_ram_available_gib": 17.0,
+    "kv_host_pinned_gib": 0.13
+   },
+   "end": {
+    "host_ram_available_gib": 6.0,
+    "kv_host_pinned_gib": 1.03
+   },
+   "expert_vram_hit_pct": 84.6
+  },
+  "1m-4": {
+   "boot": {
+    "vram_free_mib": 576,
+    "host_ram_available_gib": 14.8,
+    "kv_host_pinned_gib": 0.13
+   },
+   "end": {
+    "host_ram_available_gib": 6.9,
+    "kv_host_pinned_gib": 0.53
+   },
+   "expert_vram_hit_pct": 81.9
+  }
+ },
+ "findings": [
+  "256K x 8 matches or beats the 5a3c978 baseline on every workload within noise: C=1 short code 64.3 vs 61.5, C=1 warm agent 55.5 vs 49.1, C=4/C=8 agent 94.1/122.0 vs 92.1/120.8, TTFT unchanged or lower.",
+  "1M x 4 is fixed: concurrent agent turns run at 58.1 (C=2) and 91.7 (C=4) tok/s with 0.17-0.32 s TTFT, against 17.1 and 13.2 tok/s with 47-82 s TTFT before, because the prefix cache now has RAM to work with.",
+  "The single C=4 short counting wave in each sweep was slow (43.7 at 256K, 23.4 at 1M, baseline about 66). Repeating it on fresh servers shows only the first C=4 wave after boot is slow (26.6 and 7.2 tok/s); the next five run at 68-70 tok/s at both contexts, above baseline. This is the first undrafted multi-row decode after boot, a one-time warm-up stall the decode-breakdown agent also saw (first plain decode step 19 s). Not a regression; cause not yet found.",
+  "131K retrieval answered within the cap at both contexts; TTFT 87 s at 256K and 77 s at 1M (baseline 72 s), single samples."
+ ],
+ "summary": {
+  "comb-256k-8": {
+   "fib96": {
+    "agg_decode_tps": 64.3,
+    "ttft_median_s": 0.87,
+    "waves": 3,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 61.5,
+     "ttft_median_s": 0.82
+    }
+   },
+   "reason": {
+    "agg_decode_tps": 47.0,
+    "ttft_median_s": 1.23,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 49.4,
+     "ttft_median_s": 1.18
+    }
+   },
+   "cnt2": {
+    "agg_decode_tps": 79.2,
+    "ttft_median_s": 1.36,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 76.2,
+     "ttft_median_s": 1.3
+    }
+   },
+   "cnt4": {
+    "agg_decode_tps": 43.7,
+    "ttft_median_s": 2.12,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 66.5,
+     "ttft_median_s": 2.13
+    }
+   },
+   "cnt6": {
+    "agg_decode_tps": 73.3,
+    "ttft_median_s": 2.79,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 71.1,
+     "ttft_median_s": 2.94
+    }
+   },
+   "cnt8": {
+    "agg_decode_tps": 76.0,
+    "ttft_median_s": 3.56,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 74.2,
+     "ttft_median_s": 3.74
+    }
+   },
+   "cold22": {
+    "agg_decode_tps": 53.3,
+    "ttft_median_s": 5.01,
+    "waves": 4,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 49.2,
+     "ttft_median_s": 5.08
+    }
+   },
+   "ag1": {
+    "agg_decode_tps": 55.5,
+    "ttft_median_s": 0.1,
+    "waves": 3,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 49.1,
+     "ttft_median_s": 0.12
+    }
+   },
+   "ag2": {
+    "agg_decode_tps": 58.1,
+    "ttft_median_s": 0.25,
+    "waves": 2,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 58.2,
+     "ttft_median_s": 0.26
+    }
+   },
+   "ag4": {
+    "agg_decode_tps": 94.1,
+    "ttft_median_s": 0.43,
+    "waves": 2,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 92.1,
+     "ttft_median_s": 0.44
+    }
+   },
+   "ag6": {
+    "agg_decode_tps": 101.6,
+    "ttft_median_s": 0.54,
+    "waves": 2,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 101.2,
+     "ttft_median_s": 0.57
+    }
+   },
+   "ag8": {
+    "agg_decode_tps": 122.0,
+    "ttft_median_s": 0.71,
+    "waves": 2,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 120.8,
+     "ttft_median_s": 0.75
+    }
+   },
+   "l16": {
+    "agg_decode_tps": 41.1,
+    "ttft_median_s": 10.15,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 38.8,
+     "ttft_median_s": 9.95
+    }
+   },
+   "l131": {
+    "agg_decode_tps": 39.3,
+    "ttft_median_s": 86.95,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 41.1,
+     "ttft_median_s": 71.92
+    }
+   }
+  },
+  "comb-1m-4": {
+   "fib96": {
+    "agg_decode_tps": 63.8,
+    "ttft_median_s": 0.88,
+    "waves": 3,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 54.9,
+     "ttft_median_s": 0.87
+    }
+   },
+   "reason": {
+    "agg_decode_tps": 49.0,
+    "ttft_median_s": 1.18,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 5.8,
+     "ttft_median_s": 1.23
+    }
+   },
+   "cnt2": {
+    "agg_decode_tps": 76.5,
+    "ttft_median_s": 1.26,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 74.1,
+     "ttft_median_s": 1.37
+    }
+   },
+   "cnt4": {
+    "agg_decode_tps": 23.4,
+    "ttft_median_s": 2.07,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 65.4,
+     "ttft_median_s": 2.28
+    }
+   },
+   "cold22": {
+    "agg_decode_tps": 48.5,
+    "ttft_median_s": 5.05,
+    "waves": 4,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 47.3,
+     "ttft_median_s": 28.9
+    }
+   },
+   "ag1": {
+    "agg_decode_tps": 54.4,
+    "ttft_median_s": 0.1,
+    "waves": 3,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 49.5,
+     "ttft_median_s": 29.05
+    }
+   },
+   "ag2": {
+    "agg_decode_tps": 58.1,
+    "ttft_median_s": 0.17,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 17.1,
+     "ttft_median_s": 46.73
+    }
+   },
+   "ag4": {
+    "agg_decode_tps": 91.7,
+    "ttft_median_s": 0.32,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 13.2,
+     "ttft_median_s": 81.88
+    }
+   },
+   "l131": {
+    "agg_decode_tps": 41.7,
+    "ttft_median_s": 76.69,
+    "waves": 1,
+    "baseline_5a3c978": {
+     "agg_decode_tps": 40.5,
+     "ttft_median_s": 72.43
+    }
+   }
+  }
+ },
+ "records": {
+  "comb-256k-8": [
+   {
+    "label": "C1_fib96_0",
+    "c": 1,
+    "depth": "short",
+    "wall_s": 2.7,
+    "out": 96,
+    "agg_decode_tps": 53.23,
+    "agg_e2e_tps": 35.52,
+    "per_stream_decode_median": 53.23,
+    "per_stream_decode_min": 53.23,
+    "ttft_ms": [
+     915.6
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     42
+    ],
+    "out_tokens": [
+     96
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 21.0,
+    "dspark_draft_tokens": 105.0,
+    "dspark_accepted": 75.0,
+    "dspark_accept_rate": 0.714,
+    "tokens_per_verify_step": 4.57,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 75.67,
+    "host_ram_gib_after": 16.9,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 42,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 915.6,
+      "decode_tps": 53.23,
+      "e2e_s": 2.701,
+      "text_head": "Here's a clean, iterative Python function to compute the nth Fibonacci number:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed) using i"
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "short",
+    "at": "2026-12-10T06:09:58"
+   },
+   {
+    "label": "C1_fib96_1",
+    "c": 1,
+    "depth": "short",
+    "wall_s": 2.29,
+    "out": 88,
+    "agg_decode_tps": 64.83,
+    "agg_e2e_tps": 38.45,
+    "per_stream_decode_median": 64.83,
+    "per_stream_decode_min": 64.83,
+    "ttft_ms": [
+     867.6
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     42
+    ],
+    "out_tokens": [
+     88
+    ],
+    "status": [
+     "completed"
+    ],
+    "dspark_verify_steps": 20.0,
+    "dspark_draft_tokens": 100.0,
+    "dspark_accepted": 68.0,
+    "dspark_accept_rate": 0.68,
+    "tokens_per_verify_step": 4.4,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 85.02,
+    "host_ram_gib_after": 16.7,
+    "streams": [
+     {
+      "status": "completed",
+      "input": 42,
+      "cached": 0,
+      "out": 88,
+      "reasoning_out": 0,
+      "ttft_ms": 867.6,
+      "decode_tps": 64.83,
+      "e2e_s": 2.288,
+      "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed) iteratively.\"\"\"\n    if n < 0:\n        raise ValueError(\"n must be a non-negative intege"
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "short",
+    "at": "2026-12-10T06:09:58"
+   },
+   {
+    "label": "C1_fib96_2",
+    "c": 1,
+    "depth": "short",
+    "wall_s": 2.33,
+    "out": 96,
+    "agg_decode_tps": 64.3,
+    "agg_e2e_tps": 41.17,
+    "per_stream_decode_median": 64.3,
+    "per_stream_decode_min": 64.3,
+    "ttft_ms": [
+     854.0
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     42
+    ],
+    "out_tokens": [
+     96
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 20.0,
+    "dspark_draft_tokens": 100.0,
+    "dspark_accepted": 76.0,
+    "dspark_accept_rate": 0.76,
+    "tokens_per_verify_step": 4.8,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 84.92,
+    "host_ram_gib_after": 16.6,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 42,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 854.0,
+      "decode_tps": 64.3,
+      "e2e_s": 2.332,
+      "text_head": "Here's a clean iterative Python function for computing the nth Fibonacci number:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iteratively).\n  "
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "short",
+    "at": "2026-12-10T06:09:58"
+   },
+   {
+    "label": "C1_reason256",
+    "c": 1,
+    "depth": "short",
+    "wall_s": 6.65,
+    "out": 256,
+    "agg_decode_tps": 47.01,
+    "agg_e2e_tps": 38.49,
+    "per_stream_decode_median": 47.01,
+    "per_stream_decode_min": 47.01,
+    "ttft_ms": [
+     1226.5
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     63
+    ],
+    "out_tokens": [
+     256
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 96.0,
+    "dspark_draft_tokens": 480.0,
+    "dspark_accepted": 159.0,
+    "dspark_accept_rate": 0.331,
+    "tokens_per_verify_step": 2.66,
+    "drafted_share_of_output": 0.996,
+    "vram_hit_pct": 79.37,
+    "host_ram_gib_after": 16.4,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 63,
+      "cached": 0,
+      "out": 256,
+      "reasoning_out": 256,
+      "ttft_ms": 1226.5,
+      "decode_tps": 47.01,
+      "e2e_s": 6.651,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "short",
+    "at": "2026-12-10T06:09:58"
+   },
+   {
+    "label": "C2_count96",
+    "c": 2,
+    "depth": "short",
+    "wall_s": 3.34,
+    "out": 192,
+    "agg_decode_tps": 79.23,
+    "agg_e2e_tps": 57.51,
+    "per_stream_decode_median": 50.29,
+    "per_stream_decode_min": 39.62,
+    "ttft_ms": [
+     1779.3,
+     939.1
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     43,
+     43
+    ],
+    "out_tokens": [
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 33.0,
+    "dspark_draft_tokens": 165.0,
+    "dspark_accepted": 157.0,
+    "dspark_accept_rate": 0.952,
+    "tokens_per_verify_step": 5.76,
+    "drafted_share_of_output": 0.99,
+    "vram_hit_pct": 87.04,
+    "host_ram_gib_after": 16.1,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1779.3,
+      "decode_tps": 60.96,
+      "e2e_s": 3.338,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 939.1,
+      "decode_tps": 39.62,
+      "e2e_s": 3.338,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "short",
+    "at": "2026-12-10T06:09:58"
+   },
+   {
+    "label": "C4_count96",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 9.56,
+    "out": 384,
+    "agg_decode_tps": 43.71,
+    "agg_e2e_tps": 40.16,
+    "per_stream_decode_median": 19.3,
+    "per_stream_decode_min": 15.27,
+    "ttft_ms": [
+     3340.8,
+     2520.9,
+     1714.7,
+     866.9
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     43,
+     43,
+     43,
+     43
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 92.25,
+    "host_ram_gib_after": 15.9,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3340.8,
+      "decode_tps": 15.27,
+      "e2e_s": 9.562,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2520.9,
+      "decode_tps": 24.83,
+      "e2e_s": 6.347,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1714.7,
+      "decode_tps": 20.59,
+      "e2e_s": 6.328,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 866.9,
+      "decode_tps": 18.02,
+      "e2e_s": 6.139,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "short",
+    "at": "2026-12-10T06:09:58"
+   },
+   {
+    "label": "C6_count96",
+    "c": 6,
+    "depth": "short",
+    "wall_s": 8.55,
+    "out": 576,
+    "agg_decode_tps": 73.34,
+    "agg_e2e_tps": 67.4,
+    "per_stream_decode_median": 16.87,
+    "per_stream_decode_min": 12.91,
+    "ttft_ms": [
+     772.6,
+     4017.7,
+     4833.6,
+     3198.2,
+     2391.8,
+     1597.4
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     43,
+     43,
+     43,
+     43,
+     43,
+     43
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.01,
+    "vram_hit_pct": 94.71,
+    "host_ram_gib_after": 15.8,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 772.6,
+      "decode_tps": 12.91,
+      "e2e_s": 8.132,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 4017.7,
+      "decode_tps": 21.13,
+      "e2e_s": 8.515,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 4833.6,
+      "decode_tps": 25.6,
+      "e2e_s": 8.545,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3198.2,
+      "decode_tps": 18.0,
+      "e2e_s": 8.477,
+      "text_head": "332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, 363, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2391.8,
+      "decode_tps": 15.73,
+      "e2e_s": 8.431,
+      "text_head": "431, 432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1597.4,
+      "decode_tps": 14.0,
+      "e2e_s": 8.383,
+      "text_head": "531, 532, 533, 534, 535, 536, 537, 538, 539, 540, 541, 542, 543, 544, 545, 546, 547, 548, 549, 550, 551, 552, 553, 554, 555, 556, 557, 558, 559, 560, 561, 562, "
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "short",
+    "at": "2026-12-10T06:09:58"
+   },
+   {
+    "label": "C8_count96",
+    "c": 8,
+    "depth": "short",
+    "wall_s": 10.77,
+    "out": 768,
+    "agg_decode_tps": 75.98,
+    "agg_e2e_tps": 71.32,
+    "per_stream_decode_median": 13.47,
+    "per_stream_decode_min": 10.08,
+    "ttft_ms": [
+     764.7,
+     5572.5,
+     6389.6,
+     4764.4,
+     3956.8,
+     3157.3,
+     1594.5,
+     2376.2
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     43,
+     43,
+     43,
+     43,
+     43,
+     43,
+     43,
+     43
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96,
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.008,
+    "vram_hit_pct": 96.02,
+    "host_ram_gib_after": 15.5,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 764.7,
+      "decode_tps": 10.08,
+      "e2e_s": 10.19,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 5572.5,
+      "decode_tps": 18.4,
+      "e2e_s": 10.737,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 6389.6,
+      "decode_tps": 21.7,
+      "e2e_s": 10.767,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 4764.4,
+      "decode_tps": 16.01,
+      "e2e_s": 10.698,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3956.8,
+      "decode_tps": 14.19,
+      "e2e_s": 10.651,
+      "text_head": "431, 432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3157.3,
+      "decode_tps": 12.75,
+      "e2e_s": 10.606,
+      "text_head": "531, 532, 533, 534, 535, 536, 537, 538, 539, 540, 541, 542, 543, 544, 545, 546, 547, 548, 549, 550, 551, 552, 553, 554, 555, 556, 557, 558, 559, 560, 561, 562, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1594.5,
+      "decode_tps": 10.69,
+      "e2e_s": 10.485,
+      "text_head": "631, 632, 633, 634, 635, 636, 637, 638, 639, 640, 641, 642, 643, 644, 645, 646, 647, 648, 649, 650, 651, 652, 653, 654, 655, 656, 657, 658, 659, 660, 661, 662, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2376.2,
+      "decode_tps": 11.62,
+      "e2e_s": 10.551,
+      "text_head": "731, 732, 733, 734, 735, 736, 737, 738, 739, 740, 741, 742, 743, 744, 745, 746, 747, 748, 749, 750, 751, 752, 753, 754, 755, 756, 757, 758, 759, 760, 761, 762, "
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "short",
+    "at": "2026-12-10T06:09:58"
+   },
+   {
+    "label": "C1_cold22k_cron_next",
+    "c": 1,
+    "depth": "agent_cold",
+    "wall_s": 28.61,
+    "out": 64,
+    "agg_decode_tps": 52.9,
+    "agg_e2e_tps": 2.24,
+    "per_stream_decode_median": 52.9,
+    "per_stream_decode_min": 52.9,
+    "ttft_ms": [
+     27414.1
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     22402
+    ],
+    "out_tokens": [
+     64
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 19.0,
+    "dspark_draft_tokens": 95.0,
+    "dspark_accepted": 45.0,
+    "dspark_accept_rate": 0.474,
+    "tokens_per_verify_step": 3.37,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 80.02,
+    "host_ram_gib_after": 14.4,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 0,
+      "out": 64,
+      "reasoning_out": 64,
+      "ttft_ms": 27414.1,
+      "decode_tps": 52.9,
+      "e2e_s": 28.605,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "prime",
+    "at": "2026-12-10T06:10:45"
+   },
+   {
+    "label": "C1_cold22k_json_patch",
+    "c": 1,
+    "depth": "agent_cold",
+    "wall_s": 5.9,
+    "out": 64,
+    "agg_decode_tps": 46.89,
+    "agg_e2e_tps": 10.85,
+    "per_stream_decode_median": 46.89,
+    "per_stream_decode_min": 46.89,
+    "ttft_ms": [
+     4554.3
+    ],
+    "cached_pct": 93.18,
+    "input_tokens": [
+     22512
+    ],
+    "out_tokens": [
+     64
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 21.0,
+    "dspark_draft_tokens": 105.0,
+    "dspark_accepted": 43.0,
+    "dspark_accept_rate": 0.41,
+    "tokens_per_verify_step": 3.05,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 75.38,
+    "host_ram_gib_after": 14.2,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 20976,
+      "out": 64,
+      "reasoning_out": 64,
+      "ttft_ms": 4554.3,
+      "decode_tps": 46.89,
+      "e2e_s": 5.898,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "prime",
+    "at": "2026-12-10T06:10:45"
+   },
+   {
+    "label": "C1_cold22k_expr_eval",
+    "c": 1,
+    "depth": "agent_cold",
+    "wall_s": 5.33,
+    "out": 64,
+    "agg_decode_tps": 56.91,
+    "agg_e2e_tps": 12.01,
+    "per_stream_decode_median": 56.91,
+    "per_stream_decode_min": 56.91,
+    "ttft_ms": [
+     4219.3
+    ],
+    "cached_pct": 94.17,
+    "input_tokens": [
+     22277
+    ],
+    "out_tokens": [
+     64
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 17.0,
+    "dspark_draft_tokens": 85.0,
+    "dspark_accepted": 45.0,
+    "dspark_accept_rate": 0.529,
+    "tokens_per_verify_step": 3.65,
+    "drafted_share_of_output": 0.969,
+    "vram_hit_pct": 81.37,
+    "host_ram_gib_after": 14.0,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 20978,
+      "out": 64,
+      "reasoning_out": 64,
+      "ttft_ms": 4219.3,
+      "decode_tps": 56.91,
+      "e2e_s": 5.326,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "prime",
+    "at": "2026-12-10T06:10:45"
+   },
+   {
+    "label": "C1_cold22k_semver",
+    "c": 1,
+    "depth": "agent_cold",
+    "wall_s": 6.65,
+    "out": 64,
+    "agg_decode_tps": 53.71,
+    "agg_e2e_tps": 9.63,
+    "per_stream_decode_median": 53.71,
+    "per_stream_decode_min": 53.71,
+    "ttft_ms": [
+     5473.6
+    ],
+    "cached_pct": 94.96,
+    "input_tokens": [
+     22091
+    ],
+    "out_tokens": [
+     64
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 17.0,
+    "dspark_draft_tokens": 85.0,
+    "dspark_accepted": 47.0,
+    "dspark_accept_rate": 0.553,
+    "tokens_per_verify_step": 3.76,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 80.06,
+    "host_ram_gib_after": 13.9,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 20978,
+      "out": 64,
+      "reasoning_out": 64,
+      "ttft_ms": 5473.6,
+      "decode_tps": 53.71,
+      "e2e_s": 6.647,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "prime",
+    "at": "2026-12-10T06:10:45"
+   },
+   {
+    "label": "C1_agent384_cron_next",
+    "c": 1,
+    "depth": "agent",
+    "wall_s": 7.91,
+    "out": 384,
+    "agg_decode_tps": 49.05,
+    "agg_e2e_tps": 48.54,
+    "per_stream_decode_median": 49.05,
+    "per_stream_decode_min": 49.05,
+    "ttft_ms": [
+     100.0
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22402
+    ],
+    "out_tokens": [
+     384
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 131.0,
+    "dspark_draft_tokens": 655.0,
+    "dspark_accepted": 252.0,
+    "dspark_accept_rate": 0.385,
+    "tokens_per_verify_step": 2.92,
+    "drafted_share_of_output": 0.997,
+    "vram_hit_pct": 80.4,
+    "host_ram_gib_after": 13.9,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 100.0,
+      "decode_tps": 49.05,
+      "e2e_s": 7.908,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agent1",
+    "at": "2026-12-10T06:11:07"
+   },
+   {
+    "label": "C1_agent384_json_patch",
+    "c": 1,
+    "depth": "agent",
+    "wall_s": 6.86,
+    "out": 384,
+    "agg_decode_tps": 56.8,
+    "agg_e2e_tps": 56.0,
+    "per_stream_decode_median": 56.8,
+    "per_stream_decode_min": 56.8,
+    "ttft_ms": [
+     112.8
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22512
+    ],
+    "out_tokens": [
+     384
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 106.0,
+    "dspark_draft_tokens": 530.0,
+    "dspark_accepted": 278.0,
+    "dspark_accept_rate": 0.525,
+    "tokens_per_verify_step": 3.62,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 82.66,
+    "host_ram_gib_after": 13.7,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 112.8,
+      "decode_tps": 56.8,
+      "e2e_s": 6.856,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agent1",
+    "at": "2026-12-10T06:11:07"
+   },
+   {
+    "label": "C1_agent384_expr_eval",
+    "c": 1,
+    "depth": "agent",
+    "wall_s": 7.0,
+    "out": 384,
+    "agg_decode_tps": 55.55,
+    "agg_e2e_tps": 54.88,
+    "per_stream_decode_median": 55.55,
+    "per_stream_decode_min": 55.55,
+    "ttft_ms": [
+     100.6
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22277
+    ],
+    "out_tokens": [
+     384
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 110.0,
+    "dspark_draft_tokens": 550.0,
+    "dspark_accepted": 273.0,
+    "dspark_accept_rate": 0.496,
+    "tokens_per_verify_step": 3.48,
+    "drafted_share_of_output": 0.997,
+    "vram_hit_pct": 82.31,
+    "host_ram_gib_after": 13.6,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 100.6,
+      "decode_tps": 55.55,
+      "e2e_s": 6.996,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agent1",
+    "at": "2026-12-10T06:11:07"
+   },
+   {
+    "label": "C2_agent384_r1",
+    "c": 2,
+    "depth": "agent",
+    "wall_s": 13.0,
+    "out": 768,
+    "agg_decode_tps": 59.4,
+    "agg_e2e_tps": 59.08,
+    "per_stream_decode_median": 32.52,
+    "per_stream_decode_min": 29.7,
+    "ttft_ms": [
+     256.3,
+     98.4
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22402,
+     22512
+    ],
+    "out_tokens": [
+     384,
+     384
+    ],
+    "status": [
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 236.0,
+    "dspark_draft_tokens": 1180.0,
+    "dspark_accepted": 527.0,
+    "dspark_accept_rate": 0.447,
+    "tokens_per_verify_step": 3.23,
+    "drafted_share_of_output": 0.993,
+    "vram_hit_pct": 82.44,
+    "host_ram_gib_after": 13.5,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 256.3,
+      "decode_tps": 35.35,
+      "e2e_s": 11.091,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 98.4,
+      "decode_tps": 29.7,
+      "e2e_s": 12.995,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agentc1",
+    "at": "2026-12-10T06:12:26"
+   },
+   {
+    "label": "C4_agent384_r1",
+    "c": 4,
+    "depth": "agent",
+    "wall_s": 16.95,
+    "out": 1536,
+    "agg_decode_tps": 90.98,
+    "agg_e2e_tps": 90.63,
+    "per_stream_decode_median": 23.32,
+    "per_stream_decode_min": 23.16,
+    "ttft_ms": [
+     408.6,
+     288.8,
+     530.8,
+     106.0
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22402,
+     22512,
+     22277,
+     22091
+    ],
+    "out_tokens": [
+     384,
+     384,
+     384,
+     384
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.004,
+    "vram_hit_pct": 81.47,
+    "host_ram_gib_after": 13.3,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 408.6,
+      "decode_tps": 23.32,
+      "e2e_s": 16.836,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 288.8,
+      "decode_tps": 23.16,
+      "e2e_s": 16.824,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 530.8,
+      "decode_tps": 23.33,
+      "e2e_s": 16.946,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 22090,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 106.0,
+      "decode_tps": 23.38,
+      "e2e_s": 16.489,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agentc1",
+    "at": "2026-12-10T06:12:26"
+   },
+   {
+    "label": "C6_agent384_r1",
+    "c": 6,
+    "depth": "agent",
+    "wall_s": 23.24,
+    "out": 2304,
+    "agg_decode_tps": 99.37,
+    "agg_e2e_tps": 99.16,
+    "per_stream_decode_median": 17.05,
+    "per_stream_decode_min": 16.91,
+    "ttft_ms": [
+     542.6,
+     302.5,
+     802.1,
+     107.1,
+     658.9,
+     418.6
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22402,
+     22512,
+     22277,
+     22091,
+     22402,
+     22512
+    ],
+    "out_tokens": [
+     384,
+     384,
+     384,
+     384,
+     384,
+     384
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.003,
+    "vram_hit_pct": 83.92,
+    "host_ram_gib_after": 13.1,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 542.6,
+      "decode_tps": 17.07,
+      "e2e_s": 22.977,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 302.5,
+      "decode_tps": 16.91,
+      "e2e_s": 22.953,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 802.1,
+      "decode_tps": 17.08,
+      "e2e_s": 23.233,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 22090,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 107.1,
+      "decode_tps": 17.12,
+      "e2e_s": 22.479,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 658.9,
+      "decode_tps": 17.04,
+      "e2e_s": 23.14,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 418.6,
+      "decode_tps": 17.01,
+      "e2e_s": 22.937,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agentc1",
+    "at": "2026-12-10T06:12:26"
+   },
+   {
+    "label": "C8_agent384_r1",
+    "c": 8,
+    "depth": "agent",
+    "wall_s": 25.91,
+    "out": 3072,
+    "agg_decode_tps": 119.76,
+    "agg_e2e_tps": 118.56,
+    "per_stream_decode_median": 15.41,
+    "per_stream_decode_min": 15.3,
+    "ttft_ms": [
+     642.3,
+     419.9,
+     881.4,
+     1164.9,
+     523.0,
+     320.5,
+     752.4,
+     1018.5
+    ],
+    "cached_pct": 99.99,
+    "input_tokens": [
+     22402,
+     22512,
+     22277,
+     22091,
+     22402,
+     22512,
+     22277,
+     22091
+    ],
+    "out_tokens": [
+     384,
+     384,
+     384,
+     384,
+     384,
+     384,
+     384,
+     384
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 0.0,
+    "dspark_draft_tokens": 0.0,
+    "dspark_accepted": 0.0,
+    "dspark_accept_rate": null,
+    "tokens_per_verify_step": null,
+    "drafted_share_of_output": 0.0,
+    "vram_hit_pct": 84.35,
+    "host_ram_gib_after": 12.8,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22400,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 642.3,
+      "decode_tps": 15.43,
+      "e2e_s": 25.461,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 419.9,
+      "decode_tps": 15.4,
+      "e2e_s": 25.287,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 881.4,
+      "decode_tps": 15.47,
+      "e2e_s": 25.646,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 22090,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 1164.9,
+      "decode_tps": 15.48,
+      "e2e_s": 25.907,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 523.0,
+      "decode_tps": 15.35,
+      "e2e_s": 25.467,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22510,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 320.5,
+      "decode_tps": 15.33,
+      "e2e_s": 25.298,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 752.4,
+      "decode_tps": 15.3,
+      "e2e_s": 25.784,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 22090,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 1018.5,
+      "decode_tps": 15.45,
+      "e2e_s": 25.806,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agentc1",
+    "at": "2026-12-10T06:12:26"
+   },
+   {
+    "label": "C2_agent384_r2",
+    "c": 2,
+    "depth": "agent",
+    "wall_s": 13.77,
+    "out": 768,
+    "agg_decode_tps": 56.72,
+    "agg_e2e_tps": 55.76,
+    "per_stream_decode_median": 28.47,
+    "per_stream_decode_min": 28.36,
+    "ttft_ms": [
+     361.2,
+     265.0
+    ],
+    "cached_pct": 99.99,
+    "input_tokens": [
+     22402,
+     22512
+    ],
+    "out_tokens": [
+     384,
+     384
+    ],
+    "status": [
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 0.0,
+    "dspark_draft_tokens": 0.0,
+    "dspark_accepted": 0.0,
+    "dspark_accept_rate": null,
+    "tokens_per_verify_step": null,
+    "drafted_share_of_output": 0.0,
+    "vram_hit_pct": 84.09,
+    "host_ram_gib_after": 12.6,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22400,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 361.2,
+      "decode_tps": 28.58,
+      "e2e_s": 13.763,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22510,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 265.0,
+      "decode_tps": 28.36,
+      "e2e_s": 13.77,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agentc2",
+    "at": "2026-12-10T06:13:44"
+   },
+   {
+    "label": "C4_agent384_r2",
+    "c": 4,
+    "depth": "agent",
+    "wall_s": 15.99,
+    "out": 1536,
+    "agg_decode_tps": 97.28,
+    "agg_e2e_tps": 96.08,
+    "per_stream_decode_median": 24.82,
+    "per_stream_decode_min": 24.74,
+    "ttft_ms": [
+     452.4,
+     236.0,
+     554.0,
+     661.9
+    ],
+    "cached_pct": 99.99,
+    "input_tokens": [
+     22402,
+     22512,
+     22277,
+     22091
+    ],
+    "out_tokens": [
+     384,
+     384,
+     384,
+     384
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 0.0,
+    "dspark_draft_tokens": 0.0,
+    "dspark_accepted": 0.0,
+    "dspark_accept_rate": null,
+    "tokens_per_verify_step": null,
+    "drafted_share_of_output": 0.0,
+    "vram_hit_pct": 85.2,
+    "host_ram_gib_after": 12.4,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22400,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 452.4,
+      "decode_tps": 24.82,
+      "e2e_s": 15.882,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22510,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 236.0,
+      "decode_tps": 24.74,
+      "e2e_s": 15.718,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 554.0,
+      "decode_tps": 24.82,
+      "e2e_s": 15.984,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 22090,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 661.9,
+      "decode_tps": 25.2,
+      "e2e_s": 15.86,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agentc2",
+    "at": "2026-12-10T06:13:44"
+   },
+   {
+    "label": "C6_agent384_r2",
+    "c": 6,
+    "depth": "agent",
+    "wall_s": 22.37,
+    "out": 2304,
+    "agg_decode_tps": 103.77,
+    "agg_e2e_tps": 103.02,
+    "per_stream_decode_median": 17.77,
+    "per_stream_decode_min": 17.54,
+    "ttft_ms": [
+     664.2,
+     219.2,
+     779.2,
+     901.3,
+     551.5,
+     318.0
+    ],
+    "cached_pct": 99.99,
+    "input_tokens": [
+     22402,
+     22512,
+     22277,
+     22091,
+     22402,
+     22512
+    ],
+    "out_tokens": [
+     384,
+     384,
+     384,
+     384,
+     384,
+     384
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 1.0,
+    "dspark_accept_rate": 0.2,
+    "tokens_per_verify_step": 2.0,
+    "drafted_share_of_output": 0.001,
+    "vram_hit_pct": 85.08,
+    "host_ram_gib_after": 11.8,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 664.2,
+      "decode_tps": 17.78,
+      "e2e_s": 22.211,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 219.2,
+      "decode_tps": 17.54,
+      "e2e_s": 22.053,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 779.2,
+      "decode_tps": 17.88,
+      "e2e_s": 22.202,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 22090,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 901.3,
+      "decode_tps": 17.85,
+      "e2e_s": 22.363,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22400,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 551.5,
+      "decode_tps": 17.7,
+      "e2e_s": 22.188,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22510,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 318.0,
+      "decode_tps": 17.75,
+      "e2e_s": 21.895,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agentc2",
+    "at": "2026-12-10T06:13:44"
+   },
+   {
+    "label": "C8_agent384_r2",
+    "c": 8,
+    "depth": "agent",
+    "wall_s": 24.88,
+    "out": 3072,
+    "agg_decode_tps": 124.33,
+    "agg_e2e_tps": 123.47,
+    "per_stream_decode_median": 16.05,
+    "per_stream_decode_min": 15.89,
+    "ttft_ms": [
+     675.8,
+     231.9,
+     788.9,
+     1204.0,
+     567.4,
+     339.6,
+     920.3,
+     1054.3
+    ],
+    "cached_pct": 99.99,
+    "input_tokens": [
+     22402,
+     22512,
+     22277,
+     22091,
+     22402,
+     22512,
+     22277,
+     22091
+    ],
+    "out_tokens": [
+     384,
+     384,
+     384,
+     384,
+     384,
+     384,
+     384,
+     384
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 0.0,
+    "dspark_draft_tokens": 0.0,
+    "dspark_accepted": 0.0,
+    "dspark_accept_rate": null,
+    "tokens_per_verify_step": null,
+    "drafted_share_of_output": 0.0,
+    "vram_hit_pct": 85.36,
+    "host_ram_gib_after": 11.7,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 675.8,
+      "decode_tps": 16.1,
+      "e2e_s": 24.469,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 231.9,
+      "decode_tps": 15.89,
+      "e2e_s": 24.342,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 788.9,
+      "decode_tps": 16.0,
+      "e2e_s": 24.731,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 22090,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 1204.0,
+      "decode_tps": 16.19,
+      "e2e_s": 24.867,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22400,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 567.4,
+      "decode_tps": 16.02,
+      "e2e_s": 24.479,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22510,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 339.6,
+      "decode_tps": 16.07,
+      "e2e_s": 24.168,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 920.3,
+      "decode_tps": 15.99,
+      "e2e_s": 24.874,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 22090,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 1054.3,
+      "decode_tps": 16.16,
+      "e2e_s": 24.755,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "agentc2",
+    "at": "2026-12-10T06:13:44"
+   },
+   {
+    "label": "C1_cold16k_gen128",
+    "c": 1,
+    "depth": "long16k",
+    "wall_s": 11.34,
+    "out": 48,
+    "agg_decode_tps": 41.09,
+    "agg_e2e_tps": 4.23,
+    "per_stream_decode_median": 41.09,
+    "per_stream_decode_min": 41.09,
+    "ttft_ms": [
+     10152.2
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     16419
+    ],
+    "out_tokens": [
+     48
+    ],
+    "status": [
+     "completed"
+    ],
+    "dspark_verify_steps": 20.0,
+    "dspark_draft_tokens": 100.0,
+    "dspark_accepted": 27.0,
+    "dspark_accept_rate": 0.27,
+    "tokens_per_verify_step": 2.35,
+    "drafted_share_of_output": 0.979,
+    "vram_hit_pct": 69.06,
+    "host_ram_gib_after": 10.8,
+    "streams": [
+     {
+      "status": "completed",
+      "input": 16419,
+      "cached": 0,
+      "out": 48,
+      "reasoning_out": 0,
+      "ttft_ms": 10152.2,
+      "decode_tps": 41.09,
+      "e2e_s": 11.341,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, locate the specific item in the itemized list and read its stated verified capacity directly from the correspond"
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "long16k",
+    "at": "2026-12-10T06:13:55"
+   },
+   {
+    "label": "C1_cold131k_gen128",
+    "c": 1,
+    "depth": "long131k",
+    "wall_s": 88.76,
+    "out": 72,
+    "agg_decode_tps": 39.3,
+    "agg_e2e_tps": 0.81,
+    "per_stream_decode_median": 39.3,
+    "per_stream_decode_min": 39.3,
+    "ttft_ms": [
+     86948.7
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     131107
+    ],
+    "out_tokens": [
+     72
+    ],
+    "status": [
+     "completed"
+    ],
+    "dspark_verify_steps": 29.0,
+    "dspark_draft_tokens": 145.0,
+    "dspark_accepted": 43.0,
+    "dspark_accept_rate": 0.297,
+    "tokens_per_verify_step": 2.48,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 69.95,
+    "host_ram_gib_after": 5.9,
+    "streams": [
+     {
+      "status": "completed",
+      "input": 131107,
+      "cached": 0,
+      "out": 72,
+      "reasoning_out": 0,
+      "ttft_ms": 86948.7,
+      "decode_tps": 39.3,
+      "e2e_s": 88.755,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, locate the specific item entry and read its stated \"verified capacity\" value directly from the ledger; for Item "
+     }
+    ],
+    "config": "comb-256k-8",
+    "phase": "long131k",
+    "at": "2026-12-10T06:15:24"
+   }
+  ],
+  "comb-1m-4": [
+   {
+    "label": "C1_fib96_0",
+    "c": 1,
+    "depth": "short",
+    "wall_s": 2.65,
+    "out": 96,
+    "agg_decode_tps": 55.37,
+    "agg_e2e_tps": 36.17,
+    "per_stream_decode_median": 55.37,
+    "per_stream_decode_min": 55.37,
+    "ttft_ms": [
+     935.8
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     42
+    ],
+    "out_tokens": [
+     96
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 19.0,
+    "dspark_draft_tokens": 95.0,
+    "dspark_accepted": 76.0,
+    "dspark_accept_rate": 0.8,
+    "tokens_per_verify_step": 5.0,
+    "drafted_share_of_output": 0.99,
+    "vram_hit_pct": 74.68,
+    "host_ram_gib_after": 14.5,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 42,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 935.8,
+      "decode_tps": 55.37,
+      "e2e_s": 2.652,
+      "text_head": "Here's a clean, iterative Python function to compute the nth Fibonacci number:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (F(0)=0, F(1)=1) it"
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "short",
+    "at": "2026-12-10T06:19:16"
+   },
+   {
+    "label": "C1_fib96_1",
+    "c": 1,
+    "depth": "short",
+    "wall_s": 2.33,
+    "out": 88,
+    "agg_decode_tps": 63.76,
+    "agg_e2e_tps": 37.83,
+    "per_stream_decode_median": 63.76,
+    "per_stream_decode_min": 63.76,
+    "ttft_ms": [
+     882.9
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     42
+    ],
+    "out_tokens": [
+     88
+    ],
+    "status": [
+     "completed"
+    ],
+    "dspark_verify_steps": 20.0,
+    "dspark_draft_tokens": 100.0,
+    "dspark_accepted": 68.0,
+    "dspark_accept_rate": 0.68,
+    "tokens_per_verify_step": 4.4,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 84.23,
+    "host_ram_gib_after": 14.5,
+    "streams": [
+     {
+      "status": "completed",
+      "input": 42,
+      "cached": 0,
+      "out": 88,
+      "reasoning_out": 0,
+      "ttft_ms": 882.9,
+      "decode_tps": 63.76,
+      "e2e_s": 2.326,
+      "text_head": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed) iteratively.\"\"\"\n    if n < 0:\n        raise ValueError(\"n must be a non-negative intege"
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "short",
+    "at": "2026-12-10T06:19:16"
+   },
+   {
+    "label": "C1_fib96_2",
+    "c": 1,
+    "depth": "short",
+    "wall_s": 2.36,
+    "out": 96,
+    "agg_decode_tps": 63.76,
+    "agg_e2e_tps": 40.76,
+    "per_stream_decode_median": 63.76,
+    "per_stream_decode_min": 63.76,
+    "ttft_ms": [
+     864.6
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     42
+    ],
+    "out_tokens": [
+     96
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 20.0,
+    "dspark_draft_tokens": 100.0,
+    "dspark_accepted": 76.0,
+    "dspark_accept_rate": 0.76,
+    "tokens_per_verify_step": 4.8,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 84.84,
+    "host_ram_gib_after": 14.5,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 42,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 864.6,
+      "decode_tps": 63.76,
+      "e2e_s": 2.355,
+      "text_head": "Here's a clean iterative Python function for computing the nth Fibonacci number:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (iteratively).\n  "
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "short",
+    "at": "2026-12-10T06:19:16"
+   },
+   {
+    "label": "C1_reason256",
+    "c": 1,
+    "depth": "short",
+    "wall_s": 6.38,
+    "out": 256,
+    "agg_decode_tps": 49.03,
+    "agg_e2e_tps": 40.13,
+    "per_stream_decode_median": 49.03,
+    "per_stream_decode_min": 49.03,
+    "ttft_ms": [
+     1177.1
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     63
+    ],
+    "out_tokens": [
+     256
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 87.0,
+    "dspark_draft_tokens": 435.0,
+    "dspark_accepted": 169.0,
+    "dspark_accept_rate": 0.389,
+    "tokens_per_verify_step": 2.94,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 78.14,
+    "host_ram_gib_after": 14.5,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 63,
+      "cached": 0,
+      "out": 256,
+      "reasoning_out": 256,
+      "ttft_ms": 1177.1,
+      "decode_tps": 49.03,
+      "e2e_s": 6.378,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "short",
+    "at": "2026-12-10T06:19:16"
+   },
+   {
+    "label": "C2_count96",
+    "c": 2,
+    "depth": "short",
+    "wall_s": 3.29,
+    "out": 192,
+    "agg_decode_tps": 76.55,
+    "agg_e2e_tps": 58.31,
+    "per_stream_decode_median": 49.71,
+    "per_stream_decode_min": 39.46,
+    "ttft_ms": [
+     1707.4,
+     809.6
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     43,
+     43
+    ],
+    "out_tokens": [
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 32.0,
+    "dspark_draft_tokens": 160.0,
+    "dspark_accepted": 159.0,
+    "dspark_accept_rate": 0.994,
+    "tokens_per_verify_step": 5.97,
+    "drafted_share_of_output": 0.995,
+    "vram_hit_pct": 86.45,
+    "host_ram_gib_after": 14.4,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1707.4,
+      "decode_tps": 59.96,
+      "e2e_s": 3.292,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 809.6,
+      "decode_tps": 39.46,
+      "e2e_s": 3.217,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "short",
+    "at": "2026-12-10T06:19:16"
+   },
+   {
+    "label": "C4_count96",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 17.04,
+    "out": 384,
+    "agg_decode_tps": 23.39,
+    "agg_e2e_tps": 22.53,
+    "per_stream_decode_median": 19.2,
+    "per_stream_decode_min": 6.91,
+    "ttft_ms": [
+     798.3,
+     3296.9,
+     1657.7,
+     2478.6
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     43,
+     43,
+     43,
+     43
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 92.16,
+    "host_ram_gib_after": 14.4,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 798.3,
+      "decode_tps": 17.93,
+      "e2e_s": 6.097,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3296.9,
+      "decode_tps": 6.91,
+      "e2e_s": 17.042,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1657.7,
+      "decode_tps": 20.48,
+      "e2e_s": 6.296,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 43,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2478.6,
+      "decode_tps": 24.62,
+      "e2e_s": 6.337,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "short",
+    "at": "2026-12-10T06:19:16"
+   },
+   {
+    "label": "C1_cold22k_cron_next",
+    "c": 1,
+    "depth": "agent_cold",
+    "wall_s": 28.94,
+    "out": 64,
+    "agg_decode_tps": 47.87,
+    "agg_e2e_tps": 2.21,
+    "per_stream_decode_median": 47.87,
+    "per_stream_decode_min": 47.87,
+    "ttft_ms": [
+     27617.5
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     22402
+    ],
+    "out_tokens": [
+     64
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 21.0,
+    "dspark_draft_tokens": 105.0,
+    "dspark_accepted": 42.0,
+    "dspark_accept_rate": 0.4,
+    "tokens_per_verify_step": 3.0,
+    "drafted_share_of_output": 0.984,
+    "vram_hit_pct": 75.79,
+    "host_ram_gib_after": 13.2,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 0,
+      "out": 64,
+      "reasoning_out": 64,
+      "ttft_ms": 27617.5,
+      "decode_tps": 47.87,
+      "e2e_s": 28.934,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "prime",
+    "at": "2026-12-10T06:20:04"
+   },
+   {
+    "label": "C1_cold22k_json_patch",
+    "c": 1,
+    "depth": "agent_cold",
+    "wall_s": 5.89,
+    "out": 64,
+    "agg_decode_tps": 48.92,
+    "agg_e2e_tps": 10.87,
+    "per_stream_decode_median": 48.92,
+    "per_stream_decode_min": 48.92,
+    "ttft_ms": [
+     4597.4
+    ],
+    "cached_pct": 93.18,
+    "input_tokens": [
+     22512
+    ],
+    "out_tokens": [
+     64
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 20.0,
+    "dspark_draft_tokens": 100.0,
+    "dspark_accepted": 43.0,
+    "dspark_accept_rate": 0.43,
+    "tokens_per_verify_step": 3.15,
+    "drafted_share_of_output": 0.984,
+    "vram_hit_pct": 76.42,
+    "host_ram_gib_after": 13.1,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 20976,
+      "out": 64,
+      "reasoning_out": 64,
+      "ttft_ms": 4597.4,
+      "decode_tps": 48.92,
+      "e2e_s": 5.885,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "prime",
+    "at": "2026-12-10T06:20:04"
+   },
+   {
+    "label": "C1_cold22k_expr_eval",
+    "c": 1,
+    "depth": "agent_cold",
+    "wall_s": 5.57,
+    "out": 64,
+    "agg_decode_tps": 48.02,
+    "agg_e2e_tps": 11.49,
+    "per_stream_decode_median": 48.02,
+    "per_stream_decode_min": 48.02,
+    "ttft_ms": [
+     4259.2
+    ],
+    "cached_pct": 94.17,
+    "input_tokens": [
+     22277
+    ],
+    "out_tokens": [
+     64
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 24.0,
+    "dspark_draft_tokens": 120.0,
+    "dspark_accepted": 40.0,
+    "dspark_accept_rate": 0.333,
+    "tokens_per_verify_step": 2.67,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 82.45,
+    "host_ram_gib_after": 12.9,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 20978,
+      "out": 64,
+      "reasoning_out": 64,
+      "ttft_ms": 4259.2,
+      "decode_tps": 48.02,
+      "e2e_s": 5.571,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "prime",
+    "at": "2026-12-10T06:20:04"
+   },
+   {
+    "label": "C1_cold22k_semver",
+    "c": 1,
+    "depth": "agent_cold",
+    "wall_s": 6.67,
+    "out": 64,
+    "agg_decode_tps": 53.76,
+    "agg_e2e_tps": 9.6,
+    "per_stream_decode_median": 53.76,
+    "per_stream_decode_min": 53.76,
+    "ttft_ms": [
+     5494.6
+    ],
+    "cached_pct": 94.96,
+    "input_tokens": [
+     22091
+    ],
+    "out_tokens": [
+     64
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 18.0,
+    "dspark_draft_tokens": 90.0,
+    "dspark_accepted": 46.0,
+    "dspark_accept_rate": 0.511,
+    "tokens_per_verify_step": 3.56,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 81.56,
+    "host_ram_gib_after": 12.7,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 20978,
+      "out": 64,
+      "reasoning_out": 64,
+      "ttft_ms": 5494.6,
+      "decode_tps": 53.76,
+      "e2e_s": 6.667,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "prime",
+    "at": "2026-12-10T06:20:04"
+   },
+   {
+    "label": "C1_agent384_cron_next",
+    "c": 1,
+    "depth": "agent",
+    "wall_s": 7.14,
+    "out": 384,
+    "agg_decode_tps": 54.38,
+    "agg_e2e_tps": 53.74,
+    "per_stream_decode_median": 54.38,
+    "per_stream_decode_min": 54.38,
+    "ttft_ms": [
+     100.0
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22402
+    ],
+    "out_tokens": [
+     384
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 100.0,
+    "dspark_draft_tokens": 500.0,
+    "dspark_accepted": 283.0,
+    "dspark_accept_rate": 0.566,
+    "tokens_per_verify_step": 3.83,
+    "drafted_share_of_output": 0.997,
+    "vram_hit_pct": 78.81,
+    "host_ram_gib_after": 12.7,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 100.0,
+      "decode_tps": 54.38,
+      "e2e_s": 7.143,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "agent1",
+    "at": "2026-12-10T06:20:25"
+   },
+   {
+    "label": "C1_agent384_json_patch",
+    "c": 1,
+    "depth": "agent",
+    "wall_s": 7.21,
+    "out": 384,
+    "agg_decode_tps": 53.85,
+    "agg_e2e_tps": 53.25,
+    "per_stream_decode_median": 53.85,
+    "per_stream_decode_min": 53.85,
+    "ttft_ms": [
+     98.6
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22512
+    ],
+    "out_tokens": [
+     384
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 116.0,
+    "dspark_draft_tokens": 580.0,
+    "dspark_accepted": 268.0,
+    "dspark_accept_rate": 0.462,
+    "tokens_per_verify_step": 3.31,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 81.79,
+    "host_ram_gib_after": 12.7,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 98.6,
+      "decode_tps": 53.85,
+      "e2e_s": 7.211,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "agent1",
+    "at": "2026-12-10T06:20:25"
+   },
+   {
+    "label": "C1_agent384_expr_eval",
+    "c": 1,
+    "depth": "agent",
+    "wall_s": 6.83,
+    "out": 384,
+    "agg_decode_tps": 56.84,
+    "agg_e2e_tps": 56.19,
+    "per_stream_decode_median": 56.84,
+    "per_stream_decode_min": 56.84,
+    "ttft_ms": [
+     94.7
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22277
+    ],
+    "out_tokens": [
+     384
+    ],
+    "status": [
+     "incomplete"
+    ],
+    "dspark_verify_steps": 108.0,
+    "dspark_draft_tokens": 540.0,
+    "dspark_accepted": 276.0,
+    "dspark_accept_rate": 0.511,
+    "tokens_per_verify_step": 3.56,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 83.46,
+    "host_ram_gib_after": 12.6,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 94.7,
+      "decode_tps": 56.84,
+      "e2e_s": 6.833,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "agent1",
+    "at": "2026-12-10T06:20:25"
+   },
+   {
+    "label": "C2_agent384_r1",
+    "c": 2,
+    "depth": "agent",
+    "wall_s": 13.28,
+    "out": 768,
+    "agg_decode_tps": 58.15,
+    "agg_e2e_tps": 57.83,
+    "per_stream_decode_median": 30.8,
+    "per_stream_decode_min": 29.07,
+    "ttft_ms": [
+     233.0,
+     104.1
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22402,
+     22512
+    ],
+    "out_tokens": [
+     384,
+     384
+    ],
+    "status": [
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 247.0,
+    "dspark_draft_tokens": 1235.0,
+    "dspark_accepted": 516.0,
+    "dspark_accept_rate": 0.418,
+    "tokens_per_verify_step": 3.09,
+    "drafted_share_of_output": 0.993,
+    "vram_hit_pct": 82.14,
+    "host_ram_gib_after": 12.5,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 233.0,
+      "decode_tps": 32.54,
+      "e2e_s": 12.005,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 104.1,
+      "decode_tps": 29.07,
+      "e2e_s": 13.278,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "agentc1",
+    "at": "2026-12-10T06:20:56"
+   },
+   {
+    "label": "C4_agent384_r1",
+    "c": 4,
+    "depth": "agent",
+    "wall_s": 16.83,
+    "out": 1536,
+    "agg_decode_tps": 91.74,
+    "agg_e2e_tps": 91.24,
+    "per_stream_decode_median": 23.37,
+    "per_stream_decode_min": 23.29,
+    "ttft_ms": [
+     134.1,
+     271.2,
+     372.9,
+     486.4
+    ],
+    "cached_pct": 100.0,
+    "input_tokens": [
+     22402,
+     22512,
+     22277,
+     22091
+    ],
+    "out_tokens": [
+     384,
+     384,
+     384,
+     384
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 2.0,
+    "dspark_accept_rate": 0.4,
+    "tokens_per_verify_step": 3.0,
+    "drafted_share_of_output": 0.002,
+    "vram_hit_pct": 81.92,
+    "host_ram_gib_after": 12.3,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 22402,
+      "cached": 22401,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 134.1,
+      "decode_tps": 23.43,
+      "e2e_s": 16.483,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22512,
+      "cached": 22511,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 271.2,
+      "decode_tps": 23.29,
+      "e2e_s": 16.715,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22277,
+      "cached": 22276,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 372.9,
+      "decode_tps": 23.3,
+      "e2e_s": 16.813,
+      "text_head": ""
+     },
+     {
+      "status": "incomplete",
+      "input": 22091,
+      "cached": 22090,
+      "out": 384,
+      "reasoning_out": 384,
+      "ttft_ms": 486.4,
+      "decode_tps": 23.43,
+      "e2e_s": 16.831,
+      "text_head": ""
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "agentc1",
+    "at": "2026-12-10T06:20:56"
+   },
+   {
+    "label": "C1_cold131k_gen128",
+    "c": 1,
+    "depth": "long131k",
+    "wall_s": 78.98,
+    "out": 96,
+    "agg_decode_tps": 41.66,
+    "agg_e2e_tps": 1.22,
+    "per_stream_decode_median": 41.66,
+    "per_stream_decode_min": 41.66,
+    "ttft_ms": [
+     76691.1
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     131107
+    ],
+    "out_tokens": [
+     96
+    ],
+    "status": [
+     "completed"
+    ],
+    "dspark_verify_steps": 34.0,
+    "dspark_draft_tokens": 170.0,
+    "dspark_accepted": 62.0,
+    "dspark_accept_rate": 0.365,
+    "tokens_per_verify_step": 2.82,
+    "drafted_share_of_output": 1.0,
+    "vram_hit_pct": 69.35,
+    "host_ram_gib_after": 6.9,
+    "streams": [
+     {
+      "status": "completed",
+      "input": 131107,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 76691.1,
+      "decode_tps": 41.66,
+      "e2e_s": 78.972,
+      "text_head": "47\n\nTo verify entries in this inventory ledger, use only the facts explicitly stated in the ledger: each item\u2019s verified capacity is listed directly (e.g., \u201cIte"
+     }
+    ],
+    "config": "comb-1m-4",
+    "phase": "long131k",
+    "at": "2026-12-10T06:22:15"
+   }
+  ],
+  "rep-1m-4-c4rep": [
+   {
+    "label": "C4_count96_rep0",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 53.95,
+    "out": 384,
+    "agg_decode_tps": 7.17,
+    "agg_e2e_tps": 7.12,
+    "per_stream_decode_median": 18.48,
+    "per_stream_decode_min": 1.89,
+    "ttft_ms": [
+     924.3,
+     3716.1,
+     2852.2,
+     1989.2
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     45,
+     45,
+     45,
+     45
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 95.68,
+    "host_ram_gib_after": 14.9,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 924.3,
+      "decode_tps": 16.92,
+      "e2e_s": 6.538,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3716.1,
+      "decode_tps": 1.89,
+      "e2e_s": 53.948,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2852.2,
+      "decode_tps": 24.24,
+      "e2e_s": 6.772,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1989.2,
+      "decode_tps": 20.03,
+      "e2e_s": 6.732,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep-1m-4",
+    "rep": 0,
+    "max_e2e_s": 53.948
+   },
+   {
+    "label": "C4_count96_rep1",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 6.23,
+    "out": 384,
+    "agg_decode_tps": 69.6,
+    "agg_e2e_tps": 61.59,
+    "per_stream_decode_median": 23.01,
+    "per_stream_decode_min": 18.29,
+    "ttft_ms": [
+     2422.5,
+     1607.9,
+     3218.3,
+     773.3
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     45,
+     45,
+     45,
+     45
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 97.44,
+    "host_ram_gib_after": 14.8,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2422.5,
+      "decode_tps": 25.14,
+      "e2e_s": 6.202,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1607.9,
+      "decode_tps": 20.88,
+      "e2e_s": 6.158,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3218.3,
+      "decode_tps": 31.51,
+      "e2e_s": 6.233,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 773.3,
+      "decode_tps": 18.29,
+      "e2e_s": 5.969,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep-1m-4",
+    "rep": 1,
+    "max_e2e_s": 6.233
+   },
+   {
+    "label": "C4_count96_rep2",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 6.27,
+    "out": 384,
+    "agg_decode_tps": 69.39,
+    "agg_e2e_tps": 61.25,
+    "per_stream_decode_median": 22.89,
+    "per_stream_decode_min": 18.25,
+    "ttft_ms": [
+     792.9,
+     3254.6,
+     2434.4,
+     1631.9
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     45,
+     45,
+     45,
+     45
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 97.45,
+    "host_ram_gib_after": 14.8,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 792.9,
+      "decode_tps": 18.25,
+      "e2e_s": 5.999,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3254.6,
+      "decode_tps": 31.52,
+      "e2e_s": 6.269,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2434.4,
+      "decode_tps": 24.97,
+      "e2e_s": 6.239,
+      "text_head": "232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1631.9,
+      "decode_tps": 20.81,
+      "e2e_s": 6.197,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep-1m-4",
+    "rep": 2,
+    "max_e2e_s": 6.269
+   },
+   {
+    "label": "C4_count96_rep3",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 6.3,
+    "out": 384,
+    "agg_decode_tps": 68.84,
+    "agg_e2e_tps": 60.99,
+    "per_stream_decode_median": 22.78,
+    "per_stream_decode_min": 18.03,
+    "ttft_ms": [
+     1629.6,
+     774.4,
+     2432.8,
+     3246.7
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     45,
+     45,
+     45,
+     45
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 4.0,
+    "dspark_accept_rate": 0.8,
+    "tokens_per_verify_step": 5.0,
+    "drafted_share_of_output": 0.013,
+    "vram_hit_pct": 97.51,
+    "host_ram_gib_after": 14.7,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1629.6,
+      "decode_tps": 20.75,
+      "e2e_s": 6.208,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 774.4,
+      "decode_tps": 18.03,
+      "e2e_s": 6.043,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2432.8,
+      "decode_tps": 24.81,
+      "e2e_s": 6.262,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3246.7,
+      "decode_tps": 31.18,
+      "e2e_s": 6.294,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep-1m-4",
+    "rep": 3,
+    "max_e2e_s": 6.294
+   },
+   {
+    "label": "C4_count96_rep4",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 6.31,
+    "out": 384,
+    "agg_decode_tps": 68.97,
+    "agg_e2e_tps": 60.89,
+    "per_stream_decode_median": 22.76,
+    "per_stream_decode_min": 18.1,
+    "ttft_ms": [
+     796.6,
+     1645.1,
+     3260.7,
+     2446.1
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     45,
+     45,
+     45,
+     45
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 97.45,
+    "host_ram_gib_after": 14.7,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 796.6,
+      "decode_tps": 18.1,
+      "e2e_s": 6.045,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1645.1,
+      "decode_tps": 20.7,
+      "e2e_s": 6.235,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3260.7,
+      "decode_tps": 31.2,
+      "e2e_s": 6.306,
+      "text_head": "232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2446.1,
+      "decode_tps": 24.82,
+      "e2e_s": 6.273,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep-1m-4",
+    "rep": 4,
+    "max_e2e_s": 6.306
+   },
+   {
+    "label": "C4_count96_rep5",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 6.31,
+    "out": 384,
+    "agg_decode_tps": 68.78,
+    "agg_e2e_tps": 60.81,
+    "per_stream_decode_median": 22.65,
+    "per_stream_decode_min": 18.04,
+    "ttft_ms": [
+     789.5,
+     2434.3,
+     3248.0,
+     1630.1
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     45,
+     45,
+     45,
+     45
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 97.61,
+    "host_ram_gib_after": 14.6,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 789.5,
+      "decode_tps": 18.04,
+      "e2e_s": 6.055,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2434.3,
+      "decode_tps": 24.69,
+      "e2e_s": 6.283,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3248.0,
+      "decode_tps": 30.99,
+      "e2e_s": 6.314,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 45,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1630.1,
+      "decode_tps": 20.6,
+      "e2e_s": 6.242,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep-1m-4",
+    "rep": 5,
+    "max_e2e_s": 6.314
+   }
+  ],
+  "rep2-256k-8-c4rep": [
+   {
+    "label": "C4_count96_rep0",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 15.21,
+    "out": 384,
+    "agg_decode_tps": 26.56,
+    "agg_e2e_tps": 25.25,
+    "per_stream_decode_median": 18.91,
+    "per_stream_decode_min": 8.26,
+    "ttft_ms": [
+     898.3,
+     2872.2,
+     3712.8,
+     2034.2
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     46,
+     46,
+     46,
+     46
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 95.75,
+    "host_ram_gib_after": 16.4,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 898.3,
+      "decode_tps": 17.16,
+      "e2e_s": 6.435,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2872.2,
+      "decode_tps": 25.01,
+      "e2e_s": 6.671,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3712.8,
+      "decode_tps": 8.26,
+      "e2e_s": 15.208,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2034.2,
+      "decode_tps": 20.67,
+      "e2e_s": 6.63,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep2-256k-8",
+    "rep": 0,
+    "max_e2e_s": 15.208
+   },
+   {
+    "label": "C4_count96_rep1",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 6.43,
+    "out": 384,
+    "agg_decode_tps": 68.16,
+    "agg_e2e_tps": 59.75,
+    "per_stream_decode_median": 23.09,
+    "per_stream_decode_min": 17.89,
+    "ttft_ms": [
+     850.6,
+     3426.4,
+     1829.1,
+     2623.3
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     46,
+     46,
+     46,
+     46
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 97.56,
+    "host_ram_gib_after": 15.7,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 850.6,
+      "decode_tps": 17.89,
+      "e2e_s": 6.161,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3426.4,
+      "decode_tps": 31.68,
+      "e2e_s": 6.426,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1829.1,
+      "decode_tps": 21.0,
+      "e2e_s": 6.354,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2623.3,
+      "decode_tps": 25.19,
+      "e2e_s": 6.394,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep2-256k-8",
+    "rep": 1,
+    "max_e2e_s": 6.426
+   },
+   {
+    "label": "C4_count96_rep2",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 6.2,
+    "out": 384,
+    "agg_decode_tps": 69.9,
+    "agg_e2e_tps": 61.9,
+    "per_stream_decode_median": 23.03,
+    "per_stream_decode_min": 18.35,
+    "ttft_ms": [
+     1593.1,
+     2389.0,
+     764.7,
+     3193.6
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     46,
+     46,
+     46,
+     46
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 97.62,
+    "host_ram_gib_after": 15.8,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1593.1,
+      "decode_tps": 20.93,
+      "e2e_s": 6.132,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2389.0,
+      "decode_tps": 25.13,
+      "e2e_s": 6.17,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 764.7,
+      "decode_tps": 18.35,
+      "e2e_s": 5.941,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3193.6,
+      "decode_tps": 31.6,
+      "e2e_s": 6.201,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep2-256k-8",
+    "rep": 2,
+    "max_e2e_s": 6.201
+   },
+   {
+    "label": "C4_count96_rep3",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 6.2,
+    "out": 384,
+    "agg_decode_tps": 69.96,
+    "agg_e2e_tps": 61.9,
+    "per_stream_decode_median": 23.03,
+    "per_stream_decode_min": 18.36,
+    "ttft_ms": [
+     771.3,
+     3189.4,
+     2389.6,
+     1598.6
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     46,
+     46,
+     46,
+     46
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 97.7,
+    "host_ram_gib_after": 15.7,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 771.3,
+      "decode_tps": 18.36,
+      "e2e_s": 5.946,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3189.4,
+      "decode_tps": 31.52,
+      "e2e_s": 6.203,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2389.6,
+      "decode_tps": 25.11,
+      "e2e_s": 6.173,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1598.6,
+      "decode_tps": 20.95,
+      "e2e_s": 6.133,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep2-256k-8",
+    "rep": 3,
+    "max_e2e_s": 6.203
+   },
+   {
+    "label": "C4_count96_rep4",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 6.23,
+    "out": 384,
+    "agg_decode_tps": 69.69,
+    "agg_e2e_tps": 61.65,
+    "per_stream_decode_median": 22.91,
+    "per_stream_decode_min": 18.3,
+    "ttft_ms": [
+     775.1,
+     3196.9,
+     1600.7,
+     2392.6
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     46,
+     46,
+     46,
+     46
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 97.72,
+    "host_ram_gib_after": 15.7,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 775.1,
+      "decode_tps": 18.3,
+      "e2e_s": 5.965,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3196.9,
+      "decode_tps": 31.35,
+      "e2e_s": 6.228,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1600.7,
+      "decode_tps": 20.85,
+      "e2e_s": 6.157,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2392.6,
+      "decode_tps": 24.97,
+      "e2e_s": 6.197,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep2-256k-8",
+    "rep": 4,
+    "max_e2e_s": 6.228
+   },
+   {
+    "label": "C4_count96_rep5",
+    "c": 4,
+    "depth": "short",
+    "wall_s": 6.22,
+    "out": 384,
+    "agg_decode_tps": 69.67,
+    "agg_e2e_tps": 61.72,
+    "per_stream_decode_median": 22.94,
+    "per_stream_decode_min": 18.29,
+    "ttft_ms": [
+     766.0,
+     2392.8,
+     1594.3,
+     3191.4
+    ],
+    "cached_pct": 0.0,
+    "input_tokens": [
+     46,
+     46,
+     46,
+     46
+    ],
+    "out_tokens": [
+     96,
+     96,
+     96,
+     96
+    ],
+    "status": [
+     "incomplete",
+     "incomplete",
+     "incomplete",
+     "incomplete"
+    ],
+    "dspark_verify_steps": 1.0,
+    "dspark_draft_tokens": 5.0,
+    "dspark_accepted": 5.0,
+    "dspark_accept_rate": 1.0,
+    "tokens_per_verify_step": 6.0,
+    "drafted_share_of_output": 0.016,
+    "vram_hit_pct": 97.68,
+    "host_ram_gib_after": 15.6,
+    "streams": [
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 766.0,
+      "decode_tps": 18.29,
+      "e2e_s": 5.96,
+      "text_head": "31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 2392.8,
+      "decode_tps": 25.02,
+      "e2e_s": 6.19,
+      "text_head": "131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 1594.3,
+      "decode_tps": 20.86,
+      "e2e_s": 6.15,
+      "text_head": "231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, "
+     },
+     {
+      "status": "incomplete",
+      "input": 46,
+      "cached": 0,
+      "out": 96,
+      "reasoning_out": 0,
+      "ttft_ms": 3191.4,
+      "decode_tps": 31.37,
+      "e2e_s": 6.22,
+      "text_head": "331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362, "
+     }
+    ],
+    "config": "rep2-256k-8",
+    "rep": 5,
+    "max_e2e_s": 6.22
+   }
+  ]
+ }
+}

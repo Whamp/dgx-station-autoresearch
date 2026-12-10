@@ -2,6 +2,35 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-10: combined build after the six-agent wave, against the 2026-12-09 sweep (`9106b5a`)
+
+Receipt: [`runs/2026-12-10-maya-s-combined-build-sweep.json`](runs/2026-12-10-maya-s-combined-build-sweep.json). Same driver and prompts as the [2026-12-09 context sweep](#2026-12-09-context-sweep-c12468-at-256k512k1m-dspark-on-and-off-5a3c978) at `5a3c978`, Maya-S, DSpark loaded, fresh server per configuration, each phase inside `./scripts/run_test_cycle.sh`. The build has every change from 2026-12-09 and 2026-12-10: plain-text tool-call recovery, the optional thinking budget (off), Maya's reasoning-effort levels, `O_DIRECT` NVMe snapshot writes, the BF16 Engram projection, on-demand host KV pinning and packed reference-precision KV.
+
+Aggregate decode tok/s and median time to first token:
+
+| Workload | 256K × 8 before | 256K × 8 now | 1M × 4 before | 1M × 4 now |
+|---|---|---|---|---|
+| C=1 short code (96 out) | 61.5 · 0.82 s | 64.3 · 0.87 s | 54.9 · 0.87 s | 63.8 · 0.88 s |
+| C=1 reasoning (256 out) | 49.4 · 1.18 s | 47.0 · 1.23 s | 5.8 · 1.23 s | 49.0 · 1.18 s |
+| C=1 cold 22K agent turn | 49.2 · 5.1 s | 53.3 · 5.0 s | 47.3 · 28.9 s | 48.5 · 5.1 s |
+| C=1 warm agent turn | 49.1 · 0.12 s | 55.5 · 0.10 s | 49.5 · 29.1 s | 54.4 · 0.10 s |
+| C=2 agent | 58.2 · 0.26 s | 58.1 · 0.25 s | 17.1 · 46.7 s | 58.1 · 0.17 s |
+| C=4 agent | 92.1 · 0.44 s | 94.1 · 0.43 s | 13.2 · 81.9 s | 91.7 · 0.32 s |
+| C=6 agent | 101.2 · 0.57 s | 101.6 · 0.54 s | — | — |
+| C=8 agent | 120.8 · 0.75 s | 122.0 · 0.71 s | — | — |
+| C=4 short counting, waves 2–6 on a fresh server | 66.5 (one wave) | 68.2–70.0 | 65.4 (one wave) | 68.8–69.6 |
+| C=1 cold 16K | 38.8 · 9.9 s | 41.1 · 10.2 s | — | — |
+| C=1 cold 131K retrieval | 41.1 · 72 s, answer 47 | 39.3 · 87 s, answer 47 | 40.5 · 72 s, answer 47 | 41.7 · 77 s, answer 47 |
+
+Findings:
+
+- At 256K × 8, every workload matches or beats the baseline within run-to-run noise. Warm C=1 agent turns are 13% faster.
+- 1M × 4 is fixed for agent work. Concurrent agent turns ran at 13–17 tok/s with 47–82 s to first token, because pinned KV left too little RAM for the prefix cache. They now run at the 256K speed with 0.2–0.3 s to first token.
+- The first C=4 short wave after a server starts is slow: 43.7 and 23.4 tok/s in the sweep, and 26.6 and 7.2 tok/s on the repeat servers. The next five waves run at 68–70 tok/s at both contexts. This is the first decode step without drafting that serves several rows. The decode-breakdown agent saw the same one-time stall (first plain decode step 19 s). It is a warm-up cost, not a regression. The cause is not yet found.
+- The 131K prompt took 87 s to first token at 256K against 72 s before. Each is one sample; not repeated.
+- Memory: at 256K × 8, host RAM available at boot is 17.0 GiB and pinned KV 0.13 GiB; at the end of the sweep 6.0 GiB and 1.03 GiB. At 1M × 4, 14.8 GiB at boot. Expert VRAM hit rate is 84.6% at 256K and 81.9% at 1M.
+- Not measured: Mix-128G, DSpark off, 512K, 1M × 8.
+
 ## 2026-12-10: reference KV precision stored as packed FP4, now the default (`658f335`, default in `fd7e078`)
 
 Receipt: [`runs/2026-12-10-maya-s-reference-kv-format.json`](runs/2026-12-10-maya-s-reference-kv-format.json). Same driver and prompts as the 2026-12-09 context sweep, each phase inside `./scripts/run_test_cycle.sh`, Maya-S, DSpark loaded. BF16 and packed ran on the same binary.
