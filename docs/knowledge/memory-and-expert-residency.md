@@ -11,7 +11,7 @@ budgets. Report actual per-tier residency for every measured run.
 | DeepSeek Maya-S model GGUFs | 166 GiB | Same tiers, with more weights staged from DDR4 |
 | Engram-Q6_K | 151 GiB | NVMe backing, bounded CPU cache, and reusable host staging |
 | Mix-128G draft and vision | 7.5 GiB draft and 926 MiB vision | Budget optional assets separately |
-| Compressed MLA KV | 3.125 KiB per token | Native BF16 paged KV, with a measured device and pinned DDR4 split |
+| Compressed MLA KV | 890 bytes per token (3.125 KiB with `bf16`) | Native packed FP4 paged KV, with a measured device and pinned DDR4 split |
 | Runtime | Measure per device and on host | Reserve activations, scratch, staging buffers, cache metadata, runtime overhead, and safety headroom before weight placement |
 
 The HTTP server and local CLI format typical prompts in a reusable 4 MiB
@@ -80,14 +80,18 @@ serving results](../../results/cycle52-mayas-live-experts.json)
 
 ## KV capacity
 
-Each 16-token page carries 50 KiB of native BF16 compressed MLA payload
-before metadata. Keep the 128-token local window and the compressed source
-layers and index state at native precision.
+Each token adds 2.5 compressed rows across the four source layers. In the
+default packed format each row is 288 bytes of FP4 KV codes and E4M3 scales
+plus a 68-byte FP4 index key with power-of-two scales: 890 bytes per token,
+or 13.9 KiB per 16-token page, before metadata. This is DeepSeek-V4.1's
+reference rounding, stored as codes. `DS_GGUF_KV_FORMAT=bf16` stores the
+unrounded values at 3,200 bytes per token (50 KiB per page). The 128-token
+window is rounded to FP8 values and stored in BF16 in both formats.
 
-| Tokens per request including generation | One slot | Four slots (default) | Eight slots (explicit) |
-| --- | ---: | ---: | ---: |
-| 524,288 | 1.5625 GiB | 6.25 GiB | 12.5 GiB |
-| 1,048,576 | 3.125 GiB | 12.5 GiB | 25 GiB |
+| Tokens per request including generation | One slot | Four slots (default) | Eight slots (explicit) | Four slots, `bf16` |
+| --- | ---: | ---: | ---: | ---: |
+| 524,288 | 0.43 GiB | 1.74 GiB | 3.48 GiB | 6.25 GiB |
+| 1,048,576 | 0.87 GiB | 3.48 GiB | 6.95 GiB | 12.5 GiB |
 
 Size scratch, window state, metadata, prefix cache, and runtime headroom
 in addition to this payload. With reference-counted sharing, exact matching
@@ -101,7 +105,7 @@ headroom at both 512K and 1M.
 
 ## Prefix snapshots on the 128 GB rig
 
-The four active KV slots reserve 12.50 GiB of native BF16 compressed payload. A second host cache stores prefix snapshots for reuse after a request releases its slot. The engine budgets that cache separately at 16 GiB.
+The four active KV slots reserve 3.48 GiB of packed compressed payload (12.50 GiB with the `bf16` toggle). A second host cache stores prefix snapshots for reuse after a request releases its slot. The engine budgets that cache separately at 16 GiB.
 
 Before saving optional 128-token window blocks, the engine reserves 6 GiB of Linux available memory, the pending window copies, and the estimated bytes of the complete snapshot. When the snapshot cache reaches its byte limit, it releases historical window blocks from older entries first. Exact tail-window and compressed state can still serve a repeat or a nearby suffix. An earlier branch can reuse only the contiguous window coverage that remains. When there is too little host memory for even the complete snapshot, the snapshot goes to the NVMe tier described below. Without that tier, the active request finishes and a later request recomputes the prompt.
 
@@ -143,6 +147,6 @@ Status: CPU unit tests cover byte-exact round trips, chunk sharing, block sharin
 The sweep points to missing optimizations, not a hard memory limit. In order of measured impact:
 
 1. **NVMe prefix tier** (above): implemented and measured.
-2. **Reserve KV as it is used.** Each slot reserves pinned host KV for its full context at load: about 12.5 GiB for 8 × 512K and about 25 GiB for 8 × 1M, even when the agents use 22K each. Growing pinned pages on demand, with admission control that still guarantees one full-context request, would free most of that RAM. It is also what would make 8 × 1M fit.
+2. **Reserve KV as it is used.** Each slot reserves pinned host KV for its full context at load: about 3.5 GiB for 8 × 512K and about 7 GiB for 8 × 1M in the packed format (12.5 and 25 GiB in BF16), even when the agents use 22K each. Growing pinned pages on demand, with admission control that still guarantees one full-context request, would free most of that RAM. It is also what would make 8 × 1M fit.
 3. **Cold experts read in place.** About 70 GiB of cold experts are pinned in RAM. Maya reads them from the GGUF through the page cache and the SSD, with an optional store of whole hot experts that shrinks when RAM runs low (`--ssd-cache`). Decode speed under that layout needs measurement before adoption.
 4. **Drafting at C ≥ 4.** At four or more streams the engine does not draft, and loading DSpark costs 4–8% throughput and several GiB of RAM there. Batched drafting beyond two streams, or not loading the drafter when only high concurrency is served, are the candidates.
