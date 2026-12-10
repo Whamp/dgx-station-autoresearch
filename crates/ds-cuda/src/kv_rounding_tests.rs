@@ -379,10 +379,10 @@ fn packed_writer_rows_decode_to_the_rounded_rows() -> Result<()> {
         },
         "gather packed rows",
     )?;
-    let mut host = vec![0_u16; 2 * 512];
+    let mut host = vec![0_u16; 512 * 512];
     gathered.copy_to_host(&mut host, &stream)?;
     assert_eq!(host[..512], rounded[1][512..], "gathered row 1");
-    assert_eq!(host[512..], rounded[1][..512], "gathered row 0");
+    assert_eq!(host[512..1024], rounded[1][..512], "gathered row 0");
     Ok(())
 }
 
