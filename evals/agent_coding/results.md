@@ -29,6 +29,7 @@ Findings:
 - 1M × 8 now fits.
 - After the 131K prompt at 1M × 4, a pre-existing NVMe-tier stall appears. The 5.5 GB 131K snapshot stays in RAM. When RAM later falls below the 6 GiB reserve, the next snapshot save moves it to NVMe inside the engine step at about 17 MB/s. One turn waited 173 s for its first token. BF16 at 1M is slow in the same phases for another reason: it writes every snapshot to disk. The row format does not cause this. The NVMe tier needs a follow-up.
 - Not measured: Mix-128G, FP8 storage of the window ring, DFly2 with packed rows (it requires `bf16`), a clean C=4 short-count repeat series, and prompts longer than 131K.
+- Later check against the hosted DeepSeek model (quantization-quality canary, external EAR@10): packed KV scores slightly lower on 8 of 9 samples. Maya-S on one build (`0e7c2c9`): 0.9372 packed vs 0.9398 `bf16` over 2 × 8K and 1 × 32K samples, with 9 of 384 top-1 flips against 4. Mix-128G: 0.8802 packed on `b4388ab` vs 0.8835 `bf16` on `38c40db`, 5 of 6 samples lower; the two builds differ, so this pair is not a clean comparison. The loss is small (about 0.003) and inside the canary tolerance of 0.03, but it is consistent.
 
 ## 2026-12-10: host KV pinned on demand (`feat/on-demand-kv-host-pinning`)
 
