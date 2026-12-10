@@ -9,7 +9,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -26,6 +26,17 @@ pub(super) const PREFIX_DISK_BYTES: usize = 128 * 1024 * 1024 * 1024;
 
 /// Free space a write must leave on the drive for the checkpoint, builds and other users.
 const DRIVE_FREE_FLOOR: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Direct writes move whole pages; 4 KiB covers the 512-byte and 4 KiB sector drives.
+const DIRECT_PAGE: usize = 4096;
+
+/// Pages in the aligned staging buffer that direct writes copy through (4 MiB).
+const DIRECT_PAGES: usize = 1024;
+
+/// One page-aligned page of direct-write staging.
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct DirectPage([u8; DIRECT_PAGE]);
 
 /// A spill file could not be read. A restore that meets it prefills from token 0 instead.
 #[derive(Debug)]
@@ -141,6 +152,8 @@ pub(super) struct PrefixDisk {
     spilled_blocks: Vec<(Weak<WindowBlock>, Weak<WindowBlock>)>,
     /// Tests set this to send every snapshot and window block to disk.
     pub(super) force: bool,
+    /// Page-aligned staging for `O_DIRECT` writes.
+    direct_pages: Vec<DirectPage>,
 }
 
 impl PrefixDisk {
@@ -174,6 +187,7 @@ impl PrefixDisk {
             next_id: 0,
             spilled_blocks: Vec::new(),
             force: false,
+            direct_pages: vec![DirectPage([0; DIRECT_PAGE]); DIRECT_PAGES],
         })
     }
 
@@ -211,18 +225,40 @@ impl PrefixDisk {
             bytes: 0,
             used: Arc::clone(&self.used),
         };
+        let started = std::time::Instant::now();
         let mut offsets = Vec::with_capacity(parts.len());
         let mut end = 0;
         for part in parts {
-            let bytes = as_bytes(part);
-            owner
-                .file
-                .write_all_at(bytes, end)
-                .with_context(|| format!("write {}", owner.path.display()))?;
             offsets.push(end);
-            end += u64::try_from(bytes.len())?;
+            end += u64::try_from(size_of_val(*part))?;
         }
-        start_writeback(&owner.file);
+        // A buffered write must first take page cache, and with RAM at the prefix reserve the
+        // kernel reclaims every page of it synchronously: a 918 MB spill took 26.7 s of kernel
+        // time. `O_DIRECT` goes from the staging pages to the drive with no page cache.
+        let direct = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&owner.path);
+        if let Ok(direct) = direct {
+            write_direct(&direct, &mut self.direct_pages, parts)
+                .with_context(|| format!("write {}", owner.path.display()))?;
+            // The last page carries zero padding past the parts.
+            owner.file.set_len(end)?;
+        } else {
+            // This file system refuses `O_DIRECT` (for example tmpfs).
+            for (part, &offset) in parts.iter().zip(&offsets) {
+                owner
+                    .file
+                    .write_all_at(as_bytes(part), offset)
+                    .with_context(|| format!("write {}", owner.path.display()))?;
+            }
+            start_writeback(&owner.file);
+        }
+        tracing::debug!(
+            bytes = end,
+            write_us = crate::nums::total_u64(started.elapsed().as_micros()),
+            "Wrote a prefix spill file"
+        );
         let bytes = usize::try_from(end)?;
         owner.bytes = bytes;
         self.used.fetch_add(bytes, Ordering::Relaxed);
@@ -427,6 +463,38 @@ fn as_bytes(words: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
 }
 
+/// Write `parts` back to back from offset 0 of `file`, opened with `O_DIRECT`, through the
+/// page-aligned `pages`. The last page is padded with zeros.
+fn write_direct(file: &File, pages: &mut [DirectPage], parts: &[&[u16]]) -> std::io::Result<()> {
+    // SAFETY: `DirectPage` is a `repr(C)` byte array whose size equals its alignment, so the
+    // pages are contiguous bytes with no padding, and the exclusive borrow moves to the view.
+    let staging =
+        unsafe { std::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<u8>(), size_of_val(pages)) };
+    let staging_len = u64::try_from(staging.len()).map_err(std::io::Error::other)?;
+    let mut filled = 0;
+    let mut at = 0;
+    for part in parts {
+        let mut bytes = as_bytes(part);
+        while !bytes.is_empty() {
+            let n = bytes.len().min(staging.len() - filled);
+            staging[filled..filled + n].copy_from_slice(&bytes[..n]);
+            filled += n;
+            bytes = &bytes[n..];
+            if filled == staging.len() {
+                file.write_all_at(staging, at)?;
+                at += staging_len;
+                filled = 0;
+            }
+        }
+    }
+    if filled > 0 {
+        let padded = filled.next_multiple_of(DIRECT_PAGE);
+        staging[filled..padded].fill(0);
+        file.write_all_at(&staging[..padded], at)?;
+    }
+    Ok(())
+}
+
 fn bytes_mut(words: &mut [u16]) -> &mut [u8] {
     // SAFETY: As in `as_bytes`. Every byte pattern is a valid `u16`, and the exclusive
     // borrow moves to the byte view for its lifetime.
@@ -502,6 +570,28 @@ pub(super) mod tests {
         drop(second);
         ensure!(!path.exists());
         ensure!(disk.used_bytes() == 0);
+        fs::remove_dir(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_spill_larger_than_the_direct_staging_reads_back_exactly_at_its_exact_length() -> Result<()> {
+        let dir = folder("direct");
+        let mut disk = PrefixDisk::open_in(&dir)?;
+        // The middle part fills the 4 MiB staging once and ends inside a page, so the write
+        // crosses a staging flush and pads its last page.
+        let parts = [words(5, 3), words(6, DIRECT_PAGES * DIRECT_PAGE / 2 + 1001), words(7, 5)];
+        let written = disk.write(&[&parts[0], &parts[1], &parts[2]])?;
+        let bytes: usize = parts.iter().map(|part| size_of_val(part.as_slice())).sum();
+        ensure!(disk.used_bytes() == bytes);
+        for (part, words) in parts.iter().zip(&written) {
+            let mut read = vec![0; part.len()];
+            words.read_into(&mut read)?;
+            ensure!(&read == part);
+        }
+        let path = written[0].file.path.clone();
+        ensure!(fs::metadata(&path)?.len() == u64::try_from(bytes)?);
+        drop((written, disk));
         fs::remove_dir(&dir)?;
         Ok(())
     }

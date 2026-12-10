@@ -1,0 +1,348 @@
+{
+  "title": "Maya-S decode cost breakdown at C=1/4/8 (Phase 1, before any code change)",
+  "date": "2026-12-09",
+  "revision": "703a77e (main) plus GPU probe tests in crates/ds-cuda/src/lib.rs; no engine or kernel change",
+  "checkpoint": "Maya-S (DeepSeek-V4.1-Flash-1017-GGUF/Maya-S, 166 GiB GGUF)",
+  "server": "ds serve --engine rig --port 18103 --max-context 256k --max-num-seqs 8; DSpark on (default)",
+  "workload": "22K Pi agent cuts from runs/2026-12-09-maya-s-context-sweep.py; temperature 1.0, top_p 0.95, 384 output tokens; prime = four cold 64-token cuts; each wave inside ./scripts/run_test_cycle.sh",
+  "device_state": "GPUs idle at start (no other compute apps); free VRAM about 230-250 MiB per GPU after load; host MemAvailable 7.6-8.9 GiB after load",
+  "clean_waves": {
+    "session3": {
+      "C1": [
+        53.07,
+        55.65
+      ],
+      "C4_agg": [
+        92.04,
+        96.66
+      ],
+      "C4_per_stream": [
+        23.49,
+        24.8
+      ],
+      "C8_agg": [
+        56.52,
+        88.57
+      ],
+      "C8_per_stream": [
+        13.54,
+        13.36
+      ]
+    },
+    "session4": {
+      "C1": [
+        53.03,
+        55.54
+      ],
+      "C4_agg": [
+        92.96,
+        93.17
+      ],
+      "C4_per_stream": [
+        23.84,
+        23.95
+      ],
+      "C8_agg": [
+        116.89,
+        36.23
+      ],
+      "C8_per_stream_median": [
+        15.12,
+        14.43
+      ],
+      "C8_per_stream_min": [
+        15.01,
+        4.59
+      ]
+    },
+    "context_sweep_reference": {
+      "C1": 49.1,
+      "C4_agg": 92.1,
+      "C8_agg": 120.8
+    },
+    "ttft_ms_C1": [
+      93,
+      116
+    ],
+    "tokens_per_verify_step_C1": [
+      3.14,
+      3.17
+    ],
+    "vram_hit_pct": [
+      82,
+      86.4
+    ]
+  },
+  "step_trace_session4": {
+    "wall_s": 159.9,
+    "share_of_engine_time": {
+      "decode_pipelined": 0.512,
+      "prefix_save_decode": 0.366,
+      "decode_dspark_b1": 0.092,
+      "prefill_small": 0.01,
+      "prefix_restore": 0.002
+    },
+    "decode_step_ms_p50": {
+      "C4 (4 one-row microbatches)": 9.97,
+      "C8 (4 two-row microbatches)": 15.59,
+      "C1 DSpark verify step (6 rows)": 58.33
+    },
+    "prefix_save_ms_p50": 45,
+    "prefix_save_longest_s": [
+      32.9,
+      12.2,
+      12.17
+    ]
+  },
+  "prefix_save_stall": {
+    "finding": "Each post-decode snapshot of a 22K conversation holds about 1.04 GB of host RAM (mostly 128-token window blocks). After about 30 saves, MemAvailable reached the 6 GiB prefix reserve. Saves then spent 7-33 s in window_drain (flush_pending_win_blocks + has_room_for_prefix_copy spilling older snapshots to NVMe) and 5-6 s more writing the new snapshot to NVMe, while the engine thread blocked every active stream.",
+    "evidence": "RUST_LOG debug lines: window_drain_us 32812284, 12152287, 7234436, 18705479; host_copy_us 4935143 and 6241458 for the two on_disk=true saves. Host sampler: engine thread in state R (running) the whole time, kernel allocstall counter rising about 300/s, Dirty pages rising about 10 MB/s, MemAvailable flat at 6.2 GiB.",
+    "effect": "Second C=8 wave of session 4: 36.2 tok/s aggregate (slowest stream 4.6 tok/s) against 116.9 for the first wave. Session 3 showed the same stalls (18.5 s, 6.5 s).",
+    "not_established": "Whether the CPU time is kernel direct reclaim under buffered writes or user-space work; perf and root tracing are not available (perf_event_paranoid=4, no sudo)."
+  },
+  "per_layer_pass_C1_nsys": {
+    "note": "Kernel time per routed-MoE layer pass on each GPU, all streams, 2.1 s window of a C=1 DSpark wave. pcie_stage runs on a side stream concurrent with VRAM expert compute.",
+    "gpu0": {
+      "dense_q8": 282,
+      "pcie_stage": 273.6,
+      "moe_vram": 177.1,
+      "moe_cold": 54,
+      "attention": 52,
+      "hc_norm": 51.1,
+      "dspark": 13.8,
+      "router": 11.2,
+      "indexer": 7.2
+    },
+    "gpu1": {
+      "dense_q8": 276.8,
+      "pcie_stage": 276.3,
+      "moe_vram": 165.3,
+      "moe_cold": 55.1,
+      "attention": 51.6,
+      "hc_norm": 50.5,
+      "dspark": 12.5,
+      "router": 10.9,
+      "indexer": 3.3
+    },
+    "gpu2": {
+      "dense_q8": 258.3,
+      "pcie_stage": 171.1,
+      "moe_vram": 165.7,
+      "moe_cold": 38.2,
+      "attention": 60,
+      "hc_norm": 51,
+      "dspark": 12.6,
+      "router": 10.7,
+      "indexer": 18.6
+    },
+    "gpu3": {
+      "dense_q8": 357.1,
+      "pcie_stage": 269.6,
+      "moe_vram": 168,
+      "moe_cold": 49.6,
+      "attention": 53.9,
+      "hc_norm": 50.7,
+      "dspark": 12.7,
+      "router": 10.4,
+      "indexer": 11.2,
+      "head_sample": 2.9
+    },
+    "share_of_passes_with_copy": [
+      0.587,
+      0.572,
+      0.494,
+      0.504
+    ],
+    "exposed_pcie_wait_us_mean": [
+      229.4,
+      232.4,
+      143.3,
+      228.9
+    ],
+    "exposed_pcie_wait_us_median": [
+      9.5,
+      9.9,
+      9.3,
+      9.7
+    ],
+    "vram_w13_us_mean": [
+      112.4,
+      103.3,
+      106.8,
+      106.9
+    ],
+    "vram_w2_us_mean": [
+      64.7,
+      61.9,
+      58.9,
+      61.1
+    ]
+  },
+  "per_layer_pass_C8_nsys": {
+    "note": "Tail of a C=8 wave (two-row microbatches).",
+    "pcie_stage_us": [
+      787.6,
+      917.8,
+      556.5,
+      625.2
+    ],
+    "dense_q8_us": [
+      293.7,
+      277.8,
+      256.5,
+      344.5
+    ],
+    "moe_vram_us": [
+      284.5,
+      272.9,
+      287.7,
+      294.7
+    ],
+    "moe_cold_us": [
+      97.9,
+      106,
+      79.1,
+      87.2
+    ],
+    "share_of_passes_with_copy": [
+      0.878,
+      0.952,
+      0.867,
+      0.807
+    ],
+    "exposed_pcie_wait_us_mean": [
+      667.4,
+      784.8,
+      455.3,
+      510.2
+    ],
+    "layer_us_median": [
+      1336.3,
+      1330,
+      914.6,
+      1078.8
+    ]
+  },
+  "kernel_probes_gpu0": {
+    "note": "Isolated, VRAM-resident experts rotated to defeat L2; us per call and weight bandwidth against 936 GB/s.",
+    "experts_iq2xxs_iq3xxs": {
+      "m1": [
+        159.5,
+        399
+      ],
+      "m2": [
+        315.4,
+        403
+      ],
+      "m3": [
+        892,
+        214
+      ],
+      "m4": [
+        1048,
+        243
+      ],
+      "m6": [
+        1632,
+        234
+      ]
+    },
+    "experts_iq2s_iq3s": {
+      "m1": [
+        161,
+        470
+      ],
+      "m2": [
+        356,
+        425
+      ],
+      "m6": [
+        1713,
+        265
+      ]
+    },
+    "dense_q8_0_m1": {
+      "q_b": [
+        53.4,
+        835
+      ],
+      "o_b": [
+        58,
+        768
+      ],
+      "shexp_gate": [
+        18.2,
+        687
+      ],
+      "shexp_down": [
+        17.9,
+        701
+      ],
+      "q_a": [
+        12.8,
+        543
+      ]
+    },
+    "dense_q8_0_m2": {
+      "q_b": [
+        62.5,
+        713
+      ],
+      "o_b": [
+        56.6,
+        788
+      ]
+    }
+  },
+  "ncu_single_launch": {
+    "w13_iq2xxs_m1": {
+      "us": 105.8,
+      "dram_pct": 39,
+      "sm_pct": 73,
+      "issue_active_pct": 66,
+      "ipc": 2.8,
+      "achieved_occupancy_pct": 59,
+      "theoretical_occupancy_pct": 67,
+      "registers": 64,
+      "l1_hit_pct": 93,
+      "lsu_pipe_pct": 77,
+      "eligible_warps_per_scheduler": 1.76,
+      "thread_instructions_per_weight": 8.7
+    },
+    "w2_iq3xxs_m1": {
+      "us": 55.1,
+      "dram_pct": 55,
+      "issue_active_pct": 74,
+      "achieved_occupancy_pct": 66,
+      "lsu_pipe_pct": 76,
+      "thread_instructions_per_weight": 9.9
+    },
+    "w13_iq2xxs_m2": {
+      "us": 197,
+      "dram_pct": 42
+    },
+    "w2_iq3xxs_m2": {
+      "us": 100.6,
+      "dram_pct": 60
+    },
+    "q8_0_m1_q_b": {
+      "us": 56.4,
+      "dram_pct": 91,
+      "achieved_occupancy_pct": 96
+    },
+    "q8_0_m1_o_b": {
+      "us": 60.7,
+      "dram_pct": 84
+    },
+    "reading": "The IQ expert kernels are limited by instruction issue and the LSU pipe (shuffles and codebook loads), not by DRAM. Dense Q8_0 is near the bandwidth limit."
+  },
+  "static_audit": "scripts/sm86_static_audit.ts: 1,458 kernels, 14 with spills; Maya-S decode kernels spill nothing except gguf_moe_w2_decode_iq_2row_kernel<IQ2_XXS> (12/28 bytes; not used by Maya-S w2, which is IQ3_XXS/IQ3_S).",
+  "not_measured": [
+    "DSpark-off C=1 per-pass breakdown",
+    "A C=4 Nsight trace (the window missed the wave; C=4 per-step numbers come from the step trace)",
+    "Indexer host-KV PCIe reads as a separate number (inside the attention and indexer phases)",
+    "Engram wait as a separate number (Engram kernels are about 1 us per pass)",
+    "Clean per-GPU pipeline bubbles (layer time minus kernel time is confounded by side streams)",
+    "Mix-128G"
+  ]
+}
