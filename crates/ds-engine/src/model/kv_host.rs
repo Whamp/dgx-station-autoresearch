@@ -10,7 +10,7 @@ use anyhow::{Result, ensure};
 use ds_cuda::{HostPinning, check_cuda, ffi};
 
 use super::prefix_budget::{RoomPolicy, prefix_copy_budget};
-use super::{MAX_RUNNER_TOKENS, RigModelRunner, ScratchBuffers, ds41};
+use super::{MAX_RUNNER_TOKENS, RigModelRunner, ScratchBuffers};
 use crate::scheduler::SlotKvHost;
 
 /// Host RAM left available after pinning KV, for Engram staging, snapshot copies and other
@@ -41,7 +41,7 @@ impl ScratchBuffers {
         tokens
             .div_ceil(tokens_per_row(source))
             .min(self.compress_max_lens[source])
-            * ds41::HEAD_DIM
+            * self.kv_format.compressed_row_words()
     }
 
     /// Leading positions of `slot` whose compressed rows are pinned in every source.
@@ -50,7 +50,7 @@ impl ScratchBuffers {
             .iter()
             .enumerate()
             .map(|(source, buf)| {
-                let rows = buf.pinned_len(slot) / ds41::HEAD_DIM;
+                let rows = buf.pinned_len(slot) / self.kv_format.compressed_row_words();
                 if rows >= self.compress_max_lens[source] {
                     self.max_seq_len
                 } else {

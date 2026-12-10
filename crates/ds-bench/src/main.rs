@@ -1968,7 +1968,10 @@ fn run_main() -> Result<u8> {
             )
         },
         kv_capacity: "NOT MEASURED".into(),
-        kv_precision: "NOT VALIDATED".into(),
+        kv_precision: ds_engine::model::KvFormat::from_env().map_or_else(
+            |error| format!("invalid KV format: {error}"),
+            |format| format!("{} (NOT VALIDATED by this cycle)", format.name()),
+        ),
         revision,
         stages: CycleStages {
             build: StageStatus {

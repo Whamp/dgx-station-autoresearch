@@ -37,11 +37,11 @@ DSpark draft weights (`dspark.bin`) use MXFP4 and Q8_0.
 source layers, and the sliding window (128 tokens, ring capacity
 `WINDOW_RING_CAP = 256`) is kept separately per layer.
 
-Consequence: the whole 40-layer model caches **~3.12 GiB per 1,048,576-token
-request** (arithmetic in
-[memory-and-expert-residency.md](memory-and-expert-residency.md)), i.e. ~3.35 KB per
-token. That is roughly an order of magnitude below a KV-per-layer layout and it is
-the reason four 1M-token slots fit in 12.5 GiB on this rig. Any change that makes
+Consequence: the whole 40-layer model caches **~0.87 GiB per 1,048,576-token
+request** in the reference's packed FP4 format (890 bytes per token; arithmetic in
+[memory-and-expert-residency.md](memory-and-expert-residency.md)), or ~3.12 GiB with
+unrounded BF16 rows. That is well over an order of magnitude below a KV-per-layer
+layout and it is the reason four 1M-token slots fit in 3.48 GiB on this rig. Any change that makes
 KV per-layer again would end the serving contract on this box.
 
 `compress_ratios` in the checkpoint metadata is `2` for layers 2..19 and `1` for

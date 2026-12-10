@@ -517,6 +517,7 @@ impl LayerExecution<'_> {
                         count_i32(ds41::HEAD_DIM),
                         count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
+                        self.scratch.kv_format.kernel_flag(),
                         aux_stream.raw(),
                     )
                 },
@@ -650,6 +651,7 @@ impl LayerExecution<'_> {
                                 count_i32(ds41::INDEX_HEAD_DIM),
                                 count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
+                                self.scratch.kv_format.compressed_writer_flag(),
                                 aux_stream.raw(),
                             )
                         },
@@ -693,6 +695,7 @@ impl LayerExecution<'_> {
                         count_i32(ds41::HEAD_DIM),
                         count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
+                        self.scratch.kv_format.kernel_flag(),
                         aux_stream.raw(),
                     )
                 },
@@ -799,6 +802,22 @@ impl LayerExecution<'_> {
                 },
                 "indexer_rope_q",
             )?;
+            if self.scratch.kv_format.rounds() {
+                check_cuda(
+                    // SAFETY: `idx_q_bf16` holds `b` rows of `INDEX_N_HEADS` heads. The rounding
+                    // is queued on `s` after the rotation above.
+                    unsafe {
+                        ffi::ds_indexer_round_queries_fp4_bf16(
+                            scratch.idx_q_bf16.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(ds41::INDEX_N_HEADS),
+                            count_i32(ds41::INDEX_HEAD_DIM),
+                            s,
+                        )
+                    },
+                    "indexer_round_q",
+                )?;
+            }
             // Join aux_stream (kv_norm_rope_scatter + compressor + indexer_append_k + weights_proj) before scoring!
             ev_join_kv.wait_on(stream)?;
             let cand_mode = match lid.cmp(&ds41::CANDIDATE_SOURCE_LAYER_ID) {
@@ -826,8 +845,8 @@ impl LayerExecution<'_> {
                     stage,
                     &mirror.keys,
                     index_base,
-                    max_comp_len * ds41::INDEX_HEAD_DIM,
-                    ds41::INDEX_HEAD_DIM,
+                    max_comp_len * self.scratch.kv_format.index_row_words(),
+                    self.scratch.kv_format.index_row_words(),
                     idx.ratio,
                     ds41::INDEX_TOPK + 1,
                     first..first + b,
@@ -879,6 +898,7 @@ impl LayerExecution<'_> {
                             cand_mode,
                             count_i32(ds41::INDEX_N_HEADS),
                             count_i32(ds41::INDEX_HEAD_DIM),
+                            self.scratch.kv_format.packed_flag(),
                             s,
                         )
                     },
@@ -928,8 +948,8 @@ impl LayerExecution<'_> {
                         stage,
                         &stage.prefill_compressed_kv,
                         mapped.as_ptr(),
-                        max_comp_len * ds41::HEAD_DIM,
-                        ds41::HEAD_DIM,
+                        max_comp_len * self.scratch.kv_format.compressed_row_words(),
+                        self.scratch.kv_format.compressed_row_words(),
                         layer.compress_ratio,
                         1,
                         first..first + b,
@@ -951,7 +971,8 @@ impl LayerExecution<'_> {
                 (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
             };
             let original_ids = scratch.d_active_topk_idxs.as_ptr();
-            let (values, value_stride, attention_ids) = if let Some(selected) =
+            // Gathered rows are decoded BF16; rows read in place keep the storage format.
+            let (values, value_stride, attention_ids, values_packed) = if let Some(selected) =
                 stage.and_then(|gpu| gpu.selected_values.as_ref())
                 && !self.prefill
                 && b <= GGUF_DECODE_ROWS
@@ -977,6 +998,7 @@ impl LayerExecution<'_> {
                                 selected.indices.as_ptr().cast_mut(),
                                 count_i32(window_ring_cap),
                                 max_comp,
+                                self.scratch.kv_format.packed_flag(),
                                 count_i32(b),
                                 s,
                             )
@@ -984,9 +1006,10 @@ impl LayerExecution<'_> {
                         "gather selected compressed value rows",
                     )?;
                 }
-                (selected.values.as_ptr(), 0, selected.indices.as_ptr())
+                (selected.values.as_ptr(), 0, selected.indices.as_ptr(), 0)
             } else {
-                (comp_ptr, max_comp, original_ids)
+                let packed = if comp_ptr.is_null() { 0 } else { self.scratch.kv_format.packed_flag() };
+                (comp_ptr, max_comp, original_ids, packed)
             };
             check_cuda(
                 // SAFETY: `q` and `attention_output` hold `b` rows (callers keep `b` within the
@@ -1010,6 +1033,7 @@ impl LayerExecution<'_> {
                         count_i32(ds41::QK_ROPE_HEAD_DIM),
                         count_i32(window_ring_cap),
                         value_stride,
+                        values_packed,
                         topk,
                         size_f32(ds41::HEAD_DIM).sqrt().recip(),
                         s,
@@ -1860,6 +1884,7 @@ impl LayerExecution<'_> {
                                 count_i32(ds41::HEAD_DIM),
                                 count_i32(ds41::QK_ROPE_HEAD_DIM),
                                 ds41::RMS_NORM_EPS,
+                                self.scratch.kv_format.kernel_flag(),
                                 aux,
                             )
                         },

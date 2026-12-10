@@ -440,6 +440,14 @@ int ds_rope_bf16(
     int inverse,
     ds_stream_t stream);
 
+// Round indexer queries in place to the reference FP4 format (E2M1, power-of-two scale per 32).
+int ds_indexer_round_queries_fp4_bf16(
+    uint16_t* q,               // [N, n_heads, head_dim] BF16
+    int n_tokens,
+    int n_heads,
+    int head_dim,
+    ds_stream_t stream);
+
 int ds_kv_norm_rope_write_strided_bf16(
     const uint16_t* src_kv,    // [N, in_stride] starting at kv offset
     int in_stride,
@@ -452,6 +460,7 @@ int ds_kv_norm_rope_write_strided_bf16(
     int head_dim,
     int rope_dim,
     float eps,
+    int reference_round,        // 1: round to the reference FP8 window format
     ds_stream_t stream);
 
 int ds_kv_norm_rope_scatter_strided_bf16(
@@ -467,6 +476,7 @@ int ds_kv_norm_rope_scatter_strided_bf16(
     int head_dim,
     int rope_dim,
     float eps,
+    int reference_round,        // 1: round to the reference FP8 window format
     ds_stream_t stream);
 
 int ds_compressor_pool_norm_bf16(
@@ -501,6 +511,7 @@ int ds_indexer_append_k_and_rope_latent_mirrored_bf16(
     int index_head_dim,
     int rope_dim,
     float eps,
+    int kv_format,            // 0: BF16, 1: reference-rounded BF16, 2: packed FP4 rows (DS_PACKED_*)
     ds_stream_t stream);
 
 int ds_indexer_append_k_and_rope_latent_bf16(
@@ -519,6 +530,7 @@ int ds_indexer_append_k_and_rope_latent_bf16(
     int index_head_dim,
     int rope_dim,
     float eps,
+    int kv_format,            // 0: BF16, 1: reference-rounded BF16, 2: packed FP4 rows (DS_PACKED_*)
     ds_stream_t stream);
 
 int ds_build_window_topk_idxs(
@@ -584,6 +596,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
     int cand_mode,
     int index_n_heads,
     int index_head_dim,
+    int keys_packed,
     ds_stream_t stream);
 
 int ds_indexer_score_topk_candidates_ring_bf16(
@@ -608,6 +621,7 @@ int ds_indexer_score_topk_candidates_ring_bf16(
     int cand_mode,
     int index_n_heads,
     int index_head_dim,
+    int keys_packed,
     ds_stream_t stream);
 
 int ds_extract_hc_mean_bf16(
@@ -760,7 +774,7 @@ int ds_sparse_mla_attn_rope_mxfp8(
 // Gather up to eight 128-window + 512-compressed decode or verification rows.
 int ds_gather_decode_compressed_rows(const uint16_t* source, const int32_t* slot,
     const int32_t* ids, uint16_t* packed, int32_t* local_ids, int ring,
-    int max_rows, int rows, ds_stream_t stream);
+    int max_rows, int source_packed, int rows, ds_stream_t stream);
 
 int ds_sparse_mla_attn_rope_dual_bf16(
     const uint16_t* q_bf16,
@@ -778,6 +792,7 @@ int ds_sparse_mla_attn_rope_dual_bf16(
     int rope_dim,
     int window_size,
     int max_comp_len,
+    int comp_packed,
     int topk,
     float softmax_scale,
     ds_stream_t stream);

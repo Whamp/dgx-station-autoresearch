@@ -813,6 +813,7 @@ impl RigModelRunner {
                         count_i32(ds41::HEAD_DIM),
                         count_i32(ds41::QK_ROPE_HEAD_DIM),
                         ds41::RMS_NORM_EPS,
+                        self.scratch.kv_format.kernel_flag(),
                         stage_stream.raw(),
                     )
                 },
@@ -1115,6 +1116,7 @@ impl RigModelRunner {
                     count_i32(ds41::HEAD_DIM),
                     count_i32(ds41::QK_ROPE_HEAD_DIM),
                     ds41::RMS_NORM_EPS,
+                    self.scratch.kv_format.kernel_flag(),
                     stage.aux_stream.raw(),
                 )
             },
@@ -1166,7 +1168,8 @@ impl RigModelRunner {
                     count_i32(ds41::QK_ROPE_HEAD_DIM),
                     count_i32(WINDOW_RING_CAP),
                     0,
-                    // comp_kv_seq = dsp.self_kv directly!
+                    // comp_kv_seq = dsp.self_kv directly; its rows are BF16 in every format.
+                    0,
                     count_i32(ds41::SLIDING_WINDOW + b),
                     size_f32(ds41::HEAD_DIM).sqrt().recip(),
                     s,

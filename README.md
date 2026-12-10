@@ -63,7 +63,8 @@ same rig. Only Maya reported cached input on the repeated sampled pairs.
 
 Four simultaneous requests each retrieved a different ledger entry from a
 shared 1,048,572-token prompt with four output tokens allowed. The default
-four slots reserve 12.50 GiB of native BF16 KV payload. See the
+four slots then reserved 12.50 GiB of unrounded BF16 KV payload; the
+packed reference format now reserves 3.48 GiB. See the
 [cycle receipt](results/latest.md) for prefix reuse, latency, run-to-run
 variation and test scope. Earlier cycles used different workloads or
 hardware states.
@@ -149,10 +150,11 @@ are in `/usr/include` and cuBLASLt is
 | Engram-Q6_K: 151 GiB, backed by storage                    |
 +-----------------------------------------------------------+
 
-Native BF16 compressed MLA payload at 3.125 KiB/token
+Packed compressed MLA payload (default) at 890 bytes/token
              per slot    4 independent slots     8 independent slots
-  512K       ~1.56 GiB          6.25 GiB                12.5 GiB
-  1M          3.125 GiB        12.5  GiB                25.0 GiB
+  512K       ~0.43 GiB          1.74 GiB                3.48 GiB
+  1M         ~0.87 GiB          3.48 GiB                6.95 GiB
+DS_GGUF_KV_FORMAT=bf16 uses 3.125 KiB/token: 12.5 GiB for 4 x 1M
 ```
 
 The payload figures are derived before metadata, window state, and scratch.
@@ -160,12 +162,14 @@ Exact 16-token prefix pages can share capacity across streams. Budget each GPU
 and pinned-host buffers separately. Neither GGUF set fits wholly in VRAM.
 Reserve KV, activation and staging scratch, runtime overhead, and safety
 headroom before assigning resident weights. The default four slots each hold
-1,048,576 tokens. Their 12.50 GiB BF16 payload uses 10.00 GiB of DDR4 and
-2.50 GiB of GPU index storage. On the four-GPU pipeline the DDR4 part is
-pinned only as far as admitted requests reach, in 32 MiB chunks;
-`DS_GGUF_EAGER_KV=1` pins all of it at load. Prefix transfers reuse 0.625 GiB
-of pinned host scratch. The host-only index setting keeps the entire
-12.50 GiB payload in DDR4. Eight slots reserve 25.00 GiB of payload. See
+1,048,576 tokens. Their 3.48 GiB packed payload uses 2.81 GiB of pinned
+DDR4 for compressed rows and 0.66 GiB of GPU index storage. On the four-GPU
+pipeline the DDR4 part is pinned only as far as admitted requests reach, in
+32 MiB chunks; `DS_GGUF_EAGER_KV=1` pins all of it at load. The host-only
+index setting keeps the entire payload in DDR4. Eight slots reserve
+6.95 GiB of payload. The `bf16` toggle needs 12.50 GiB for four slots.
+Compressed rows hold FP4 codes with E4M3 scales, and index keys hold FP4
+codes with power-of-two scales, as in DeepSeek-V4.1's reference. See
 [memory and expert residency](docs/knowledge/memory-and-expert-residency.md).
 
 ## Models: symlinks only
@@ -194,8 +198,9 @@ clearly. The CLI rejects `--model-dir`.
 | Mix-128G | 107 GiB, IQ1_S/IQ1_M/IQ2_XXS/Q4_K/Q5_K/Q6_K/Q8_0/BF16/F32 | Sibling 151 GiB `Engram-Q6_K`, 7.5 GiB `dspark.bin` (MXFP4/Q8_0), 926 MiB `vision.bin` |
 | Maya-S | 166 GiB, IQ2_XXS/IQ2_S/IQ3_XXS/IQ3_S/Q8_0/Q6_K/BF16/F32 | 151 GiB `Engram-Q6_K`, `dspark.bin`, `vision.bin` |
 
-Preserve the exact checkpoint quant types and native BF16/FP32 KV and
-activation precision. Keep the model's positional encoding, sliding window,
+Preserve the exact checkpoint quant types, native BF16/FP32 activation
+precision, and the reference KV rounding (FP4 compressed rows and index
+keys, FP8-rounded window). Keep the model's positional encoding, sliding window,
 and compressed MLA attention semantics intact. Scope is exclusively Project
 Maya's `DeepSeek-V4.1-Flash-1017` GGUFs (`Mix-128G` and `Maya-S`).
 

@@ -2,7 +2,7 @@
 
 Compile for the RTX 3090 with CUDA 12.4 from `/usr` and
 `-gencode=arch=compute_86,code=sm_86`. Preserve the checkpoint quant formats.
-Keep accumulation, activations, and native BF16 KV at the reference precision.
+Keep accumulation, activations, and KV at the reference precision: packed FP4 compressed rows and index keys, and an FP8-rounded window.
 
 ## Kernel experiments
 

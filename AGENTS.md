@@ -46,15 +46,24 @@ contract. When older text disagrees with them, follow them.
    further short-prompt tuning. [Matched comparisons](docs/knowledge/project-maya-decode.md#drafted-single-user-results)
 2. Optimize concurrency for **C=1, C=2, and C=4** (dropping the C=8 target so
    host RAM and device scratch go toward faster C=1/C=2/C=4 serving). Preserve
-   Maya's 512K–1,048,576-token per-request KV capacity (`4 × 1M` native BF16
-   slots = `12.50 GiB` compressed payload), including generation allowance.
+   Maya's 512K–1,048,576-token per-request KV capacity (`4 × 1M` native
+   packed slots = `3.48 GiB` compressed payload), including generation allowance.
    Exercise long shared repository prefixes, multi-turn reasoning, tool calls,
    and different suffixes. Report both per-stream and aggregate results.
 
 ## Quality, context, and KV capacity
 
-- Preserve the checkpoint's exact GGUF quant types and the reference's native
-  BF16/FP32 activations, KV cache, and FP32 accumulation precision. Single-pass
+- Preserve the checkpoint's exact GGUF quant types, the reference's native
+  BF16/FP32 activations and FP32 accumulation, and its native KV precision. The native
+  KV precision is the rounding DeepSeek-V4.1's reference `inference/model.py`
+  applies before attention reads its state: compressed KV rows in FP4 (E2M1)
+  with one E4M3 scale per 16 values, index keys and indexer queries in FP4 with
+  one power-of-two (E8M0) scale per 32 values, and the sliding window in FP8
+  (E4M3) with one power-of-two scale per 32 values. Storing those codes and
+  scales (`DS_GGUF_KV_FORMAT=packed`, the default) is native, not compression.
+  The window values are rounded to FP8 but still stored in BF16.
+  `DS_GGUF_KV_FORMAT=bf16` keeps the older unrounded BF16 state as an A/B
+  toggle, and the DFly2 drafter requires it. Single-pass
   BF16 weight dequantization into `cuBLASLt` BF16 Tensor Core GEMMs (dense and
   routed MoE prefill) and non-bit-identical FP32-reordered decode/verify kernels
   are approved when paired with an exact bit-identical reference toggle and
@@ -62,8 +71,8 @@ contract. When older text disagrees with them, follow them.
   384-expert MoE router tie-breaking), **end-to-end `EAR@10 >= 0.97`**,
   long-context retrieval through 131K, and generation quality. Dynamic `q8_1`
   matmul activation quantization remains opt-in under the same `EAR@10` audit.
-  Forbid additional weight quantization, lossy KV compression, approximate
-  attention, and skipped model computation. Speculation must preserve the target
+  Forbid additional weight quantization, any KV compression beyond that
+  reference rounding, approximate attention, and skipped model computation. Speculation must preserve the target
   distribution.
 - Support the full native 1,048,576-token context as the goal. Preserve the
   524,288-token Maya operating point and never admit a request by silently
@@ -220,8 +229,8 @@ token capacity, prefix allowance, and safety headroom. See
 | Engram | 151 GiB of Q6_K on NVMe, with bounded host staging and caching. |
 | Draft and vision | 7.5 GiB `dspark.bin` (MXFP4/Q8_0) and 926 MiB `vision.bin` for Mix-128G. Maya-S also has draft and vision assets. |
 | Device and host weights | Budget per GPU from 24 GiB after KV, scratch, and headroom. Put remaining weight residency and staging in the ~123 GiB DDR4 budget where feasible. |
-| BF16 compressed MLA KV | 3.125 KiB/token. About 1.56 GiB per 512K slot or 3.125 GiB per 1M slot, before metadata and runtime overhead. |
-| Four independent 1M slots (default) | 12.5 GiB of compressed payload. `--max-num-seqs` allows up to eight (25 GiB), but eight is a limit, not a target. Identical 16-token pages may be shared. |
+| Packed compressed MLA KV (default) | 890 bytes (0.87 KiB) per token: 2.5 rows of 288-byte FP4 KV and 68-byte FP4 index key. About 0.43 GiB per 512K slot or 0.87 GiB per 1M slot, before metadata and runtime overhead. The `bf16` toggle uses 3.125 KiB/token. |
+| Four independent 1M slots (default) | 3.48 GiB of compressed payload (12.5 GiB with `bf16`). `--max-num-seqs` allows up to eight (6.95 GiB), but eight is a limit, not a target. Identical 16-token pages may be shared. |
 
 Preserve the 128-token sliding window, compressed MLA sources at layers 2, 8,
 14, and 20, DeepSeek's prompt tokens, and incremental reasoning and DSML
@@ -265,7 +274,7 @@ Remaining high-leverage work:
    (`results/latest.md`) and real multi-turn agent coding benchmarks
    (`evals/agent_coding/`, 9 Pi tasks / 215 hidden tests at `C=1`, `C=2`, `C=4`).
 5. Extend the measured 512K and 1M shared-prefix lookups to four unrelated
-   histories in the native `4 × 1M` allocation (`12.50 GiB`). Exercise 16-token
+   histories in the native `4 × 1M` allocation (`3.48 GiB`). Exercise 16-token
    prefix reuse on multi-turn reasoning and tool calls at `C=1`, `C=2`, and `C=4`.
 6. Keep scope exclusively on `DeepSeek-V4.1-Flash-1017` Project Maya GGUFs
    (`Mix-128G`, `Maya-S`). Do not add other model families unless requested.

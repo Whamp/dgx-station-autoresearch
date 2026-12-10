@@ -11,7 +11,7 @@ budgets. Report actual per-tier residency for every measured run.
 | DeepSeek Maya-S model GGUFs | 166 GiB | Same tiers, with more weights staged from DDR4 |
 | Engram-Q6_K | 151 GiB | NVMe backing, bounded CPU cache, and reusable host staging |
 | Mix-128G draft and vision | 7.5 GiB draft and 926 MiB vision | Budget optional assets separately |
-| Compressed MLA KV | 3.125 KiB per token | Native BF16 paged KV, with a measured device and pinned DDR4 split |
+| Compressed MLA KV | 890 bytes per token (3.125 KiB with `bf16`) | Native packed FP4 paged KV, with a measured device and pinned DDR4 split |
 | Runtime | Measure per device and on host | Reserve activations, scratch, staging buffers, cache metadata, runtime overhead, and safety headroom before weight placement |
 
 The HTTP server and local CLI format typical prompts in a reusable 4 MiB
@@ -80,14 +80,20 @@ serving results](../../results/cycle52-mayas-live-experts.json)
 
 ## KV capacity
 
-Each 16-token page carries 50 KiB of native BF16 compressed MLA payload
-before metadata. Keep the 128-token local window and the compressed source
-layers and index state at native precision.
+Each token adds 2.5 compressed rows across the four source layers. In the
+default packed format each row is 288 bytes of FP4 KV codes and E4M3 scales
+plus a 68-byte FP4 index key with power-of-two scales: 890 bytes per token,
+or 13.9 KiB per 16-token page, before metadata. This is DeepSeek-V4.1's
+reference rounding, stored as codes. `DS_GGUF_KV_FORMAT=bf16` stores the
+unrounded values at 3,200 bytes per token (50 KiB per page). The 128-token
+window is rounded to FP8 values and stored in BF16 in both formats.
 
-| Tokens per request including generation | One slot | Four slots (default) | Eight slots (explicit) |
-| --- | ---: | ---: | ---: |
-| 524,288 | 1.5625 GiB | 6.25 GiB | 12.5 GiB |
-| 1,048,576 | 3.125 GiB | 12.5 GiB | 25 GiB |
+| Tokens per request including generation | One slot | Four slots (default) | Eight slots (explicit) | Four slots, `bf16` |
+| --- | ---: | ---: | ---: | ---: |
+| 524,288 | 0.43 GiB | 1.74 GiB | 3.48 GiB | 6.25 GiB |
+| 1,048,576 | 0.87 GiB | 3.48 GiB | 6.95 GiB | 12.5 GiB |
+
+Measured on Maya-S, the four 1M slots reserve 3.74 GiB in total: 2.98 GiB of pinned row storage, 0.17 GiB of pinned index staging, and 0.93 GiB of GPU index keys including the mirror. The `bf16` toggle reserves 13.50 GiB for the same slots. Eight 1M slots reserve 7.48 GiB and now fit. [Receipt](../../evals/agent_coding/runs/2026-12-10-maya-s-reference-kv-format.json)
 
 Size scratch, window state, metadata, prefix cache, and runtime headroom
 in addition to this payload. With reference-counted sharing, exact matching
@@ -101,7 +107,7 @@ headroom at both 512K and 1M.
 
 ## Prefix snapshots on the 128 GB rig
 
-The four active KV slots reserve 12.50 GiB of native BF16 compressed payload. On the four-GPU pipeline the host part of that payload is pinned only as requests use it; see [Host KV pinned on demand](#host-kv-pinned-on-demand). A second host cache stores prefix snapshots for reuse after a request releases its slot. The engine budgets that cache separately at 16 GiB.
+The four active KV slots reserve 3.48 GiB of packed compressed payload (12.50 GiB with the `bf16` toggle). On the four-GPU pipeline the host part of that payload is pinned only as requests use it; see [Host KV pinned on demand](#host-kv-pinned-on-demand). A second host cache stores prefix snapshots for reuse after a request releases its slot. The engine budgets that cache separately at 16 GiB.
 
 Before saving optional 128-token window blocks, the engine reserves 6 GiB of Linux available memory, the pending window copies, and the estimated bytes of the complete snapshot. When the snapshot cache reaches its byte limit, it releases historical window blocks from older entries first. Exact tail-window and compressed state can still serve a repeat or a nearby suffix. An earlier branch can reuse only the contiguous window coverage that remains. When there is too little host memory for even the complete snapshot, the snapshot goes to the NVMe tier described below. Without that tier, the active request finishes and a later request recomputes the prompt.
 

@@ -12,6 +12,7 @@ mod decode;
 mod dfly2;
 mod engram_profile;
 mod head_shards;
+mod kv_format;
 mod kv_host;
 mod layer;
 mod live_experts;
@@ -38,6 +39,7 @@ use crate::nums::{
     count_i32, count_u32, exact_f32_u24, gguf_abi_id, id_usize, idx_usize, size_f32, size_f64,
 };
 pub use crate::router_audit::GgufRouterAudit;
+pub use kv_format::{KV_FORMAT_ENV, KvFormat};
 use anyhow::{Context, Result, bail, ensure};
 use ds_config::{ds41, hw::DSPARK_STAGE_GPUS};
 use ds_cuda::{
@@ -570,6 +572,8 @@ impl std::fmt::Debug for LayerWeights {
 /// Reusable GPU activation scratch buffers (allocated once at startup -> zero runtime `cudaMalloc`!).
 pub struct ScratchBuffers {
     window_ring_cap: usize,
+    /// Precision and storage of compressed KV, index keys and the window rings.
+    pub kv_format: KvFormat,
     /// Maximum rows (sequences or tokens) per step these buffers hold.
     pub max_batch: usize,
     /// Hyper-connection hidden state, `[B, 4, 5120]` BF16.
@@ -1355,6 +1359,7 @@ impl GpuExecCtx {
             } else {
                 prefill.device_kv_rows(gpu)
             };
+        let compressed_row_words = scratch.kv_format.compressed_row_words();
         Ok(Self {
             peer_rows: None,
             selected_values: None,
@@ -1363,7 +1368,7 @@ impl GpuExecCtx {
                 .then(|| device.create_stream_with_priority(false))
                 .transpose()?,
             scratch,
-            prefill_compressed_kv: DeviceBuf::alloc(prefill_kv_rows * ds41::HEAD_DIM)?,
+            prefill_compressed_kv: DeviceBuf::alloc(prefill_kv_rows * compressed_row_words)?,
             prefill_index_keys: None,
             microbatch: GgufStageBuffers::alloc(gpu)?,
             dequant_bf16_scratch: DeviceBuf::alloc(GGUF_DEQUANT_ELEMS)?,
@@ -2259,7 +2264,10 @@ impl ScratchBuffers {
             let start = slot * stride * width;
             start..start + populated * width
         };
-        (rows(ds41::HEAD_DIM), rows(ds41::INDEX_HEAD_DIM))
+        (
+            rows(self.kv_format.compressed_row_words()),
+            rows(self.kv_format.index_row_words()),
+        )
     }
 
     /// Allocates single-device scratch for `num_layers` layers, `max_batch` rows and a
@@ -2303,6 +2311,7 @@ impl ScratchBuffers {
         let o_dim = ds41::O_GROUPS * ds41::O_LORA_RANK;
         let full = !matches!(placement, ScratchPlacement::SingleDevice) || num_layers > 1;
         let shared = !matches!(placement, ScratchPlacement::PipelineDevice { .. });
+        let kv_format = KvFormat::from_env()?;
         let host_rows = match placement {
             ScratchPlacement::PipelineDevice { prefill_rows, .. } => prefill_rows,
             _ => rows,
@@ -2364,9 +2373,13 @@ impl ScratchBuffers {
         if full {
             for (src, &clen) in compress_max_lens.iter().enumerate() {
                 if shared {
-                    compress_kv.push(SlotPinnedHostBuf::new(max_batch, clen * ds41::HEAD_DIM, kv_pinning)?);
+                    compress_kv.push(SlotPinnedHostBuf::new(
+                        max_batch,
+                        clen * kv_format.compressed_row_words(),
+                        kv_pinning,
+                    )?);
                     index_k.push(PinnedHostBuf::alloc(
-                        host_index_slots * clen * ds41::INDEX_HEAD_DIM,
+                        host_index_slots * clen * kv_format.index_row_words(),
                     )?);
                 }
                 if src < 3 && !matches!(placement, ScratchPlacement::PipelineShared { .. }) {
@@ -2400,6 +2413,7 @@ impl ScratchBuffers {
         Ok(Self {
             max_batch,
             window_ring_cap,
+            kv_format,
             h_hc: DeviceBuf::alloc(device_rows * hc * d)?,
             h_hc_alt: DeviceBuf::alloc(device_rows * hc * d)?,
             h_flat: DeviceBuf::alloc(device_rows * d)?,

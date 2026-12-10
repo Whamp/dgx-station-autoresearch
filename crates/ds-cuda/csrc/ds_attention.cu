@@ -89,6 +89,7 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
     int o_groups,
     int window_size,
     int max_comp_len,
+    int comp_packed, // 1: compressed rows are packed FP4 (DS_PACKED_KV_ROW_BYTES each)
     int topk,
     float softmax_scale) {
     int m_idx = blockIdx.x;
@@ -154,7 +155,8 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * head_dim;
         if (comp_kv_base != nullptr) {
-            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * head_dim;
+            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len
+                * (comp_packed ? DS_PACKED_KV_ROW_WORDS : head_dim);
         }
     }
 
@@ -168,14 +170,22 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
             if (kv_idx < window_size) {
                 kv_ptr = win_kv_seq + static_cast<size_t>(kv_idx) * head_dim;
             } else {
-                kv_ptr = comp_kv_seq + static_cast<size_t>(kv_idx - window_size) * head_dim;
+                kv_ptr = comp_kv_seq + static_cast<size_t>(kv_idx - window_size)
+                    * (comp_packed ? DS_PACKED_KV_ROW_WORDS : head_dim);
             }
         } else {
             kv_ptr = kv_bf16 + static_cast<size_t>(kv_idx) * head_dim;
         }
-        const uint4* kv4 = reinterpret_cast<const uint4*>(kv_ptr);
-        uint4 kvv0 = __ldg(kv4 + lane);
-        uint4 kvv1 = __ldg(kv4 + lane + 32);
+        uint4 kvv0, kvv1;
+        if (DUAL_KV && comp_packed && kv_idx >= window_size) {
+            const auto* row = reinterpret_cast<const uint8_t*>(kv_ptr);
+            kvv0 = ds_packed_kv_chunk(row, lane);
+            kvv1 = ds_packed_kv_chunk(row, lane + 32);
+        } else {
+            const uint4* kv4 = reinterpret_cast<const uint4*>(kv_ptr);
+            kvv0 = __ldg(kv4 + lane);
+            kvv1 = __ldg(kv4 + lane + 32);
+        }
         const __nv_bfloat162* k2_0 = reinterpret_cast<const __nv_bfloat162*>(&kvv0);
         const __nv_bfloat162* k2_1 = reinterpret_cast<const __nv_bfloat162*>(&kvv1);
 
@@ -364,6 +374,7 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
     int o_groups,
     int window_size,
     int max_comp_len,
+    int comp_packed, // 1: compressed rows are packed FP4 (DS_PACKED_KV_ROW_BYTES each)
     int topk,
     float softmax_scale) {
     int m_idx = blockIdx.x;
@@ -429,7 +440,8 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * head_dim;
         if (comp_kv_base != nullptr) {
-            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * head_dim;
+            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len
+                * (comp_packed ? DS_PACKED_KV_ROW_WORDS : head_dim);
         }
     }
 
@@ -441,13 +453,21 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
         if constexpr (DUAL_KV) {
             kv_ptr = (kv_idx < window_size)
                 ? (win_kv_seq + static_cast<size_t>(kv_idx) * head_dim)
-                : (comp_kv_seq + static_cast<size_t>(kv_idx - window_size) * head_dim);
+                : (comp_kv_seq + static_cast<size_t>(kv_idx - window_size)
+                    * (comp_packed ? DS_PACKED_KV_ROW_WORDS : head_dim));
         } else {
             kv_ptr = kv_bf16 + static_cast<size_t>(kv_idx) * head_dim;
         }
-        const uint4* kv4 = reinterpret_cast<const uint4*>(kv_ptr);
-        uint4 kvv0 = __ldg(kv4 + lane);
-        uint4 kvv1 = __ldg(kv4 + lane + 32);
+        uint4 kvv0, kvv1;
+        if (DUAL_KV && comp_packed && kv_idx >= window_size) {
+            const auto* row = reinterpret_cast<const uint8_t*>(kv_ptr);
+            kvv0 = ds_packed_kv_chunk(row, lane);
+            kvv1 = ds_packed_kv_chunk(row, lane + 32);
+        } else {
+            const uint4* kv4 = reinterpret_cast<const uint4*>(kv_ptr);
+            kvv0 = __ldg(kv4 + lane);
+            kvv1 = __ldg(kv4 + lane + 32);
+        }
         const __nv_bfloat162* k2_0 = reinterpret_cast<const __nv_bfloat162*>(&kvv0);
         const __nv_bfloat162* k2_1 = reinterpret_cast<const __nv_bfloat162*>(&kvv1);
 
@@ -604,6 +624,7 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
     int rope_dim,
     int window_size,
     int max_comp_len,
+    int comp_packed, // 1: compressed rows are packed FP4 (DS_PACKED_KV_ROW_BYTES each)
     int topk,
     int num_splits,
     float softmax_scale) {
@@ -646,7 +667,8 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
         if (comp_kv_base != nullptr) {
-            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
+            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len
+                * (comp_packed ? DS_PACKED_KV_ROW_WORDS : 512);
         }
     }
 
@@ -673,14 +695,22 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
                 uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
                 if (kv_i >= 0) {
                     const uint16_t* kv_ptr;
+                    bool packed_row = false;
                     if constexpr (DUAL_KV) {
+                        packed_row = comp_packed && kv_i >= window_size;
                         kv_ptr = (kv_i < window_size)
                             ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
-                            : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                            : (comp_kv_seq + static_cast<size_t>(kv_i - window_size)
+                                * (comp_packed ? DS_PACKED_KV_ROW_WORDS : 512));
                     } else {
                         kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
                     }
-                    mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                    if (packed_row) {
+                        // Packed rows decode here; the tile barrier after the copy wait covers this store.
+                        dst4[load_c4] = ds_packed_kv_chunk(reinterpret_cast<const uint8_t*>(kv_ptr), load_c4);
+                    } else {
+                        mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                    }
                 } else {
                     dst4[load_c4] = zero4;
                 }
@@ -1749,6 +1779,7 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
     int rope_dim,
     int window_size,
     int max_comp_len,
+    int comp_packed, // 1: compressed rows are packed FP4 (DS_PACKED_KV_ROW_BYTES each)
     int topk,
     int num_splits,
     float softmax_scale) {
@@ -1784,7 +1815,8 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
         if (comp_kv_base != nullptr) {
-            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
+            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len
+                * (comp_packed ? DS_PACKED_KV_ROW_WORDS : 512);
         }
     }
 
@@ -1806,14 +1838,22 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
                 uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
                 if (kv_i >= 0) {
                     const uint16_t* kv_ptr;
+                    bool packed_row = false;
                     if constexpr (DUAL_KV) {
+                        packed_row = comp_packed && kv_i >= window_size;
                         kv_ptr = (kv_i < window_size)
                             ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
-                            : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                            : (comp_kv_seq + static_cast<size_t>(kv_i - window_size)
+                                * (comp_packed ? DS_PACKED_KV_ROW_WORDS : 512));
                     } else {
                         kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
                     }
-                    mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                    if (packed_row) {
+                        // Packed rows decode here; the tile barrier after the copy wait covers this store.
+                        dst4[load_c4] = ds_packed_kv_chunk(reinterpret_cast<const uint8_t*>(kv_ptr), load_c4);
+                    } else {
+                        mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                    }
                 } else {
                     dst4[load_c4] = zero4;
                 }
@@ -2505,6 +2545,7 @@ sparse_mla_tc_fused_kernel(
     int o_groups,
     int window_size,
     int max_comp_len,
+    int comp_packed, // 1: compressed rows are packed FP4 (DS_PACKED_KV_ROW_BYTES each)
     int topk,
     float softmax_scale) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -2535,7 +2576,8 @@ sparse_mla_tc_fused_kernel(
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
         if (comp_kv_base != nullptr) {
-            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
+            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len
+                * (comp_packed ? DS_PACKED_KV_ROW_WORDS : 512);
         }
     }
 
@@ -2557,14 +2599,22 @@ sparse_mla_tc_fused_kernel(
                 uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
                 if (kv_i >= 0) {
                     const uint16_t* kv_ptr;
+                    bool packed_row = false;
                     if constexpr (DUAL_KV) {
+                        packed_row = comp_packed && kv_i >= window_size;
                         kv_ptr = (kv_i < window_size)
                             ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
-                            : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                            : (comp_kv_seq + static_cast<size_t>(kv_i - window_size)
+                                * (comp_packed ? DS_PACKED_KV_ROW_WORDS : 512));
                     } else {
                         kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
                     }
-                    mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                    if (packed_row) {
+                        // Packed rows decode here; the tile barrier after the copy wait covers this store.
+                        dst4[load_c4] = ds_packed_kv_chunk(reinterpret_cast<const uint8_t*>(kv_ptr), load_c4);
+                    } else {
+                        mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
+                    }
                 } else {
                     dst4[load_c4] = zero4;
                 }
@@ -2854,6 +2904,7 @@ static inline int launch_mla_fused_dispatch(
     int o_groups,
     int window_size,
     int max_comp_len,
+    int comp_packed, // 1: compressed rows are packed FP4 (DS_PACKED_KV_ROW_BYTES each)
     int topk,
     float softmax_scale,
     cudaStream_t st) {
@@ -2864,20 +2915,20 @@ static inline int launch_mla_fused_dispatch(
             <<<g, 256, sizeof(MlaWgSmem<2, 2>), st>>>(
                 q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
-                window_size, max_comp_len, topk, softmax_scale);
+                window_size, max_comp_len, comp_packed, topk, softmax_scale);
     } else {
         dim3 g(n_heads >> 4, m);
         sparse_mla_tc_fused_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV, 1, 2>
             <<<g, 128, sizeof(MlaWgSmem<1, 2>), st>>>(
                 q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
-                window_size, max_comp_len, topk, softmax_scale);
+                window_size, max_comp_len, comp_packed, topk, softmax_scale);
     }
     return static_cast<int>(cudaGetLastError());
 }
 
 __global__ void gather_decode_compressed_rows(const uint16_t *source, const int *slot,
-    const int *ids, uint16_t *packed, int *local_ids, int ring, int max_rows) {
+    const int *ids, uint16_t *packed, int *local_ids, int ring, int max_rows, int source_packed) {
     // Layout is the existing 128-token window followed by 512 compressed addresses.
     const int t = blockIdx.x;
     const int batch = blockIdx.y;
@@ -2886,9 +2937,15 @@ __global__ void gather_decode_compressed_rows(const uint16_t *source, const int 
     const int packed_row = batch * 512 + t - 128;
     if (threadIdx.x == 0) local_ids[offset] = id < ring ? id : ring + packed_row;
     if (id < ring) return;
-    const auto *row = source + (size_t(slot[batch]) * max_rows + id - ring) * 512;
-    auto *dest = packed + size_t(packed_row) * 512;
-    reinterpret_cast<uint4 *>(dest)[threadIdx.x] = reinterpret_cast<const uint4 *>(row)[threadIdx.x];
+    const size_t row_index = size_t(slot[batch]) * max_rows + id - ring;
+    auto *dest = reinterpret_cast<uint4 *>(packed + size_t(packed_row) * 512);
+    if (source_packed) {
+        // Packed FP4 source rows decode to the BF16 values the reference rounding gives.
+        const auto *row = reinterpret_cast<const uint8_t *>(source + row_index * DS_PACKED_KV_ROW_WORDS);
+        dest[threadIdx.x] = ds_packed_kv_chunk(row, threadIdx.x);
+    } else {
+        dest[threadIdx.x] = reinterpret_cast<const uint4 *>(source + row_index * 512)[threadIdx.x];
+    }
 }
 
 extern "C" {
@@ -2911,7 +2968,7 @@ int ds_sparse_mla_attn_bf16(
         if (m >= 32) {
             return launch_mla_fused_dispatch<false, false, false>(
                 q_bf16, kv_bf16, nullptr, nullptr, attn_sink, topk_idxs, nullptr, nullptr,
-                o_bf16, nullptr, nullptr, m, n_heads, 0, 1, 0, 0, topk, softmax_scale, st);
+                o_bf16, nullptr, nullptr, m, n_heads, 0, 1, 0, 0, 0, topk, softmax_scale, st);
         }
         float* split_output;
         float2* split_softmax;
@@ -2921,7 +2978,7 @@ int ds_sparse_mla_attn_bf16(
         dim3 g1(sp, n_heads >> 4, m);
         sparse_mla_tc_splitkv_stage1_kernel<false, false><<<g1, 128, 0, st>>>(
             q_bf16, kv_bf16, nullptr, nullptr, topk_idxs, nullptr, nullptr,
-            split_output, split_softmax, n_heads, 0, 0, 0, topk, sp, softmax_scale);
+            split_output, split_softmax, n_heads, 0, 0, 0, 0, topk, sp, softmax_scale);
         dim3 g2(m, n_heads, 2);
         sparse_mla_tc_splitkv_merge_kernel<false, false><<<g2, 64, 0, st>>>(
             split_output, split_softmax, attn_sink, nullptr, nullptr, o_bf16,
@@ -2931,7 +2988,7 @@ int ds_sparse_mla_attn_bf16(
     dim3 grid(m, n_heads);
     sparse_mla_attn_bf16_warp_split_kernel<false, false, false><<<grid, MLA_WARPS * 32, 0, st>>>(
         q_bf16, kv_bf16, nullptr, nullptr, attn_sink, topk_idxs, nullptr, nullptr, o_bf16,
-        nullptr, nullptr, m, n_heads, head_dim, 0, 1, 0, 0, topk, softmax_scale);
+        nullptr, nullptr, m, n_heads, head_dim, 0, 1, 0, 0, 0, topk, softmax_scale);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -2944,7 +3001,7 @@ int ds_dfly2_sparse_mla_bf16(
     sparse_mla_attn_bf16_warp_split_kernel<false, false, false><<<
         grid, MLA_WARPS * 32, 0, static_cast<cudaStream_t>(stream)>>>(
         q, kv, nullptr, nullptr, sink, indices, nullptr, nullptr, output,
-        nullptr, nullptr, rows, 64, 512, 0, 1, 0, 0, topk, scale);
+        nullptr, nullptr, rows, 64, 512, 0, 1, 0, 0, 0, topk, scale);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -2967,7 +3024,7 @@ int ds_sparse_mla_attn_rope_bf16(
     dim3 grid(m, n_heads);
     sparse_mla_attn_bf16_warp_split_kernel<true, false, false><<<grid, MLA_WARPS * 32, 0, static_cast<cudaStream_t>(stream)>>>(
         q_bf16, kv_bf16, nullptr, nullptr, attn_sink, topk_idxs, cos_sin, pos_ids, o_bf16,
-        nullptr, nullptr, m, n_heads, head_dim, rope_dim, 1, 0, 0, topk, softmax_scale);
+        nullptr, nullptr, m, n_heads, head_dim, rope_dim, 1, 0, 0, 0, topk, softmax_scale);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -2993,17 +3050,17 @@ int ds_sparse_mla_attn_rope_mxfp8(
         dim3 grid(m, (n_heads + 3) / 4);
         sparse_mla_attn_bf16_1warp_kernel<true, true, false><<<grid, 4 * 32, 0, static_cast<cudaStream_t>(stream)>>>(
             q_bf16, kv_bf16, nullptr, nullptr, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, 0, 0, topk, softmax_scale);
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, 0, 0, 0, topk, softmax_scale);
     } else if (topk <= 16 && head_dim == 512) {
         dim3 grid(m, n_heads);
         sparse_mla_attn_bf16_warp_split_kernel<true, true, false, 4><<<grid, 4 * 32, 0, static_cast<cudaStream_t>(stream)>>>(
             q_bf16, kv_bf16, nullptr, nullptr, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, 0, 0, topk, softmax_scale);
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, 0, 0, 0, topk, softmax_scale);
     } else {
         dim3 grid(m, n_heads);
         sparse_mla_attn_bf16_warp_split_kernel<true, true, false, MLA_WARPS><<<grid, MLA_WARPS * 32, 0, static_cast<cudaStream_t>(stream)>>>(
             q_bf16, kv_bf16, nullptr, nullptr, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, 0, 0, topk, softmax_scale);
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, 0, 0, 0, topk, softmax_scale);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -3011,10 +3068,10 @@ int ds_sparse_mla_attn_rope_mxfp8(
 // Keep the selected order and masks for each native decode or verification row.
 int ds_gather_decode_compressed_rows(const uint16_t* source, const int32_t* slot,
     const int32_t* ids, uint16_t* packed, int32_t* local_ids, int ring,
-    int max_rows, int rows, ds_stream_t stream) {
+    int max_rows, int source_packed, int rows, ds_stream_t stream) {
     if (rows <= 0 || rows > 8 || ring < 128 || max_rows <= 0) return cudaErrorInvalidValue;
     gather_decode_compressed_rows<<<dim3(640, rows), 64, 0, static_cast<cudaStream_t>(stream)>>>(
-        source, slot, ids, packed, local_ids, ring, max_rows);
+        source, slot, ids, packed, local_ids, ring, max_rows, source_packed);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -3034,10 +3091,12 @@ int ds_sparse_mla_attn_rope_dual_bf16(
     int rope_dim,
     int window_size,
     int max_comp_len,
+    int comp_packed,
     int topk,
     float softmax_scale,
     ds_stream_t stream) {
     if (m <= 0 || n_heads <= 0) return 0;
+    if (comp_packed != 0 && (comp_kv_base == nullptr || head_dim != 512)) return cudaErrorInvalidValue;
     auto st = static_cast<cudaStream_t>(stream);
     if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
         if (comp_kv_base == nullptr && m >= 128 && (n_heads & 3) == 0) {
@@ -3069,14 +3128,14 @@ int ds_sparse_mla_attn_rope_dual_bf16(
             const dim3 grid(1, m);
             kernel<<<grid, 512, shared_bytes, st>>>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, topk,
+                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, comp_packed, topk,
                 softmax_scale);
             return static_cast<int>(cudaGetLastError());
         }
         if (m >= 32) {
             return launch_mla_fused_dispatch<true, false, true>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale, st);
+                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, comp_packed, topk, softmax_scale, st);
         }
         float* split_output;
         float2* split_softmax;
@@ -3091,7 +3150,7 @@ int ds_sparse_mla_attn_rope_dual_bf16(
                 win_kv_base, comp_kv_base, seq_slots + m0,
                 topk_idxs + static_cast<size_t>(m0) * topk,
                 cos_sin, pos_ids + m0,
-                split_output, split_softmax, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+                split_output, split_softmax, n_heads, rope_dim, window_size, max_comp_len, comp_packed, topk, sp, softmax_scale);
             dim3 g2(sub_m, n_heads, 2);
             sparse_mla_tc_splitkv_merge_kernel<true, false><<<g2, 64, 0, st>>>(
                 split_output, split_softmax, attn_sink, cos_sin, pos_ids + m0, o_bf16,
@@ -3102,7 +3161,7 @@ int ds_sparse_mla_attn_rope_dual_bf16(
     dim3 grid(m, n_heads);
     sparse_mla_attn_bf16_warp_split_kernel<true, false, true, MLA_WARPS><<<grid, MLA_WARPS * 32, 0, st>>>(
         q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, o_bf16,
-        nullptr, nullptr, m, n_heads, head_dim, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale);
+        nullptr, nullptr, m, n_heads, head_dim, rope_dim, 1, window_size, max_comp_len, comp_packed, topk, softmax_scale);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -3126,6 +3185,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
     float softmax_scale,
     ds_stream_t stream) {
     if (m <= 0 || n_heads <= 0) return 0;
+    constexpr int comp_packed = 0; // No caller passes packed rows to the MXFP8 output path.
     auto st = static_cast<cudaStream_t>(stream);
     uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
     const int scratch_status = ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);    if (scratch_status != cudaSuccess) return scratch_status;
@@ -3133,7 +3193,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
         if (comp_kv_base == nullptr && m >= 128 && (n_heads & 63) == 0 && o_groups * 8 == n_heads && topk >= 128) {
             return launch_mla_fused_dispatch<true, true, true>(
                 q_bf16, win_kv_base, nullptr, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
+                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, comp_packed, topk, softmax_scale, st);
         }
         if (comp_kv_base == nullptr && m >= 128 && (n_heads & 3) == 0) {
             auto k = sparse_mla_tc_causal_window_4h_kernel<true, true>;
@@ -3155,7 +3215,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
         if (m >= 32) {
             return launch_mla_fused_dispatch<true, true, true>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
+                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, comp_packed, topk, softmax_scale, st);
         }
         float* split_output;
         float2* split_softmax;
@@ -3180,7 +3240,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
                     win_kv_base, comp_kv_base, seq_slots + m0,
                     topk_idxs + static_cast<size_t>(m0) * topk,
                     cos_sin, pos_ids + m0,
-                    split_output, split_softmax, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+                    split_output, split_softmax, n_heads, rope_dim, window_size, max_comp_len, comp_packed, topk, sp, softmax_scale);
             } else {
                 sp = choose_mla_splits(sub_m, n_heads, topk);
                 dim3 g1(sp, n_heads >> 4, sub_m);
@@ -3189,7 +3249,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
                     win_kv_base, comp_kv_base, seq_slots + m0,
                     topk_idxs + static_cast<size_t>(m0) * topk,
                     cos_sin, pos_ids + m0,
-                    split_output, split_softmax, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+                    split_output, split_softmax, n_heads, rope_dim, window_size, max_comp_len, comp_packed, topk, sp, softmax_scale);
             }
             dim3 g2(sub_m, n_heads, 2);
             sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
@@ -3202,17 +3262,17 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
         dim3 grid(m, (n_heads + 3) / 4);
         sparse_mla_attn_bf16_1warp_kernel<true, true, true><<<grid, 4 * 32, 0, st>>>(
             q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, comp_packed, topk, softmax_scale);
     } else if (topk <= 16 && head_dim == 512) {
         dim3 grid(m, n_heads);
         sparse_mla_attn_bf16_warp_split_kernel<true, true, true, 4><<<grid, 4 * 32, 0, st>>>(
             q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, comp_packed, topk, softmax_scale);
     } else {
         dim3 grid(m, n_heads);
         sparse_mla_attn_bf16_warp_split_kernel<true, true, true, MLA_WARPS><<<grid, MLA_WARPS * 32, 0, st>>>(
             q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, comp_packed, topk, softmax_scale);
     }
     return static_cast<int>(cudaGetLastError());
 }

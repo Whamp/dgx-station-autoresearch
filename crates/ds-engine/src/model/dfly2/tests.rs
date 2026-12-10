@@ -120,10 +120,9 @@ fn rig_dfly2_target_capture_trace() -> Result<()> {
     use super::super::{GgufForwardPass, GgufSampling, RigModelRunner};
     use ds_frontend::template::{ASSISTANT_TOKEN, BOS_TOKEN, THINK_END, USER_TOKEN};
 
-    ensure!(
-        std::env::var("DS_DRAFTER").as_deref() == Ok("dfly2"),
-        "set DS_DRAFTER=dfly2"
-    );
+    let dfly2 = std::env::var("DS_DRAFTER").as_deref() == Ok("dfly2");
+    let bf16_kv = std::env::var(super::super::KV_FORMAT_ENV).as_deref() == Ok("bf16");
+    ensure!(dfly2 && bf16_kv, "set DS_DRAFTER=dfly2 and DS_GGUF_KV_FORMAT=bf16");
     let output = std::env::var("DFLY2_PARITY_DIR")?;
     let output = Path::new(&output);
     fs::create_dir_all(output)?;

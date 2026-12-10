@@ -141,5 +141,5 @@ capture it in the Hawkeye 4-part pattern:
 | Dimension | Hawkeye paper | Gargantua (`gargantua-autoresearch`) |
 | --- | --- | --- |
 | Primary bottleneck | Single-GPU compute-bound GEMM, Conv2D, attention | 4× RTX 3090 memory-bandwidth- and PCIe-bound GGUF decode, DSpark verify (`K=5`), and concurrent serving (`C=1`/`2`/`4`) |
-| Precision contract | BF16, FP8, NVFP4, MXFP4 (`atol = rtol = 0.01`, `0.10` for low-prec attention) | Exact checkpoint GGUF quant types preserved; native BF16 KV and FP32 accumulation; `DS_GGUF_EXACT_REF=1` fallback and `EAR@10` gates |
+| Precision contract | BF16, FP8, NVFP4, MXFP4 (`atol = rtol = 0.01`, `0.10` for low-prec attention) | Exact checkpoint GGUF quant types preserved; reference-precision KV (packed FP4 rows and index keys, `DS_GGUF_KV_FORMAT=bf16` toggle) and FP32 accumulation; `DS_GGUF_EXACT_REF=1` fallback and `EAR@10` gates |
 | Highest-priority rows | Rows 1, 2, 3, 5, 6 (MMA + TMA/async + producer-consumer) | **Decode/verify:** Rows 4, 5, 7, 8, 9, 10 (vectorized loads, `cp.async` latency hiding, fused epilogues, warp shuffles, P2P/DMA overlap, L2 swizzle). **Prefill / MLA / grouped verify:** Rows 1, 2, 3, 5, 6. |

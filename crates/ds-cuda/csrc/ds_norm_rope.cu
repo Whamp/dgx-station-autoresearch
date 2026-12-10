@@ -1750,7 +1750,8 @@ __global__ void kv_norm_rope_write_strided_bf16_kernel(
     uint16_t* __restrict__ window_kv_slot0,
     int head_dim,
     int rope_dim,
-    float eps) {
+    float eps,
+    int reference_round) {
     int tok = blockIdx.x;
     int tid = threadIdx.x;
     int dim2 = head_dim >> 1;
@@ -1790,6 +1791,8 @@ __global__ void kv_norm_rope_write_strided_bf16_kernel(
             float2 nf = __bfloat1622float2(normed);
             normed = __floats2bfloat162_rn(nf.x * c - nf.y * s, nf.x * s + nf.y * c);
         }
+        // Every lane takes this branch: the launcher requires head_dim == 2 * blockDim.x.
+        if (reference_round) normed = ds_reference_round_window(normed);
         d2[tid] = normed;
         if (tok == 0 && window_kv_slot0 != nullptr) {
             reinterpret_cast<__nv_bfloat162*>(window_kv_slot0)[tid] = normed;
@@ -1809,7 +1812,8 @@ __global__ void kv_norm_rope_scatter_strided_bf16_kernel(
     int window_size,
     int head_dim,
     int rope_dim,
-    float eps) {
+    float eps,
+    int reference_round) {
     int tok = blockIdx.x;
     int tid = threadIdx.x;
     int dim2 = head_dim >> 1;
@@ -1847,6 +1851,8 @@ __global__ void kv_norm_rope_scatter_strided_bf16_kernel(
             float2 nf = __bfloat1622float2(normed);
             normed = __floats2bfloat162_rn(nf.x * c - nf.y * s, nf.x * s + nf.y * c);
         }
+        // Every lane takes this branch: the launcher requires head_dim == 2 * blockDim.x.
+        if (reference_round) normed = ds_reference_round_window(normed);
         int seq_slot = seq_slots[tok];
         int ring_slot = pos % window_size;
         __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(
@@ -1968,7 +1974,9 @@ __global__ void indexer_append_k_and_rope_latent_bf16_kernel(
     int head_dim,
     int index_head_dim,
     int rope_dim,
-    float eps) {
+    float eps,
+    int kv_format) {
+    // kv_format: 0 BF16 as computed, 1 reference-rounded BF16, 2 packed reference rows.
     int tok = blockIdx.x;
     int tid = threadIdx.x; // 0..255
     int pos = pos_ids[tok];
@@ -2006,11 +2014,30 @@ __global__ void indexer_append_k_and_rope_latent_bf16_kernel(
             float2 nf = __bfloat1622float2(kn);
             kn = __floats2bfloat162_rn(nf.x * c - nf.y * s, nf.x * s + nf.y * c);
         }
-        size_t k_off = (static_cast<size_t>(seq_slot) * max_comp_len + comp_slot) * index_head_dim;
-        __nv_bfloat162* kdst = reinterpret_cast<__nv_bfloat162*>(index_k_cache + k_off);
-        kdst[tid] = kn;
-        if (index_k_mirror != nullptr) {
-            reinterpret_cast<__nv_bfloat162*>(index_k_mirror + k_off)[tid] = kn;
+        // Warps 0 and 1 take this branch whole: the launcher requires index_head_dim == 128.
+        if (kv_format == 2) {
+            const float2 f = __bfloat1622float2(kn);
+            const float scale = ds_fp4_e8m0_scale_32(f);
+            const uint8_t codes = static_cast<uint8_t>(
+                ds_e2m1_code(__fdiv_rn(f.x, scale)) | (ds_e2m1_code(__fdiv_rn(f.y, scale)) << 4));
+            const size_t row = (static_cast<size_t>(seq_slot) * max_comp_len + comp_slot) * DS_PACKED_INDEX_ROW_BYTES;
+            // The E8M0 byte is the scale's exponent field: the scale is a power of two.
+            const uint8_t scale_byte = static_cast<uint8_t>(__float_as_uint(scale) >> 23);
+            uint16_t* const caches[2] = {index_k_cache, index_k_mirror};
+            for (uint16_t* cache : caches) {
+                if (cache == nullptr) continue;
+                uint8_t* dst = reinterpret_cast<uint8_t*>(cache) + row;
+                dst[tid] = codes;
+                if ((tid & 15) == 0) dst[DS_PACKED_INDEX_SCALES + (tid >> 4)] = scale_byte;
+            }
+        } else {
+            if (kv_format == 1) kn = ds_reference_round_index(kn);
+            size_t k_off = (static_cast<size_t>(seq_slot) * max_comp_len + comp_slot) * index_head_dim;
+            __nv_bfloat162* kdst = reinterpret_cast<__nv_bfloat162*>(index_k_cache + k_off);
+            kdst[tid] = kn;
+            if (index_k_mirror != nullptr) {
+                reinterpret_cast<__nv_bfloat162*>(index_k_mirror + k_off)[tid] = kn;
+            }
         }
     }
 
@@ -2026,9 +2053,21 @@ __global__ void indexer_append_k_and_rope_latent_bf16_kernel(
             float2 lf = __bfloat1622float2(lv);
             lv = __floats2bfloat162_rn(lf.x * c - lf.y * s, lf.x * s + lf.y * c);
         }
-        __nv_bfloat162* cdst = reinterpret_cast<__nv_bfloat162*>(
-            compress_kv_cache + (static_cast<size_t>(seq_slot) * max_comp_len + comp_slot) * head_dim);
-        cdst[tid] = lv;
+        // Every lane takes this branch: the launcher requires head_dim == 2 * blockDim.x.
+        if (kv_format == 2) {
+            const float2 f = __bfloat1622float2(lv);
+            const float scale = ds_fp4_e4m3_scale_16(f);
+            uint8_t* dst = reinterpret_cast<uint8_t*>(compress_kv_cache)
+                + (static_cast<size_t>(seq_slot) * max_comp_len + comp_slot) * DS_PACKED_KV_ROW_BYTES;
+            dst[tid] = static_cast<uint8_t>(
+                ds_e2m1_code(__fdiv_rn(f.x, scale)) | (ds_e2m1_code(__fdiv_rn(f.y, scale)) << 4));
+            if ((tid & 7) == 0) dst[DS_PACKED_KV_SCALES + (tid >> 3)] = ds_e4m3_byte(scale);
+        } else {
+            if (kv_format == 1) lv = ds_reference_round_compressed_kv(lv);
+            __nv_bfloat162* cdst = reinterpret_cast<__nv_bfloat162*>(
+                compress_kv_cache + (static_cast<size_t>(seq_slot) * max_comp_len + comp_slot) * head_dim);
+            cdst[tid] = lv;
+        }
     }
 }
 
@@ -2557,7 +2596,8 @@ indexer_score_tc_qtiled_32x128_kernel(
     int compress_ratio,
     int max_comp_len,
     int score_stride,
-    int cand_topk_blocks) {
+    int cand_topk_blocks,
+    int keys_packed) {
     const int q_base = static_cast<int>(blockIdx.x) * Q_TILE;
     const int q_count = min(Q_TILE, n_tokens - q_base);
     if (q_count <= 0) return;
@@ -2655,7 +2695,8 @@ indexer_score_tc_qtiled_32x128_kernel(
         // MUST be alignas(16) because preceding int shared scalars are 140B (mod 16 == 12)
         // and cp.async.16 / uint4 stores require strict 16-byte SMEM alignment!
         alignas(16) __shared__ uint32_t s_k[4][32][68];
-        const uint16_t* k_seq = index_k_cache + static_cast<size_t>(s_slots[0]) * max_comp_len * 128;
+        const int key_words = keys_packed ? DS_PACKED_INDEX_ROW_WORDS : 128;
+        const uint16_t* k_seq = index_k_cache + static_cast<size_t>(s_slots[0]) * max_comp_len * key_words;
         const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
 
         auto load_k_tile = [&](int t_base, int buf) {
@@ -2665,9 +2706,13 @@ indexer_score_tc_qtiled_32x128_kernel(
                 int c4 = idx & 15;  // 0..15 (16 x 16B = 256B = 128 BF16)
                 uint4* dst4 = reinterpret_cast<uint4*>(s_k[buf][r]);
                 if (t_base + r < max_clen) {
-                    const uint4* src4 = reinterpret_cast<const uint4*>(
-                        k_seq + static_cast<size_t>(t_base + r) * 128);
-                    idx_cp_async_16(dst4 + c4, src4 + c4);
+                    const uint16_t* key_row = k_seq + static_cast<size_t>(t_base + r) * key_words;
+                    if (keys_packed) {
+                        // Decoded keys go straight to SMEM; the stage barrier after the copy wait covers them.
+                        dst4[c4] = ds_packed_index_chunk(reinterpret_cast<const uint8_t*>(key_row), c4);
+                    } else {
+                        idx_cp_async_16(dst4 + c4, reinterpret_cast<const uint4*>(key_row) + c4);
+                    }
                 } else {
                     dst4[c4] = zero4;
                 }
@@ -2756,7 +2801,8 @@ indexer_score_tc_qtiled_32x128_kernel(
     // Per-token lockstep direct-__ldg path (multi-seq decode OR Level-2 candidates >16k).
     if (!warp_active) return;
 
-    const uint16_t* my_k_seq = index_k_cache + static_cast<size_t>(s_slots[warp]) * max_comp_len * 128;
+    const int key_words = keys_packed ? DS_PACKED_INDEX_ROW_WORDS : 128;
+    const uint16_t* my_k_seq = index_k_cache + static_cast<size_t>(s_slots[warp]) * max_comp_len * key_words;
     bool my_use_cands = false;
     if constexpr (CANDIDATES_MODE) {
         my_use_cands = (my_clen > cand_topk_blocks * 8);
@@ -2771,15 +2817,20 @@ indexer_score_tc_qtiled_32x128_kernel(
         int t_base = blk_id * 8;
         bool row_valid = (blk_id >= 0) && ((t_base + gid) < my_clen);
         const uint32_t* k_row = row_valid
-            ? reinterpret_cast<const uint32_t*>(my_k_seq + static_cast<size_t>(t_base + gid) * 128)
+            ? reinterpret_cast<const uint32_t*>(my_k_seq + static_cast<size_t>(t_base + gid) * key_words)
             : nullptr;
+        const auto* packed_row = reinterpret_cast<const uint8_t*>(k_row);
 
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
-            uint32_t b0 = row_valid ? __ldg(k_row + ks * 8 + tid4) : 0u;
-            uint32_t b1 = row_valid ? __ldg(k_row + ks * 8 + 4 + tid4) : 0u;
+            uint32_t b0 = 0u, b1 = 0u;
+            if (row_valid) {
+                b0 = keys_packed ? ds_packed_index_pair(packed_row, ks * 8 + tid4) : __ldg(k_row + ks * 8 + tid4);
+                b1 = keys_packed ? ds_packed_index_pair(packed_row, ks * 8 + 4 + tid4)
+                                 : __ldg(k_row + ks * 8 + 4 + tid4);
+            }
             indexer_mma_m16n8k16_bf16_f32(
                 d0, d1, d2, d3,
                 qa0[ks], qa1[ks], qa2[ks], qa3[ks],
@@ -2840,7 +2891,8 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_kernel(
     int index_topk,
     int compress_ratio,
     int max_comp_len,
-    int score_stride) {
+    int score_stride,
+    int keys_packed) {
     int tok = blockIdx.y;
     int pos = pos_ids[tok];
     int compress_len = min((pos + 1) / compress_ratio, max_comp_len);
@@ -2874,7 +2926,8 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_kernel(
         a3[ks] = __ldg(q_hi_row + ks * 8 + 4 + tid4);
     }
 
-    const uint16_t* k_seq = index_k_cache + static_cast<size_t>(seq_slot) * max_comp_len * 128;
+    const int key_words = keys_packed ? DS_PACKED_INDEX_ROW_WORDS : 128;
+    const uint16_t* k_seq = index_k_cache + static_cast<size_t>(seq_slot) * max_comp_len * key_words;
     float* scores = score_scratch + static_cast<size_t>(tok) * score_stride;
 
     // 68 uint32_t = 272 bytes (17 * 16B): 16-byte aligned rows + zero SMEM bank conflicts across gid=0..7!
@@ -2890,10 +2943,16 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_kernel(
          t_base += static_cast<int>(gridDim.x) * 8) {
         uint4* dst4 = reinterpret_cast<uint4*>(s_k[load_r]);
         if (t_base + load_r < compress_len) {
-            const uint4* src4 = reinterpret_cast<const uint4*>(
-                k_seq + static_cast<size_t>(t_base + load_r) * 128);
-            dst4[load_c4] = __ldg(src4 + load_c4);
-            dst4[load_c4 + 8] = __ldg(src4 + load_c4 + 8);
+            const uint16_t* key_row = k_seq + static_cast<size_t>(t_base + load_r) * key_words;
+            if (keys_packed) {
+                const auto* packed_row = reinterpret_cast<const uint8_t*>(key_row);
+                dst4[load_c4] = ds_packed_index_chunk(packed_row, load_c4);
+                dst4[load_c4 + 8] = ds_packed_index_chunk(packed_row, load_c4 + 8);
+            } else {
+                const uint4* src4 = reinterpret_cast<const uint4*>(key_row);
+                dst4[load_c4] = __ldg(src4 + load_c4);
+                dst4[load_c4 + 8] = __ldg(src4 + load_c4 + 8);
+            }
         } else {
             dst4[load_c4] = zero4;
             dst4[load_c4 + 8] = zero4;
@@ -3784,7 +3843,8 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_candidates_kern
     int compress_ratio,
     int max_comp_len,
     int score_stride,
-    int cand_topk_blocks) {
+    int cand_topk_blocks,
+    int keys_packed) {
     int tok = blockIdx.y;
     int pos = pos_ids[tok];
     int compress_len = min((pos + 1) / compress_ratio, max_comp_len);
@@ -3822,7 +3882,8 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_candidates_kern
         a3[ks] = __ldg(q_hi_row + ks * 8 + 4 + tid4);
     }
 
-    const uint16_t* k_seq = index_k_cache + static_cast<size_t>(seq_slot) * max_comp_len * 128;
+    const int key_words = keys_packed ? DS_PACKED_INDEX_ROW_WORDS : 128;
+    const uint16_t* k_seq = index_k_cache + static_cast<size_t>(seq_slot) * max_comp_len * key_words;
     const int32_t* c_row = cand_blocks + static_cast<size_t>(tok) * cand_topk_blocks;
     float* scores = score_scratch + static_cast<size_t>(tok) * score_stride;
 
@@ -3840,10 +3901,16 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_candidates_kern
         int t_base = blk_id * 8;
         uint4* dst4 = reinterpret_cast<uint4*>(s_k[load_r]);
         if (t_base + load_r < compress_len) {
-            const uint4* src4 = reinterpret_cast<const uint4*>(
-                k_seq + static_cast<size_t>(t_base + load_r) * 128);
-            dst4[load_c4] = __ldg(src4 + load_c4);
-            dst4[load_c4 + 8] = __ldg(src4 + load_c4 + 8);
+            const uint16_t* key_row = k_seq + static_cast<size_t>(t_base + load_r) * key_words;
+            if (keys_packed) {
+                const auto* packed_row = reinterpret_cast<const uint8_t*>(key_row);
+                dst4[load_c4] = ds_packed_index_chunk(packed_row, load_c4);
+                dst4[load_c4 + 8] = ds_packed_index_chunk(packed_row, load_c4 + 8);
+            } else {
+                const uint4* src4 = reinterpret_cast<const uint4*>(key_row);
+                dst4[load_c4] = __ldg(src4 + load_c4);
+                dst4[load_c4 + 8] = __ldg(src4 + load_c4 + 8);
+            }
         } else {
             dst4[load_c4] = zero4;
             dst4[load_c4 + 8] = zero4;
@@ -4831,6 +4898,23 @@ int ds_rope_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+// Indexer queries get the same FP4 rounding as index keys before scoring (model.py Indexer).
+__global__ void __launch_bounds__(256) indexer_round_queries_fp4_bf16_kernel(uint16_t* __restrict__ q) {
+    const size_t pair = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(q) + pair;
+    *p = ds_reference_round_index(*p);
+}
+
+int ds_indexer_round_queries_fp4_bf16(uint16_t* q, int n_tokens, int n_heads, int head_dim, ds_stream_t stream) {
+    if (n_tokens <= 0) return 0;
+    // Whole blocks keep every lane of each 16-lane scale group active.
+    const size_t pairs = static_cast<size_t>(n_tokens) * n_heads * head_dim / 2;
+    if (head_dim % 32 != 0 || pairs % 256 != 0) return static_cast<int>(cudaErrorInvalidValue);
+    indexer_round_queries_fp4_bf16_kernel<<<static_cast<unsigned>(pairs / 256), 256, 0,
+                                            static_cast<cudaStream_t>(stream)>>>(q);
+    return static_cast<int>(cudaGetLastError());
+}
+
 int ds_kv_norm_rope_write_strided_bf16(
     const uint16_t* src_kv,
     int in_stride,
@@ -4843,10 +4927,13 @@ int ds_kv_norm_rope_write_strided_bf16(
     int head_dim,
     int rope_dim,
     float eps,
+    int reference_round,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
+    if (head_dim != 512) return static_cast<int>(cudaErrorInvalidValue);
     kv_norm_rope_write_strided_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, dst_kv_cur, window_kv_slot0, head_dim, rope_dim, eps);
+        src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, dst_kv_cur, window_kv_slot0, head_dim, rope_dim, eps,
+        reference_round);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4863,11 +4950,13 @@ int ds_kv_norm_rope_scatter_strided_bf16(
     int head_dim,
     int rope_dim,
     float eps,
+    int reference_round,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
+    if (head_dim != 512) return static_cast<int>(cudaErrorInvalidValue);
     kv_norm_rope_scatter_strided_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, seq_slots, window_kv_layer,
-        window_size, head_dim, rope_dim, eps);
+        window_size, head_dim, rope_dim, eps, reference_round);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4964,12 +5053,16 @@ int ds_indexer_append_k_and_rope_latent_mirrored_bf16(
     int index_head_dim,
     int rope_dim,
     float eps,
+    int kv_format,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
+    if (head_dim != 512 || index_head_dim != 128 || kv_format < 0 || kv_format > 2) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     indexer_append_k_and_rope_latent_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_k_raw_f32, idx_k_norm_w, comp_latent, cos_sin, pos_ids, seq_slots,
         index_k_cache, index_k_mirror, compress_kv_cache, max_comp_len, compress_ratio,
-        head_dim, index_head_dim, rope_dim, eps);
+        head_dim, index_head_dim, rope_dim, eps, kv_format);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4989,11 +5082,12 @@ int ds_indexer_append_k_and_rope_latent_bf16(
     int index_head_dim,
     int rope_dim,
     float eps,
+    int kv_format,
     ds_stream_t stream) {
     return ds_indexer_append_k_and_rope_latent_mirrored_bf16(
         idx_k_raw_f32, idx_k_norm_w, comp_latent, cos_sin, pos_ids, seq_slots,
         index_k_cache, nullptr, compress_kv_cache, max_comp_len, n_tokens, compress_ratio,
-        head_dim, index_head_dim, rope_dim, eps, stream);
+        head_dim, index_head_dim, rope_dim, eps, kv_format, stream);
 }
 
 int ds_build_window_topk_idxs_ring(
@@ -5153,8 +5247,10 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
     int cand_mode,
     int index_n_heads,
     int index_head_dim,
+    int keys_packed,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
+    if (keys_packed != 0 && (index_n_heads != 32 || index_head_dim != 128)) return cudaErrorInvalidValue;
     if (score_stride <= 0) score_stride = max_comp_len;
     if (cand_block_stride <= 0) cand_block_stride = max_cand_blocks;
     auto st = static_cast<cudaStream_t>(stream);
@@ -5166,20 +5262,20 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
                 dim3 grid_s(k_splits, n_tokens);
                 indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
-                    index_topk, compress_ratio, max_comp_len, score_stride);
+                    index_topk, compress_ratio, max_comp_len, score_stride, keys_packed);
             } else if (n_tokens <= 8) {
                 // B=2..8 (incl. B=6 DSpark-5 verify) on L2/8/14: 6x less index_k HBM/C2C traffic across 160 SMs!
                 dim3 grid_s(1, 160);
                 indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
-                    n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
+                    n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0, keys_packed);
             } else {
                 int q_tiles = (n_tokens + 15) / 16;
                 int k_splits = max(1, 148 / q_tiles);
                 dim3 grid_s(q_tiles, k_splits);
                 indexer_score_tc_qtiled_32x128_kernel<false, 16><<<grid_s, 512, 0, st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
-                    n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
+                    n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0, keys_packed);
             }
             launch_indexer_topk(pos_ids, score_scratch, topk_idxs, n_tokens, window_size, ring_cap,
                 index_topk, compress_ratio, max_comp_len, score_stride, st);
@@ -5196,20 +5292,20 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
-                index_topk, compress_ratio, max_comp_len, score_stride);
+                index_topk, compress_ratio, max_comp_len, score_stride, keys_packed);
         } else if (n_tokens <= 8) {
             // L20 full-context indexer (incl. >32k PCIe host overflow): 6x fewer index_k reads!
             dim3 grid_s(1, 160);
             indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
-                n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
+                n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0, keys_packed);
         } else {
             int q_tiles = (n_tokens + 15) / 16;
             int k_splits = max(1, 148 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
             indexer_score_tc_qtiled_32x128_kernel<false, 16><<<grid_s, 512, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
-                n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
+                n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0, keys_packed);
         }
         indexer_select_candidate_blocks_kernel<<<n_tokens, 256, 0, st>>>(
             pos_ids, score_scratch, cand_block_scores, cand_blocks,
@@ -5226,7 +5322,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             dim3 grid_s(1, 160);
             indexer_score_tc_qtiled_32x128_kernel<true, 8, true><<<grid_s, 256, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
-                n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+                n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks, keys_packed);
             indexer_topk_radix8_candidates_kernel<true><<<n_tokens, 1024, 0, st>>>(
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
@@ -5235,7 +5331,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_candidates_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
-                index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+                index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks, keys_packed);
             indexer_topk_radix8_candidates_kernel<false><<<n_tokens, 1024, 0, st>>>(
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
@@ -5245,7 +5341,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             dim3 grid_s(q_tiles, k_splits);
             indexer_score_tc_qtiled_32x128_kernel<true, 16><<<grid_s, 512, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
-                n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
+                n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks, keys_packed);
             indexer_topk_radix8_candidates_kernel<false><<<n_tokens, 1024, 0, st>>>(
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
@@ -5274,7 +5370,7 @@ int ds_indexer_score_topk_ring_bf16(
     return ds_indexer_score_topk_candidates_ring_strided_bf16(
         q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch, nullptr, nullptr, topk_idxs,
         n_tokens, window_size, ring_cap, index_topk, compress_ratio, max_comp_len, max_comp_len,
-        0, 0, 0, 0, 0, index_n_heads, index_head_dim, stream);
+        0, 0, 0, 0, 0, index_n_heads, index_head_dim, 0, stream);
 }
 
 int ds_indexer_score_topk_candidates_ring_bf16(
@@ -5299,12 +5395,13 @@ int ds_indexer_score_topk_candidates_ring_bf16(
     int cand_mode,
     int index_n_heads,
     int index_head_dim,
+    int keys_packed,
     ds_stream_t stream) {
     return ds_indexer_score_topk_candidates_ring_strided_bf16(
         q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch, cand_block_scores,
         cand_blocks, topk_idxs, n_tokens, window_size, ring_cap, index_topk, compress_ratio,
         max_comp_len, max_comp_len, max_cand_blocks, max_cand_blocks, cand_topk_blocks,
-        cand_block_size, cand_mode, index_n_heads, index_head_dim, stream);
+        cand_block_size, cand_mode, index_n_heads, index_head_dim, keys_packed, stream);
 }
 
 int ds_indexer_score_topk_bf16(

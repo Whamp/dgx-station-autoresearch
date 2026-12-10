@@ -1255,7 +1255,8 @@ impl RigModelRunner {
             },
         )?;
 
-        // Reserve the canonical BF16 index on each compressor owner before placing experts,
+        let index_row_words = scratch.kv_format.index_row_words();
+        // Reserve the canonical index on each compressor owner before placing experts,
         // plus a local peer replica for cross-GPU index consumers (source 3 on GPU 3 for
         // layers 32/36) so decode scoring stays in local VRAM instead of ~4 GB/s PCIe P2P.
         if device_index {
@@ -1264,7 +1265,7 @@ impl RigModelRunner {
                 device.set_device(owner_gpu)?;
                 scratch
                     .device_index_keys
-                    .push(DeviceBuf::alloc(max_batch * rows * ds41::INDEX_HEAD_DIM)?);
+                    .push(DeviceBuf::alloc(max_batch * rows * index_row_words)?);
                 let remote_consumer = ds41::INDEX_SOURCE_LAYER_IDS
                     .into_iter()
                     .filter_map(|layer| {
@@ -1278,7 +1279,7 @@ impl RigModelRunner {
                     device.set_device(consumer_gpu)?;
                     scratch.device_index_keys_mirrors[source] = Some((
                         consumer_gpu,
-                        DeviceBuf::alloc(max_batch * rows * ds41::INDEX_HEAD_DIM)?,
+                        DeviceBuf::alloc(max_batch * rows * index_row_words)?,
                     ));
                 }
             }
@@ -1296,7 +1297,7 @@ impl RigModelRunner {
                 let rows = prefill.index_mirror_rows(gpu, device_lens);
                 if rows > 0 {
                     device.set_device(gpu)?;
-                    let keys = DeviceBuf::alloc(rows * ds41::INDEX_HEAD_DIM)?;
+                    let keys = DeviceBuf::alloc(rows * index_row_words)?;
                     let mut zero_slots = DeviceBuf::alloc(GGUF_INDEXER_ROWS)?;
                     zero_slots.zero_async(&stage.stream)?;
                     stage.stream.sync()?;
@@ -1368,6 +1369,11 @@ impl RigModelRunner {
             None
         };
         let (dfly2, dfly2_capture) = if let Some(weights) = dfly2_weights {
+            ensure!(
+                !scratch.kv_format.packed(),
+                "DFly2 reads BF16 compressed rows; set {}=reference-bf16 to use it",
+                super::KV_FORMAT_ENV
+            );
             on_phase("Loading native GGUF DFly2 on GPUs 0, 1, and 2");
             (
                 Some(dfly2::Dfly2::load(&weights, &device)?),
@@ -1379,11 +1385,13 @@ impl RigModelRunner {
         let cold_banks = GgufColdExpertSlabs::from_env()?;
         store.advise_engram_random();
         // Scale Maya-S movable live-expert slots from aggregate host KV footprint
-        // (quarter-1M slot units: 1M*4 = 16, 512K*8 = 16, 512K*4 = 8, 256K*8 = 8).
+        // (units of one quarter-1M BF16 slot: 1M*4 = 16, 512K*8 = 16, 512K*4 = 8, 256K*8 = 8;
+        // packed rows take 178 of BF16's 640 words, so packed 1M*4 is 4).
         // Each +4 slots/layer adds ~1.64 GiB pinned RAM; keeping <= 8 units frees
         // ~5+ GiB host RAM for 16 movable slots/layer while preserving the 6 GiB prefix guard.
-        let kv_quarter_m_units =
-            (max_batch * max_context_tokens) / (RIG_ACTUAL_MAX_CONTEXT_TOKENS / 4);
+        let kv_row_words = scratch.kv_format.compressed_row_words() + scratch.kv_format.index_row_words();
+        let kv_quarter_m_units = (max_batch * max_context_tokens * kv_row_words)
+            / (RIG_ACTUAL_MAX_CONTEXT_TOKENS / 4 * (ds41::HEAD_DIM + ds41::INDEX_HEAD_DIM));
         let large_layer_slots = if device_index && head.dtype == DType::Q8_0
             && dfly2.is_none() && !exact_reference
         {
@@ -1512,13 +1520,14 @@ impl RigModelRunner {
         info!(
             slots = max_batch,
             context_tokens = scratch.max_seq_len,
+            kv_format = scratch.kv_format.name(),
             kv_bytes = host_cache_bytes + device_index_bytes.saturating_sub(host_index_bytes),
             host_cache_bytes,
             host_index_bytes,
             device_index_bytes,
             kv_pinning = ?kv_pinning,
             kv_host_pinned_bytes = scratch.kv_pinned_bytes(),
-            "Reserved native BF16 KV"
+            "Reserved native KV"
         );
         scratch.check_full_request_fits()?;
         let win_bounce = Some(WinBlockBouncePool::alloc(layers.len())?);
