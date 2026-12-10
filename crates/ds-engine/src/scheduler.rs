@@ -829,6 +829,7 @@ impl EngineHandle {
                             .then_some(max_context_tokens),
                         pad_cid,
                         tok_for_thread.as_ref(),
+                        runner.as_mut().map(|r| -> &mut dyn SlotKvHost { r }),
                     );
                     if let Some((t0, prev_wait)) = trace_admit_t0 {
                         crate::trace_dump::record_engine_step(&crate::trace_dump::StepTraceEvent {
@@ -2200,6 +2201,22 @@ fn build_coding_agent_chunks(req: &GenerationRequest) -> VecDeque<String> {
     chunks
 }
 
+/// Extra KV positions reserved past a request's last token: speculative verification writes
+/// draft positions before it knows which are accepted.
+const SPECULATIVE_KV_SLACK_TOKENS: usize = 64;
+
+/// Host memory that must hold a slot's KV before a request runs in it.
+pub(crate) trait SlotKvHost {
+    /// Make positions `0..tokens` of `slot` usable by the GPUs. Slots outside `busy_slots`
+    /// hold no running request, so their rows may be released to make room.
+    ///
+    /// Returns `Ok(false)` when host RAM cannot hold the rows yet.
+    ///
+    /// # Errors
+    /// Returns an error when pinning or releasing host memory fails.
+    fn reserve_slot_kv(&mut self, slot: usize, tokens: usize, busy_slots: &[usize]) -> Result<bool>;
+}
+
 fn effective_output_budget(mode: EngineMode, req: &GenerationRequest) -> usize {
     match mode {
         EngineMode::Mock => {
@@ -2236,6 +2253,7 @@ fn admit_waiting_sequences(
         actual_max_context_tokens(mode),
         pad_cid,
         None,
+        None,
     );
 }
 
@@ -2258,6 +2276,7 @@ fn admit_waiting_sequences_with_limit(
     max_ctx: Option<usize>,
     pad_cid: i64,
     tokenizer: Option<&Arc<DeepSeekTokenizer>>,
+    mut host_kv: Option<&mut dyn SlotKvHost>,
 ) {
     // Pass 1: Classify waiting jobs independently of slot/block availability so impossible
     // requests reject immediately and zero-output requests complete without scheduling a
@@ -2380,6 +2399,29 @@ fn admit_waiting_sequences_with_limit(
             deferred.push_back(job);
             break;
         };
+        if let Some(host) = host_kv.as_deref_mut() {
+            let busy: Vec<usize> = active.iter().map(|seq| seq.seq_slot).collect();
+            let kv_tokens = total_tokens.saturating_add(SPECULATIVE_KV_SLACK_TOKENS);
+            let reserved = host.reserve_slot_kv(seq_slot, kv_tokens, &busy);
+            if !matches!(reserved, Ok(true)) {
+                free_slots.push_front(seq_slot);
+                kv.release_blocks(&blocks);
+                match reserved {
+                    Ok(_) if !active.is_empty() => deferred.push_back(job),
+                    Ok(_) => {
+                        let _ = job.tx.send(StreamEvent::Error(format!(
+                            "host RAM cannot hold the KV for {total_tokens} tokens, even after releasing idle slots and prefix snapshots"
+                        )));
+                    }
+                    Err(error) => {
+                        let _ = job
+                            .tx
+                            .send(StreamEvent::Error(format!("could not reserve host KV: {error:#}")));
+                    }
+                }
+                continue;
+            }
+        }
 
         *reserved_decode_blocks += decode_blocks_needed;
         let last_tok = *job.req.prompt_tokens.first().unwrap_or(&ds41::BOS_TOKEN_ID);
@@ -3837,6 +3879,266 @@ mod tests {
         assert_eq!(kv.free_blocks(), 4);
         assert_eq!(reserved_decode_blocks, 0);
         assert_eq!(free_slots.len(), 2);
+    }
+
+    /// Holds at most `budget` pinned tokens over all slots, like host RAM does for pinned KV.
+    struct FakeHostKv {
+        budget: usize,
+        pinned: Vec<usize>,
+        calls: Vec<(usize, usize, Vec<usize>)>,
+        fail: bool,
+    }
+
+    impl SlotKvHost for FakeHostKv {
+        fn reserve_slot_kv(&mut self, slot: usize, tokens: usize, busy_slots: &[usize]) -> Result<bool> {
+            self.calls.push((slot, tokens, busy_slots.to_vec()));
+            anyhow::ensure!(!self.fail, "pinning failed");
+            for (other, pinned) in self.pinned.iter_mut().enumerate() {
+                if other == slot || !busy_slots.contains(&other) {
+                    *pinned = 0;
+                }
+            }
+            if self.pinned.iter().sum::<usize>() + tokens > self.budget {
+                return Ok(false);
+            }
+            self.pinned[slot] = tokens;
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn host_kv_shortage_defers_behind_running_work_and_rejects_when_idle() {
+        let mut kv = PagedKvAllocator::new(64);
+        let mut free_slots: VecDeque<usize> = (0..2).collect();
+        let mut waiting: VecDeque<PendingJob> = VecDeque::new();
+        let mut active: Vec<ActiveSeq> = Vec::new();
+        let mut reserved_decode_blocks = 0usize;
+        let make_job = |id: &str, prompt_len: usize, max_out: usize| {
+            let (tx, rx) = flume::unbounded();
+            let job = PendingJob {
+                req: GenerationRequest {
+                    request_id: id.to_string(),
+                    prompt_tokens: vec![7; prompt_len],
+                    max_output_tokens: max_out,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    seed: None,
+                    ignore_eos: true,
+                    has_tools: false,
+                    thinking_enabled: false,
+                    thinking_budget: None,
+                    images: Vec::new(),
+                },
+                tx,
+                queued_at: Instant::now(),
+            };
+            (job, rx)
+        };
+        // A reserves 16 + 32 + 64 = 112 tokens and B 16 + 16 + 64 = 96: together over 200.
+        let mut host = FakeHostKv { budget: 200, pinned: vec![0; 2], calls: Vec::new(), fail: false };
+        let (job_a, _rx_a) = make_job("A", 16, 32);
+        let (job_b, rx_b) = make_job("B", 16, 16);
+        waiting.extend([job_a, job_b]);
+        let admit = |waiting: &mut VecDeque<PendingJob>,
+                     active: &mut Vec<ActiveSeq>,
+                     kv: &mut PagedKvAllocator,
+                     free_slots: &mut VecDeque<usize>,
+                     reserved: &mut usize,
+                     host: &mut FakeHostKv| {
+            admit_waiting_sequences_with_limit(
+                waiting,
+                active,
+                kv,
+                free_slots,
+                reserved,
+                2,
+                EngineMode::RigFull,
+                Some(1024),
+                2,
+                None,
+                Some(host),
+            );
+        };
+        admit(&mut waiting, &mut active, &mut kv, &mut free_slots, &mut reserved_decode_blocks, &mut host);
+        assert_eq!(host.calls[0], (0, 112, vec![]));
+        assert_eq!(host.calls[1], (1, 96, vec![0]), "A's slot is busy while B is reserved");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].req.request_id, "A");
+        assert_eq!(waiting.len(), 1, "B waits for host RAM");
+        assert!(rx_b.try_recv().is_err(), "B is deferred, not rejected");
+        assert_eq!(free_slots, VecDeque::from([1]), "B's slot returns to the free list");
+        assert_eq!(kv.free_blocks(), 63, "B's prompt block returns to the pool");
+        assert_eq!(reserved_decode_blocks, 2, "only A's decode blocks stay reserved");
+
+        // A finishes: its slot is idle, so reserving B may release A's rows.
+        let done = active.pop().unwrap();
+        kv.release_blocks(&done.kv_blocks);
+        reserved_decode_blocks = 0;
+        free_slots.push_back(done.seq_slot);
+        admit(&mut waiting, &mut active, &mut kv, &mut free_slots, &mut reserved_decode_blocks, &mut host);
+        assert_eq!(host.calls[2], (1, 96, vec![]));
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].req.request_id, "B");
+        assert_eq!(active[0].seq_slot, 1);
+
+        // With nothing running, a request that RAM can never hold gets a clear error.
+        active.clear();
+        free_slots = (0..2).collect();
+        kv = PagedKvAllocator::new(64);
+        let (job_c, rx_c) = make_job("C", 16, 200);
+        waiting.push_back(job_c);
+        admit(&mut waiting, &mut active, &mut kv, &mut free_slots, &mut reserved_decode_blocks, &mut host);
+        assert!(matches!(rx_c.try_recv().unwrap(), StreamEvent::Error(msg) if msg.contains("host RAM")));
+        assert!(waiting.is_empty() && active.is_empty());
+        assert_eq!(free_slots.len(), 2);
+        assert_eq!(kv.free_blocks(), 64);
+
+        // A pinning failure is reported to the client and returns the slot.
+        host.fail = true;
+        let (job_d, rx_d) = make_job("D", 16, 16);
+        waiting.push_back(job_d);
+        admit(&mut waiting, &mut active, &mut kv, &mut free_slots, &mut reserved_decode_blocks, &mut host);
+        assert!(matches!(rx_d.try_recv().unwrap(), StreamEvent::Error(msg) if msg.contains("pinning failed")));
+        assert_eq!(free_slots.len(), 2);
+        assert_eq!(kv.free_blocks(), 64);
+    }
+
+    const SPEC_SLOTS: usize = 3;
+    const SPEC_RAM_UNITS: usize = 5;
+    const SPEC_UNIT_TOKENS: usize = 64;
+
+    /// Host KV in whole chunks, reserving rows by the rule in `specs/KvHostPin.tla`.
+    struct SpecHostKv {
+        phase: [&'static str; SPEC_SLOTS],
+        need: [usize; SPEC_SLOTS],
+        pinned: [usize; SPEC_SLOTS],
+        snap: usize,
+    }
+
+    impl SpecHostKv {
+        fn free(&self) -> usize {
+            SPEC_RAM_UNITS - self.pinned.iter().sum::<usize>() - self.snap
+        }
+
+        fn state(&self, action: Option<&str>) -> String {
+            let state = format!(
+                r#"{{"phase":{:?},"need":{:?},"pinned":{:?},"snap":{},"gpuViolation":false,"snapViolation":false}}"#,
+                self.phase, self.need, self.pinned, self.snap
+            );
+            action.map_or_else(
+                || format!(r#"{{"state":{state}}}"#),
+                |action| format!(r#"{{"action":"{action}","state":{state}}}"#),
+            )
+        }
+    }
+
+    impl SlotKvHost for SpecHostKv {
+        fn reserve_slot_kv(&mut self, slot: usize, tokens: usize, busy_slots: &[usize]) -> Result<bool> {
+            let units = tokens.div_ceil(SPEC_UNIT_TOKENS);
+            if units.saturating_sub(self.pinned[slot]) > self.free() {
+                for other in (0..SPEC_SLOTS).filter(|&other| other != slot && !busy_slots.contains(&other)) {
+                    self.pinned[other] = 0;
+                }
+                self.snap = 0;
+            }
+            let fits = units.saturating_sub(self.pinned[slot]) <= self.free();
+            if fits {
+                self.pinned[slot] = self.pinned[slot].max(units);
+                self.phase[slot] = "running";
+                self.need[slot] = units;
+            }
+            Ok(fits)
+        }
+    }
+
+    #[test]
+    fn everystate_conform_kv_host_pin_trace() {
+        use std::io::Write as _;
+
+        let mut kv = PagedKvAllocator::new(64);
+        let mut free_slots: VecDeque<usize> = (0..SPEC_SLOTS).collect();
+        let mut waiting: VecDeque<PendingJob> = VecDeque::new();
+        let mut active: Vec<ActiveSeq> = Vec::new();
+        let mut reserved = 0usize;
+        let mut host = SpecHostKv { phase: ["idle"; SPEC_SLOTS], need: [0; SPEC_SLOTS], pinned: [0; SPEC_SLOTS], snap: 0 };
+        let mut receivers = Vec::new();
+        let mut trace = vec![host.state(None)];
+        // Each request reserves prompt + output + 64 tokens, so (16, 112) takes 3 chunks and (16, 48) 2.
+        let mut admit = |id: &str, max_out: usize, host: &mut SpecHostKv, active: &mut Vec<ActiveSeq>, free_slots: &mut VecDeque<usize>, trace: &mut Vec<String>| {
+            let (tx, rx) = flume::unbounded();
+            receivers.push(rx);
+            waiting.push_back(PendingJob {
+                req: GenerationRequest {
+                    request_id: id.to_string(),
+                    prompt_tokens: vec![7; 16],
+                    max_output_tokens: max_out,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    seed: None,
+                    ignore_eos: true,
+                    has_tools: false,
+                    thinking_enabled: false,
+                    thinking_budget: None,
+                    images: Vec::new(),
+                },
+                tx,
+                queued_at: Instant::now(),
+            });
+            admit_waiting_sequences_with_limit(
+                &mut waiting, active, &mut kv, free_slots, &mut reserved, SPEC_SLOTS,
+                EngineMode::RigFull, Some(4096), 2, None, Some(host),
+            );
+            trace.push(host.state(Some("Admit")));
+        };
+        admit("A", 112, &mut host, &mut active, &mut free_slots, &mut trace);
+        assert_eq!(active.iter().map(|s| s.seq_slot).collect::<Vec<_>>(), [0]);
+        trace.push(host.state(Some("GpuPass")));
+        admit("B", 48, &mut host, &mut active, &mut free_slots, &mut trace);
+        assert_eq!(active.iter().map(|s| s.seq_slot).collect::<Vec<_>>(), [0, 1]);
+        // A finishes; its snapshot is copied before the next admission. RAM is full, so it goes to NVMe.
+        let done = active.remove(0);
+        free_slots.push_back(done.seq_slot);
+        host.phase[0] = "finished";
+        trace.push(host.state(Some("Finish")));
+        host.phase[0] = "idle";
+        trace.push(host.state(Some("SaveSnapshot")));
+        // C needs 3 chunks with none free: admission releases A's idle rows.
+        admit("C", 112, &mut host, &mut active, &mut free_slots, &mut trace);
+        assert_eq!(active.iter().map(|s| s.seq_slot).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(host.pinned, [0, 2, 3]);
+        // D cannot fit behind B and C, so it waits without a slot.
+        admit("D", 112, &mut host, &mut active, &mut free_slots, &mut trace);
+        assert_eq!(active.len(), 2);
+        assert_eq!(waiting.len(), 1, "D waits for host RAM");
+        assert_eq!(free_slots, VecDeque::from([0]));
+
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/KvHostPin.tla");
+        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/KvHostPin.cfg");
+        if std::process::Command::new("everystate").arg("--version").output().is_err() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("ds-kv-host-pin-conform-{}.jsonl", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            for line in &trace {
+                writeln!(f, "{line}").unwrap();
+            }
+        }
+        let out = std::process::Command::new("everystate")
+            .args(["conform", "-config"])
+            .arg(&cfg_path)
+            .arg("-trace")
+            .arg(&tmp)
+            .arg(&spec_path)
+            .output()
+            .expect("run everystate conform");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "everystate conform failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]

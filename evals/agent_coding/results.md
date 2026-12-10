@@ -2,6 +2,46 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-10: host KV pinned on demand (`feat/on-demand-kv-host-pinning`)
+
+Receipt: [`runs/2026-12-10-maya-s-kv-host-pinning.json`](runs/2026-12-10-maya-s-kv-host-pinning.json). Design and register-latency measurements: [Host KV pinned on demand](../../docs/knowledge/memory-and-expert-residency.md#host-kv-pinned-on-demand).
+
+Each slot's compressed KV in host RAM used to be pinned for the full context at load: 5 GiB at 8 × 256K, 10 GiB at 8 × 512K, and 20 GiB at 8 × 1M, which did not fit. It is now pinned in 32 MiB chunks as admitted requests need it. Same driver, prompts and sampling as the sweeps below, DSpark on, a fresh server per configuration, each phase inside `./scripts/run_test_cycle.sh`.
+
+**Parity.** The RAM and NVMe post-decode snapshot tests pass bit for bit with on-demand and with eager pinning, with the same numbers as the NVMe-tier receipt. The scheduler prefix-cache parity test also passes.
+
+**Agent turns**, aggregate decode tok/s (per-stream median) · median TTFT. "Before" for 512K and 1M is the NVMe-tier receipt (`1a2f927`), where 1M allowed only 4 slots.
+
+| Context × slots | C | Before | On-demand pinning |
+|---|---|---|---|
+| 256K × 8 (`main` rerun) | 1 | 48.1 (47.6) · 0.11 s | 52.9 (54.0) · 0.12 s |
+| 256K × 8 | 2 | 57.2 (29.1) · 0.25 s | 56.2 (28.8) · 0.29 s |
+| 256K × 8 | 4 | 91.8 (23.6) · 0.48 s | 94.7 (24.2) · 0.45 s |
+| 256K × 8 | 6 | 80.5 (15.4) · 0.66 s | 97.8 (16.8) · 0.57 s |
+| 256K × 8 | 8 | 110.5 (14.7) · 1.52 s | 123.7 (16.0) · 0.91 s |
+| 512K × 8 | 1 | 50.1 (50.1) · 0.27 s | 47.1 (46.0) · 0.12 s |
+| 512K × 8 | 2 | 57.4 (29.2) · 0.30 s | 52.3 (27.4) · 0.27 s |
+| 512K × 8 | 4 | 86.7 (22.4) · 0.74 s | 88.3 (22.5) · 0.45 s |
+| 512K × 8 | 6 | 86.9 (14.9) · 1.00 s | 91.2 (15.6) · 0.64 s |
+| 512K × 8 | 8 | 101.4 (13.2) · 1.4 s | 102.9 (13.3) · 0.87 s |
+| 1M × 4 → 1M × 6 | 1 | 49.3 (49.3) · 0.30 s | 47.9 (49.5) · 0.12 s |
+| 1M × 4 → 1M × 6 | 2 | 54.7 (28.3) · 0.32 s | 49.1 (25.0) · 0.20 s |
+| 1M × 4 → 1M × 6 | 4 | 85.8 (22.0) · 0.78 s | 82.0 (21.0) · 0.40 s |
+| 1M × 6 | 6 | not possible (host RAM) | 80.1 (13.7) · 0.58 s |
+| 1M × 8 | 1–8 | not possible (host RAM) | failed: GPU out of memory in 22K prefill |
+
+Pinned KV stayed at 1.0 GiB in every agent run (0.75 GiB with 6 slots). Available RAM after the agent phases was 9.7 GiB at 256K (`main`: 6.0), 10.6 GiB at 512K (before: 5.3), and 10.2 GiB at 1M × 6 (1M × 4 before: 4.3). An eager-pinning run of the branch at 256K (`DS_GGUF_EAGER_KV=1`, registered 4 KiB pages) matched `main`'s `cudaHostAlloc` buffers: C=4 94.6, C=8 120.3 tok/s. Short-prompt decode was unchanged (C=1 fib median 61.0 branch vs 61.8 `main` at 256K).
+
+Findings:
+
+- At 256K, the daily configuration, decode and TTFT match `main` within noise. `main` had one slow C=6 wave and one slow C=8 wave, so do not read the C=6 and C=8 gaps as a speed-up.
+- At 512K the prefix cache now fits in RAM again. TTFT at C=4 to C=8 fell by about 40% with unchanged decode.
+- 1M now fits 6 slots, and every agent wave there completed, 100% cached.
+- 1M × 8 loads, but its 22K prefills run out of GPU memory. Host RAM is not the limit. The GPU index keys grow with slots × context (7.5 GiB at 8 × 1M), and each GPU is left with about 0.4 GiB free. After the error the CUDA context stays broken, and `/health` keeps saying ok. At 1M × 6, a burst of six requests without `max_output_tokens` right after load also hit GPU out-of-memory errors. A second burst completed, with two requests waiting until idle slots were released.
+- A request without `max_output_tokens` reserves its whole slot. At 1M that pins 2.5 GiB in about 1.6 s, and every running stream stalls for that time, once per slot.
+
+Not measured: 1M × 4 on the branch, the Pi agent eval, 131K retrieval quality (the arithmetic is unchanged and the parity tests are bit-exact), and NVMe spill counts.
+
 ## 2026-12-10: write NVMe prefix spills with O_DIRECT; C=8 at the RAM reserve +13%
 
 Receipt: [`runs/2026-12-09-maya-s-decode-breakdown/receipt-phase2-odirect.json`](runs/2026-12-09-maya-s-decode-breakdown/receipt-phase2-odirect.json). Baseline: the decode breakdown below, which found prefix snapshot saves to be the largest end-to-end decode cost.

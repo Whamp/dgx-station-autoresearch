@@ -7,7 +7,7 @@ covering the core concurrent GPU, scheduling, streaming-API, and CLI state machi
 ## Run the checks
 
 ```bash
-# Check 26 configurations, including 4 liveness checks, and 42 broken mutations.
+# Check 27 configurations, including 4 liveness checks, and 44 broken mutations.
 just verify-specs
 
 # Run Rust trace-conformance tests (`everystate conform` inside `cargo test`):
@@ -38,6 +38,7 @@ just test-conform
 | `ExpertHotSwap.tla` | `crates/ds-engine/src/model/decode.rs` (`step_async_hot_swap`, `commit_completed_hot_swaps`, `ds_patch_expert_tables`, lazy spare UVA packing) | `EveryExpertAlwaysValidPtr`, `EvictedExpertAlwaysBackedInUva`, `SpareUvaSlotsNeverOverflow`, `HbmMaskMatchesTable`, `WarmupNeverSwaps`, plus `PendingSwapAlwaysCommits` liveness | `ExpertHotSwapBrokenPatchOrder.cfg` (exit 12: starting H2D DMA before patching evicted expert to UVA), `ExpertHotSwapBrokenNoLazyBack.cfg` (exit 12: evicting unbacked hot expert without lazy UVA pack) |
 | `DsmlParser.tla` | `crates/ds-frontend/src/parser.rs` (`DeepSeekV41OutputParser`), `crates/ds-frontend/src/tool_recovery.rs` (plain-text tool calls) | `ReasoningClosedBeforeTextOrTool`, `ChatModeNeverEmitsReasoning`, `NoDroppedInvokeAtEof`, `CleanTerminalBuffer`, `HeldTextNotDuplicated`, `HeldTextNotLost`, deadlock-freedom | `DsmlParserBrokenEof.cfg` (exit 12: dropping final `<｜DSML｜ invoke>` at EOF without `</｜DSML｜ calls>`); `DsmlParserBrokenLeak.cfg` (exit 12: streaming held text that is later recovered as a tool call) |
 | `IdleWarmup.tla` | `crates/ds-engine/src/scheduler.rs` and `model/warmup.rs` (`idle_warmup_queue`, `warmup_next_idle_task`, `in_warmup`) | `RequestPreemptsWarmup`, `Slot0CleanBeforeServe`, `WarmupQueueBounded`, plus `AllRequestsAlwaysComplete` & `WarmupDrainsWhenIdle` liveness | `IdleWarmupBrokenNoPreempt.cfg` (exit 12: running warmup ahead of waiting requests), `IdleWarmupBrokenDirtySlot0.cfg` (exit 12: serving real request with dirty warmup slot 0) |
+| `KvHostPin.tla` | `crates/ds-engine/src/model/kv_host.rs` (`reserve_slot_kv`, `pin_kv_rows`) and `scheduler.rs` (`admit_waiting_sequences_with_limit`) | `RamBound` (pinned KV plus RAM snapshots fit the budget), `GpuReadsPinnedRows`, `SnapshotsReadPinnedRows` (a post-decode snapshot is copied before admission can release its slot) | `KvHostPinBrokenEarlyAdmit.cfg` (admission runs before a finished slot's snapshot copy and releases its rows), `KvHostPinBrokenNoPin.cfg` (admission skips pinning) (exit 12) |
 | `VisionCache.tla` | `crates/ds-engine/src/vision.rs` (scratch arena and encoded-image cache) | Bounded cache, unique keys, exclusive/reset scratch arena, valid pinned image handles | `VisionCacheBrokenCap.cfg` and `VisionCacheBrokenArena.cfg` (exit 12) |
 
 ## Trace Conformance (`everystate conform`)
@@ -58,6 +59,7 @@ Run the Rust trace-conformance tests with `just test-conform`. The tests feed JS
 - `ds-engine`: `lane::tests::everystate_conform_prefill_priority` → `specs/PrefillPriority.tla`
 - `ds-engine`: `lane::tests::everystate_conform_scheduler_lane_trace` → `specs/SchedulerLane.tla`
 - `ds-engine`: `kv_cache::tests::everystate_conform_kv_cache_pool_trace` → `specs/KvCachePool.tla`
+- `ds-engine`: `scheduler::tests::everystate_conform_kv_host_pin_trace` → `specs/KvHostPin.tla`
 - `ds-engine`: `scheduler::tests::everystate_conform_expert_hot_swap_trace` → `specs/ExpertHotSwap.tla`
 - `ds-engine`: `scheduler::tests::everystate_conform_idle_warmup_trace` → `specs/IdleWarmup.tla`
 - `ds-server`: `sse_fsm::tests::everystate_conform_responses_sse_trace` → `specs/ResponsesSse.tla`

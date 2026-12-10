@@ -2090,6 +2090,7 @@ impl RigModelRunner {
             .context("DFly2 requires the native GGUF pipeline")?;
         let capture = self.dfly2_capture.as_ref().context("DFly2 target capture missing")?;
         let draft = self.dfly2.as_ref().context("DFly2 weights missing")?;
+        self.ensure_kv_pinned(slot, predecessor + 1)?;
         for (index, lid) in dfly2::LAYERS.into_iter().enumerate() {
             let layer = &self.layers[lid];
             let stage = &pipeline.gpus[ds_config::hw::layer_gpu_index(lid)].scratch;

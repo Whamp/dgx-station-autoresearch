@@ -91,6 +91,7 @@ check_pass "IdleWarmup"               specs/IdleWarmup.cfg             specs/Idl
 check_pass "IdleWarmup (liveness)"    specs/IdleWarmupLiveness.cfg     specs/IdleWarmup.tla          1
 check_pass "VisionCache"              specs/VisionCache.cfg            specs/VisionCache.tla         auto
 check_pass "GgufDecodeRing"           specs/GgufDecodeRing.cfg         specs/GgufDecodeRing.tla      auto
+check_pass "KvHostPin"                specs/KvHostPin.cfg              specs/KvHostPin.tla           auto
 
 # 2. Broken-mutation configs must keep catching their exact real-world bugs.
 check_expected_fail "RigEngineDeadlock"            specs/RigEngineDeadlock.cfg            specs/RigEngine.tla         11 deadlock
@@ -135,5 +136,7 @@ check_expected_fail "IdleWarmupBrokenNoPreempt"      specs/IdleWarmupBrokenNoPre
 check_expected_fail "IdleWarmupBrokenDirtySlot0"     specs/IdleWarmupBrokenDirtySlot0.cfg     specs/IdleWarmup.tla          12 invariant
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
+check_expected_fail "KvHostPinBrokenEarlyAdmit"      specs/KvHostPinBrokenEarlyAdmit.cfg        specs/KvHostPin.tla           12 invariant
+check_expected_fail "KvHostPinBrokenNoPin"           specs/KvHostPinBrokenNoPin.cfg             specs/KvHostPin.tla           12 invariant
 
-echo "=== All 26 spec configurations (including 4 liveness checks) + 42 mutation checks verified ==="
+echo "=== All 27 spec configurations (including 4 liveness checks) + 44 mutation checks verified ==="

@@ -13,6 +13,15 @@ const PREFIX_HOST_HEADROOM: usize = 6 * 1024 * 1024 * 1024;
 // A snapshot worth moving to NVMe holds more RAM than its compressor states and logits.
 const SPILL_MIN_BYTES: usize = 16 * 1024 * 1024;
 
+/// What [`RigModelRunner::make_host_room`] may do once moving snapshots to `NVMe` is not enough.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RoomPolicy {
+    /// A new snapshot copy is optional: with the tier, save it to disk instead.
+    KeepSnapshots,
+    /// Pinned KV for an admitted request: drop the oldest RAM snapshots.
+    DropSnapshots,
+}
+
 // gdp: law allocations stay within available memory: result <= available
 // gdp: law a depleted reserve admits no copy: available <= reserved implies result == 0
 // gdp: law a funded reserve remains available: available >= reserved implies result + reserved == available
@@ -203,11 +212,13 @@ impl RigModelRunner {
         MAX_PREFIX_WIN_BLOCKS_PER_SNAP.min(existing.saturating_add(new_blocks))
     }
 
-    fn evict_oldest_prefix(&mut self) -> bool {
+    /// Drop the least recently used snapshot that holds more than `min_bytes` of RAM.
+    fn evict_oldest_prefix(&mut self, min_bytes: usize) -> bool {
         let Some((index, _)) = self
             .prefix_cache
             .iter()
             .enumerate()
+            .filter(|(_, snap)| snap.approx_bytes > min_bytes)
             .min_by_key(|(_, snap)| snap.last_used)
         else {
             return false;
@@ -262,12 +273,20 @@ impl RigModelRunner {
         if self.prefix_disk.as_ref().is_some_and(|disk| disk.force) {
             return false;
         }
+        self.make_host_room(bytes, PREFIX_HOST_HEADROOM, RoomPolicy::KeepSnapshots)
+    }
+
+    /// Free RAM until `bytes` fit above `reserve`: drop idle window buffers, then move the
+    /// oldest snapshots to `NVMe`. Without the tier, or under [`RoomPolicy::DropSnapshots`] once
+    /// spilling is not enough, drop the oldest snapshots that still hold RAM. Returns whether
+    /// `bytes` now fit.
+    pub(super) fn make_host_room(&mut self, bytes: usize, reserve: usize, policy: RoomPolicy) -> bool {
         let mut spill_order: Option<Vec<usize>> = None;
         let mut next_spill = 0;
         let mut shortfall = None;
         let mut moved = 0;
         while let Some(available) = crate::metrics::read_host_ram_available_bytes() {
-            let budget = prefix_copy_budget(crate::nums::len_usize(available), PREFIX_HOST_HEADROOM);
+            let budget = prefix_copy_budget(crate::nums::len_usize(available), reserve);
             if bytes <= budget {
                 return true;
             }
@@ -286,10 +305,10 @@ impl RigModelRunner {
                     order.sort_unstable_by_key(|&i| self.prefix_cache[i].last_used);
                     order
                 });
-                // Stop once the moved bytes cover the first shortfall: shared blocks and
-                // allocator caching can keep MemAvailable from rising, and spilling every
-                // snapshot would only add NVMe traffic.
-                if moved < shortfall
+                // A snapshot copy stops once the moved bytes cover the first shortfall: shared
+                // blocks and allocator caching can keep MemAvailable from rising, and spilling
+                // every snapshot would only add NVMe traffic. Pinned KV must fit, so it goes on.
+                if (moved < shortfall || policy == RoomPolicy::DropSnapshots)
                     && let Some(&index) = order.get(next_spill)
                 {
                     next_spill += 1;
@@ -310,10 +329,14 @@ impl RigModelRunner {
                     }
                     continue;
                 }
-                tracing::info!(bytes, available, "Saving prefix snapshot to NVMe: host RAM is below the reserve");
-                return false;
+                if policy == RoomPolicy::KeepSnapshots {
+                    tracing::info!(bytes, available, "Saving prefix snapshot to NVMe: host RAM is below the reserve");
+                    return false;
+                }
             }
-            if !self.evict_oldest_prefix() {
+            // With the tier, snapshots that spilled keep only their small states in RAM.
+            let min_bytes = if self.prefix_disk.is_some() { SPILL_MIN_BYTES } else { 0 };
+            if !self.evict_oldest_prefix(min_bytes) {
                 tracing::info!(
                     bytes,
                     available,

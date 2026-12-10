@@ -417,6 +417,8 @@ pub struct FlightSnapshot {
     pub waiting: usize,
     /// Host RAM available for new allocations, from `/proc/meminfo`.
     pub host_ram_available_bytes: Option<u64>,
+    /// Host RAM pinned for the slots' compressed KV.
+    pub kv_host_pinned_bytes: u64,
     /// Free VRAM summed over the rig GPUs, from the last refresh.
     pub rig_vram_free_bytes: Option<u64>,
 }
@@ -554,6 +556,8 @@ pub struct EngineMetrics {
     pub kv_blocks_total: AtomicUsize,
     /// Resident pinned host prefix KV snapshots.
     pub prefix_cache_snapshots: AtomicUsize,
+    /// Host RAM pinned for the slots' compressed KV.
+    pub kv_host_pinned_bytes: AtomicU64,
 
     /// Per GPU: observed backbone routes, VRAM hits, published promotions, and uploaded bytes.
     pub(crate) gguf_expert_counts: [[AtomicU64; 4]; ds_config::hw::NUM_GPUS],
@@ -676,6 +680,7 @@ impl EngineMetrics {
             kv_blocks_used: AtomicUsize::new(0),
             kv_blocks_total: AtomicUsize::new(0),
             prefix_cache_snapshots: AtomicUsize::new(0),
+            kv_host_pinned_bytes: AtomicU64::new(0),
             gguf_expert_counts: Default::default(),
             prompt_tokens_total: AtomicU64::new(0),
             generation_tokens_total: AtomicU64::new(0),
@@ -805,6 +810,7 @@ impl EngineMetrics {
             running: self.requests_running.load(Ordering::Relaxed),
             waiting: self.requests_waiting.load(Ordering::Relaxed),
             host_ram_available_bytes: read_host_ram_available_bytes(),
+            kv_host_pinned_bytes: self.kv_host_pinned_bytes.load(Ordering::Relaxed),
             rig_vram_free_bytes: self.rig_vram_free_mib().map(|mib| mib * MIB),
         }
     }
@@ -1487,6 +1493,16 @@ impl EngineMetrics {
             let _ = writeln!(out, "# TYPE ds_host_ram_available_bytes gauge");
             let _ = writeln!(out, "ds_host_ram_available_bytes{{{labels}}} {ram_free}");
         }
+        let _ = writeln!(
+            out,
+            "# HELP ds_kv_host_pinned_bytes Host RAM pinned for the slots' compressed KV."
+        );
+        let _ = writeln!(out, "# TYPE ds_kv_host_pinned_bytes gauge");
+        let _ = writeln!(
+            out,
+            "ds_kv_host_pinned_bytes{{{labels}}} {}",
+            snap.kv_host_pinned_bytes
+        );
     }
 
     /// Writes the rolling concurrency load gauges.
@@ -1636,6 +1652,7 @@ mod tests {
         for name in [
             "ds_rig_vram_free_bytes",
             "ds_host_ram_available_bytes",
+            "ds_kv_host_pinned_bytes",
             "ds_server_available_slots_estimate",
             "ds_server_load_avg_concurrency",
             "ds_server_load_peak_concurrency",
