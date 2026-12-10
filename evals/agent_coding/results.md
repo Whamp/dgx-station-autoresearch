@@ -2,6 +2,20 @@
 
 Newest first. Score is hidden tests passed. Wall time is from the start of an agent session to its final reply.
 
+## 2026-12-10: full 9-task Pi eval at C=4 on Maya-S, combined build (`9106b5a`)
+
+Receipt: [`runs/2026-12-10-c4-bundle9-maya-s-9106b5a.json`](runs/2026-12-10-c4-bundle9-maya-s-9106b5a.json). `run_pack.py --pack bundle9 --concurrency 4 --url http://127.0.0.1:8002`, Pi provider `server60-ds`, thinking `high` (effort 75, unchanged by the effort-level change), temperature 1.0. Server: `ds serve --engine rig --max-num-seqs 8 --max-context 256k`, Maya-S, DSpark loaded, packed KV, no other clients.
+
+| Run | Hidden tests | Wall | Task-min | Requests | Output tokens | Cache % | Mean task tok/s | Aggregate tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Maya-S `9106b5a`, C=4 | 215/215 | 17.4 min | 67.6 | 81 | 69,777 | 96.3% | 17.2 | 67.0 |
+| Mix-128G `9305661`, C=4 (2026-12-07) | 215/215 | 50.0 min | 182.6 | — | 356,699 | 97.6% | 32.6 | 118.8 |
+
+- Every task passed. This is the first full Pi eval on Maya-S, so there is no same-checkpoint baseline.
+- The Mix-128G row is context, not a comparison. Maya-S wrote about one fifth as many output tokens for the same tasks, so it finished about three times sooner even though it decodes each token more slowly.
+- The per-task rate (17.2 tok/s) includes long single-request reasoning turns that ran beside three other agents, so it sits below the sweep's C=4 per-stream rate (23–25 tok/s).
+- No watchdog kills, no server errors.
+
 ## 2026-12-10: combined build after the six-agent wave, against the 2026-12-09 sweep (`9106b5a`)
 
 Receipt: [`runs/2026-12-10-maya-s-combined-build-sweep.json`](runs/2026-12-10-maya-s-combined-build-sweep.json). Same driver and prompts as the [2026-12-09 context sweep](#2026-12-09-context-sweep-c12468-at-256k512k1m-dspark-on-and-off-5a3c978) at `5a3c978`, Maya-S, DSpark loaded, fresh server per configuration, each phase inside `./scripts/run_test_cycle.sh`. The build has every change from 2026-12-09 and 2026-12-10: plain-text tool-call recovery, the optional thinking budget (off), Maya's reasoning-effort levels, `O_DIRECT` NVMe snapshot writes, the BF16 Engram projection, on-demand host KV pinning and packed reference-precision KV.
