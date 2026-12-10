@@ -35,6 +35,12 @@ from DeepSeek's original weights after a long real context. The design is in
    Samples per cycle that fit: Mix-128G, all 13 at 8K, 7 at 32K and 2 at
    128K. Maya-S, 4 at 8K, 2 at 32K and none at 128K.
 
+   Each cycle also writes `results/ear10-external-<stamp>-detail.json`. For
+   every scored position it holds the checkpoint's log probability for each
+   of DeepSeek's alternatives, the checkpoint's own ten most likely tokens
+   as text, and the checkpoint's entropy. It spells out reply text, so keep
+   it out of Git. The main report holds DeepSeek's reply only as token IDs.
+
 3. Summarize:
 
    ```bash
