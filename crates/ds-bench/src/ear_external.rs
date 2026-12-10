@@ -75,6 +75,20 @@ struct Scored<'a> {
     top5_overlap: f64,
 }
 
+/// One scored position in full, for the detail file.
+#[derive(Serialize)]
+struct Detail<'a> {
+    domain: &'a str,
+    position: usize,
+    /// The reference's alternatives, most likely first: token ID, reference log
+    /// probability, and the candidate's log probability over the whole vocabulary.
+    reference: Vec<(u32, f64, f64)>,
+    /// The candidate's ten most likely tokens: ID, text and log probability.
+    candidate: Vec<(u32, String, f64)>,
+    /// Entropy of the candidate's whole-vocabulary distribution, in nats.
+    candidate_entropy: f64,
+}
+
 #[derive(Serialize)]
 struct Summary {
     positions: usize,
@@ -154,6 +168,31 @@ fn score(reference: &[(u32, f64)], candidate: &[f32]) -> (f64, bool, f64) {
             .count(),
     ) / 5.0;
     (ear10, candidate_top[0] == id_usize(top[0].0), top5)
+}
+
+/// The candidate's whole-vocabulary distribution at one position.
+struct CandidateDistribution {
+    /// Each reference alternative: token ID, reference log probability, candidate log probability.
+    alternatives: Vec<(u32, f64, f64)>,
+    /// The candidate's ten most likely token IDs with their log probabilities.
+    top: [(usize, f64); 10],
+    /// Entropy in nats.
+    entropy: f64,
+}
+
+fn candidate_distribution(reference: &[(u32, f64)], candidate: &[f32]) -> CandidateDistribution {
+    let z = log_sum_exp(candidate.iter().map(|&logit| f64::from(logit)));
+    let log_prob = |id: usize| f64::from(candidate[id]) - z;
+    CandidateDistribution {
+        alternatives: reference
+            .iter()
+            .map(|&(id, lp)| (id, lp, log_prob(id_usize(id))))
+            .collect(),
+        top: top_tokens(candidate).map(|id| (id, log_prob(id))),
+        entropy: -(0..candidate.len())
+            .map(|id| log_prob(id).exp() * log_prob(id))
+            .sum::<f64>(),
+    }
 }
 
 fn summarize<'a>(positions: impl Iterator<Item = &'a Scored<'a>>) -> Summary {
@@ -268,6 +307,7 @@ pub(crate) fn run(
         |phase| eprintln!("{phase}"),
     )?;
     let mut positions = Vec::with_capacity(samples.len() * SCORED_TOKENS);
+    let mut details = Vec::with_capacity(samples.len() * SCORED_TOKENS);
     for (domain, tokens, prompt_len, targets, tops) in &samples {
         ensure!(
             Instant::now() < deadline,
@@ -295,6 +335,21 @@ pub(crate) fn run(
                         ear10,
                         top1_agreement,
                         top5_overlap,
+                    });
+                    let candidate = candidate_distribution(&tops[index], row);
+                    details.push(Detail {
+                        domain,
+                        position: index,
+                        reference: candidate.alternatives,
+                        candidate: candidate
+                            .top
+                            .into_iter()
+                            .map(|(id, lp)| {
+                                let id = u32::try_from(id)?;
+                                Ok((id, tokenizer.decode_all(&[id], false)?, lp))
+                            })
+                            .collect::<Result<_>>()?,
+                        candidate_entropy: candidate.entropy,
                     });
                     Ok(())
                 },
@@ -335,6 +390,9 @@ pub(crate) fn run(
     std::fs::create_dir_all(results_dir)?;
     let path = results_dir.join(format!("ear10-external-{stamp}.json"));
     std::fs::write(&path, serde_json::to_vec_pretty(&report)?)?;
+    // The detail file spells out the candidate's own choices as text. Keep it out of Git.
+    let detail_path = results_dir.join(format!("ear10-external-{stamp}-detail.json"));
+    std::fs::write(&detail_path, serde_json::to_vec(&details)?)?;
     for (domain, value) in &by_domain {
         println!(
             "external {scope:?} {domain} mean EAR@10 {:.6} top1 {:.4}",
@@ -346,6 +404,10 @@ pub(crate) fn run(
         summary.ear10_mean,
         summary.positions,
         path.display()
+    );
+    println!(
+        "external {scope:?} per-position detail {}",
+        detail_path.display()
     );
     Ok(0)
 }
@@ -362,6 +424,25 @@ mod tests {
         assert_eq!(chars[&'Ġ'], b' ');
         assert_eq!(chars[&'Ċ'], b'\n');
         assert_eq!(chars[&'a'], b'a');
+    }
+
+    #[test]
+    fn candidate_distribution_reports_normalized_log_probabilities_and_entropy() {
+        // Probabilities 1/2, 1/4, 1/8, 1/16 and eight of 1/128, shifted by a constant
+        // that softmax must remove.
+        let mut probabilities = vec![0.5_f32, 0.25, 0.125, 0.0625];
+        probabilities.extend([1.0 / 128.0; 8]);
+        let logits: Vec<f32> = probabilities.iter().map(|p| p.ln() + 3.0).collect();
+        let reference = [(1_u32, -0.1), (0, -2.5)];
+        let found = candidate_distribution(&reference, &logits);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-5;
+        let (alternatives, top) = (found.alternatives, found.top);
+        assert_eq!((alternatives[0].0, alternatives[0].1), (1, -0.1));
+        assert!(near(alternatives[0].2, 0.25_f64.ln()) && near(alternatives[1].2, 0.5_f64.ln()));
+        assert_eq!((top[0].0, top[1].0), (0, 1));
+        assert!(near(top[0].1, 0.5_f64.ln()) && near(top[1].1, 0.25_f64.ln()));
+        // 1/2 + 2/4 + 3/8 + 4/16 + 8 * 7/128 = 2.0625 bits.
+        assert!(near(found.entropy, 2.0625 * std::f64::consts::LN_2));
     }
 
     #[test]
